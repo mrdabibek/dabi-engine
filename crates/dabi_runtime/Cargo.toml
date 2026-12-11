@@ -67,4 +67,4 @@ wasm-bindgen-futures = "=0.4.80"
 # sys/time/unsupported.rs, hit live in the first headless run);
 # web-time is the drop-in replacement (same =1.1.0 pin winit uses).
 web-time = "=1.1.0"
-web-sys = { version = "=0.3.107", default-features = false, features = ["HtmlCanvasElement", "Document", "Window", "Element", "console"] }
+web-sys = { version = "=0.3.107", default-features = false, features = ["HtmlCanvasElement", "Document", "Window", "Element", "Location", "Response", "console"] }

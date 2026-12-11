@@ -75,12 +75,23 @@
 //!
 //! Web entry (Phase 6 slice, `cfg(target_family = "wasm")` only,
 //! ADR-0013): the same cdylib exports `wasm_start`
-//! (`#[wasm_bindgen(start)]`), which loads the same embedded demo
-//! scene and runs the same callbacks through
-//! `dabi_platform::spawn_windowed_wasm` on the shell's
-//! `#dabi-canvas`. Audio on wasm is the silent `NullSink` (offline
-//! decode still runs; no `AudioContext` in slice 1). Evidence and
-//! limits: `docs/research/web-wasm-probe.md`, ADR-0013.
+//! (`#[wasm_bindgen(start)]`), which runs the same callbacks
+//! through `dabi_platform::spawn_windowed_wasm` on the shell's
+//! `#dabi-canvas`. Without a `scene` query parameter it loads
+//! the same embedded demo scene as Android (slice 1). With
+//! `?scene=<url>` it fetches that URL as bytes (`fetch()` →
+//! `array_buffer()` → `Uint8Array`) and loads it through
+//! [`load_scene_from_pak`] — cooked `.dabipak` only (v1; a
+//! `.dabiscene`/GLB or any non-pak body fails in that parse and
+//! is reported as a load failure). Loading is async on the
+//! single browser thread (`spawn_local`, no blocking wait),
+//! progress/failure is mirrored into the shell's `#status`
+//! element, and *any* fetch/load failure falls back to the
+//! embedded demo after logging the reason (the page always
+//! renders something and the failure stays visible). Audio on
+//! wasm is the silent `NullSink` (offline decode still runs; no
+//! `AudioContext` in slice 1). Evidence and limits:
+//! `docs/research/web-wasm-probe.md`, ADR-0013.
 
 // `deny`, not the usual `forbid`: the Android `android_main` entry
 // below must use `#[unsafe(no_mangle)]` (edition 2024), which
@@ -312,6 +323,102 @@ pub fn load_scene_from_pak(bytes: &[u8]) -> Result<LoadedRuntimeScene, String> {
         return finish_loaded(file.scene, PathBuf::from("<pak>"));
     }
     Err("no scene entry found in pack".to_owned())
+}
+
+/// Extract the `scene` query parameter from a URL search string
+/// (the `window.location.search` value on web, e.g.
+/// `"?scene=scene.dabipak"`), returning its decoded value.
+///
+/// This is a small manual parse (no `UrlSearchParams` — kept
+/// dependency-free and unit-testable on the desktop target,
+/// since it is target-independent and wasm unit tests do not
+/// run natively). Semantics (URLSearchParams-shaped, with the
+/// divergences named):
+///
+/// - A single leading `?` is optional and stripped; a `#`
+///   fragment (and everything after it) is ignored, as it is
+///   not part of the query.
+/// - Pairs are split on `&` (empty pairs skipped) and each pair
+///   on its first `=`; a pair without `=` has an empty value.
+/// - Keys and values are both percent-decoded (see
+///   [`percent_decode_query_component`]); the key must decode to
+///   exactly `scene` (case-sensitive).
+/// - The first `scene` pair wins (like
+///   `URLSearchParams.get`); later duplicates are ignored.
+/// - `None` when no `scene` pair is present. A present-but-empty
+///   value (`?scene=` or bare `?scene`) returns `Some("")` —
+///   faithful to `URLSearchParams.get`; the wasm entry treats
+///   an empty URL as a load failure (error status + embedded
+///   fallback) rather than fetching the page itself.
+#[must_use]
+pub fn scene_url_from_search(search: &str) -> Option<String> {
+    let query = search.strip_prefix('?').unwrap_or(search);
+    let query = query.split('#').next().unwrap_or(query);
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode_query_component(raw_key) == "scene" {
+            return Some(percent_decode_query_component(raw_value));
+        }
+    }
+    None
+}
+
+/// Percent-decode one query component: `+` becomes a space
+/// (query-string semantics, so a literal plus must arrive as
+/// `%2B`), `%XX` with two hex digits becomes that byte, and an
+/// invalid `%` sequence (non-hex digits or truncated at the end
+/// of input) is kept literal — the `%` and following characters
+/// pass through unchanged. Decoded bytes are interpreted as
+/// UTF-8 with lossy replacement for invalid sequences (query
+/// strings here are ASCII URLs, where decoding is exact).
+fn percent_decode_query_component(input: &str) -> String {
+    fn hex_value(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                let decoded = if index + 2 < bytes.len() {
+                    // index+2 is a valid position (needs index+2 <= len-1).
+                    match (hex_value(bytes[index + 1]), hex_value(bytes[index + 2])) {
+                        (Some(high), Some(low)) => Some(high << 4 | low),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(byte) = decoded {
+                    out.push(byte);
+                    index += 3;
+                } else {
+                    // Invalid/truncated escape: keep '%' literal
+                    // (the following chars are copied next rounds).
+                    out.push(b'%');
+                    index += 1;
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Runtime audio state for the scene's first audio clip
@@ -871,16 +978,94 @@ pub extern "C" fn android_main(app: winit::platform::android::activity::AndroidA
     }
 }
 
-/// Web entry point (ADR-0013 slice 1, `cfg(target_family = "wasm")`
-/// only): invoked by the `wasm-bindgen --target web` glue's `init()`
-/// (the `start` hook). Finds the shell's `#dabi-canvas` element,
-/// loads the same embedded boot-smoke scene as Android (auto-orbit
-/// on: no hover/keyboard assumptions), and hands the shared player
-/// callbacks to `dabi_platform::spawn_windowed_wasm`, which awaits
-/// GPU setup in `spawn_local` and drives winit via `spawn_app`.
-/// Fetch-packaged content (`fetch()` bytes →
-/// [`load_scene_from_pak`]) is the follow-up; slice 1 proves the
-/// embedded-demo path end to end in a real browser.
+/// Log one line to the browser console (`console.log`).
+#[cfg(target_family = "wasm")]
+fn log_info(message: &str) {
+    web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(message));
+}
+
+/// Log one line to the browser console as an error
+/// (`console.error`) — the headless verify gate greps the
+/// Chromium log for these (see `tools/build_web.sh`).
+#[cfg(target_family = "wasm")]
+fn log_error(message: &str) {
+    web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(message));
+}
+
+/// Mirror `message` into the shell's `#status` element
+/// (`tools/web-shell/index.html`), best-effort: a missing
+/// element or document is silently skipped (the console log
+/// still carries the message).
+#[cfg(target_family = "wasm")]
+fn set_status_text(message: &str) {
+    let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+        return;
+    };
+    let Ok(Some(element)) = document.query_selector("#status") else {
+        return;
+    };
+    element.set_text_content(Some(message));
+}
+
+/// Fetch `url` as bytes and load it as a cooked `.dabipak`
+/// scene (ADR-0013 cooked-content profile): `window.fetch`
+/// → await the `Response` promise → require `response.ok()` →
+/// `array_buffer()` → await → `Uint8Array` bytes →
+/// [`load_scene_from_pak`]. Generic fetch/parse failures are
+/// descriptive strings; a non-pak body surfaces the pack
+/// parser's own error (v1 is pak-only — `.dabiscene`/GLB URLs
+/// are not specially handled).
+#[cfg(target_family = "wasm")]
+async fn fetch_pak_scene(
+    window: &web_sys::Window,
+    url: &str,
+) -> Result<LoadedRuntimeScene, String> {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+    let response_value = JsFuture::from(window.fetch_with_str(url))
+        .await
+        .map_err(|error| format!("fetch {url} failed: {error:?}"))?;
+    let response: web_sys::Response = response_value
+        .dyn_into()
+        .map_err(|_| format!("fetch {url}: response is not a Response object"))?;
+    if !response.ok() {
+        return Err(format!("fetch {url}: HTTP {}", response.status()));
+    }
+    let buffer_promise = response
+        .array_buffer()
+        .map_err(|error| format!("fetch {url}: array_buffer() failed: {error:?}"))?;
+    let buffer_value = JsFuture::from(buffer_promise)
+        .await
+        .map_err(|error| format!("fetch {url}: reading body failed: {error:?}"))?;
+    // `js_sys` is reached through the wasm-bindgen-futures
+    // re-export (`pub use js_sys`) — same =0.3.107 the web-sys
+    // pin resolves, no extra direct dependency.
+    let bytes = wasm_bindgen_futures::js_sys::Uint8Array::new(&buffer_value).to_vec();
+    load_scene_from_pak(&bytes).map_err(|error| format!("load pack fetched from {url}: {error}"))
+}
+
+/// Web entry point (ADR-0013, `cfg(target_family = "wasm")`
+/// only): invoked by the `wasm-bindgen --target web` glue's
+/// `init()` (the `start` hook). Finds the shell's `#dabi-canvas`
+/// element, reads the `scene` query parameter
+/// ([`scene_url_from_search`] over `location.search`), and:
+///
+/// - no `scene` param → the embedded boot-smoke demo (slice 1
+///   behaviour, unchanged);
+/// - `?scene=<url>` → [`fetch_pak_scene`] (`fetch()` bytes →
+///   [`load_scene_from_pak`]), with `#status` updates
+///   (`loading <url>…`, then `loaded <url> (N meshes)`). An
+///   empty value counts as a load failure. ANY fetch/load
+///   failure logs the reason to the console, shows
+///   `failed to load scene: … — showing embedded demo` in
+///   `#status`, and renders the embedded demo anyway (user
+///   sees the demo plus the error note; the page never blanks
+///   on a bad pak URL).
+///
+/// Either way the shared player callbacks (auto-orbit on: no
+/// hover/keyboard assumptions) go to
+/// `dabi_platform::spawn_windowed_wasm`, which awaits GPU
+/// setup in `spawn_local` and drives winit via `spawn_app`.
 #[cfg(target_family = "wasm")]
 #[wasm_bindgen::prelude::wasm_bindgen(start)]
 pub fn wasm_start() {
@@ -888,27 +1073,27 @@ pub fn wasm_start() {
     // `RuntimeError: unreachable` trap with no location, so surface
     // the Rust panic message/location on console.error first.
     std::panic::set_hook(Box::new(|info| {
-        web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!(
-            "dabi_runtime panic: {info}"
-        )));
+        log_error(&format!("dabi_runtime panic: {info}"));
     }));
     wasm_bindgen_futures::spawn_local(async {
-        if let Err(error) = wasm_main() {
-            web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!(
-                "dabi_runtime wasm: {error}"
-            )));
+        if let Err(error) = wasm_main().await {
+            let message = format!("dabi_runtime wasm: {error}");
+            log_error(&message);
+            set_status_text(&message);
         }
     });
 }
 
-/// Synchronous body of [`wasm_start`] (canvas lookup + embedded
-/// scene + platform spawn); errors are reported by the caller.
+/// Async body of [`wasm_start`] (canvas lookup + scene param
+/// dispatch + platform spawn); errors are reported by the
+/// caller. Only a missing canvas/document/window or a failed
+/// embedded-demo load escapes as `Err` — every `?scene=`
+/// failure is handled internally with the embedded fallback.
 #[cfg(target_family = "wasm")]
-fn wasm_main() -> Result<(), String> {
+async fn wasm_main() -> Result<(), String> {
     use wasm_bindgen::JsCast;
-    let document = web_sys::window()
-        .and_then(|window| window.document())
-        .ok_or("no DOM document")?;
+    let window = web_sys::window().ok_or("no window")?;
+    let document = window.document().ok_or("no DOM document")?;
     let canvas_element = document
         .query_selector("#dabi-canvas")
         .map_err(|error| format!("canvas lookup failed: {error:?}"))?
@@ -916,15 +1101,54 @@ fn wasm_main() -> Result<(), String> {
     let canvas: web_sys::HtmlCanvasElement = canvas_element
         .dyn_into()
         .map_err(|_| "#dabi-canvas is not an HtmlCanvasElement".to_owned())?;
-    let loaded = embedded_demo_scene()?;
+    // A throwing location getter degrades to "no param" (the
+    // embedded demo) rather than failing the whole entry.
+    let search = window.location().search().unwrap_or_default();
+    let loaded_and_title = match scene_url_from_search(&search) {
+        None => {
+            log_info("dabi_runtime wasm: no ?scene= param; loading embedded demo");
+            set_status_text("embedded demo (no ?scene= param)");
+            (
+                embedded_demo_scene()?,
+                "Dabi Runtime (embedded Box demo)".to_owned(),
+            )
+        }
+        Some(url) if url.is_empty() => {
+            let message =
+                "failed to load scene: empty ?scene= url — showing embedded demo".to_owned();
+            log_error(&message);
+            set_status_text(&message);
+            (
+                embedded_demo_scene()?,
+                "Dabi Runtime (embedded Box demo)".to_owned(),
+            )
+        }
+        Some(url) => {
+            set_status_text(&format!("loading {url}…"));
+            log_info(&format!("dabi_runtime wasm: fetching scene pak from {url}"));
+            match fetch_pak_scene(&window, &url).await {
+                Ok(loaded) => {
+                    let meshes = loaded.scene.meshes.len();
+                    let message = format!("loaded {url} ({meshes} meshes)");
+                    log_info(&format!("dabi_runtime wasm: {message}"));
+                    set_status_text(&message);
+                    (loaded, format!("Dabi Runtime ({url})"))
+                }
+                Err(error) => {
+                    let message = format!("failed to load scene: {error} — showing embedded demo");
+                    log_error(&message);
+                    set_status_text(&message);
+                    (
+                        embedded_demo_scene()?,
+                        "Dabi Runtime (embedded Box demo)".to_owned(),
+                    )
+                }
+            }
+        }
+    };
+    let (loaded, title) = loaded_and_title;
     let (exit_flag, draw, events) = player_callbacks(loaded, 0, true);
-    dabi_platform::spawn_windowed_wasm(
-        canvas,
-        "Dabi Runtime (embedded Box demo)",
-        draw,
-        events,
-        exit_flag,
-    );
+    dabi_platform::spawn_windowed_wasm(canvas, &title, draw, events, exit_flag);
     Ok(())
 }
 
@@ -1778,6 +2002,92 @@ mod tests {
         assert_eq!(loaded.source_path, pak_path);
         assert_eq!(loaded.mesh_index, 0);
         assert_eq!(loaded.scene.meshes.len(), 1);
+    }
+
+    #[test]
+    fn scene_url_from_search_extracts_scene_param() {
+        assert_eq!(scene_url_from_search(""), None);
+        assert_eq!(scene_url_from_search("?"), None);
+        assert_eq!(scene_url_from_search("?other=1"), None);
+        assert_eq!(
+            scene_url_from_search("?scene=scene.dabipak").as_deref(),
+            Some("scene.dabipak")
+        );
+        // Leading '?' is optional (bare query string also parses).
+        assert_eq!(
+            scene_url_from_search("scene=scene.dabipak").as_deref(),
+            Some("scene.dabipak")
+        );
+        assert_eq!(
+            scene_url_from_search("?x=1&scene=a.dabipak&y=2").as_deref(),
+            Some("a.dabipak")
+        );
+        // Present-but-empty decodes to Some("") (the wasm entry
+        // treats that as a load failure, not as "no param").
+        assert_eq!(scene_url_from_search("?scene=").as_deref(), Some(""));
+        assert_eq!(scene_url_from_search("?scene").as_deref(), Some(""));
+        // Fragment is not part of the query.
+        assert_eq!(
+            scene_url_from_search("?scene=a.dabipak#frag&scene=b").as_deref(),
+            Some("a.dabipak")
+        );
+    }
+
+    #[test]
+    fn scene_url_from_search_decodes_query_components() {
+        assert_eq!(
+            scene_url_from_search("?scene=a%20b.dabipak").as_deref(),
+            Some("a b.dabipak")
+        );
+        // '+' is a space in query semantics; %2B is a literal plus.
+        assert_eq!(scene_url_from_search("?scene=a+b").as_deref(), Some("a b"));
+        assert_eq!(
+            scene_url_from_search("?scene=a%2Bb").as_deref(),
+            Some("a+b")
+        );
+        // Keys are decoded too (%73 = 's').
+        assert_eq!(
+            scene_url_from_search("?%73cene=x.dabipak").as_deref(),
+            Some("x.dabipak")
+        );
+        // Multi-byte UTF-8 percent sequences decode exactly.
+        assert_eq!(
+            scene_url_from_search("?scene=caf%C3%A9").as_deref(),
+            Some("café")
+        );
+        // Uppercase hex works the same as lowercase.
+        assert_eq!(
+            scene_url_from_search("?scene=a%2Fb").as_deref(),
+            Some("a/b")
+        );
+    }
+
+    #[test]
+    fn scene_url_from_search_invalid_escapes_and_first_wins() {
+        // Invalid/truncated % sequences stay literal.
+        assert_eq!(
+            scene_url_from_search("?scene=100%zz").as_deref(),
+            Some("100%zz")
+        );
+        assert_eq!(
+            scene_url_from_search("?scene=100%").as_deref(),
+            Some("100%")
+        );
+        assert_eq!(
+            scene_url_from_search("?scene=100%2").as_deref(),
+            Some("100%2")
+        );
+        assert_eq!(
+            scene_url_from_search("?scene=a%2Gb").as_deref(),
+            Some("a%2Gb")
+        );
+        // First scene pair wins (URLSearchParams.get semantics).
+        assert_eq!(
+            scene_url_from_search("?scene=first&scene=second").as_deref(),
+            Some("first")
+        );
+        // Case-sensitive key: Scene is not scene.
+        assert_eq!(scene_url_from_search("?Scene=x.dabipak"), None);
     }
 
     #[test]

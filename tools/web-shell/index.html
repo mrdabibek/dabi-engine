@@ -12,7 +12,12 @@
 <body>
 <div id="status">PENDING</div>
 <!-- The Rust wasm entry looks the canvas up by this exact id
-     (document.query_selector("#dabi-canvas") in dabi_runtime). -->
+     (document.query_selector("#dabi-canvas") in dabi_runtime) and
+     mirrors scene-load state into #status: with ?scene=<pak-url>
+     it shows "loading …" then "loaded … (N meshes)" or a
+     "failed to load scene: …" note (embedded demo still renders).
+     The INIT-OK assignment below normally lands before the
+     fetch settles, so the Rust messages are the final status. -->
 <canvas id="dabi-canvas" width="800" height="600"></canvas>
 <script type="module">
 import init from "./pkg/dabi_runtime.js";

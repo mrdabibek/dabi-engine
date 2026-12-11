@@ -196,7 +196,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | `dabi_ui` TextInput (focus/chars/backspace/submit) | VERIFIED (headless) | GPU placeholder-vs-value brightness ordering measured; IME/caret-move deferred documented |
 | Web runtime slice (wasm + WebGL2 fallback) | VERIFIED (headless Chromium) | build_web.sh --verify PASS (clear 32%, red 286k px, rotating demo); WebGPU execution BLOCKED headless; async spawn_app entry + limits negotiation landed |
 
-Workspace gate: 877 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Web content loading (`fetch()` .dabipak via `?scene=`) | VERIFIED (headless Chromium) | pak phase distinguishable (red<1000 gate, starter cube gray); 404 fallback to embedded demo with status text |
+| `dabi_ai_protocol` Tier-2 foundation (21-tool catalog + proposal machine) | VERIFIED (scoped) | 29 tests; no provider impls yet (trait contract only) |
+
+Workspace gate: 909 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -205,8 +208,8 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Web content loading (`fetch()` pak → runtime, URL-param scene selection) and
-Tier-2 `dabi_ai_protocol` foundation (tool contracts generated from
-`dabi_commands` registry, permission/risk model) — parallel. GPU ASTC upload
-remains blocked (no ARM device; emulator translation only). Windowed runtime
-still needs user-desktop confirmation.
+OpenAI-compatible provider client in `dabi_ai_protocol` (feature-gated ureq,
+local stub-server tests) + `dabi_script` input bindings (host-fed input
+snapshot) — parallel. GPU ASTC upload remains blocked (no ARM device;
+emulator translation only). Windowed runtime still needs user-desktop
+confirmation.
