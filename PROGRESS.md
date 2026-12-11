@@ -164,7 +164,12 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 
 | `dabi_audio` first slice (decode/mixer/ring/cpal-sink) | VERIFIED (scoped) | decode exact (s16/32768 bit-exact, 9ch cap Err), mixer exact sums, SPSC ring scoped-thread proof; cpal runtime UNVERIFIED (build-only, never played) |
 
-Workspace gate: 729 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Sprite batching (`draw_sprites` single pass) + platformer GPU tiles | VERIFIED (headless) | golden still byte-exact; CPU composite removed |
+| `dabi export` (cook→.dabipak) + runtime load-from-pack | VERIFIED | lead re-run: pak smoke viewport_nonclear=52549 |
+| Editor Alt-drag translation (journal-integrated) | VERIFIED (logic) | pointer-injection draw test; KNOWN visual limit: centre-fit re-centres translation away (freeze-fit fix next) |
+| `dabi_commands` Tier-2 foundation (registry+journal) | VERIFIED (scoped) | 16 tests incl. rollback-failure broken policy; editor migration deferred (documented debt) |
+
+Workspace gate: 751 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
