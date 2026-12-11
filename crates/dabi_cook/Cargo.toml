@@ -1,0 +1,19 @@
+[package]
+name = "dabi_cook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine texture cooking: decode -> mip chain -> KTX2 (Tier 4)"
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_asset_types = { path = "../dabi_asset_types" }
+dabi_assets = { path = "../dabi_assets" }
+thiserror.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+ktx2.workspace = true
