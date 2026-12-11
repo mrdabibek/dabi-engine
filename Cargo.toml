@@ -46,6 +46,10 @@ ufbx = "=0.11.7"
 sha2 = "0.11.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 ktx2 = "0.5.0"
+# Exact pins per BC7 probe (docs/research/texture-bc7-stage2-probe.md):
+# texture-compressor 0.2.4 pure-Rust BC7 encode PASS; bcdec_rs decode-only checker (dev).
+texture-compressor = { version = "=0.2.4", default-features = false, features = ["std"] }
+bcdec_rs = "=0.2.1"
 criterion = "0.8.2"
 
 [profile.dev]
