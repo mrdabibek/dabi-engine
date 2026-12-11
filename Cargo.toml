@@ -13,6 +13,7 @@ members = [
     "crates/dabi_render",
     "crates/dabi_scene",
     "crates/dabi_cook",
+    "crates/dabi_import_worker",
     "samples/asset_gallery",
 ]
 
