@@ -20,7 +20,11 @@
 //!   [`EditorState::clear_color`], the frame counter, a working
 //!   "Reset clear color" button, and — for the selected node — its
 //!   name/mesh/rotation/scale read-only labels plus translation
-//!   sliders that edit the scene node's translation directly), and
+//!   sliders that edit the scene node's translation directly, and a
+//!   "Save scene (.dabiscene)" button that persists the edited scene
+//!   to the sibling file derived by [`scene_save_path_for`] from the
+//!   loaded model's [`LoadedScene::source_path`] via
+//!   [`apply_save_action`]), and
 //!   **Assets** (a directory of `.glb` files from [`list_glb_assets`]:
 //!   editable directory text + Refresh, a selectable entry list, and
 //!   click-to-load via [`load_scene`] / [`try_replace_model`]). See
@@ -56,6 +60,14 @@
 //! - **Asset browser (v1 limits)**: GLB files only, no thumbnails, no
 //!   delete/rename; the asset directory is manual text (hosts seed it
 //!   from the initial model path, then the user edits it in the tab).
+//! - **Save scene (v1 limits)**: the Inspector save always targets the
+//!   sibling `<stem>.dabiscene` of the loaded model (no Save-As
+//!   dialog), overwriting it atomically via `dabi_scene::save_scene`.
+//!   There is no dirty-state tracking or unsaved-changes prompt.
+//!   Saved `.dabiscene` files are **not** loadable back into the
+//!   editor viewport yet: the Assets tab lists `.glb` only and
+//!   [`load_scene`] imports GLB, so a `.dabiscene` can be read back
+//!   only programmatically (`dabi_scene::load_scene`).
 //! - **Hierarchy/Inspector editing limits (documented, wired data)**: the
 //!   Inspector edits the selected node's `translation` in the loaded
 //!   scene directly (real scene data, mutated in place), and the
@@ -192,6 +204,21 @@ pub struct EditorState {
     /// (windowed host sets it when `load_scene` fails). `None` when
     /// the model loaded (or in headless contexts without a model).
     pub load_error: Option<String>,
+    /// Path of the last successful Inspector save
+    /// ([`apply_save_action`]; always the sibling `.dabiscene` file
+    /// derived by [`scene_save_path_for`]). `None` until a save
+    /// succeeds; cleared by [`try_replace_model`] on a successful
+    /// model replacement (the previous path described the old scene,
+    /// not the newly loaded one). Shown in the Inspector tab.
+    pub last_saved_path: Option<PathBuf>,
+    /// Last Inspector-save failure text, shown in red in the
+    /// Inspector tab. Deliberately **separate** from
+    /// [`Self::load_error`] (shown in Viewport/Assets): a save failure
+    /// does not mean the loaded model failed, and conflating the two
+    /// would overwrite a useful message with an unrelated one. `None`
+    /// after a successful save ([`apply_save_action`]) and after a
+    /// successful [`try_replace_model`].
+    pub save_error: Option<String>,
     /// Node selected in the Hierarchy tab (index into the loaded
     /// scene's `nodes`), shown/edited in the Inspector. `None` until
     /// the user clicks a hierarchy row. The scene itself is **not**
@@ -282,6 +309,8 @@ impl EditorState {
             yaw: DEFAULT_YAW,
             pitch: DEFAULT_PITCH,
             load_error: None,
+            last_saved_path: None,
+            save_error: None,
             selected_node: None,
             asset_dir_text: String::new(),
             asset_entries: Vec::new(),
@@ -1161,6 +1190,13 @@ pub struct LoadedScene {
     /// Base color factor resolved from the viewport mesh's material
     /// (see [`load_scene`]).
     pub base_color: [f32; 4],
+    /// Path the scene was loaded from (exactly the `path` passed to
+    /// [`load_scene`]). The Inspector's "Save scene" derives its
+    /// sibling `.dabiscene` target from it via
+    /// [`scene_save_path_for`]. Manual construction (tests) must set
+    /// a meaningful value when save behavior is under test; the
+    /// save functions themselves never read the source file.
+    pub source_path: PathBuf,
 }
 
 impl LoadedScene {
@@ -1187,6 +1223,10 @@ impl LoadedScene {
 /// the mesh has no material or the index is out of range, the
 /// documented fallback is opaque white `[1.0, 1.0, 1.0, 1.0]`.
 ///
+/// The loaded value records `path` verbatim as
+/// [`LoadedScene::source_path`] (the Inspector save target is derived
+/// from it; see [`scene_save_path_for`]).
+///
 /// Errors are strings: `read <path>: …` for I/O failures,
 /// `import <path>: …` for import failures, and exactly `"no meshes"`
 /// when the import produced no mesh.
@@ -1204,7 +1244,87 @@ pub fn load_scene(path: &Path) -> Result<LoadedScene, String> {
         scene,
         mesh_index: 0,
         base_color,
+        source_path: path.to_path_buf(),
     })
+}
+
+/// Sibling `.dabiscene` path for a model file: the same directory and
+/// file stem as `model_path`, with the extension replaced by
+/// `dabiscene` (e.g. `fixtures/glb/Box.glb` → `fixtures/glb/Box.dabiscene`).
+///
+/// Rules (implemented by `Path::with_extension("dabiscene")`):
+/// - An existing last extension is replaced (`Box.glb` →
+///   `Box.dabiscene`, `archive.tar.glb` → `archive.tar.dabiscene`).
+/// - With no extension, `.dabiscene` is appended (`model` →
+///   `model.dabiscene`).
+/// - Hidden names keep their leading dot in the stem
+///   (`.hidden.glb` → `.hidden.dabiscene`; `.hidden` → `.hidden.dabiscene`).
+/// - A path with no file stem at all (e.g. `/`) falls back to
+///   appending `.dabiscene` to the whole path string.
+///
+/// Pure path computation (no filesystem access). Overwrite semantics
+/// come from [`dabi_scene::save_scene`]: the save is atomic and
+/// replaces any existing sibling file.
+#[must_use]
+pub fn scene_save_path_for(model_path: &Path) -> PathBuf {
+    if model_path.file_stem().is_some() {
+        model_path.with_extension("dabiscene")
+    } else {
+        // No file stem (root/empty/`..`-style paths): append textually.
+        let mut name = model_path.as_os_str().to_owned();
+        name.push(".dabiscene");
+        PathBuf::from(name)
+    }
+}
+
+/// Save `loaded`'s canonical scene to `path` as a `.dabiscene` file.
+///
+/// Delegates to [`dabi_scene::save_scene`], whose save is atomic:
+/// the scene is fully serialized first, written and synced to a
+/// sibling `<path>.tmp`, then renamed over `path` — an existing
+/// destination is replaced wholesale and left untouched on any error
+/// (POSIX rename; see `dabi_scene` crate docs for the Windows caveat).
+/// The scene's additive serde fields (skins, textures, animations)
+/// round-trip through the envelope, so a Fox save/load preserves its
+/// 1 skin and clips (pinned by the tests below).
+///
+/// Only the scene is written: `loaded.mesh_index`/`base_color` are
+/// viewport derivations the loader recomputes on load. Errors are the
+/// `dabi_scene` error's `Display` text.
+pub fn save_loaded_scene(loaded: &LoadedScene, path: &Path) -> Result<(), String> {
+    dabi_scene::save_scene(path, &loaded.scene).map_err(|error| error.to_string())
+}
+
+/// Perform one Inspector "Save scene" action against `loaded`:
+/// derive the sibling target with [`scene_save_path_for`] from
+/// `loaded.source_path`, save with [`save_loaded_scene`], and record
+/// the outcome in `state`.
+///
+/// - On `Ok`: `state.last_saved_path` becomes the target,
+///   `state.save_error` is cleared, and `Ok(target)` is returned.
+/// - On `Err`: `state.save_error` is set to the error text,
+///   `state.last_saved_path` is left unchanged, and the error text is
+///   returned.
+///
+/// Saving does not change the scene, so `model_generation` is
+/// deliberately **not** bumped: the windowed host re-renders the
+/// viewport keyed on that counter, and a save must not churn the
+/// viewport texture. This is the exact logic the Inspector button
+/// runs, factored out for headless unit tests (the button click
+/// itself is egui behavior).
+pub fn apply_save_action(state: &mut EditorState, loaded: &LoadedScene) -> Result<PathBuf, String> {
+    let target = scene_save_path_for(&loaded.source_path);
+    match save_loaded_scene(loaded, &target) {
+        Ok(()) => {
+            state.last_saved_path = Some(target.clone());
+            state.save_error = None;
+            Ok(target)
+        }
+        Err(error) => {
+            state.save_error = Some(error.clone());
+            Err(error)
+        }
+    }
 }
 
 /// One `.glb` file listed by the Assets tab (see [`list_glb_assets`]).
@@ -1280,7 +1400,8 @@ pub fn refresh_assets(state: &mut EditorState) {
 /// On `Ok(new_loaded)`: the slot is **replaced** (`*slot = Some(...)`),
 /// `selected_node` is cleared (its index belonged to the old scene),
 /// `model_generation` increments by 1 (wrapping at `u64::MAX`), and
-/// any previous `load_error` is cleared — the windowed host's
+/// any previous `load_error`, `save_error`, and `last_saved_path` are
+/// cleared (they described the old scene) — the windowed host's
 /// viewport-texture refresh keys off that generation bump.
 ///
 /// On `Err(error)`: the previous scene in the slot is **retained**
@@ -1299,6 +1420,8 @@ pub fn try_replace_model(
             state.selected_node = None;
             state.model_generation = state.model_generation.wrapping_add(1);
             state.load_error = None;
+            state.save_error = None;
+            state.last_saved_path = None;
         }
         Err(error) => {
             state.load_error = Some(error);
@@ -1661,6 +1784,74 @@ impl EditorViewer<'_> {
             }
         }
     }
+
+    /// Draw the Inspector tab: heading, adapter summary, clear-color
+    /// sliders + reset, frame counter, the save-scene section
+    /// (target label + "Save scene (.dabiscene)" button via
+    /// [`apply_save_action`], last-saved label, red save-error label;
+    /// "No scene loaded" with no button when the slot is empty), and
+    /// the selected node's editable translation section.
+    fn draw_inspector_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Dabi Studio — Phase 3 shell");
+        if self.state.show_adapter_info {
+            ui.label(self.adapter_summary.as_str());
+        }
+        ui.separator();
+        ui.add(egui::Slider::new(&mut self.state.clear_color[0], 0.0..=1.0).text("clear R"));
+        ui.add(egui::Slider::new(&mut self.state.clear_color[1], 0.0..=1.0).text("clear G"));
+        ui.add(egui::Slider::new(&mut self.state.clear_color[2], 0.0..=1.0).text("clear B"));
+        self.state.clamp_clear_color();
+        if ui.button("Reset clear color").clicked() {
+            self.state.reset_clear_color();
+        }
+        ui.label(format!("frame: {}", self.state.frame_count));
+        ui.separator();
+        // Save-scene section. Disjoint field split:
+        // `apply_save_action` needs `&mut state` plus `&loaded` at
+        // once (button click → save the loaded scene to its sibling
+        // `.dabiscene`), which the two viewer fields allow with no
+        // clone.
+        {
+            let Self { state, loaded, .. } = self;
+            match loaded.as_ref() {
+                Some(loaded_scene) => {
+                    let target = scene_save_path_for(&loaded_scene.source_path);
+                    ui.label(format!("Save target: {}", target.display()));
+                    if ui.button("Save scene (.dabiscene)").clicked() {
+                        // Outcome is recorded in `state`
+                        // (last_saved_path / save_error) and rendered
+                        // below; the return value is the same
+                        // information, kept out of the UI handler.
+                        let _saved = apply_save_action(state, loaded_scene);
+                    }
+                }
+                None => {
+                    ui.label("No scene loaded");
+                }
+            }
+            if let Some(saved) = &state.last_saved_path {
+                ui.label(format!("Last saved: {}", saved.display()));
+            }
+            if let Some(error) = &state.save_error {
+                ui.label(
+                    egui::RichText::new(format!("Save failed: {error}")).color(egui::Color32::RED),
+                );
+            }
+        }
+        ui.separator();
+        // `selected_node` is a Copy index: copy it out first, then
+        // borrow the loaded slot mutably for the edit below (no
+        // simultaneous state+loaded borrow needed).
+        let selected = self.state.selected_node;
+        match (selected, self.loaded.as_mut()) {
+            (Some(index), Some(loaded)) => {
+                draw_selected_node_inspector(ui, &mut loaded.scene, index);
+            }
+            _ => {
+                ui.label("Select a node in Hierarchy");
+            }
+        }
+    }
 }
 
 impl egui_dock::TabViewer for EditorViewer<'_> {
@@ -1703,38 +1894,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
                 }
             }
             EditorTab::Inspector => {
-                ui.heading("Dabi Studio — Phase 3 shell");
-                if self.state.show_adapter_info {
-                    ui.label(self.adapter_summary.as_str());
-                }
-                ui.separator();
-                ui.add(
-                    egui::Slider::new(&mut self.state.clear_color[0], 0.0..=1.0).text("clear R"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.state.clear_color[1], 0.0..=1.0).text("clear G"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.state.clear_color[2], 0.0..=1.0).text("clear B"),
-                );
-                self.state.clamp_clear_color();
-                if ui.button("Reset clear color").clicked() {
-                    self.state.reset_clear_color();
-                }
-                ui.label(format!("frame: {}", self.state.frame_count));
-                ui.separator();
-                // `selected_node` is a Copy index: copy it out first,
-                // then borrow the loaded slot mutably for the edit
-                // below (no simultaneous state+loaded borrow needed).
-                let selected = self.state.selected_node;
-                match (selected, self.loaded.as_mut()) {
-                    (Some(index), Some(loaded)) => {
-                        draw_selected_node_inspector(ui, &mut loaded.scene, index);
-                    }
-                    _ => {
-                        ui.label("Select a node in Hierarchy");
-                    }
-                }
+                self.draw_inspector_tab(ui);
             }
             EditorTab::Assets => {
                 // Disjoint field split: `state` (dir text, entries,
@@ -2160,6 +2320,8 @@ mod tests {
         assert_eq!(state.pitch, DEFAULT_PITCH);
         assert_eq!(state.pitch, 0.5);
         assert_eq!(state.load_error, None);
+        assert_eq!(state.last_saved_path, None);
+        assert_eq!(state.save_error, None);
         assert_eq!(state.selected_node, None);
         assert_eq!(state.asset_dir_text, "");
         assert_eq!(state.asset_entries, Vec::new());
@@ -2432,6 +2594,7 @@ mod tests {
             },
             mesh_index: 0,
             base_color: [1.0, 1.0, 1.0, 1.0],
+            source_path: PathBuf::from("synthetic.glb"),
         }
     }
 
@@ -2905,6 +3068,7 @@ mod tests {
     #[test]
     fn load_scene_reads_real_box_glb() {
         let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        assert_eq!(loaded.source_path, box_glb_path());
         assert_eq!(loaded.mesh_index, 0);
         assert_eq!(loaded.scene.meshes.len(), 1);
         assert_eq!(loaded.scene.nodes.len(), 2);
@@ -3043,6 +3207,8 @@ mod tests {
         let mut state = EditorState::new();
         state.selected_node = Some(1);
         state.load_error = Some("previous failure".to_owned());
+        state.save_error = Some("previous save failure".to_owned());
+        state.last_saved_path = Some(PathBuf::from("/tmp/old.dabiscene"));
         assert_eq!(state.model_generation, 0);
 
         let fox = load_scene(&fox_glb_path()).expect("real Fox.glb must load");
@@ -3052,6 +3218,9 @@ mod tests {
         assert_eq!(loaded.scene.nodes.len(), 26);
         assert_eq!(state.selected_node, None);
         assert_eq!(state.load_error, None);
+        // Save bookkeeping described the old scene: cleared.
+        assert_eq!(state.save_error, None);
+        assert_eq!(state.last_saved_path, None);
         assert_eq!(state.model_generation, 1);
     }
 
@@ -3077,6 +3246,184 @@ mod tests {
             state.load_error.as_deref(),
             Some("read X.glb: fake failure")
         );
+    }
+
+    #[test]
+    fn scene_save_path_for_replaces_extension_and_appends() {
+        // Documented example: same directory, extension replaced.
+        assert_eq!(
+            scene_save_path_for(Path::new("fixtures/glb/Box.glb")),
+            PathBuf::from("fixtures/glb/Box.dabiscene")
+        );
+        assert_eq!(
+            scene_save_path_for(Path::new("/tmp/models/Fox.glb")),
+            PathBuf::from("/tmp/models/Fox.dabiscene")
+        );
+        // Only the last extension is replaced.
+        assert_eq!(
+            scene_save_path_for(Path::new("archive.tar.glb")),
+            PathBuf::from("archive.tar.dabiscene")
+        );
+        // No extension: appended.
+        assert_eq!(
+            scene_save_path_for(Path::new("dir/model")),
+            PathBuf::from("dir/model.dabiscene")
+        );
+        assert_eq!(
+            scene_save_path_for(Path::new("model")),
+            PathBuf::from("model.dabiscene")
+        );
+        // Hidden names: the leading dot stays part of the stem.
+        assert_eq!(
+            scene_save_path_for(Path::new("dir/.hidden.glb")),
+            PathBuf::from("dir/.hidden.dabiscene")
+        );
+        assert_eq!(
+            scene_save_path_for(Path::new("dir/.hidden")),
+            PathBuf::from("dir/.hidden.dabiscene")
+        );
+        // Bare file name stays bare.
+        assert_eq!(
+            scene_save_path_for(Path::new("Box.glb")),
+            PathBuf::from("Box.dabiscene")
+        );
+    }
+
+    #[test]
+    fn save_loaded_scene_roundtrip_preserves_mutated_translation_box() {
+        // Real Box (2 nodes, node 1 holds the mesh): simulate an
+        // Inspector translation edit, save to a TEMP .dabiscene
+        // (never into fixtures/), and load it back via dabi_scene.
+        let mut loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        assert_eq!(loaded.scene.nodes.len(), 2);
+        let original_name = loaded.scene.name.clone();
+        loaded.scene.nodes[1].translation = [9.0, 9.0, 9.0];
+
+        let dir = TempDir::new("save_box");
+        let saved_path = dir.path.join("Box.dabiscene");
+        save_loaded_scene(&loaded, &saved_path).expect("save to temp must succeed");
+        assert!(saved_path.is_file(), "saved .dabiscene must exist");
+
+        let roundtripped =
+            dabi_scene::load_scene(&saved_path).expect("saved .dabiscene must load back");
+        assert_eq!(roundtripped.name, original_name);
+        assert_eq!(roundtripped.nodes.len(), 2);
+        assert_eq!(roundtripped.nodes[1].translation, [9.0, 9.0, 9.0]);
+        assert_eq!(
+            roundtripped.nodes[0].translation,
+            loaded.scene.nodes[0].translation
+        );
+        assert_eq!(roundtripped.meshes.len(), 1);
+    }
+
+    #[test]
+    fn save_loaded_scene_roundtrip_fox_preserves_skins_and_animations() {
+        // The additive serde fields (skins/textures/animations) must
+        // survive the .dabiscene roundtrip for a skinned, animated
+        // scene: Fox has exactly 1 skin and 3 clips.
+        let loaded = load_scene(&fox_glb_path()).expect("real Fox.glb must load");
+        assert_eq!(loaded.scene.skins.len(), 1);
+        assert_eq!(loaded.scene.animations.len(), 3);
+
+        let dir = TempDir::new("save_fox");
+        let saved_path = dir.path.join("Fox.dabiscene");
+        save_loaded_scene(&loaded, &saved_path).expect("Fox save to temp must succeed");
+
+        let roundtripped =
+            dabi_scene::load_scene(&saved_path).expect("saved Fox .dabiscene must load back");
+        assert_eq!(roundtripped.skins.len(), 1);
+        assert_eq!(roundtripped.animations.len(), 3);
+        assert_eq!(roundtripped.textures.len(), loaded.scene.textures.len());
+        assert_eq!(roundtripped.nodes.len(), loaded.scene.nodes.len());
+        assert_eq!(roundtripped.name, loaded.scene.name);
+        // Joint data rides along: 24 joints on the preserved skin.
+        assert_eq!(roundtripped.skins[0].joints.len(), 24);
+    }
+
+    #[test]
+    fn apply_save_action_ok_writes_sibling_and_records_path() {
+        // Loaded Box repointed at a temp source path (the source file
+        // itself is never read by save): the action must write the
+        // sibling .dabiscene, record it, clear save_error, and NOT
+        // bump model_generation (saving does not change the scene).
+        let dir = TempDir::new("apply_save_ok");
+        let mut loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        loaded.source_path = dir.path.join("Box.glb");
+        loaded.scene.nodes[1].translation = [9.0, 9.0, 9.0];
+
+        let mut state = EditorState::new();
+        state.model_generation = 7;
+        state.save_error = Some("stale failure".to_owned());
+
+        let target = apply_save_action(&mut state, &loaded).expect("temp-dir save must succeed");
+        let expected = dir.path.join("Box.dabiscene");
+        assert_eq!(target, expected);
+        assert!(expected.is_file(), "sibling .dabiscene must exist");
+        assert_eq!(state.last_saved_path, Some(expected.clone()));
+        assert_eq!(state.save_error, None);
+        assert_eq!(state.model_generation, 7);
+
+        let roundtripped =
+            dabi_scene::load_scene(&expected).expect("apply_save output must load back");
+        assert_eq!(roundtripped.nodes[1].translation, [9.0, 9.0, 9.0]);
+        assert_eq!(roundtripped.name, loaded.scene.name);
+    }
+
+    #[test]
+    fn apply_save_action_err_records_save_error_and_keeps_last_saved() {
+        // Source path inside a nonexistent directory: the atomic
+        // save's temp-file create fails. The error is recorded in
+        // save_error (separate from load_error), last_saved_path is
+        // left untouched, and model_generation does not move.
+        let dir = TempDir::new("apply_save_err");
+        let mut loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        loaded.source_path = dir.path.join("__missing_dir__").join("Box.glb");
+
+        let mut state = EditorState::new();
+        state.model_generation = 3;
+        state.last_saved_path = Some(PathBuf::from("keep.dabiscene"));
+
+        let error = apply_save_action(&mut state, &loaded)
+            .expect_err("save into a missing directory must fail");
+        assert_ne!(error, "");
+        assert_eq!(state.save_error.as_deref(), Some(error.as_str()));
+        assert_eq!(state.last_saved_path, Some(PathBuf::from("keep.dabiscene")));
+        assert_eq!(state.model_generation, 3);
+        assert_eq!(state.load_error, None);
+        // Nothing was written into the missing directory.
+        assert!(!dir.path.join("__missing_dir__").exists());
+    }
+
+    #[test]
+    fn inspector_save_section_draws_with_and_without_scene() {
+        // Inspector tab with a loaded Box + preset save bookkeeping:
+        // the save section (target label, button, last-saved label,
+        // red save_error label) draws without panic; with no click
+        // input the button does not fire, so the bookkeeping is
+        // untouched (click → apply_save_action is covered above).
+        let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
+        state.last_saved_path = Some(PathBuf::from("/tmp/Box.dabiscene"));
+        state.save_error = Some("fake save failure for draw test".to_owned());
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert_eq!(
+            state.last_saved_path,
+            Some(PathBuf::from("/tmp/Box.dabiscene"))
+        );
+        assert_eq!(
+            state.save_error.as_deref(),
+            Some("fake save failure for draw test")
+        );
+        assert_eq!(state.model_generation, 0);
+
+        // No scene loaded: the save section shows "No scene loaded"
+        // instead of the button; the draw still executes.
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
+        draw_one_frame(&mut state, &mut None);
+        assert_eq!(state.last_saved_path, None);
+        assert_eq!(state.save_error, None);
     }
 
     #[test]
@@ -3257,6 +3604,7 @@ mod tests {
             scene,
             mesh_index: 0,
             base_color: [1.0, 1.0, 1.0, 1.0],
+            source_path: PathBuf::from("synthetic.glb"),
         });
         let mut state = EditorState::new();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Hierarchy]);

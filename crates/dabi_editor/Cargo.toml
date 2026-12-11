@@ -16,6 +16,9 @@ dabi_platform = { path = "../dabi_platform" }
 # viewport loads GLB via dabi_import, renders via dabi_render, and uses
 # canonical mesh types (dabi_asset_types) + math (dabi_math).
 dabi_import = { path = "../dabi_import" }
+# Tier 6 -> Tier 4 (`dabi_scene`): Inspector "Save scene" persists the
+# edited canonical scene as an atomic `.dabiscene` file.
+dabi_scene = { path = "../dabi_scene" }
 dabi_render = { path = "../dabi_render" }
 dabi_asset_types = { path = "../dabi_asset_types" }
 dabi_math = { path = "../dabi_math" }
