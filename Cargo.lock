@@ -691,9 +691,12 @@ name = "dabi_cli"
 version = "0.1.0"
 dependencies = [
  "dabi_asset_types",
+ "dabi_assets",
+ "dabi_cook",
  "dabi_import",
  "dabi_platform",
  "dabi_scene",
+ "dabi_scene_types",
  "serde",
  "serde_json",
 ]
@@ -835,13 +838,16 @@ version = "0.1.0"
 dependencies = [
  "dabi_anim",
  "dabi_asset_types",
+ "dabi_assets",
  "dabi_import",
  "dabi_input",
  "dabi_math",
  "dabi_platform",
  "dabi_render",
  "dabi_scene",
+ "dabi_scene_types",
  "pollster",
+ "serde_json",
  "wgpu",
  "winit",
 ]
@@ -863,6 +869,7 @@ version = "0.1.0"
 dependencies = [
  "dabi_asset_types",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

@@ -13,6 +13,13 @@
 //! hard error ([`SceneFormatError::UnsupportedVersion`]) by design this
 //! slice — there are no migrations and no unknown-field preservation yet.
 //! Both are later-phase work per spec §5.
+//!
+//! This crate is also the canonical home of the `.dabiproject`
+//! project-manifest contract ([`ProjectManifest`]): the manifest
+//! `dabi new` writes and the editor / export tooling read. The
+//! editor still carries its own duplicate v1 parser (tech debt,
+//! documented in `dabi_scene`); new manifest consumers should use
+//! the types here plus `dabi_scene::load_project_manifest`.
 
 #![forbid(unsafe_code)]
 
@@ -22,6 +29,51 @@ use serde::{Deserialize, Serialize};
 /// Current `.dabiscene` format version written by
 /// [`SceneFile::new`] and required by [`SceneFile::validate`].
 pub const SCENE_FORMAT_VERSION: u32 = 1;
+
+/// The only supported `.dabiproject` manifest `format_version`
+/// (v1, as written by `dabi new`).
+pub const PROJECT_FORMAT_VERSION: u32 = 1;
+
+/// Maximum accepted size of a `.dabiproject` manifest file in
+/// bytes (16 MiB, the same cap style as the external glTF JSON cap
+/// in `dabi_import` in the editor slice). Manifest readers reject
+/// larger files before parsing them.
+pub const MAX_PROJECT_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// A `.dabiproject` project manifest: the JSON document `dabi new`
+/// writes into a project directory (pretty JSON, exactly these
+/// four fields at v1).
+///
+/// - `name`: project name (`dabi new` derives it from the project
+///   directory's file name).
+/// - `format_version`: manifest format version; only
+///   [`PROJECT_FORMAT_VERSION`] (= 1) is accepted by manifest
+///   readers such as `dabi_scene::load_project_manifest`.
+/// - `engine_version`: engine version stamp (`"0.1.0"` at v1).
+///   Recorded for information only — it is not compared against
+///   the running engine version in this slice.
+/// - `start_scene`: path of the scene to open at startup, relative
+///   to the project directory (e.g. `"scenes/main.dabiscene"`);
+///   validated by manifest readers so it cannot escape the
+///   project directory.
+///
+/// Unknown JSON fields are ignored by `serde`'s default struct
+/// behaviour (forward-compatible reading of additive fields); a
+/// missing or mistyped required field is a parse error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectManifest {
+    /// Project name from the manifest (`name` field).
+    pub name: String,
+    /// Manifest format version (`format_version` field; only
+    /// [`PROJECT_FORMAT_VERSION`] is accepted).
+    pub format_version: u32,
+    /// Engine version stamp recorded in the manifest
+    /// (`engine_version` field; informational in v1).
+    pub engine_version: String,
+    /// Start-scene path relative to the project directory
+    /// (`start_scene` field).
+    pub start_scene: String,
+}
 
 /// A versioned scene file: the `.dabiscene` envelope (spec §5).
 ///
@@ -129,6 +181,32 @@ mod tests {
             },
         };
         assert_eq!(file.validate(), Ok(()));
+    }
+
+    #[test]
+    fn project_manifest_constants_are_v1_and_16mib() {
+        assert_eq!(PROJECT_FORMAT_VERSION, 1);
+        assert_eq!(MAX_PROJECT_MANIFEST_BYTES, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn project_manifest_roundtrips_json() {
+        let manifest = ProjectManifest {
+            name: "game1".to_owned(),
+            format_version: PROJECT_FORMAT_VERSION,
+            engine_version: "0.1.0".to_owned(),
+            start_scene: "scenes/main.dabiscene".to_owned(),
+        };
+        let json = serde_json::to_string_pretty(&manifest).expect("manifest serializes");
+        // Field order is declaration order (name, format_version,
+        // engine_version, start_scene), matching `dabi new` output.
+        assert!(
+            json.find("\"name\"").expect("name field")
+                < json.find("\"format_version\"").expect("fv field"),
+            "name must precede format_version: {json}"
+        );
+        let back: ProjectManifest = serde_json::from_str(&json).expect("manifest parses back");
+        assert_eq!(back, manifest);
     }
 
     #[test]

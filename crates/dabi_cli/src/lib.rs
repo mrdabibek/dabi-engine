@@ -1,4 +1,4 @@
-//! Dabi CLI logic (Tier 6): `doctor`, `inspect`, and `new` commands.
+//! Dabi CLI logic (Tier 6): `doctor`, `inspect`, `new`, and `export` commands.
 //!
 //! `doctor` reports missing prerequisites with remediation (master spec
 //! section 11) in human form by default and as machine-readable JSON
@@ -17,6 +17,16 @@
 //! (v1 shape documented there) plus `scenes/main.dabiscene` holding a
 //! starter cube scene ([`starter_scene`]), written with
 //! `dabi_scene::save_scene`.
+//!
+//! `export` cooks a project into a `.dabipak` bundle
+//! ([`run_export`]): the manifest's start scene (via the canonical
+//! `dabi_scene::load_project_manifest`) is serialized as the scene
+//! entry, each embedded texture is cooked with `dabi_cook` for the
+//! chosen [`ExportTarget`] (external textures are rejected), and an
+//! `export.json` manifest entry records the keys — the same bytes
+//! are also written as a plaintext `export.json` next to the pack
+//! for inspectability. The runtime loads such packs back through
+//! `dabi_runtime::load_scene_from_pak`.
 
 #![forbid(unsafe_code)]
 
@@ -33,6 +43,7 @@ pub const USAGE: &str = "\
 Usage: dabi doctor [--json] [--strict] [--project <path>]
        dabi inspect <path> [--json]
        dabi new <dir>
+       dabi export <project> [--target desktop|mobile] [--out <dir>]
        dabi --help
        dabi --version
 
@@ -48,6 +59,9 @@ Commands:
   new <dir>          Create a new Dabi project in <dir> (must not exist
                      or be an empty directory): <name>.dabiproject plus
                      scenes/main.dabiscene
+  export <project>   Cook the project at <project> into
+                     <out>/assets.dabipak plus export.json (default
+                     out: <project>/dist)
 
 Options (doctor):
   --json             Machine-readable JSON report on stdout
@@ -59,12 +73,18 @@ Options (doctor):
 Options (inspect):
   --json             Machine-readable JSON summary on stdout
 
+Options (export):
+  --target <t>       Cook target: desktop (BC7 textures, default)
+                     or mobile (ASTC 4x4 textures)
+  --out <dir>        Output directory for assets.dabipak and
+                     export.json (default: <project>/dist)
+
 Common:
   -h, --help         Show this help and exit 0
 
 Exit codes: 0 success (doctor: all checks ok, or only warns without
 --strict); 1 runtime failure (doctor: a check failed, or any check
-warned with --strict; inspect/new: the operation failed); 2 usage error.
+warned with --strict; inspect/new/export: the operation failed); 2 usage error.
 
 Blender detection order: $DABI_BLENDER_BIN, then `blender` on $PATH
 (probed with --version), then ~/.local/bin/blender.";
@@ -876,9 +896,10 @@ pub fn project_name_for_dir(dir: &Path) -> String {
 /// * Writes `<dir>/<name>.dabiproject`: pretty JSON with the v1
 ///   manifest shape
 ///   `{"name": name, "format_version": 1, "engine_version": "0.1.0", "start_scene": "scenes/main.dabiscene"}`
-///   (no timestamps; the content is deterministic). There is no
-///   `.dabiproject` parser yet — this manifest is written, not read,
-///   in this slice.
+///   (no timestamps; the content is deterministic), serialized from
+///   the canonical [`dabi_scene_types::ProjectManifest`] struct
+///   that `dabi_scene::load_project_manifest` (and `run_export`)
+///   read back.
 /// * Creates `scenes/` and writes `scenes/main.dabiscene` with
 ///   `dabi_scene::save_scene` for an empty canonical scene named
 ///   `"main"`.
@@ -907,12 +928,12 @@ pub fn run_new(dir: &Path) -> Result<PathBuf, String> {
     }
 
     let name = project_name_for_dir(dir);
-    let manifest = serde_json::json!({
-        "name": name,
-        "format_version": 1,
-        "engine_version": "0.1.0",
-        "start_scene": "scenes/main.dabiscene",
-    });
+    let manifest = dabi_scene_types::ProjectManifest {
+        name: name.clone(),
+        format_version: dabi_scene_types::PROJECT_FORMAT_VERSION,
+        engine_version: "0.1.0".to_owned(),
+        start_scene: "scenes/main.dabiscene".to_owned(),
+    };
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|error| format!("failed to serialize project manifest: {error}"))?;
     let manifest_path = dir.join(format!("{name}.dabiproject"));
@@ -1007,6 +1028,290 @@ pub fn starter_scene() -> dabi_asset_types::CanonicalScene {
     }
 }
 
+/// Cook target for [`run_export`] (`--target desktop|mobile`).
+///
+/// `Desktop` cooks embedded textures as BC7; `Mobile` cooks them as
+/// ASTC 4x4. The target string (`"desktop"`/`"mobile"`) is folded
+/// into every pack entry key, so the two bundles never collide.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ExportTarget {
+    /// Desktop target (BC7 textures). The default.
+    #[default]
+    Desktop,
+    /// Mobile target (ASTC 4x4 textures).
+    Mobile,
+}
+
+impl ExportTarget {
+    /// Stable lowercase label (`"desktop"` / `"mobile"`), used in
+    /// key computation, `export.json`, and CLI output.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Mobile => "mobile",
+        }
+    }
+
+    /// Parses a `--target` value (`"desktop"` / `"mobile"`).
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "desktop" => Some(Self::Desktop),
+            "mobile" => Some(Self::Mobile),
+            _ => None,
+        }
+    }
+
+    /// The `dabi_cook` target this export cooks for.
+    const fn cook_target(self) -> dabi_cook::CookTarget {
+        match self {
+            Self::Desktop => dabi_cook::CookTarget::Desktop,
+            Self::Mobile => dabi_cook::CookTarget::Mobile,
+        }
+    }
+
+    /// The texture compression this export requests.
+    const fn compression(self) -> dabi_cook::Compression {
+        match self {
+            Self::Desktop => dabi_cook::Compression::Bc7,
+            Self::Mobile => dabi_cook::Compression::Astc4x4,
+        }
+    }
+}
+
+impl fmt::Display for ExportTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `export.json` format version written by [`run_export`] (both as
+/// the manifest pack entry and as the plaintext sibling file).
+pub const EXPORT_FORMAT_VERSION: u32 = 1;
+
+/// Importer id folded into every export pack-entry key.
+const EXPORT_IMPORTER_ID: &str = "dabi_export";
+/// Importer version folded into every export pack-entry key.
+const EXPORT_IMPORTER_VERSION: &str = "1";
+/// Source bytes hashed (with the target) for the `export.json`
+/// manifest entry key.
+const EXPORT_MANIFEST_SOURCE: &[u8] = b"dabi-export-manifest";
+
+/// Cook settings for one export: target compression (BC7 on
+/// desktop, ASTC 4x4 on mobile) over the `dabi_cook` defaults
+/// (mipmaps on, 4096 cap, Balanced effort, Medium ASTC preset).
+fn export_cook_settings(target: ExportTarget) -> dabi_cook::CookSettings {
+    dabi_cook::CookSettings {
+        compression: target.compression(),
+        ..dabi_cook::CookSettings::default()
+    }
+}
+
+/// Deterministic settings string folded into the scene entry key:
+/// `format!("target={};compression={}", target, compression)`,
+/// e.g. `"target=desktop;compression=bc7"` or
+/// `"target=mobile;compression=astc4x4"`. Documented builder: the
+/// string depends only on the export target, so re-exporting the
+/// same scene for the same target reproduces the same scene key.
+fn export_scene_settings_string(target: ExportTarget, settings: dabi_cook::CookSettings) -> String {
+    format!(
+        "target={};compression={}",
+        target.as_str(),
+        settings.compression.as_str()
+    )
+}
+
+/// Cook key of the `export.json` manifest entry:
+/// `CookKey::compute(b"dabi-export-manifest", "dabi_export", "1", "", 1, target)`.
+/// The empty settings string and fixed source bytes make the key
+/// depend only on the target, so readers can locate the manifest
+/// entry without scanning (the runtime scene scan does not rely
+/// on this — it tries every entry).
+fn export_manifest_key(target: ExportTarget) -> dabi_assets::CookKey {
+    dabi_assets::CookKey::compute(
+        EXPORT_MANIFEST_SOURCE,
+        EXPORT_IMPORTER_ID,
+        EXPORT_IMPORTER_VERSION,
+        "",
+        1,
+        target.as_str(),
+    )
+}
+
+/// Summary of one [`run_export`] bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportSummary {
+    /// Project name from the `.dabiproject` manifest.
+    pub project: String,
+    /// Cook target the bundle was exported for.
+    pub target: ExportTarget,
+    /// Output directory (`assets.dabipak` + `export.json` live here).
+    pub out_dir: PathBuf,
+    /// Path of the written pack (`<out_dir>/assets.dabipak`).
+    pub pak_path: PathBuf,
+    /// Number of pack entries (scene + textures + manifest).
+    pub entry_count: usize,
+    /// On-disk size in bytes of the built `.dabipak` file
+    /// (header + index + payloads, i.e. the `build_pack` length).
+    pub total_bytes: u64,
+}
+
+/// Human-readable rendering of an [`ExportSummary`]: one
+/// `key: value` line per field (mirrors [`render_inspect_human`]).
+#[must_use]
+pub fn render_export_human(summary: &ExportSummary) -> String {
+    [
+        format!("project: {}", summary.project),
+        format!("target: {}", summary.target),
+        format!("out_dir: {}", summary.out_dir.display()),
+        format!("pak: {}", summary.pak_path.display()),
+        format!("entries: {}", summary.entry_count),
+        format!("total_bytes: {}", summary.total_bytes),
+    ]
+    .join("\n")
+}
+
+/// Exports the project in `project_dir` into a cooked `.dabipak`
+/// bundle and returns its [`ExportSummary`].
+///
+/// Steps:
+/// - The manifest is loaded with the canonical
+///   `dabi_scene::load_project_manifest` (single `*.dabiproject`,
+///   version/traversal guards) and the start scene with
+///   `dabi_scene::load_scene`.
+/// - Each texture is cooked with `dabi_cook::cook_texture` under
+///   [`export_cook_settings`] (Desktop → BC7, Mobile → ASTC 4x4)
+///   and keyed by `dabi_cook::cook_key`. An **external** texture
+///   is an error (`external texture not cookable: <path>
+///   (texture <index>)`) — export v1 bundles embedded bytes only
+///   and never fetches external files.
+/// - Pack entries (all `dabi_assets::CookKey`s):
+///   - scene: `CookKey::compute(scene_json_bytes, "dabi_export",
+///     "1", settings_string, 1, target)` where `scene_json_bytes`
+///     is the `dabi_scene::scene_to_json` output and
+///     `settings_string` is [`export_scene_settings_string`];
+///   - one texture entry per cooked texture (its `cook_key`);
+///   - manifest: `export.json` pretty JSON
+///     `{"project", "target", "scene_key", "textures":
+///     [{"key", "source_index", "bytes"}], "format_version": 1}`,
+///     keyed by [`export_manifest_key`].
+/// - `build_pack` + `write_pack_file` publish
+///   `<out_dir>/assets.dabipak` (the pack sorts entries by key, so
+///   the bundle bytes are deterministic). `out_dir` defaults to
+///   `<project_dir>/dist` and is created when missing. The exact
+///   manifest-entry bytes are also written as plaintext
+///   `<out_dir>/export.json` for inspectability.
+///
+/// Limitations (v1, documented): no binary copying or signing —
+/// the pack is a plain v1 bundle (checksums detect corruption, do
+/// not authenticate); external textures block the export (above);
+/// the runtime finds the scene by scanning entries (see
+/// `dabi_runtime::load_scene_from_pak`), not by the manifest key.
+///
+/// # Errors
+///
+/// `Err` strings naming the failing stage: manifest load, start
+/// scene load, per-texture cook failure, pack build/write, or the
+/// `export.json` write.
+pub fn run_export(
+    project_dir: &Path,
+    target: ExportTarget,
+    out: Option<&Path>,
+) -> Result<ExportSummary, String> {
+    let (manifest, start_path) =
+        dabi_scene::load_project_manifest(project_dir).map_err(|error| {
+            format!(
+                "load project manifest in {}: {error}",
+                project_dir.display()
+            )
+        })?;
+    let scene = dabi_scene::load_scene(&start_path)
+        .map_err(|error| format!("load {}: {error}", start_path.display()))?;
+
+    let cook_target = target.cook_target();
+    let settings = export_cook_settings(target);
+
+    // Cook every texture first: an external (or undecodable)
+    // texture fails the whole export before anything is written.
+    let mut entries: Vec<(dabi_assets::CookKey, Vec<u8>)> = Vec::new();
+    let mut texture_records: Vec<serde_json::Value> = Vec::new();
+    for (index, tex) in scene.textures.iter().enumerate() {
+        if let dabi_asset_types::TextureSource::External { relative_path } = &tex.source {
+            return Err(format!(
+                "external texture not cookable: {relative_path} (texture {index})"
+            ));
+        }
+        let cooked = dabi_cook::cook_texture(tex, &settings, cook_target)
+            .map_err(|error| format!("cook texture {} (texture {}): {error}", tex.name, index))?;
+        let key = dabi_cook::cook_key(tex, &settings, cook_target);
+        texture_records.push(serde_json::json!({
+            "key": key.as_str(),
+            "source_index": index,
+            "bytes": cooked.ktx2_bytes.len(),
+        }));
+        entries.push((key, cooked.ktx2_bytes));
+    }
+
+    let scene_json = dabi_scene::scene_to_json(&scene)
+        .map_err(|error| format!("serialize start scene {}: {error}", start_path.display()))?;
+    let settings_string = export_scene_settings_string(target, settings);
+    let scene_key = dabi_assets::CookKey::compute(
+        scene_json.as_bytes(),
+        EXPORT_IMPORTER_ID,
+        EXPORT_IMPORTER_VERSION,
+        &settings_string,
+        1,
+        target.as_str(),
+    );
+    entries.push((scene_key.clone(), scene_json.into_bytes()));
+
+    let manifest_json = serde_json::json!({
+        "project": manifest.name.clone(),
+        "target": target.as_str(),
+        "scene_key": scene_key.as_str(),
+        "textures": texture_records,
+        "format_version": EXPORT_FORMAT_VERSION,
+    });
+    let manifest_bytes = serde_json::to_string_pretty(&manifest_json)
+        .map_err(|error| format!("failed to serialize export manifest: {error}"))?
+        .into_bytes();
+    entries.push((export_manifest_key(target), manifest_bytes.clone()));
+
+    let out_dir: PathBuf =
+        out.map_or_else(|| project_dir.join("dist"), std::path::Path::to_path_buf);
+    std::fs::create_dir_all(&out_dir).map_err(|error| {
+        format!(
+            "failed to create output directory {}: {error}",
+            out_dir.display()
+        )
+    })?;
+    let pak_path = out_dir.join("assets.dabipak");
+    let entry_count = entries.len();
+    // Build once here to size the summary deterministically (and
+    // surface duplicate-key errors with pack context);
+    // `write_pack_file` rebuilds the identical bytes.
+    let pak_bytes = dabi_assets::build_pack(&entries)
+        .map_err(|error| format!("failed to build {}: {error}", pak_path.display()))?;
+    let total_bytes = u64::try_from(pak_bytes.len()).unwrap_or(u64::MAX);
+    dabi_assets::write_pack_file(&pak_path, &entries)
+        .map_err(|error| format!("failed to write {}: {error}", pak_path.display()))?;
+
+    // Plaintext copy of the manifest entry (same bytes) for
+    // inspectability without unpacking.
+    let export_json_path = out_dir.join("export.json");
+    std::fs::write(&export_json_path, &manifest_bytes)
+        .map_err(|error| format!("failed to write {}: {error}", export_json_path.display()))?;
+
+    Ok(ExportSummary {
+        project: manifest.name,
+        target,
+        out_dir,
+        pak_path,
+        entry_count,
+        total_bytes,
+    })
+}
+
 /// Parsed top-level command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliCommand {
@@ -1031,6 +1336,15 @@ pub enum CliCommand {
         /// Target project directory.
         dir: PathBuf,
     },
+    /// `dabi export <project> [--target desktop|mobile] [--out <dir>]`.
+    Export {
+        /// Project directory to export.
+        project: PathBuf,
+        /// Cook target (desktop by default).
+        target: ExportTarget,
+        /// Output directory, or `None` for `<project>/dist`.
+        out: Option<PathBuf>,
+    },
     /// `dabi --help` / `dabi -h` / `dabi doctor --help`.
     Help,
     /// `dabi --version`.
@@ -1054,6 +1368,10 @@ pub enum UsageError {
     /// A required positional argument was not given. The payload is
     /// its placeholder spelling (e.g. `"<path>"`, `"<dir>"`).
     MissingArgument(&'static str),
+    /// A flag was given a value outside its accepted set. Payloads
+    /// are the flag spelling (e.g. `"--target"`) and the offending
+    /// value verbatim.
+    InvalidFlagValue(&'static str, String),
 }
 
 impl fmt::Display for UsageError {
@@ -1062,7 +1380,7 @@ impl fmt::Display for UsageError {
             Self::MissingCommand => {
                 write!(
                     f,
-                    "missing command (expected `doctor`, `inspect`, or `new`)"
+                    "missing command (expected `doctor`, `inspect`, `new`, or `export`)"
                 )
             }
             Self::UnknownCommand(command) => write!(f, "unknown command: {command}"),
@@ -1070,6 +1388,9 @@ impl fmt::Display for UsageError {
             Self::MissingFlagValue(flag) => write!(f, "flag {flag} requires a value"),
             Self::UnexpectedArgument(arg) => write!(f, "unexpected argument: {arg}"),
             Self::MissingArgument(arg) => write!(f, "missing argument: expected {arg}"),
+            Self::InvalidFlagValue(flag, value) => {
+                write!(f, "invalid value {value:?} for flag {flag}")
+            }
         }
     }
 }
@@ -1079,12 +1400,15 @@ impl std::error::Error for UsageError {}
 /// Parses command-line arguments (excluding the program name).
 ///
 /// Hand-written (no `clap` dependency): top level accepts
-/// `--help`/`-h`, `--version`, and the `doctor`, `inspect`, and `new`
-/// subcommands; `doctor` accepts `--json`, `--strict`, `--project
-/// <path>` (or `--project=<path>`), and `--help`/`-h`; `inspect`
-/// accepts one positional `<path>` plus `--json` and `--help`/`-h`;
-/// `new` accepts one positional `<dir>` plus `--help`/`-h`. Anything
-/// else is a [`UsageError`]. Duplicate flags: the last one wins.
+/// `--help`/`-h`, `--version`, and the `doctor`, `inspect`, `new`,
+/// and `export` subcommands; `doctor` accepts `--json`, `--strict`,
+/// `--project <path>` (or `--project=<path>`), and `--help`/`-h`;
+/// `inspect` accepts one positional `<path>` plus `--json` and
+/// `--help`/`-h`; `new` accepts one positional `<dir>` plus
+/// `--help`/`-h`; `export` accepts one positional `<project>` plus
+/// `--target desktop|mobile` (default desktop) and `--out <dir>`
+/// (space or `=` forms) and `--help`/`-h`. Anything else is a
+/// [`UsageError`]. Duplicate flags: the last one wins.
 pub fn parse_args(args: &[String]) -> Result<CliCommand, UsageError> {
     let Some((first, rest)) = args.split_first() else {
         return Err(UsageError::MissingCommand);
@@ -1095,6 +1419,7 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, UsageError> {
         "doctor" => parse_doctor_args(rest),
         "inspect" => parse_inspect_args(rest),
         "new" => parse_new_args(rest),
+        "export" => parse_export_args(rest),
         other if other.starts_with('-') => Err(UsageError::UnknownFlag(other.to_owned())),
         other => Err(UsageError::UnknownCommand(other.to_owned())),
     }
@@ -1169,6 +1494,52 @@ fn parse_new_args(args: &[String]) -> Result<CliCommand, UsageError> {
     }
     let dir = dir.ok_or(UsageError::MissingArgument("<dir>"))?;
     Ok(CliCommand::New { dir })
+}
+
+/// Parses the arguments after the `export` subcommand: one
+/// positional `<project>` (required) plus `--target desktop|mobile`
+/// (default desktop) and `--out <dir>`, in space or `=` form,
+/// before or after the positional. Duplicate flags: last wins.
+fn parse_export_args(args: &[String]) -> Result<CliCommand, UsageError> {
+    let mut project: Option<PathBuf> = None;
+    let mut target = ExportTarget::Desktop;
+    let mut out: Option<PathBuf> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(CliCommand::Help),
+            "--target" => {
+                let value = iter
+                    .next()
+                    .ok_or(UsageError::MissingFlagValue("--target"))?;
+                target = ExportTarget::parse(value)
+                    .ok_or_else(|| UsageError::InvalidFlagValue("--target", value.clone()))?;
+            }
+            "--out" => {
+                let value = iter.next().ok_or(UsageError::MissingFlagValue("--out"))?;
+                out = Some(PathBuf::from(value));
+            }
+            _ if arg.starts_with("--target=") => {
+                let value = &arg["--target=".len()..];
+                target = ExportTarget::parse(value)
+                    .ok_or_else(|| UsageError::InvalidFlagValue("--target", value.to_owned()))?;
+            }
+            _ if arg.starts_with("--out=") => {
+                out = Some(PathBuf::from(&arg["--out=".len()..]));
+            }
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                return Err(UsageError::UnknownFlag(arg.clone()));
+            }
+            _ if project.is_none() => project = Some(PathBuf::from(arg)),
+            _ => return Err(UsageError::UnexpectedArgument(arg.clone())),
+        }
+    }
+    let project = project.ok_or(UsageError::MissingArgument("<project>"))?;
+    Ok(CliCommand::Export {
+        project,
+        target,
+        out,
+    })
 }
 
 /// Collects `std::env::args_os()` (skipping the program name) as
@@ -1412,6 +1783,97 @@ mod tests {
         assert_eq!(
             parse_args(&strings(&["new", "a", "b"])),
             Err(UsageError::UnexpectedArgument("b".to_owned()))
+        );
+    }
+
+    fn export(project: &str, target: ExportTarget, out: Option<&str>) -> CliCommand {
+        CliCommand::Export {
+            project: PathBuf::from(project),
+            target,
+            out: out.map(PathBuf::from),
+        }
+    }
+
+    #[test]
+    fn parse_export_variants() {
+        // Default target is desktop, default out is None.
+        assert_eq!(
+            parse_args(&strings(&["export", "my-game"])),
+            Ok(export("my-game", ExportTarget::Desktop, None))
+        );
+        assert_eq!(
+            parse_args(&strings(&["export", "my-game", "--target", "mobile"])),
+            Ok(export("my-game", ExportTarget::Mobile, None))
+        );
+        assert_eq!(
+            parse_args(&strings(&["export", "--target=mobile", "my-game"])),
+            Ok(export("my-game", ExportTarget::Mobile, None))
+        );
+        assert_eq!(
+            parse_args(&strings(&[
+                "export", "my-game", "--target", "desktop", "--out", "dist2"
+            ])),
+            Ok(export("my-game", ExportTarget::Desktop, Some("dist2")))
+        );
+        assert_eq!(
+            parse_args(&strings(&["export", "--out=dist3", "my-game"])),
+            Ok(export("my-game", ExportTarget::Desktop, Some("dist3")))
+        );
+        // Duplicate flags: last one wins.
+        assert_eq!(
+            parse_args(&strings(&[
+                "export", "my-game", "--target", "mobile", "--target", "desktop"
+            ])),
+            Ok(export("my-game", ExportTarget::Desktop, None))
+        );
+        assert_eq!(
+            parse_args(&strings(&["export", "--help"])),
+            Ok(CliCommand::Help)
+        );
+        assert_eq!(ExportTarget::Desktop.as_str(), "desktop");
+        assert_eq!(ExportTarget::Mobile.as_str(), "mobile");
+        assert_eq!(ExportTarget::default(), ExportTarget::Desktop);
+    }
+
+    #[test]
+    fn parse_export_usage_errors() {
+        assert_eq!(
+            parse_args(&strings(&["export"])),
+            Err(UsageError::MissingArgument("<project>"))
+        );
+        assert_eq!(
+            parse_args(&strings(&["export", "--target", "mobile"])),
+            Err(UsageError::MissingArgument("<project>"))
+        );
+        assert_eq!(
+            parse_args(&strings(&["export", "my-game", "--target"])),
+            Err(UsageError::MissingFlagValue("--target"))
+        );
+        assert_eq!(
+            parse_args(&strings(&["export", "my-game", "--out"])),
+            Err(UsageError::MissingFlagValue("--out"))
+        );
+        assert_eq!(
+            parse_args(&strings(&["export", "my-game", "--target", "bogus"])),
+            Err(UsageError::InvalidFlagValue("--target", "bogus".to_owned()))
+        );
+        assert_eq!(
+            parse_args(&strings(&["export", "my-game", "--target=bogus"])),
+            Err(UsageError::InvalidFlagValue("--target", "bogus".to_owned()))
+        );
+        assert_eq!(
+            parse_args(&strings(&["export", "my-game", "--bogus"])),
+            Err(UsageError::UnknownFlag("--bogus".to_owned()))
+        );
+        assert_eq!(
+            parse_args(&strings(&["export", "a", "b"])),
+            Err(UsageError::UnexpectedArgument("b".to_owned()))
+        );
+        // The invalid-value message names flag and value.
+        let message = UsageError::InvalidFlagValue("--target", "bogus".to_owned()).to_string();
+        assert!(
+            message.contains("--target") && message.contains("bogus"),
+            "{message}"
         );
     }
 

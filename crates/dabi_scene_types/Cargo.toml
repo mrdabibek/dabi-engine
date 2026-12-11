@@ -13,3 +13,6 @@ workspace = true
 dabi_asset_types = { path = "../dabi_asset_types" }
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

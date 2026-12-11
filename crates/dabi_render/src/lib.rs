@@ -34,7 +34,10 @@
 //! `VertexFormat::Uint32x4` (used in `wgpu/src/backend/webgpu.rs`).
 //!
 //! 2D sprite slice (additive, v1 single-quad draws): a textured quad
-//! drawn through [`SpriteRenderer`] / [`SpriteTexture`]. The quad is
+//! drawn through [`SpriteRenderer`] / [`SpriteTexture`] (single draw
+//! via [`SpriteRenderer::draw_sprite`], or many draws in one pass via
+//! [`SpriteRenderer::draw_sprites`] / [`SpriteRenderer::render_sprites`]
+//! taking `&[SpriteDraw]`). The quad is
 //! **generated in the vertex shader** from `@builtin(vertex_index)`
 //! (unit quad centred on the origin, `-0.5..=0.5` positions, `0..=1`
 //! UVs, two triangles = 6 vertices), so sprite draws need no vertex
@@ -44,12 +47,21 @@
 //! texture space, for atlas sub-rects). The pipeline has the same
 //! checked-compilation + magenta-fallback contract as the mesh
 //! pipelines ([`SPRITE_WGSL`] / [`SPRITE_FALLBACK_WGSL`], whose I/O
-//! matches the shader-generated quad). Known v1 limitations: no
-//! batching (one uniform buffer + bind group is created per draw),
-//! no mipmaps (single-level `Rgba8UnormSrgb` textures, linear
-//! filtering without mip sampling), `REPLACE` blending (tint alpha
-//! is written, not alpha-blended), and each [`SpriteRenderer::draw_sprite`]
-//! begins its own `Clear(CLEAR_COLOR)` pass like [`draw_mesh`].
+//! matches the shader-generated quad). The batched path records
+//! **one** `Clear(CLEAR_COLOR)` pass and then one draw per
+//! [`SpriteDraw`], in caller order (later `REPLACE` writes win where
+//! quads overlap — there is no depth buffer, no texture sorting, and
+//! no atlas merging yet); an empty batch still records that clear
+//! pass. The single-draw [`SpriteRenderer::draw_sprite`] keeps its
+//! historical behaviour (its own `Clear(CLEAR_COLOR)` pass per call,
+//! like [`draw_mesh`]) for back-compatibility — repeated `draw_sprite`
+//! calls into one encoder would clear each other, so multi-sprite
+//! targets should use the batched API. Known remaining v1
+//! limitations: one uniform buffer + bind group is still created per
+//! draw (batched or not), no mipmaps (single-level
+//! `Rgba8UnormSrgb` textures, linear filtering without mip
+//! sampling), and `REPLACE` blending (tint alpha is written, not
+//! alpha-blended).
 //!
 //! Shader validation / fallback (spec §7, Phase 1 gate slice): every
 //! pipeline is built from a shader module compiled through
@@ -2208,6 +2220,31 @@ pub fn sprite_mvp(transform2: &Transform2) -> Mat4 {
     ])
 }
 
+/// One sprite in a batched draw
+/// ([`SpriteRenderer::draw_sprites`] /
+/// [`SpriteRenderer::render_sprites`]): everything a single
+/// shader-generated quad needs, with no vertex data. Draws are
+/// recorded in slice order into one clear pass (see the crate-level
+/// sprite notes for the v1 per-draw allocation cost and the
+/// no-sorting/no-atlas limitation).
+#[derive(Debug, Clone, Copy)]
+pub struct SpriteDraw<'a> {
+    /// Texture sampled by this draw (must have been created on the
+    /// same device as the renderer).
+    pub texture: &'a SpriteTexture,
+    /// Model-view-projection transforming the unit quad
+    /// (`-0.5..=0.5`, centred on the origin) into clip space —
+    /// compose projections yourself, e.g. `projection * sprite_mvp(..)`
+    /// (see [`sprite_mvp`]).
+    pub mvp: Mat4,
+    /// Per-draw tint multiplied with the sampled texel in linear
+    /// space (`[r, g, b, a]`).
+    pub tint: [f32; 4],
+    /// UV rectangle `[offset_x, offset_y, size_x, size_y]` in
+    /// `0..=1` texture space (atlas sub-rects).
+    pub uv_rect: [f32; 4],
+}
+
 /// 2D sprite renderer holding one sprite pipeline.
 ///
 /// The `wgpu` device/queue handles are cloned at construction
@@ -2215,9 +2252,10 @@ pub fn sprite_mvp(transform2: &Transform2) -> Mat4 {
 /// originating handles may be dropped afterwards; the pipeline is
 /// built once with checked compilation + magenta fallback, and
 /// only the uniform buffer and bind group are created per draw in
-/// v1 (no batching yet — see the crate-level sprite notes). The
-/// quad itself is shader-generated, so draws need no vertex
-/// buffers.
+/// v1 (the batched [`Self::draw_sprites`] records many draws in one
+/// pass but still allocates those per draw — see the crate-level
+/// sprite notes). The quad itself is shader-generated, so draws
+/// need no vertex buffers.
 pub struct SpriteRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -2239,7 +2277,7 @@ impl SpriteRenderer {
 
     /// Creates the renderer and its sprite pipeline for target
     /// `format` (must match the views passed to
-    /// [`Self::draw_sprite`]; a mismatch is a `wgpu` validation
+    /// [`Self::draw_sprite`] / [`Self::draw_sprites`]; a mismatch is a `wgpu` validation
     /// error at submit time, not a returned error). The pipeline
     /// comes from `build_sprite_pipeline_with_fallback` over the
     /// embedded [`SPRITE_WGSL`]; if it ever failed validation the
@@ -2301,39 +2339,24 @@ impl SpriteRenderer {
         self.format
     }
 
-    /// Records one textured sprite draw into the caller-supplied
-    /// `encoder` for the target `view` (does not submit).
-    ///
-    /// The pass begins with `LoadOp::Clear(CLEAR_COLOR)` /
-    /// `StoreOp::Store` (like [`draw_mesh`]), so repeated calls
-    /// into one encoder clear between sprites — multi-sprite
-    /// passes without clearing are later batching work. There is
-    /// no depth attachment; draw order alone resolves overlap.
-    ///
-    /// * `view`'s format must equal [`Self::target_format`].
-    /// * `texture` must have been created on the same device as
-    ///   this renderer (binding a foreign-device texture is a
-    ///   `wgpu` validation error at submit time).
-    /// * `mvp` transforms the unit quad (`-0.5..=0.5`, centred on
-    ///   the origin) into clip space — compose projections
-    ///   yourself, e.g. via [`sprite_mvp`]. `tint` multiplies the
-    ///   sampled texels (linear space). `uv_rect` is
-    ///   `[offset_x, offset_y, size_x, size_y]` in `0..=1` texture
-    ///   space. Non-finite components are the caller's
-    ///   responsibility (like `mvp`/`base_color` in [`draw_mesh`]).
-    /// * Cost: one uniform buffer upload and one bind group are
-    ///   created per call (the pipeline is reused); no vertex
-    ///   buffers exist to upload.
+    /// Records one sprite draw inside an already-begun render pass
+    /// (whose load op the caller chose): uploads a fresh uniform
+    /// buffer, builds the bind group from this renderer's pipeline
+    /// layout, then sets pipeline + bind group and draws the
+    /// shader-generated quad (`0..6`, 1 instance; no vertex buffers
+    /// exist to upload). Shared by [`Self::draw_sprite`] (own clear
+    /// pass, historical behaviour) and [`Self::draw_sprites`] (one
+    /// clear pass, many draws) so both record identical per-draw
+    /// commands.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_sprite(
+    fn write_sprite_pass(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        pass: &mut wgpu::RenderPass<'_>,
         texture: &SpriteTexture,
         mvp: Mat4,
         tint: [f32; 4],
         uv_rect: [f32; 4],
-    ) -> Result<(), RenderError> {
+    ) {
         let uniforms = SpriteUniforms {
             mvp: mvp.to_cols_array(),
             tint,
@@ -2368,6 +2391,48 @@ impl SpriteRenderer {
                 },
             ],
         });
+        pass.set_pipeline(&self.pipeline.pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        // Shader-generated quad: 6 vertices, 1 instance, no
+        // vertex buffers bound (the pipeline declares none).
+        pass.draw(0..6, 0..1);
+    }
+
+    /// Records one textured sprite draw into the caller-supplied
+    /// `encoder` for the target `view` (does not submit).
+    ///
+    /// The pass begins with `LoadOp::Clear(CLEAR_COLOR)` /
+    /// `StoreOp::Store` (like [`draw_mesh`]), so repeated calls
+    /// into one encoder clear between sprites — for several sprites
+    /// in one frame/target use [`Self::draw_sprites`] instead. This
+    /// per-call-clear behaviour is retained unchanged for
+    /// back-compatibility. There is no depth attachment; draw order
+    /// alone resolves overlap.
+    ///
+    /// * `view`'s format must equal [`Self::target_format`].
+    /// * `texture` must have been created on the same device as
+    ///   this renderer (binding a foreign-device texture is a
+    ///   `wgpu` validation error at submit time).
+    /// * `mvp` transforms the unit quad (`-0.5..=0.5`, centred on
+    ///   the origin) into clip space — compose projections
+    ///   yourself, e.g. via [`sprite_mvp`]. `tint` multiplies the
+    ///   sampled texels (linear space). `uv_rect` is
+    ///   `[offset_x, offset_y, size_x, size_y]` in `0..=1` texture
+    ///   space. Non-finite components are the caller's
+    ///   responsibility (like `mvp`/`base_color` in [`draw_mesh`]).
+    /// * Cost: one uniform buffer upload and one bind group are
+    ///   created per call (the pipeline is reused); no vertex
+    ///   buffers exist to upload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_sprite(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        texture: &SpriteTexture,
+        mvp: Mat4,
+        tint: [f32; 4],
+        uv_rect: [f32; 4],
+    ) -> Result<(), RenderError> {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("dabi sprite pass"),
@@ -2385,11 +2450,63 @@ impl SpriteRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            // Shader-generated quad: 6 vertices, 1 instance, no
-            // vertex buffers bound (the pipeline declares none).
-            pass.draw(0..6, 0..1);
+            self.write_sprite_pass(&mut pass, texture, mvp, tint, uv_rect);
+        }
+        Ok(())
+    }
+
+    /// Records many textured sprite draws into the caller-supplied
+    /// `encoder` for the target `view` in **one** render pass (does
+    /// not submit).
+    ///
+    /// The single pass begins with `LoadOp::Clear(CLEAR_COLOR)` /
+    /// `StoreOp::Store`; each [`SpriteDraw`] in `draws` then records
+    /// (in slice order) a fresh uniform-buffer upload + bind group,
+    /// `set_pipeline`, `set_bind_group(0, ..)`, and `draw(0..6, 0..1)`
+    /// of the shader-generated quad. An **empty** `draws` slice still
+    /// records the clear pass (with no draws), so the target is
+    /// cleared exactly as a frame with no sprites should be.
+    /// Unlike [`Self::draw_sprite`] (own clear pass per call), the
+    /// draws here compose: later draws' `REPLACE` writes win where
+    /// quads overlap (no depth attachment; caller order is the only
+    /// ordering — there is no texture sorting or atlas merging in
+    /// v1).
+    ///
+    /// * `view`'s format must equal [`Self::target_format`], and
+    ///   every draw's texture must have been created on the same
+    ///   device as this renderer (see [`Self::draw_sprite`]).
+    /// * `mvp`/`tint`/`uv_rect` per draw mean the same as in
+    ///   [`Self::draw_sprite`]; non-finite components are the
+    ///   caller's responsibility.
+    /// * Cost: one uniform buffer upload and one bind group are
+    ///   created **per draw** (the pipeline is reused) — the batch
+    ///   saves the repeated clear passes, not the per-draw uploads.
+    pub fn draw_sprites(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        draws: &[SpriteDraw<'_>],
+    ) -> Result<(), RenderError> {
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dabi sprite batch pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            for draw in draws {
+                self.write_sprite_pass(&mut pass, draw.texture, draw.mvp, draw.tint, draw.uv_rect);
+            }
         }
         Ok(())
     }
@@ -2440,6 +2557,55 @@ impl SpriteRenderer {
                 label: Some("dabi sprite offscreen encoder"),
             });
         self.draw_sprite(&mut encoder, &view, texture, mvp, tint, uv_rect)?;
+
+        readback_texture(&self.device, &self.queue, encoder, &output, width, height)
+    }
+
+    /// Renders a batch of sprites offscreen in one pass and reads
+    /// the result back on the CPU (synchronous convenience over
+    /// [`Self::draw_sprites`] plus the shared `readback_texture`
+    /// tail — the same tail `render_mesh` and
+    /// [`Self::render_sprite`] use; the `Clear(CLEAR_COLOR)` load op
+    /// is inside the [`Self::draw_sprites`] pass).
+    ///
+    /// `width`/`height` are target pixels (validated as in
+    /// `render_mesh`: non-zero and within device limits, else
+    /// [`RenderError::InvalidSize`]). The offscreen target uses
+    /// this renderer's [`Self::target_format`]; readback assumes a
+    /// 4-byte-per-pixel format like the default `Rgba8UnormSrgb`.
+    /// An empty `draws` slice yields a pure [`CLEAR_COLOR`] image
+    /// (the clear-only pass still records), and degenerate per-draw
+    /// `mvp`s simply draw nothing for that quad.
+    pub fn render_sprites(
+        &self,
+        draws: &[SpriteDraw<'_>],
+        width: u32,
+        height: u32,
+    ) -> Result<RenderedImage, RenderError> {
+        validate_image_size(&self.device, width, height)?;
+
+        let output = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dabi sprite batch offscreen target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = output.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("dabi sprite batch offscreen encoder"),
+            });
+        self.draw_sprites(&mut encoder, &view, draws)?;
 
         readback_texture(&self.device, &self.queue, encoder, &output, width, height)
     }

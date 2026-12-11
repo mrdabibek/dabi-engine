@@ -38,10 +38,13 @@ dabi_platform = { path = "../dabi_platform" }
 dabi_render = { path = "../dabi_render" }
 dabi_anim = { path = "../dabi_anim" }
 dabi_asset_types = { path = "../dabi_asset_types" }
+dabi_assets = { path = "../dabi_assets" }
 dabi_scene = { path = "../dabi_scene" }
+dabi_scene_types = { path = "../dabi_scene_types" }
 dabi_import = { path = "../dabi_import" }
 dabi_math = { path = "../dabi_math" }
 dabi_input = { path = "../dabi_input", features = ["winit"] }
+serde_json.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 pollster.workspace = true

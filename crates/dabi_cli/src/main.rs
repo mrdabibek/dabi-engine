@@ -1,21 +1,22 @@
 //! `dabi` CLI entry point (Tier 6).
 //!
-//! Implements the `doctor`, `inspect`, and `new` commands (spec
-//! section 11): environment prerequisite checks, asset summary, and
-//! project scaffolding. All parsing and logic lives in the
-//! `dabi_cli` library; this file only wires argv/stdout/exit codes.
+//! Implements the `doctor`, `inspect`, `new`, and `export` commands
+//! (spec section 11): environment prerequisite checks, asset summary,
+//! project scaffolding, and cooked-bundle export. All parsing and
+//! logic lives in the `dabi_cli` library; this file only wires
+//! argv/stdout/exit codes.
 //!
 //! Exit codes: `0` success (doctor: all checks ok, or only warns
 //! without `--strict`); `1` runtime failure (doctor: any `fail`, or
-//! any `warn` with `--strict`; inspect/new: the operation failed,
-//! reported as `dabi: ...` on stderr); `2` usage error (usage on
-//! stderr).
+//! any `warn` with `--strict`; inspect/new/export: the operation
+//! failed, reported as `dabi: ...` on stderr); `2` usage error
+//! (usage on stderr).
 
 use std::process::ExitCode;
 
 use dabi_cli::{
-    CliCommand, USAGE, collect_args, parse_args, project_name_for_dir, render_inspect_human,
-    run_doctor, run_inspect, run_new,
+    CliCommand, USAGE, collect_args, parse_args, project_name_for_dir, render_export_human,
+    render_inspect_human, run_doctor, run_export, run_inspect, run_new,
 };
 
 fn main() -> ExitCode {
@@ -52,6 +53,20 @@ fn main() -> ExitCode {
                 } else {
                     println!("{}", render_inspect_human(&summary));
                 }
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("dabi: {error}");
+                ExitCode::from(1)
+            }
+        },
+        Ok(CliCommand::Export {
+            project,
+            target,
+            out,
+        }) => match run_export(&project, target, out.as_deref()) {
+            Ok(summary) => {
+                println!("{}", render_export_human(&summary));
                 ExitCode::SUCCESS
             }
             Err(error) => {

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Dabi CLI (Tier 6 app): dabi doctor, inspect, and new commands"
+description = "Dabi CLI (Tier 6 app): dabi doctor, inspect, new, and export commands"
 publish = false
 
 [lints]
@@ -12,8 +12,11 @@ workspace = true
 
 [dependencies]
 dabi_asset_types = { path = "../dabi_asset_types" }
+dabi_assets = { path = "../dabi_assets" }
+dabi_cook = { path = "../dabi_cook" }
 dabi_import = { path = "../dabi_import" }
 dabi_platform = { path = "../dabi_platform" }
 dabi_scene = { path = "../dabi_scene" }
+dabi_scene_types = { path = "../dabi_scene_types" }
 serde.workspace = true
 serde_json.workspace = true

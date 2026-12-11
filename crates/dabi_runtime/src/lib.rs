@@ -12,10 +12,10 @@
 //! on other platforms) without the editor shell.
 //!
 //! What is real in this slice:
-//! - [`load_scene_any`]: `.glb` (via `dabi_import`) and `.dabiscene`
-//!   (via `dabi_scene`) loading to a [`LoadedRuntimeScene`] — the
-//!   first mesh plus its material base color, mirroring the editor's
-//!   load semantics.
+//! - [`load_scene_any`]: `.glb` (via `dabi_import`), `.dabiscene`
+//!   (via `dabi_scene`), and `.dabipak` (via [`load_scene_from_pak`])
+//!   loading to a [`LoadedRuntimeScene`] — the first mesh plus its
+//!   material base color, mirroring the editor's load semantics.
 //! - [`PlaybackState`]: clip selection + play/pause + looping time,
 //!   advanced per frame by [`PlaybackState::advance`].
 //! - [`runtime_mvp`]: hierarchy-aware, posed bounds-fit MVP plus the
@@ -117,9 +117,9 @@ impl LoadedRuntimeScene {
 }
 
 /// Build a [`LoadedRuntimeScene`] from an already-imported canonical
-/// `scene` and its `source_path`: the rule shared by the `.glb` and
-/// `.dabiscene` paths of [`load_scene_any`] so both derive identical
-/// player state.
+/// `scene` and its `source_path`: the finishing rule shared by every
+/// load path (`.glb`, `.dabiscene`, `.dabipak`, embedded GLB bytes)
+/// so all derive identical player state.
 ///
 /// `mesh_index` is 0 (the first mesh, which the player renders). The
 /// base color is resolved from that mesh's material binding:
@@ -129,7 +129,7 @@ impl LoadedRuntimeScene {
 /// is opaque white `[1.0, 1.0, 1.0, 1.0]`.
 ///
 /// Errors: exactly `"no meshes"` when the scene has no mesh.
-fn loaded_from_canonical(
+fn finish_loaded(
     scene: CanonicalScene,
     source_path: PathBuf,
 ) -> Result<LoadedRuntimeScene, String> {
@@ -152,21 +152,25 @@ fn loaded_from_canonical(
 /// - `glb` → [`dabi_import::import_glb`] over the file bytes.
 /// - `dabiscene` → `dabi_scene::load_scene` (the canonical
 ///   `.dabiscene` load-back of a previously saved scene).
+/// - `dabipak` → [`load_scene_from_pak`] over the file bytes (the
+///   `dabi export` bundle; `source_path` is still `path` verbatim,
+///   not `"<pak>"` — the synthetic tag is only for the in-memory
+///   API).
 /// - anything else (including a missing or non-UTF-8 extension) →
 ///   `Err("unsupported scene file extension: …")`. Extension
 ///   dispatch happens before any filesystem access, so an
 ///   unsupported extension errors even for a missing file.
 ///
-/// Both supported paths funnel through the same
-/// `loaded_from_canonical` rule, so `mesh_index` is 0 (erroring
-/// `"no meshes"` on a mesh-less scene), the base color derives from
-/// the first mesh's material (opaque white fallback), and
-/// `source_path` is `path` verbatim.
+/// All supported paths funnel through the same `finish_loaded`
+/// rule, so `mesh_index` is 0 (erroring `"no meshes"` on a
+/// mesh-less scene), the base color derives from the first mesh's
+/// material (opaque white fallback), and `source_path` is `path`
+/// verbatim.
 ///
 /// Errors are strings: `read <path>: …` for I/O failures on the
-/// `.glb` path, `import <path>: …` for GLB import failures,
-/// `load <path>: …` for `.dabiscene` failures, and exactly
-/// `"no meshes"` when the scene has no mesh.
+/// `.glb`/`.dabipak` paths, `import <path>: …` for GLB import
+/// failures, `load <path>: …` for `.dabiscene`/`.dabipak`
+/// failures, and exactly `"no meshes"` when the scene has no mesh.
 pub fn load_scene_any(path: &Path) -> Result<LoadedRuntimeScene, String> {
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
     if extension.eq_ignore_ascii_case("glb") {
@@ -176,7 +180,16 @@ pub fn load_scene_any(path: &Path) -> Result<LoadedRuntimeScene, String> {
     } else if extension.eq_ignore_ascii_case("dabiscene") {
         let scene = dabi_scene::load_scene(path)
             .map_err(|error| format!("load {}: {error}", path.display()))?;
-        loaded_from_canonical(scene, path.to_path_buf())
+        finish_loaded(scene, path.to_path_buf())
+    } else if extension.eq_ignore_ascii_case("dabipak") {
+        let bytes =
+            std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+        let mut loaded = load_scene_from_pak(&bytes)
+            .map_err(|error| format!("load {}: {error}", path.display()))?;
+        // File dispatch keeps the verbatim-path invariant above;
+        // the in-memory API tags its result `"<pak>"` instead.
+        loaded.source_path = path.to_path_buf();
+        Ok(loaded)
     } else {
         let shown = if extension.is_empty() {
             "<none>"
@@ -208,7 +221,56 @@ pub fn load_scene_from_glb_bytes(
 ) -> Result<LoadedRuntimeScene, String> {
     let outcome =
         dabi_import::import_glb(bytes).map_err(|error| format!("import {source_hint}: {error}"))?;
-    loaded_from_canonical(outcome.scene, PathBuf::from(source_hint))
+    finish_loaded(outcome.scene, PathBuf::from(source_hint))
+}
+
+/// Load a runtime scene from in-memory `.dabipak` `bytes` (no
+/// filesystem access), tagging the result `source_path = "<pak>"`.
+///
+/// Scan heuristic (v1, honest — this is a scan, not a manifest
+/// lookup): entries are tried in pack-index order, and the first
+/// entry whose payload parses as a
+/// [`dabi_scene_types::SceneFile`] with `format_version ==
+/// 1` ([`dabi_scene_types::SCENE_FORMAT_VERSION`]) and a non-empty
+/// `scene.meshes` wins. Texture (`KTX2`), `export.json`, and any
+/// other payloads simply fail that parse (or its checks) and are
+/// skipped; so are entries whose checksum fails. The pack's
+/// `export.json` manifest entry is **not** consulted in v1, so a
+/// pack carrying several scene entries resolves to the first in
+/// key order — export bundles carry exactly one scene, which is
+/// what this heuristic is for.
+///
+/// The winning scene finishes through the shared [`finish_loaded`]
+/// rule (mesh index 0, material base color), exactly like
+/// [`load_scene_any`]'s other paths.
+///
+/// # Errors
+///
+/// Strings: `open pack: …` when `bytes` are not a valid v1 pack,
+/// or exactly `"no scene entry found in pack"` when no entry
+/// matches the scene heuristic.
+pub fn load_scene_from_pak(bytes: &[u8]) -> Result<LoadedRuntimeScene, String> {
+    let reader =
+        dabi_assets::PackReader::open(bytes).map_err(|error| format!("open pack: {error}"))?;
+    for entry in reader.entries() {
+        let key = dabi_assets::CookKey(entry.key.clone());
+        // Entries that fail their checksum (or vanish, which
+        // cannot happen for an opened pack) are not scene
+        // candidates; the scan moves on (see docs).
+        let Ok(Some(payload)) = reader.get(&key) else {
+            continue;
+        };
+        let Ok(file) = serde_json::from_slice::<dabi_scene_types::SceneFile>(payload) else {
+            continue;
+        };
+        if file.format_version != dabi_scene_types::SCENE_FORMAT_VERSION
+            || file.scene.meshes.is_empty()
+        {
+            continue;
+        }
+        return finish_loaded(file.scene, PathBuf::from("<pak>"));
+    }
+    Err("no scene entry found in pack".to_owned())
 }
 
 /// Width/height aspect for the runtime MVP, guarding zero
@@ -1041,6 +1103,112 @@ mod tests {
             error.contains("import embedded:empty.glb:"),
             "error: {error}"
         );
+    }
+
+    /// Builds a minimal export-style pack in memory: the Box scene
+    /// as the scene entry plus an `export.json`-style manifest
+    /// entry (a payload that must NOT parse as a scene).
+    fn test_pack_bytes() -> Vec<u8> {
+        use dabi_assets::{CookKey, build_pack};
+        let loaded = load_scene_any(&box_glb_path()).expect("real Box.glb must load");
+        let scene_json = dabi_scene::scene_to_json(&loaded.scene).expect("scene serializes");
+        let scene_key = CookKey::compute(
+            scene_json.as_bytes(),
+            "dabi_export",
+            "1",
+            "target=desktop;compression=bc7",
+            1,
+            "desktop",
+        );
+        let manifest_key = CookKey::compute(
+            b"dabi-export-manifest",
+            "dabi_export",
+            "1",
+            "",
+            1,
+            "desktop",
+        );
+        let manifest = br#"{"format_version":1,"project":"test"}"#.to_vec();
+        build_pack(&[
+            (scene_key, scene_json.into_bytes()),
+            (manifest_key, manifest),
+        ])
+        .expect("test pack builds")
+    }
+
+    #[test]
+    fn load_scene_from_pak_finds_scene_entry() {
+        let bytes = test_pack_bytes();
+        let loaded = load_scene_from_pak(&bytes).expect("scene entry must load from pack");
+        assert_eq!(loaded.source_path, PathBuf::from("<pak>"));
+        assert_eq!(loaded.mesh_index, 0);
+        assert_eq!(loaded.scene.meshes.len(), 1);
+        assert_eq!(loaded.scene.nodes.len(), 2);
+        let expected = [0.8f32, 0.0, 0.0, 1.0];
+        for (actual, want) in loaded.base_color.iter().zip(expected) {
+            assert!(
+                (actual - want).abs() < 1e-6,
+                "base_color {:?} vs {expected:?}",
+                loaded.base_color
+            );
+        }
+    }
+
+    #[test]
+    fn load_scene_from_pak_rejects_garbage_and_sceneless_packs() {
+        let garbage = load_scene_from_pak(b"not a pack at all").expect_err("garbage must Err");
+        assert!(garbage.contains("open pack:"), "error: {garbage}");
+
+        let empty = dabi_assets::build_pack(&[]).expect("empty pack builds");
+        let sceneless = load_scene_from_pak(&empty).expect_err("empty pack must Err");
+        assert_eq!(sceneless, "no scene entry found in pack");
+    }
+
+    #[test]
+    fn load_scene_any_dispatches_dabipak_file() {
+        let temp = TempDir::new("dabipak");
+        let pak_path = temp.path.join("assets.dabipak");
+        std::fs::write(&pak_path, test_pack_bytes()).expect("write pack file");
+
+        let loaded = load_scene_any(&pak_path).expect(".dabipak must load via dispatch");
+        assert_eq!(loaded.source_path, pak_path);
+        assert_eq!(loaded.mesh_index, 0);
+        assert_eq!(loaded.scene.meshes.len(), 1);
+    }
+
+    #[test]
+    fn headless_smoke_dabipak_reports_counts_or_no_adapter() {
+        // Same Ok-or-NoAdapter pattern as the GLB smoke test: on a
+        // host with a GPU this must render the pack's scene; only
+        // a missing adapter/device may skip (a pack load failure
+        // is a real failure and panics here).
+        let temp = TempDir::new("dabipak_smoke");
+        let pak_path = temp.path.join("assets.dabipak");
+        std::fs::write(&pak_path, test_pack_bytes()).expect("write pack file");
+
+        match run_headless_smoke(&pak_path) {
+            Ok(summary) => {
+                assert!(summary.starts_with("runtime-smoke:"), "summary: {summary}");
+                assert!(summary.contains("meshes=1"), "summary: {summary}");
+                assert!(
+                    count_after(&summary, "viewport_nonclear=") > 0,
+                    "pack scene must render non-clear pixels: {summary}"
+                );
+            }
+            Err(error) => {
+                let lower = error.to_lowercase();
+                if lower.contains("adapter")
+                    || lower.contains("noadapter")
+                    || lower.contains("device")
+                {
+                    eprintln!("skipping dabipak smoke GPU assertions: {error}");
+                } else {
+                    panic!(
+                        "unexpected dabipak smoke failure (expected only no-adapter on GPU-less hosts): {error}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

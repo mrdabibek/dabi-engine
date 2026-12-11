@@ -16,20 +16,21 @@
 //!   shares the verified sim, but was not launched** on a desktop
 //!   during development: runtime status IMPLEMENTED-UNVERIFIED.
 //!
-//! # Sprite workaround (v1 API gap, documented — no engine edits)
+//! # Batched GPU tile drawing (v1)
 //!
-//! `dabi_render::SpriteRenderer::draw_sprite` begins its own
-//! `LoadOp::Clear` pass on every call (v1, no batching), so drawing
-//! each tile with a separate `draw_sprite` call into one frame would
-//! clear all previously drawn tiles — only the last sprite would
-//! survive. The window view therefore composites the whole scene
-//! (tiles + goal-zone tint + player) into a single RGBA image on the
-//! CPU each frame ([`composite_rgba`]), uploads it as one
-//! [`SpriteTexture`], and issues exactly one `draw_sprite` per
-//! frame. When a batched/multi-sprite API lands, this can return to
-//! per-tile draws. The camera math is unaffected: the composite is
-//! drawn as one quad spanning the whole map under an orthographic
-//! projection that pans with the player (see [`view_mvp`]).
+//! The window view draws every solid tile plus the player as
+//! individual sprites through `dabi_render`'s batched API
+//! ([`SpriteRenderer::draw_sprites`]: one `LoadOp::Clear` pass, one
+//! draw per [`SpriteDraw`]), using two tiny generated 8x8 textures
+//! uploaded once at startup ([`tile_texture_rgba`] /
+//! [`player_texture_rgba`] — no asset files, no per-frame upload).
+//! Per frame the draw list is rebuilt as pure data
+//! ([`build_draw_items`]: one item per solid tile — the topmost
+//! tiles of the goal columns are gold-tinted — plus the player at
+//! its true AABB size) and converted to `SpriteDraw`s under the
+//! camera MVP ([`build_draws`]); both `Vec`s allocate once per
+//! frame in v1 (documented in the README). The camera math is in
+//! [`camera_center`] / [`camera_mvp`].
 
 use std::cell::{Cell, RefCell};
 use std::process::ExitCode;
@@ -38,11 +39,13 @@ use std::time::Instant;
 
 use dabi_input::InputState;
 use dabi_math::{Mat4, Transform2, Vec2, Vec3};
-use dabi_render::{SpriteRenderer, SpriteTexture, sprite_mvp};
-use platformer_2d::{FIXED_DT, PLAYER_HALF, Sim, TileMap, default_map, demo_sim};
+use dabi_render::{SpriteDraw, SpriteRenderer, SpriteTexture, sprite_mvp};
+use platformer_2d::{FIXED_DT, GOAL_X, PLAYER_HALF, Sim, TileMap, default_map, demo_sim};
 
-/// Pixels per tile in the composited scene texture.
-const TILE_PX: usize = 32;
+/// Side length (pixels) of the generated tile/player textures.
+const TEX_PX: usize = 8;
+/// Full-texture UV rect `[offset_x, offset_y, size_x, size_y]`.
+const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 /// Camera half-height in tile units (view height 9 = map height, so
 /// vertically the camera is fixed; horizontally it pans for aspect
 /// ratios narrower than the map).
@@ -125,11 +128,10 @@ fn camera_center(map_w: f32, map_h: f32, player_pos: [f32; 2], aspect: f32) -> [
     ]
 }
 
-/// Full-view matrix for the windowed sprite draw:
-/// `ortho * T(-camera) * model`, where `model` is
-/// [`sprite_mvp`] of a `Transform2` centred on the map with scale
-/// `(map_w, map_h)` (the unit sprite quad stretched over the whole
-/// composited map texture).
+/// Camera matrix (`projection * view`) for the windowed sprite
+/// draws: `ortho * T(-camera)`, mapping world tile coordinates to
+/// NDC. Each sprite's model matrix is composed on top of this by
+/// the caller (see [`build_draws`]: `camera_mvp * sprite_mvp(..)`).
 ///
 /// Z convention (documented choice): `dabi_math::orthographic_rh`
 /// is glam's OpenGL-style RH ortho expecting positive near/far
@@ -139,7 +141,7 @@ fn camera_center(map_w: f32, map_h: f32, player_pos: [f32; 2], aspect: f32) -> [
 /// passes `near = -1, far = 1`: the matrix is still the standard
 /// ortho form and maps `z = 0` to NDC `z = 0` (there is no depth
 /// attachment, so only x/y clipping matters). Pinned by test.
-fn view_mvp(map_w: f32, map_h: f32, aspect: f32, cam: [f32; 2]) -> Mat4 {
+fn camera_mvp(map_h: f32, aspect: f32, cam: [f32; 2]) -> Mat4 {
     let aspect = if aspect.is_finite() && aspect > 0.0 {
         aspect
     } else {
@@ -149,216 +151,175 @@ fn view_mvp(map_w: f32, map_h: f32, aspect: f32, cam: [f32; 2]) -> Mat4 {
     let half_w = half_h * aspect;
     let proj = dabi_math::orthographic_rh(-half_w, half_w, -half_h, half_h, -1.0, 1.0);
     let view = Mat4::from_translation(Vec3::new(-cam[0], -cam[1], 0.0));
-    let model = sprite_mvp(&Transform2 {
-        translation: Vec2::new(map_w * 0.5, map_h * 0.5),
-        rotation: 0.0,
-        scale: Vec2::new(map_w, map_h),
-    });
-    proj * view * model
+    proj * view
 }
 
-/// Write one RGBA pixel (silently ignored when out of bounds, so the
-/// compositor can clamp loosely). Image row 0 is the TOP row.
-fn set_pixel(rgba: &mut [u8], width: usize, height: usize, x: i32, y_top: i32, color: [u8; 4]) {
-    if x < 0 || y_top < 0 {
-        return;
-    }
-    let (Ok(x), Ok(y_top)) = (usize::try_from(x), usize::try_from(y_top)) else {
-        return;
-    };
-    if x >= width || y_top >= height {
-        return;
-    }
+/// Write one texel of a generated (top-row-first) RGBA texture;
+/// silently ignored when out of bounds, so the generators can index
+/// loosely. Image row 0 is the TOP row (texture `v = 0`).
+fn put_texel(rgba: &mut [u8], width: usize, x: usize, y_top: usize, color: [u8; 4]) {
     let Some(slot) = rgba.get_mut((y_top * width + x) * 4..(y_top * width + x) * 4 + 4) else {
         return;
     };
     slot.copy_from_slice(&color);
 }
 
-/// Fill the half-open rect `[x0, x1) x [y_top0, y_top1)` in image
-/// (top-origin) coordinates with `color`.
-#[allow(clippy::too_many_arguments)]
-fn fill_rect(
-    rgba: &mut [u8],
-    width: usize,
-    height: usize,
-    x0: i32,
-    y_top0: i32,
-    x1: i32,
-    y_top1: i32,
-    color: [u8; 4],
-) {
-    for y in y_top0..y_top1 {
-        for x in x0..x1 {
-            set_pixel(rgba, width, height, x, y, color);
+/// The 8x8 tile texture, generated in code (no asset files):
+/// brown interior, bright top edge (row 0, the quad's +Y edge) and
+/// a darker border on the other three edges. Tight-packed RGBA8,
+/// row 0 = top. Pure — unit-tested below.
+fn tile_texture_rgba() -> Vec<u8> {
+    let mut rgba = vec![0_u8; TEX_PX * TEX_PX * 4];
+    for y in 0..TEX_PX {
+        for x in 0..TEX_PX {
+            let color = if y == 0 {
+                [168, 128, 84, 255]
+            } else if x == 0 || x == TEX_PX - 1 || y == TEX_PX - 1 {
+                [74, 52, 34, 255]
+            } else {
+                [122, 88, 56, 255]
+            };
+            put_texel(&mut rgba, TEX_PX, x, y, color);
         }
     }
+    rgba
 }
 
-/// Composite the whole scene into one tight-packed RGBA image
-/// (row 0 = top), `map.width * TILE_PX` by `map.height * TILE_PX`:
-/// sky background (goal columns `tx >= 14` tinted green), solid
-/// tiles as bordered brown blocks, and the player as a bordered
-/// white rect of the true AABB size. This single texture is the
-/// workaround for `draw_sprite`'s per-call clear (see crate docs);
-/// the per-tile colours are authored here in code (no asset files).
+/// The 8x8 player texture, generated in code (no asset files):
+/// bright yellow fill, dark border, two dark eyes (row 2) and a
+/// small dark mouth (row 5). Tight-packed RGBA8, row 0 = top.
 /// Pure — unit-tested below.
-#[allow(clippy::too_many_lines)]
-fn composite_rgba(map: &TileMap, player_pos: [f32; 2]) -> Vec<u8> {
-    let width = map.width * TILE_PX;
-    let height = map.height * TILE_PX;
-    let mut rgba = vec![0_u8; width * height * 4];
-
-    // Background: sky, with the goal zone (tx >= 14) tinted green.
-    for y_top in 0..height {
-        for x in 0..width {
-            let tx = x / TILE_PX;
-            let color = if tx >= 14 {
-                [24, 72, 44, 255]
+fn player_texture_rgba() -> Vec<u8> {
+    let mut rgba = vec![0_u8; TEX_PX * TEX_PX * 4];
+    for y in 0..TEX_PX {
+        for x in 0..TEX_PX {
+            let border = x == 0 || x == TEX_PX - 1 || y == 0 || y == TEX_PX - 1;
+            let eye = y == 2 && (x == 2 || x == 5);
+            let mouth = y == 5 && (x == 3 || x == 4);
+            let color = if border || eye || mouth {
+                [30, 32, 40, 255]
             } else {
-                [16, 26, 52, 255]
+                [250, 215, 64, 255]
             };
-            set_pixel(
-                &mut rgba,
-                width,
-                height,
-                i32::try_from(x).unwrap_or(i32::MAX),
-                i32::try_from(y_top).unwrap_or(i32::MAX),
-                color,
-            );
+            put_texel(&mut rgba, TEX_PX, x, y, color);
+        }
+    }
+    rgba
+}
+
+/// Which generated texture a [`DrawItem`] samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrawKind {
+    /// A solid map tile (unit quad at the tile centre).
+    Tile,
+    /// The player (quad sized to the true AABB at the player centre).
+    Player,
+}
+
+/// Pure per-sprite data for one frame's batched draw: world centre
+/// `translation` and quad `scale` (tile units) plus `tint`. This is
+/// deliberately GPU-free (no texture handles, no matrices) so the
+/// draw-list building is unit-tested without a device;
+/// [`build_draws`] turns items into [`SpriteDraw`]s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DrawItem {
+    kind: DrawKind,
+    translation: [f32; 2],
+    scale: [f32; 2],
+    tint: [f32; 4],
+}
+
+/// Untinted tile tint (texture colours show verbatim).
+const TILE_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+/// Gold tint for the goal tiles (topmost solid tile of each goal
+/// column, `tx >= floor(GOAL_X)`): multiplies the brown tile
+/// texture toward gold in linear space.
+const GOAL_TINT: [f32; 4] = [1.0, 0.84, 0.25, 1.0];
+/// Untinted player tint.
+const PLAYER_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+/// Build one frame's pure draw list: one [`DrawKind::Tile`] item per
+/// solid map tile (all tiles, v1 — 16x9 at most) at the tile centre
+/// with unit scale, gold-tinted ([`GOAL_TINT`]) when the tile is the
+/// topmost solid tile of a goal column (`tx >= floor(GOAL_X)` — the
+/// top platform tiles of the goal ledge), followed by one
+/// [`DrawKind::Player`] item at `player_pos` (the player centre)
+/// scaled to the true AABB size (`2 * PLAYER_HALF` = 0.6 x 0.9).
+/// Pure — unit-tested below.
+fn build_draw_items(map: &TileMap, player_pos: [f32; 2]) -> Vec<DrawItem> {
+    let goal_min_tx = floor_to_i32(GOAL_X);
+    // Topmost solid ty per column (only goal columns are consulted
+    // below; indexed by tx, -1 = no solid tile in that column).
+    let mut top_ty = vec![-1_i32; map.width];
+    for ty_usize in 0..map.height {
+        let ty = i32::try_from(ty_usize).unwrap_or(i32::MAX);
+        for (tx_usize, top) in top_ty.iter_mut().enumerate() {
+            let tx = i32::try_from(tx_usize).unwrap_or(i32::MAX);
+            if tx >= goal_min_tx && map.is_solid(tx, ty) {
+                *top = ty;
+            }
         }
     }
 
-    // Solid tiles: bordered blocks, bright top edge (texture row 0
-    // of a tile is its world +Y edge).
-    let tile_px_i32 = i32::try_from(TILE_PX).unwrap_or(i32::MAX);
-    for ty in 0..i32::try_from(map.height).unwrap_or(i32::MAX) {
-        for tx in 0..i32::try_from(map.width).unwrap_or(i32::MAX) {
+    let solid_count = map.solid.iter().filter(|&&solid| solid).count();
+    let mut items = Vec::with_capacity(solid_count + 1);
+    for ty_usize in 0..map.height {
+        for tx_usize in 0..map.width {
+            let tx = i32::try_from(tx_usize).unwrap_or(i32::MAX);
+            let ty = i32::try_from(ty_usize).unwrap_or(i32::MAX);
             if !map.is_solid(tx, ty) {
                 continue;
             }
-            // World ty (0 = bottom) -> image top-origin tile row.
-            let row_from_top = i32::try_from(map.height).unwrap_or(i32::MAX) - 1 - ty;
-            let x0 = tx * tile_px_i32;
-            let y0 = row_from_top * tile_px_i32;
-            fill_rect(
-                &mut rgba,
-                width,
-                height,
-                x0,
-                y0,
-                x0 + tile_px_i32,
-                y0 + tile_px_i32,
-                [122, 88, 56, 255],
-            );
-            // Top highlight + dark border on the other three edges.
-            fill_rect(
-                &mut rgba,
-                width,
-                height,
-                x0,
-                y0,
-                x0 + tile_px_i32,
-                y0 + 3,
-                [168, 128, 84, 255],
-            );
-            fill_rect(
-                &mut rgba,
-                width,
-                height,
-                x0,
-                y0 + tile_px_i32 - 2,
-                x0 + tile_px_i32,
-                y0 + tile_px_i32,
-                [74, 52, 34, 255],
-            );
-            fill_rect(
-                &mut rgba,
-                width,
-                height,
-                x0,
-                y0,
-                x0 + 2,
-                y0 + tile_px_i32,
-                [74, 52, 34, 255],
-            );
-            fill_rect(
-                &mut rgba,
-                width,
-                height,
-                x0 + tile_px_i32 - 2,
-                y0,
-                x0 + tile_px_i32,
-                y0 + tile_px_i32,
-                [74, 52, 34, 255],
-            );
+            let is_goal_top = tx >= goal_min_tx && top_ty.get(tx_usize) == Some(&ty);
+            items.push(DrawItem {
+                kind: DrawKind::Tile,
+                translation: [size_to_f32(tx_usize) + 0.5, size_to_f32(ty_usize) + 0.5],
+                scale: [1.0, 1.0],
+                tint: if is_goal_top { GOAL_TINT } else { TILE_TINT },
+            });
         }
     }
+    items.push(DrawItem {
+        kind: DrawKind::Player,
+        translation: player_pos,
+        scale: [PLAYER_HALF[0] * 2.0, PLAYER_HALF[1] * 2.0],
+        tint: PLAYER_TINT,
+    });
+    items
+}
 
-    // Player: white rect, true AABB size, dark border.
-    let px_scale = size_to_f32(TILE_PX);
-    let cx = floor_to_i32(player_pos[0] * px_scale);
-    let cy_bottom = floor_to_i32(player_pos[1] * px_scale);
-    let half_width_px = floor_to_i32(PLAYER_HALF[0] * px_scale);
-    let half_height_px = floor_to_i32(PLAYER_HALF[1] * px_scale);
-    let height_i32 = i32::try_from(height).unwrap_or(i32::MAX);
-    // Convert bottom-origin player rect to top-origin image rows.
-    let x0 = cx - half_width_px;
-    let x1 = cx + half_width_px;
-    let y_top1 = height_i32 - (cy_bottom - half_height_px);
-    let y_top0 = height_i32 - (cy_bottom + half_height_px);
-    fill_rect(
-        &mut rgba,
-        width,
-        height,
-        x0,
-        y_top0,
-        x1,
-        y_top1,
-        [242, 244, 248, 255],
-    );
-    fill_rect(
-        &mut rgba,
-        width,
-        height,
-        x0,
-        y_top0,
-        x1,
-        y_top0 + 2,
-        [30, 32, 40, 255],
-    );
-    fill_rect(
-        &mut rgba,
-        width,
-        height,
-        x0,
-        y_top1 - 2,
-        x1,
-        y_top1,
-        [30, 32, 40, 255],
-    );
-    fill_rect(
-        &mut rgba,
-        width,
-        height,
-        x0,
-        y_top0,
-        x0 + 2,
-        y_top1,
-        [30, 32, 40, 255],
-    );
-    fill_rect(
-        &mut rgba,
-        width,
-        height,
-        x1 - 2,
-        y_top0,
-        x1,
-        y_top1,
-        [30, 32, 40, 255],
-    );
-
-    rgba
+/// Turn pure [`DrawItem`]s into one frame's [`SpriteDraw`]s: each
+/// item's model is [`sprite_mvp`] of its translation/scale and its
+/// `mvp` is `cam_mvp * model`; the texture is selected by
+/// [`DrawItem::kind`]. The returned `Vec` allocates once per frame
+/// (documented v1 cost). Caller order is preserved, so the player
+/// (last item) draws on top of the tiles.
+fn build_draws<'a>(
+    items: &[DrawItem],
+    tile_texture: &'a SpriteTexture,
+    player_texture: &'a SpriteTexture,
+    cam_mvp: Mat4,
+) -> Vec<SpriteDraw<'a>> {
+    items
+        .iter()
+        .map(|item| {
+            let texture = match item.kind {
+                DrawKind::Tile => tile_texture,
+                DrawKind::Player => player_texture,
+            };
+            let model = sprite_mvp(&Transform2 {
+                translation: Vec2::new(item.translation[0], item.translation[1]),
+                rotation: 0.0,
+                scale: Vec2::new(item.scale[0], item.scale[1]),
+            });
+            SpriteDraw {
+                texture,
+                mvp: cam_mvp * model,
+                tint: item.tint,
+                uv_rect: FULL_UV,
+            }
+        })
+        .collect()
 }
 
 /// Mutable `--window` state shared by the draw and events closures
@@ -371,9 +332,10 @@ struct WindowState {
     accumulator: f32,
     last_frame: Option<Instant>,
     renderer: Option<SpriteRenderer>,
-    /// Previous frame's texture, kept alive until replaced after the
-    /// next submit (dropping the in-use texture is avoided).
-    texture: Option<SpriteTexture>,
+    /// Persistent generated tile texture (uploaded once, first frame).
+    tile_texture: Option<SpriteTexture>,
+    /// Persistent generated player texture (uploaded once, first frame).
+    player_texture: Option<SpriteTexture>,
 }
 
 /// Run the headless simulation and print its trajectory summary.
@@ -397,6 +359,29 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// Uploads the generated 8x8 texture from `generate` into `slot`
+/// when empty (first frame only; no-op afterwards, so the window
+/// loop uploads its persistent tile/player textures exactly once).
+fn ensure_generated_texture(
+    slot: &mut Option<SpriteTexture>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    generate: fn() -> Vec<u8>,
+) -> Result<(), dabi_platform::PlatformError> {
+    if slot.is_some() {
+        return Ok(());
+    }
+    let tex_px = u32::try_from(TEX_PX).unwrap_or(u32::MAX);
+    let rgba = generate();
+    *slot = Some(
+        SpriteTexture::from_rgba8(device, queue, tex_px, tex_px, &rgba).map_err(|e| {
+            dabi_platform::PlatformError::SurfaceCreateFailed(format!("{label} texture: {e}"))
+        })?,
+    );
+    Ok(())
+}
+
 /// Windowed sprite view (IMPLEMENTED-UNVERIFIED — see crate docs).
 /// Fixed-step accumulator on wall-clock frame dt (capped), sim
 /// stepped before rendering, input frame closed with `begin_frame`
@@ -411,7 +396,8 @@ fn run_window() -> Result<(), String> {
         accumulator: 0.0,
         last_frame: None,
         renderer: None,
-        texture: None,
+        tile_texture: None,
+        player_texture: None,
     }));
     let exit_flag = Rc::new(Cell::new(false));
     let draw_shared = Rc::clone(&shared);
@@ -427,7 +413,8 @@ fn run_window() -> Result<(), String> {
                 accumulator,
                 last_frame,
                 renderer,
-                texture,
+                tile_texture,
+                player_texture,
             } = &mut *state;
 
             // Fixed-step advance from wall-clock dt (first frame: 0).
@@ -453,42 +440,53 @@ fn run_window() -> Result<(), String> {
             let map_w = size_to_f32(sim.map.width);
             let map_h = size_to_f32(sim.map.height);
             let cam = camera_center(map_w, map_h, sim.player.pos, aspect);
-            let mvp = view_mvp(map_w, map_h, aspect, cam);
+            let cam_mvp = camera_mvp(map_h, aspect, cam);
 
-            // One composited texture + one draw_sprite per frame
-            // (v1 clear-per-draw workaround; see crate docs).
-            let rgba = composite_rgba(&sim.map, sim.player.pos);
-            let tex_width = u32::try_from(sim.map.width * TILE_PX).unwrap_or(u32::MAX);
-            let tex_height = u32::try_from(sim.map.height * TILE_PX).unwrap_or(u32::MAX);
-            let tex =
-                SpriteTexture::from_rgba8(ctx.device, ctx.queue, tex_width, tex_height, &rgba)
-                    .map_err(|e| {
-                        dabi_platform::PlatformError::SurfaceCreateFailed(format!(
-                            "sprite texture: {e}"
-                        ))
-                    })?;
             let renderer = renderer.get_or_insert_with(|| {
                 SpriteRenderer::new_for_format(ctx.device, ctx.queue, ctx.format)
             });
+            // Persistent generated textures: uploaded once on the
+            // first frame, never per frame (deterministic 8x8 RGBA
+            // built in code; see crate docs).
+            ensure_generated_texture(
+                tile_texture,
+                ctx.device,
+                ctx.queue,
+                "tile",
+                tile_texture_rgba,
+            )?;
+            ensure_generated_texture(
+                player_texture,
+                ctx.device,
+                ctx.queue,
+                "player",
+                player_texture_rgba,
+            )?;
+            let (Some(tile_texture_ref), Some(player_texture_ref)) =
+                (tile_texture.as_ref(), player_texture.as_ref())
+            else {
+                return Err(dabi_platform::PlatformError::SurfaceCreateFailed(
+                    "persistent sprite textures missing".to_owned(),
+                ));
+            };
+
+            // One batched pass per frame: all solid tiles + player
+            // as individual GPU sprite draws (goal tiles gold-tinted
+            // via tint). The items/draws Vecs allocate once per
+            // frame in v1 (documented; see crate docs).
+            let items = build_draw_items(&sim.map, sim.player.pos);
+            let draws = build_draws(&items, tile_texture_ref, player_texture_ref, cam_mvp);
             let mut encoder = ctx
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("platformer_2d encoder"),
                 });
             renderer
-                .draw_sprite(
-                    &mut encoder,
-                    ctx.view,
-                    &tex,
-                    mvp,
-                    [1.0, 1.0, 1.0, 1.0],
-                    [0.0, 0.0, 1.0, 1.0],
-                )
+                .draw_sprites(&mut encoder, ctx.view, &draws)
                 .map_err(|e| {
-                    dabi_platform::PlatformError::SurfaceCreateFailed(format!("draw_sprite: {e}"))
+                    dabi_platform::PlatformError::SurfaceCreateFailed(format!("draw_sprites: {e}"))
                 })?;
             ctx.queue.submit(std::iter::once(encoder.finish()));
-            *texture = Some(tex);
             // Continuous repaint: this runner only draws on
             // RedrawRequested, so request the next frame (the
             // surface FIFO present mode throttles it).
@@ -538,9 +536,12 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, TILE_PX, camera_center, composite_rgba, parse_args, size_to_f32, view_mvp};
+    use super::{
+        DrawKind, GOAL_TINT, Mode, TEX_PX, TILE_TINT, build_draw_items, camera_center, camera_mvp,
+        parse_args, player_texture_rgba, tile_texture_rgba,
+    };
     use dabi_math::Vec4;
-    use platformer_2d::{SPAWN, TileMap};
+    use platformer_2d::{LEVEL_ASCII, SPAWN, TileMap};
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
@@ -549,6 +550,17 @@ mod tests {
     fn pixel(rgba: &[u8], width: usize, x: usize, y_top: usize) -> [u8; 4] {
         let i = (y_top * width + x) * 4;
         [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    }
+
+    /// Component-wise approximate equality for `[f32; 2]` values
+    /// (clippy `float_cmp` forbids `==` on float arrays).
+    fn near2(a: [f32; 2], b: [f32; 2]) -> bool {
+        (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6
+    }
+
+    /// Component-wise approximate equality for `[f32; 4]` values.
+    fn near4(a: [f32; 4], b: [f32; 4]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (*x - y).abs() < 1e-6)
     }
 
     #[test]
@@ -587,15 +599,15 @@ mod tests {
     }
 
     #[test]
-    fn view_mvp_maps_camera_centre_to_ndc_origin_z_zero() {
+    fn camera_mvp_maps_camera_centre_to_ndc_origin_z_zero() {
         // Pins the documented ortho choice: near=-1, far=1 maps the
-        // sprite plane z=0 to NDC z=0, camera centre to (0,0).
+        // sprite plane z=0 to NDC z=0, camera centre to (0,0). The
+        // camera MVP acts on WORLD points (per-sprite models are
+        // composed by `build_draws`).
         let cam = camera_center(16.0, 9.0, [8.0, 4.5], 4.0 / 3.0);
-        let mvp = view_mvp(16.0, 9.0, 4.0 / 3.0, cam);
-        // The MVP acts on shader-quad local points (-0.5..=0.5); the
-        // model component stretches the quad over the 16x9 map.
-        // Local (0,0) is the map/camera centre (8, 4.5).
-        let centre = mvp * Vec4::new(0.0, 0.0, 0.0, 1.0);
+        let mvp = camera_mvp(9.0, 4.0 / 3.0, cam);
+        // World (8, 4.5) is the camera centre -> NDC origin, z=0.
+        let centre = mvp * Vec4::new(8.0, 4.5, 0.0, 1.0);
         assert!(centre.w > 0.0);
         let ndc = centre.truncate() / centre.w;
         assert!(ndc.x.abs() < 1e-4 && ndc.y.abs() < 1e-4, "centre ndc {ndc}");
@@ -605,38 +617,107 @@ mod tests {
             ndc.z
         );
         // World x=14 (6 tiles = one half-width at 4:3 right of the
-        // centre) is local x = (14-8)/16 = 0.375 -> ndc x=1.
-        let right = mvp * Vec4::new(0.375, 0.0, 0.0, 1.0);
+        // centre) -> ndc x=1.
+        let right = mvp * Vec4::new(14.0, 4.5, 0.0, 1.0);
         let rn = right.truncate() / right.w;
         assert!((rn.x - 1.0).abs() < 1e-4, "right edge ndc x={}", rn.x);
-        // Map bottom-left corner world (0,0) is local (-0.5,-0.5):
+        // Map bottom-left corner world (0,0):
         // ndc x=(0-8)/6=-1.333, y=(0-4.5)/4.5=-1.
-        let corner = mvp * Vec4::new(-0.5, -0.5, 0.0, 1.0);
+        let corner = mvp * Vec4::new(0.0, 0.0, 0.0, 1.0);
         let cn = corner.truncate() / corner.w;
         assert!((cn.y + 1.0).abs() < 1e-4, "bottom ndc y={}", cn.y);
+        assert!(
+            (cn.x + 8.0 / 6.0).abs() < 1e-4,
+            "left ndc x={} want -1.333",
+            cn.x
+        );
     }
 
     #[test]
-    fn composite_has_tile_sky_goal_and_player_pixels() {
-        let map = TileMap::from_ascii(&platformer_2d::LEVEL_ASCII).expect("level parses");
-        let rgba = composite_rgba(&map, SPAWN);
-        let width = map.width * TILE_PX;
-        let height = map.height * TILE_PX;
-        assert_eq!(rgba.len(), width * height * 4);
-        // Sky at top-left.
-        assert_eq!(pixel(&rgba, width, 4, 4), [16, 26, 52, 255]);
-        // Solid floor tile interior: tx=0, ty=0 -> bottom-left block.
-        let floor_px = pixel(&rgba, width, TILE_PX / 2, height - TILE_PX / 2);
-        assert_eq!(floor_px, [122, 88, 56, 255], "floor interior");
-        // Goal-zone sky tint at tx=15, ty=8 (top-right, above ledge).
-        let goal_px = pixel(&rgba, width, width - TILE_PX / 2, TILE_PX / 2);
-        assert_eq!(goal_px, [24, 72, 44, 255], "goal column tint");
-        // Player centre: spawn (1.5, 5.0) -> px x=48, from-bottom y=160.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let cy_bottom = (SPAWN[1] * size_to_f32(TILE_PX)) as usize;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let cx = (SPAWN[0] * size_to_f32(TILE_PX)) as usize;
-        let centre = pixel(&rgba, width, cx, height - 1 - cy_bottom);
-        assert_eq!(centre, [242, 244, 248, 255], "player centre is white");
+    fn tile_texture_has_highlight_border_and_interior() {
+        let rgba = tile_texture_rgba();
+        assert_eq!(rgba.len(), TEX_PX * TEX_PX * 4);
+        // Row 0 (top edge): bright highlight.
+        assert_eq!(pixel(&rgba, TEX_PX, 4, 0), [168, 128, 84, 255]);
+        // Interior brown.
+        assert_eq!(pixel(&rgba, TEX_PX, 4, 4), [122, 88, 56, 255]);
+        // Dark border on left/right/bottom edges.
+        assert_eq!(pixel(&rgba, TEX_PX, 0, 4), [74, 52, 34, 255]);
+        assert_eq!(pixel(&rgba, TEX_PX, 7, 4), [74, 52, 34, 255]);
+        assert_eq!(pixel(&rgba, TEX_PX, 4, 7), [74, 52, 34, 255]);
+    }
+
+    #[test]
+    fn player_texture_has_face_on_bright_fill() {
+        let rgba = player_texture_rgba();
+        assert_eq!(rgba.len(), TEX_PX * TEX_PX * 4);
+        // Bright fill away from the face features.
+        assert_eq!(pixel(&rgba, TEX_PX, 4, 4), [250, 215, 64, 255]);
+        // Dark eyes (row 2, x=2 and x=5) and mouth (row 5, x=3..=4).
+        assert_eq!(pixel(&rgba, TEX_PX, 2, 2), [30, 32, 40, 255], "left eye");
+        assert_eq!(pixel(&rgba, TEX_PX, 5, 2), [30, 32, 40, 255], "right eye");
+        assert_eq!(pixel(&rgba, TEX_PX, 3, 5), [30, 32, 40, 255], "mouth");
+        // Dark border.
+        assert_eq!(pixel(&rgba, TEX_PX, 0, 0), [30, 32, 40, 255]);
+    }
+
+    #[test]
+    fn build_draw_items_covers_solid_tiles_goal_and_player() {
+        let map = TileMap::from_ascii(&LEVEL_ASCII).expect("level parses");
+        let items = build_draw_items(&map, SPAWN);
+        let solid_count = map.solid.iter().filter(|&&solid| solid).count();
+        assert_eq!(
+            items.len(),
+            solid_count + 1,
+            "one item per solid tile plus the player"
+        );
+        // Exactly one player item, last (drawn on top), at the spawn
+        // centre with the true AABB scale (0.6 x 0.9).
+        let players: Vec<_> = items
+            .iter()
+            .filter(|item| item.kind == DrawKind::Player)
+            .collect();
+        assert_eq!(players.len(), 1, "exactly one player draw");
+        let player = items.last().expect("non-empty draw list");
+        assert_eq!(player.kind, DrawKind::Player, "player draws last (on top)");
+        assert!(near2(player.translation, SPAWN), "player at spawn");
+        assert!(
+            (player.scale[0] - 0.6).abs() < 1e-6 && (player.scale[1] - 0.9).abs() < 1e-6,
+            "player scale {} want true AABB (0.6, 0.9)",
+            player.scale[0]
+        );
+        // Tile items: unit scale at tile centres. Floor tile (0,0)
+        // centre (0.5, 0.5) present and untinted.
+        let tiles: Vec<_> = items
+            .iter()
+            .filter(|item| item.kind == DrawKind::Tile)
+            .collect();
+        assert_eq!(tiles.len(), solid_count);
+        assert!(
+            tiles.iter().any(|item| near2(item.translation, [0.5, 0.5])
+                && near2(item.scale, [1.0, 1.0])
+                && near4(item.tint, TILE_TINT)),
+            "floor tile (0,0) must be one untinted unit draw at (0.5, 0.5)"
+        );
+        // Goal tint: exactly the topmost tiles of the goal columns
+        // (tx=14 and tx=15 on the ty=6 ledge) are gold; the floor
+        // tile under tx=15 is NOT (it is not the column top).
+        let gold: Vec<_> = tiles
+            .iter()
+            .filter(|item| near4(item.tint, GOAL_TINT))
+            .collect();
+        assert_eq!(gold.len(), 2, "only the two goal-column top tiles are gold");
+        assert!(
+            gold.iter().any(|item| near2(item.translation, [14.5, 6.5]))
+                && gold.iter().any(|item| near2(item.translation, [15.5, 6.5])),
+            "gold tiles must be the (14,6)/(15,6) ledge tops, got {:?}",
+            gold.iter().map(|item| item.translation).collect::<Vec<_>>()
+        );
+        assert!(
+            tiles
+                .iter()
+                .any(|item| near2(item.translation, [15.5, 0.5]) && near4(item.tint, TILE_TINT)),
+            "floor tile (15,0) under the ledge must stay untinted"
+        );
     }
 }

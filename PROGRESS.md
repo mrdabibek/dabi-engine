@@ -156,7 +156,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | `platformer_2d` sample (tile sim + sprite view) | VERIFIED (headless) | lead re-run identical trajectory (goal at 600 steps, grounded); CPU-composite sprite workaround documented (draw_sprite clears per call) |
 | Editor project open (`--project` .dabiproject→start scene) | VERIFIED (headless) | lead re-run: new scaffold (starter cube fix) smoke project=... viewport 52549; pure-empty scaffold failure documented pre-fix |
 
-Workspace gate: 680 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Sprite batching (`draw_sprites` single pass) + platformer GPU tiles | VERIFIED (headless) | golden still byte-exact; CPU composite removed |
+| `dabi export` (cook→.dabipak) + runtime load-from-pack | VERIFIED | lead re-run: pak smoke viewport_nonclear=52549; manifest types canonicalized in scene_types (editor duplicate parser = documented debt) |
+
+Workspace gate: 704 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -165,8 +168,7 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Sprite batching pass API in `dabi_render` (multi-sprite single pass; platformer
-draws tiles GPU-side) and `dabi export` CLI (project → cooked .dabipak bundle +
-runtime load-from-pack) — parallel. GPU ASTC upload remains blocked (no ARM
-device; emulator translation only). Windowed runtime still needs
+PIE skinning normalization fix (bind-pose joints follow PIE rigid motion) +
+audio (cpal) feasibility probe — parallel. GPU ASTC upload remains blocked
+(no ARM device; emulator translation only). Windowed runtime still needs
 user-desktop confirmation.

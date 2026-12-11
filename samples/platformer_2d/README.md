@@ -105,22 +105,29 @@ dt clamped to 0.25 s, max 5 steps/frame, backlog dropped) steps the
 sim before rendering; the input frame is closed with `begin_frame`
 at draw end, after the steps consumed the edges.
 
-**Sprite workaround (v1 API gap):** `SpriteRenderer::draw_sprite`
-begins its own `LoadOp::Clear` pass per call, so per-tile draws
-into one frame would each erase the previous tiles. The window
-view therefore composites tiles + goal-zone tint + player into one
-CPU RGBA texture (32 px/tile, colours authored in code — no asset
-files) and issues exactly one `draw_sprite` per frame.
+**Batched GPU tile drawing:** every solid tile plus the player is
+drawn as an individual GPU sprite through `dabi_render`'s batched
+API (`draw_sprites`: one `LoadOp::Clear` pass per frame, one draw
+per `SpriteDraw` — caller order, no texture sorting/atlas yet).
+Two tiny 8x8 textures are generated in code (deterministic RGBA:
+bordered brown tile with a bright top edge; bright yellow player
+with a simple dark face — no asset files) and uploaded **once** on
+the first frame, then reused for the whole session; there is no
+per-frame texture upload. Per frame the draw list is rebuilt:
+`build_draw_items` (pure data — one item per solid tile at the
+tile centre, the topmost tiles of the goal columns gold-tinted
+via the tint parameter, plus the player at its true 0.6x0.9 AABB
+size) → `build_draws` (`cam_mvp * sprite_mvp(..)` per item). Both
+`Vec`s allocate once per frame (v1; bounded by solid tiles + 1).
+The player draws last, on top of the tiles.
 `SpriteRenderer::new_for_format(device, queue, surface_format)` is
 created lazily on the first frame. Camera: orthographic
 (`dabi_math::orthographic_rh(-hw, hw, -hh, hh, -1, 1)` — near/far
 bracket the `z=0` sprite plane so NDC z = 0; pinned by test),
 view height 9 tiles, centre clamped to the map bounds and
-following the player horizontally on narrower aspects. The
-composite quad spans the whole map via
-`sprite_mvp(Transform2 { translation: centre, scale: (16, 9) })`
-composed as `proj * T(−cam) * model`. When a batched sprite API
-lands, this can return to per-tile draws.
+following the player horizontally on narrower aspects; the camera
+matrix (`proj * T(−cam)`) is composed per sprite with
+`sprite_mvp(Transform2 { translation: centre, scale })`.
 
 ## Limitations
 
@@ -129,9 +136,12 @@ lands, this can return to per-tile draws.
   moving platforms, coyote time, or jump buffering; corners are
   handled by the axis-separated resolve only.
 - No camera zoom/pixel-perfect options, no animation frames
-  (player is one white rect), synthetic per-frame texture upload
-  (one `draw_sprite` + one texture allocation per frame — fine at
-  this scene size, not a perf claim).
+  (player is one generated 8x8 face texture). Per frame the draw
+  list allocates two `Vec`s (draw items + `SpriteDraw`s, bounded
+  by solid tiles + 1) and the renderer still creates one uniform
+  buffer + bind group per draw (46 draws/frame on this level —
+  fine at this scene size, not a perf claim; no texture-atlas
+  batching or sorting yet, draws follow caller order).
 - Window runtime unverified (compile-only; see top of this file).
   The window loop requests a redraw every frame; the platform's
   FIFO present mode throttles it.
@@ -141,12 +151,13 @@ lands, this can return to per-tile draws.
 ## Tests
 
 ```sh
-cargo test -p platformer_2d   # 16 tests
+cargo test -p platformer_2d   # 18 tests
 # lib (11): ASCII parse/flip/OOB rules, ragged/empty/bad-char errors,
 #   demo-level geometry, gravity settle, jump arc (+no double jump),
 #   wall stop, pit fall, arrow-axis addition, scripted goal run,
 #   two-run bit determinism
-# bin (5): arg parsing x2, camera clamp/centre, view-MVP NDC mapping
-#   (incl. z=0 convention), composite texture pixels
+# bin (7): arg parsing x2, camera clamp/centre, camera-MVP NDC mapping
+#   (incl. z=0 convention), tile texture pixels, player texture face
+#   pixels, draw-items (tile count + player + goal tint)
 cargo clippy -p platformer_2d --all-targets -- -D warnings
 ```
