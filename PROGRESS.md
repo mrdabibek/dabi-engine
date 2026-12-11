@@ -5,7 +5,7 @@ Spec: `Dabi_Engine_MASTER_PROMPT_V2.md`. Policy: `AGENTS.md`.
 
 ## Environment audit (2026-12-11)
 
-- Working dir `/home/xz/Projects/Dabi engine` was EMPTY, not a git repo → greenfield. Addendum: `git init` on `main` done 2026-12-11, no commits yet (commit pending user authorization).
+- Working dir `/home/xz/Projects/Dabi engine` was EMPTY, not a git repo → greenfield. Addendum: `git init` on `main` done 2026-12-11; initial Phase 0 commit `d2aba1d` created same day (user-authorized).
 - VERIFIED: Linux x86_64 (Arch, kernel 7.3.6), 16 cores, 15 GiB RAM, Wayland (`DISPLAY=:0`), Vulkan 1.4.363 present (`vulkaninfo`).
 - VERIFIED: `rustc/cargo 1.100.1` stable, edition 2024 compiles (probe in `/tmp/opencode/probe`).
 - VERIFIED: network + crates.io reachable. Versions checked via crates.io API 2026-12-11:
