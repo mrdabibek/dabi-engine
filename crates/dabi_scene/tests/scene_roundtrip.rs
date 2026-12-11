@@ -81,6 +81,8 @@ fn populated_scene(name: &str) -> CanonicalScene {
         mesh: Some(0),
         skin: None,
         children: Vec::new(),
+        prefab_source: None,
+        prefab_overrides: Vec::new(),
     };
     let material = MaterialData {
         name: "matte".to_string(),
@@ -99,6 +101,7 @@ fn populated_scene(name: &str) -> CanonicalScene {
         skins: Vec::new(),
         audios: Vec::new(),
         bodies: Vec::new(),
+        prefabs: Vec::new(),
     }
 }
 

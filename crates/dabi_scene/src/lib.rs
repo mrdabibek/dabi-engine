@@ -51,10 +51,10 @@ use std::fs::File;
 use std::io::{Read as _, Write};
 use std::path::{Component, Path, PathBuf};
 
-use dabi_asset_types::CanonicalScene;
+use dabi_asset_types::{CanonicalScene, PrefabData, PrefabOverride, PrefabOverrideValue};
 use dabi_scene_types::{
-    MAX_PROJECT_MANIFEST_BYTES, PROJECT_FORMAT_VERSION, ProjectManifest, SceneFile,
-    SceneFormatError,
+    MAX_PROJECT_MANIFEST_BYTES, PREFAB_FORMAT_VERSION, PROJECT_FORMAT_VERSION, PrefabFile,
+    ProjectManifest, SceneFile, SceneFormatError,
 };
 
 /// Errors from scene save/load.
@@ -68,10 +68,21 @@ pub enum SceneError {
     #[error("scene format error: {0}")]
     Format(#[from] SceneFormatError),
     /// The text is not valid JSON for a [`SceneFile`] (parse error), or —
-    /// for [`scene_to_json`] — serialization failed. The payload is the
+    /// for [`scene_to_json`] — serialization failed. Also used for
+    /// `.dabiprefab` JSON parse/serialize failures. The payload is the
     /// underlying `serde_json` message.
     #[error("invalid scene JSON: {0}")]
     InvalidJson(String),
+    /// A prefab file's `format_version` is not
+    /// [`PREFAB_FORMAT_VERSION`](dabi_scene_types::PREFAB_FORMAT_VERSION);
+    /// the payload is the actual version found (prefab slice v1: hard
+    /// error, no migrations — the prefab analogue of the scene
+    /// envelope's version rejection).
+    #[error(
+        "unsupported prefab format version {0} (expected {expected})",
+        expected = PREFAB_FORMAT_VERSION
+    )]
+    UnsupportedPrefabVersion(u32),
     /// Project-manifest discovery/validation failed (see
     /// [`load_project_manifest`]). This single variant carries the
     /// whole human-readable message (the editor E11 strings,
@@ -135,7 +146,15 @@ pub fn scene_from_json(text: &str) -> Result<CanonicalScene, SceneError> {
 pub fn save_scene(path: &Path, scene: &CanonicalScene) -> Result<(), SceneError> {
     // Serialize fully first: a serialization error writes nothing.
     let bytes = scene_to_json(scene)?.into_bytes();
+    write_atomic_bytes(path, &bytes)
+}
 
+/// Write `bytes` to `path` atomically (the shared core of
+/// [`save_scene`] / [`save_prefab`]): sibling `<path>.tmp`, `sync_all`,
+/// rename over the destination; temp cleaned up best-effort on any
+/// error with an existing destination left untouched. See the crate
+/// docs for the POSIX/Windows caveat.
+fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), SceneError> {
     // Sibling temp file: same directory (hence same filesystem) as the
     // destination, which is what makes the final rename atomic on POSIX.
     let mut tmp_name = path.as_os_str().to_owned();
@@ -146,7 +165,7 @@ pub fn save_scene(path: &Path, scene: &CanonicalScene) -> Result<(), SceneError>
     // untouched.
     let write_result = (|| -> Result<(), SceneError> {
         let mut file = File::create(&tmp_path)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         Ok(())
@@ -178,6 +197,310 @@ pub fn save_scene(path: &Path, scene: &CanonicalScene) -> Result<(), SceneError>
 pub fn load_scene(path: &Path) -> Result<CanonicalScene, SceneError> {
     let text = std::fs::read_to_string(path)?;
     scene_from_json(&text)
+}
+
+/// Serializes `prefab` to deterministic pretty JSON (the
+/// [`PrefabFile`] envelope; same determinism argument as
+/// [`scene_to_json`]).
+///
+/// # Errors
+///
+/// Returns [`SceneError::InvalidJson`] if serialization fails.
+pub fn prefab_to_json(prefab: &PrefabData) -> Result<String, SceneError> {
+    let file = PrefabFile::new(prefab.clone());
+    serde_json::to_string_pretty(&file).map_err(|err| SceneError::InvalidJson(err.to_string()))
+}
+
+/// Parses a [`PrefabFile`] envelope from `text` and returns its prefab.
+///
+/// # Errors
+///
+/// - [`SceneError::InvalidJson`] if `text` is not JSON for a
+///   `PrefabFile`.
+/// - [`SceneError::UnsupportedPrefabVersion`] carrying the actual
+///   version if `format_version` is not
+///   [`PREFAB_FORMAT_VERSION`](dabi_scene_types::PREFAB_FORMAT_VERSION).
+pub fn prefab_from_json(text: &str) -> Result<PrefabData, SceneError> {
+    let file: PrefabFile =
+        serde_json::from_str(text).map_err(|err| SceneError::InvalidJson(err.to_string()))?;
+    if file.format_version != PREFAB_FORMAT_VERSION {
+        return Err(SceneError::UnsupportedPrefabVersion(file.format_version));
+    }
+    Ok(file.prefab)
+}
+
+/// Atomically saves `prefab` to `path` as a `.dabiprefab` JSON file
+/// (same atomic write as [`save_scene`], via the shared helper).
+///
+/// # Errors
+///
+/// [`SceneError::InvalidJson`] (nothing written) or [`SceneError::Io`];
+/// see [`save_scene`].
+pub fn save_prefab(path: &Path, prefab: &PrefabData) -> Result<(), SceneError> {
+    let bytes = prefab_to_json(prefab)?.into_bytes();
+    write_atomic_bytes(path, &bytes)
+}
+
+/// Loads a prefab previously written by [`save_prefab`].
+///
+/// # Errors
+///
+/// [`SceneError::Io`] / [`SceneError::InvalidJson`] /
+/// [`SceneError::UnsupportedPrefabVersion`]; see [`prefab_from_json`].
+pub fn load_prefab(path: &Path) -> Result<PrefabData, SceneError> {
+    let text = std::fs::read_to_string(path)?;
+    prefab_from_json(&text)
+}
+
+/// Template root indices of `nodes`: every index appearing in no
+/// `children` list, in source order (the same definition as the
+/// editor's `hierarchy_roots`; duplicated here because `dabi_scene`
+/// sits below the editor in the DAG). Out-of-range child indices are
+/// ignored for root purposes (instantiation validates them).
+fn template_roots(nodes: &[dabi_asset_types::NodeData]) -> Vec<usize> {
+    let mut is_child = vec![false; nodes.len()];
+    for node in nodes {
+        for &child in &node.children {
+            if let Some(flag) = is_child.get_mut(child) {
+                *flag = true;
+            }
+        }
+    }
+    (0..nodes.len()).filter(|&index| !is_child[index]).collect()
+}
+
+/// Resolve a child-index override `path` against the template subtree
+/// rooted at `first_root`, returning the template node index. `Err`
+/// (message only) when any step leaves the subtree.
+fn resolve_override_path(
+    template: &CanonicalScene,
+    first_root: usize,
+    path: &[usize],
+) -> Result<usize, String> {
+    let mut current = first_root;
+    for &step in path {
+        let node = template
+            .nodes
+            .get(current)
+            .ok_or_else(|| format!("prefab override path {path:?} out of range"))?;
+        let Some(&child) = node.children.get(step) else {
+            return Err(format!("prefab override path {path:?} out of range"));
+        };
+        current = child;
+    }
+    if template.nodes.get(current).is_none() {
+        return Err(format!("prefab override path {path:?} out of range"));
+    }
+    Ok(current)
+}
+
+/// Validate a prefab template before any mutation (see
+/// [`instantiate_prefab`]): returns the first root index plus the
+/// template node index each override resolves to.
+fn validate_prefab_template(
+    template: &CanonicalScene,
+    overrides: &[PrefabOverride],
+) -> Result<(usize, Vec<usize>), String> {
+    if template.nodes.is_empty() {
+        return Err("prefab template has no nodes".to_owned());
+    }
+    let Some(&first_root) = template_roots(&template.nodes).first() else {
+        return Err("prefab template has no root nodes".to_owned());
+    };
+    let mut resolved = Vec::with_capacity(overrides.len());
+    for layer in overrides {
+        resolved.push(resolve_override_path(template, first_root, &layer.path)?);
+    }
+    let invalid = |what: String| format!("invalid prefab template: {what}");
+    for (index, node) in template.nodes.iter().enumerate() {
+        for &child in &node.children {
+            if child >= template.nodes.len() {
+                return Err(invalid(format!("node {index} child {child} out of range")));
+            }
+        }
+        if node.mesh.is_some_and(|mesh| mesh >= template.meshes.len()) {
+            return Err(invalid(format!("node {index} mesh out of range")));
+        }
+        if node.skin.is_some_and(|skin| skin >= template.skins.len()) {
+            return Err(invalid(format!("node {index} skin out of range")));
+        }
+    }
+    for (index, mesh) in template.meshes.iter().enumerate() {
+        if mesh
+            .material
+            .is_some_and(|mat| mat >= template.materials.len())
+        {
+            return Err(invalid(format!("mesh {index} material out of range")));
+        }
+    }
+    for (index, material) in template.materials.iter().enumerate() {
+        if material
+            .base_color_texture
+            .is_some_and(|tex| tex >= template.textures.len())
+        {
+            return Err(invalid(format!("material {index} texture out of range")));
+        }
+    }
+    for (index, clip) in template.animations.iter().enumerate() {
+        for channel in &clip.channels {
+            if channel.target_node >= template.nodes.len() {
+                return Err(invalid(format!(
+                    "animation {index} channel target node out of range"
+                )));
+            }
+        }
+    }
+    for (index, skin) in template.skins.iter().enumerate() {
+        for &joint in &skin.joints {
+            if joint >= template.nodes.len() {
+                return Err(invalid(format!("skin {index} joint out of range")));
+            }
+        }
+        if skin.skeleton.is_some_and(|s| s >= template.nodes.len()) {
+            return Err(invalid(format!("skin {index} skeleton out of range")));
+        }
+    }
+    for (index, body) in template.bodies.iter().enumerate() {
+        if body.node >= template.nodes.len() {
+            return Err(invalid(format!("body {index} node out of range")));
+        }
+    }
+    Ok((first_root, resolved))
+}
+
+/// Instantiate `prefab` into `scene`, appending clones of the whole
+/// template with every index remapped, and registering an owned copy
+/// of the prefab in `scene.prefabs` (so [`NodeData::prefab_source`]
+/// indices stay stable). Returns the new scene index of the template's
+/// first root.
+///
+/// # V1 semantics (documented)
+///
+/// - **Validate first:** nothing is mutated when this returns `Err` —
+///   zero-node templates (`"prefab template has no nodes"`), templates
+///   with no root (pure cycle), unresolvable override paths, and
+///   out-of-range template-internal references (children / mesh /
+///   skin / material / texture / animation-target / skin-joint /
+///   body-node indices) are all errors checked before any append.
+/// - **Roots:** the template may have several roots (nodes in no
+///   `children` list). *All* template nodes are appended preserving
+///   internal `children`; the return value is the first root's new
+///   index. Override paths are child-index paths from that first root
+///   (empty = the root itself): v1 overrides address only the
+///   first-root subtree — paths resolving outside it are `Err`.
+///   Editor-extracted templates are single-root, so this is not a
+///   limitation in the normal flow.
+/// - **Remap table** (offsets are the scene vector lengths before
+///   appending; the prefab is pushed into `scene.prefabs` first, at
+///   the pre-append length):
+///   - textures appended verbatim; each cloned material's
+///     `base_color_texture` gets `+%texture_offset`;
+///   - materials appended; each cloned mesh's `material` gets
+///     `+%material_offset`;
+///   - meshes appended (above);
+///   - animations appended with each channel's `target_node` shifting
+///     by `+%node_offset` (channel node indices are scene-level);
+///     samplers unchanged;
+///   - skins appended with `joints` and `skeleton` shifted by
+///     `+%node_offset`;
+///   - audios appended verbatim; bodies appended with `node` shifted
+///     by `+%node_offset`;
+///   - nodes appended with `children`/`mesh`/`skin` shifted by their
+///     offsets. Only the first root keeps instance bookkeeping: its
+///     `prefab_source` becomes `Some(prefab_index)` and its
+///     `prefab_overrides` stores `overrides`; every other appended
+///     node's `prefab_source`/`prefab_overrides` are cleared (template
+///     bookkeeping referenced the template's own prefab list — nested
+///     template instances are flattened at extraction in v1).
+/// - **Overrides applied** to the cloned nodes at their paths (after
+///   appending), and stored on the first root for save/reopen fidelity.
+/// - Mesh-less templates are allowed (plain transform groups).
+///
+/// # Errors
+///
+/// `Err(String)` per the checks above; `scene` is untouched.
+pub fn instantiate_prefab(
+    scene: &mut CanonicalScene,
+    prefab: &PrefabData,
+    overrides: &[PrefabOverride],
+) -> Result<usize, String> {
+    let template = &prefab.template;
+    let (first_root, resolved_targets) = validate_prefab_template(template, overrides)?;
+    let resolved_overrides: Vec<(usize, &PrefabOverride)> =
+        resolved_targets.into_iter().zip(overrides).collect();
+    // ---- Append phase (offsets captured before any push) ----------
+    let prefab_index = scene.prefabs.len();
+    let node_offset = scene.nodes.len();
+    let mesh_offset = scene.meshes.len();
+    let material_offset = scene.materials.len();
+    let texture_offset = scene.textures.len();
+    let skin_offset = scene.skins.len();
+
+    // Registration first: the scene gains the owned copy whose index
+    // the first root will reference.
+    scene.prefabs.push(prefab.clone());
+
+    scene.textures.extend(template.textures.iter().cloned());
+    for material in &template.materials {
+        let mut cloned = material.clone();
+        cloned.base_color_texture = material.base_color_texture.map(|tex| tex + texture_offset);
+        scene.materials.push(cloned);
+    }
+    for mesh in &template.meshes {
+        let mut cloned = mesh.clone();
+        cloned.material = mesh.material.map(|mat| mat + material_offset);
+        scene.meshes.push(cloned);
+    }
+    for clip in &template.animations {
+        let mut cloned = clip.clone();
+        for channel in &mut cloned.channels {
+            channel.target_node += node_offset;
+        }
+        scene.animations.push(cloned);
+    }
+    for skin in &template.skins {
+        let mut cloned = skin.clone();
+        for joint in &mut cloned.joints {
+            *joint += node_offset;
+        }
+        cloned.skeleton = skin.skeleton.map(|s| s + node_offset);
+        scene.skins.push(cloned);
+    }
+    scene.audios.extend(template.audios.iter().cloned());
+    for body in &template.bodies {
+        let mut cloned = *body;
+        cloned.node += node_offset;
+        scene.bodies.push(cloned);
+    }
+    for (index, node) in template.nodes.iter().enumerate() {
+        let mut cloned = node.clone();
+        cloned.children = node
+            .children
+            .iter()
+            .map(|child| child + node_offset)
+            .collect();
+        cloned.mesh = node.mesh.map(|mesh| mesh + mesh_offset);
+        cloned.skin = node.skin.map(|skin| skin + skin_offset);
+        cloned.prefab_source = None;
+        cloned.prefab_overrides = Vec::new();
+        if index == first_root {
+            cloned.prefab_source = Some(prefab_index);
+            cloned.prefab_overrides = overrides.to_vec();
+        }
+        scene.nodes.push(cloned);
+    }
+
+    // ---- Apply overrides to the clones ----------------------------
+    for (target, layer) in resolved_overrides {
+        let node = &mut scene.nodes[target + node_offset];
+        match &layer.value {
+            PrefabOverrideValue::Translation(value) => node.translation = *value,
+            PrefabOverrideValue::Rotation(value) => node.rotation_xyzw = *value,
+            PrefabOverrideValue::Scale(value) => node.scale = *value,
+        }
+    }
+
+    Ok(node_offset + first_root)
 }
 
 /// Validate a manifest `start_scene` against `project_dir` and
@@ -545,5 +868,240 @@ mod tests {
             message.contains(&format!("exceeds {MAX_PROJECT_MANIFEST_BYTES}-byte limit")),
             "error must name the size cap: {message}"
         );
+    }
+
+    /// A 2-mesh / 1-material / 1-texture / 3-node template referencing
+    /// one animation (targeting node 1), one skin, one body, one audio.
+    fn prefab_fixture() -> PrefabData {
+        use dabi_asset_types::{
+            AnimChannel, AnimClip, AnimPath, AnimSampler, AudioData, AudioSource, BodyDef,
+            BodyKindData, ColorSpace, MaterialData, MeshData, NodeData, ShapeData, SkinData,
+            TextureData, TextureSource,
+        };
+        let mesh = |name: &str| MeshData {
+            name: name.to_owned(),
+            material: Some(0),
+            ..MeshData::default()
+        };
+        let template = CanonicalScene {
+            name: "tpl".to_owned(),
+            nodes: vec![
+                NodeData {
+                    name: "root".to_owned(),
+                    children: vec![1, 2],
+                    ..NodeData::default()
+                },
+                NodeData {
+                    name: "left".to_owned(),
+                    mesh: Some(0),
+                    skin: Some(0),
+                    translation: [9.0, 9.0, 9.0],
+                    ..NodeData::default()
+                },
+                NodeData {
+                    name: "right".to_owned(),
+                    mesh: Some(1),
+                    ..NodeData::default()
+                },
+            ],
+            meshes: vec![mesh("m0"), mesh("m1")],
+            materials: vec![MaterialData {
+                name: "mat".to_owned(),
+                base_color_texture: Some(0),
+                ..MaterialData::default()
+            }],
+            textures: vec![TextureData {
+                name: "tex".to_owned(),
+                source: TextureSource::External {
+                    relative_path: "tex.png".to_owned(),
+                },
+                width: None,
+                height: None,
+                color_space: ColorSpace::SRgb,
+            }],
+            animations: vec![AnimClip {
+                name: "clip".to_owned(),
+                channels: vec![AnimChannel {
+                    target_node: 1,
+                    path: AnimPath::Translation,
+                    sampler: 0,
+                }],
+                samplers: vec![AnimSampler {
+                    times: vec![0.0, 1.0],
+                    interpolation: dabi_asset_types::Interpolation::Linear,
+                    outputs: dabi_asset_types::AnimOutputs::Translation(vec![
+                        [0.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                    ]),
+                }],
+            }],
+            skins: vec![SkinData {
+                name: "skin".to_owned(),
+                joints: vec![0, 1],
+                inverse_bind_matrices: vec![[1.0; 16], [1.0; 16]],
+                skeleton: Some(0),
+            }],
+            audios: vec![AudioData {
+                name: "beep".to_owned(),
+                source: AudioSource::Embedded {
+                    bytes: vec![1, 2, 3],
+                    mime: Some("audio/wav".to_owned()),
+                },
+                sample_rate: Some(8000),
+                channels: Some(1),
+                duration_secs: Some(0.5),
+            }],
+            bodies: vec![BodyDef {
+                node: 2,
+                kind: BodyKindData::Static,
+                shape: ShapeData::Ball { radius: 0.5 },
+                ccd: false,
+            }],
+            ..CanonicalScene::default()
+        };
+        PrefabData {
+            name: "fixture".to_owned(),
+            template,
+        }
+    }
+
+    #[test]
+    fn prefab_save_load_roundtrip_and_version_rejected() {
+        let dir = TempDir::new("prefab_roundtrip");
+        let prefab = prefab_fixture();
+        let path = dir.path.join("fixture.dabiprefab");
+        save_prefab(&path, &prefab).expect("save prefab");
+        assert_eq!(load_prefab(&path).expect("load prefab"), prefab);
+        assert_eq!(
+            prefab_from_json(&prefab_to_json(&prefab).expect("to json")).expect("from json"),
+            prefab
+        );
+
+        let tampered = prefab_to_json(&prefab)
+            .expect("to json")
+            .replace("\"format_version\": 1", "\"format_version\": 999");
+        let err = prefab_from_json(&tampered).expect_err("version 999 must be Err");
+        assert!(
+            matches!(err, SceneError::UnsupportedPrefabVersion(999)),
+            "expected UnsupportedPrefabVersion(999), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn instantiate_remaps_everything_and_applies_overrides() {
+        let prefab = prefab_fixture();
+        // Non-empty base scene so every offset is provably nonzero.
+        let mut scene = CanonicalScene::default();
+        scene.nodes.push(dabi_asset_types::NodeData::default());
+        scene.meshes.push(dabi_asset_types::MeshData::default());
+        scene
+            .materials
+            .push(dabi_asset_types::MaterialData::default());
+        let overrides = vec![PrefabOverride {
+            path: vec![0],
+            value: PrefabOverrideValue::Translation([7.0, 8.0, 9.0]),
+        }];
+        let root = instantiate_prefab(&mut scene, &prefab, &overrides).expect("instantiate");
+        assert_eq!(root, 1);
+        assert_eq!(scene.node_count(), 1 + 3);
+        assert_eq!(scene.mesh_count(), 1 + 2);
+        assert_eq!(scene.material_count(), 1 + 1);
+        assert_eq!(scene.texture_count(), 1);
+        assert_eq!(scene.animation_count(), 1);
+        assert_eq!(scene.skin_count(), 1);
+        assert_eq!(scene.audio_count(), 1);
+        assert_eq!(scene.body_count(), 1);
+        assert_eq!(scene.prefab_count(), 1);
+        // Prefab registered first at index 0 with an owned copy.
+        assert_eq!(scene.prefabs[0], prefab);
+
+        let root_node = &scene.nodes[root];
+        assert_eq!(root_node.children, vec![2, 3]);
+        assert_eq!(root_node.prefab_source, Some(0));
+        assert_eq!(root_node.prefab_overrides, overrides);
+        // Child remap + mesh/material/texture offsets.
+        let left = &scene.nodes[2];
+        assert_eq!(left.mesh, Some(1));
+        assert_eq!(left.skin, Some(0));
+        assert_eq!(left.translation, [7.0, 8.0, 9.0], "override applied");
+        assert_eq!(left.prefab_source, None);
+        let right = &scene.nodes[3];
+        assert_eq!(right.mesh, Some(2));
+        assert_eq!(scene.meshes[1].material, Some(1));
+        assert_eq!(scene.meshes[2].material, Some(1));
+        assert_eq!(scene.materials[1].base_color_texture, Some(0));
+        // Animation channel + skin joints/skeleton + body remapped.
+        assert_eq!(scene.animations[0].channels[0].target_node, 2);
+        assert_eq!(scene.skins[0].joints, vec![1, 2]);
+        assert_eq!(scene.skins[0].skeleton, Some(1));
+        assert_eq!(scene.bodies[0].node, 3);
+    }
+
+    #[test]
+    fn instantiate_invalid_override_and_zero_nodes_leave_scene_unchanged() {
+        let prefab = prefab_fixture();
+        let mut scene = CanonicalScene::default();
+        scene.nodes.push(dabi_asset_types::NodeData::default());
+        let before = scene.clone();
+        let bad = vec![PrefabOverride {
+            path: vec![0, 5],
+            value: PrefabOverrideValue::Scale([1.0, 1.0, 1.0]),
+        }];
+        let err = instantiate_prefab(&mut scene, &prefab, &bad).expect_err("bad path must Err");
+        assert!(err.contains("out of range"), "error names path: {err}");
+        assert_eq!(scene, before, "nothing may be mutated on Err");
+
+        let empty = PrefabData {
+            name: "empty".to_owned(),
+            template: CanonicalScene::default(),
+        };
+        assert_eq!(
+            instantiate_prefab(&mut scene, &empty, &[]),
+            Err("prefab template has no nodes".to_owned())
+        );
+        assert_eq!(scene, before);
+    }
+
+    #[test]
+    fn instantiate_multi_root_returns_first_root_and_only_marks_it() {
+        use dabi_asset_types::NodeData;
+        let prefab = PrefabData {
+            name: "multi".to_owned(),
+            template: CanonicalScene {
+                nodes: vec![
+                    NodeData {
+                        name: "second".to_owned(),
+                        ..NodeData::default()
+                    },
+                    NodeData {
+                        name: "first".to_owned(),
+                        children: vec![2],
+                        ..NodeData::default()
+                    },
+                    NodeData {
+                        name: "kid".to_owned(),
+                        ..NodeData::default()
+                    },
+                ],
+                ..CanonicalScene::default()
+            },
+        };
+        let mut scene = CanonicalScene::default();
+        let root = instantiate_prefab(&mut scene, &prefab, &[]).expect("instantiate multi-root");
+        // First root in source order is template node 0.
+        assert_eq!(root, 0);
+        assert_eq!(scene.node_count(), 3);
+        assert_eq!(scene.nodes[0].prefab_source, Some(0));
+        assert_eq!(scene.nodes[1].prefab_source, None);
+        assert_eq!(scene.nodes[1].children, vec![2]);
+
+        // Override from first root (node 0, a leaf) cannot reach node 2.
+        let mut scene2 = CanonicalScene::default();
+        let bad = vec![PrefabOverride {
+            path: vec![0],
+            value: PrefabOverrideValue::Translation([1.0, 1.0, 1.0]),
+        }];
+        assert!(instantiate_prefab(&mut scene2, &prefab, &bad).is_err());
+        assert_eq!(scene2, CanonicalScene::default());
     }
 }

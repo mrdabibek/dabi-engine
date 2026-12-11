@@ -26,6 +26,9 @@
 //! Physics-bodies slice (likewise additive): scene [`BodyDef`]s binding
 //! ball/cuboid rigid bodies to nodes; simulation happens at runtime
 //! load in `dabi_physics`, never at import.
+//! Prefab slice (likewise additive): per-scene [`PrefabData`] templates
+//! plus per-node instance links ([`NodeData::prefab_source`] /
+//! [`NodeData::prefab_overrides`]); instantiation lives in `dabi_scene`.
 //! Importers must report still-unrepresented source data (morphs, cameras,
 //! lights, sampler state) as diagnostics rather than silently dropping it
 //! (spec §6.3). Downgrade note: old binaries reading new JSON silently drop
@@ -383,6 +386,17 @@ pub struct NodeData {
     pub skin: Option<usize>,
     /// Indices into the scene's `nodes` for child nodes, in source order.
     pub children: Vec<usize>,
+    /// Index into the owning scene's `prefabs` when this node is a
+    /// prefab-instance root, else `None`. Only meaningful on instance
+    /// roots (see [`PrefabData`]); additive `#[serde(default)]` field:
+    /// node JSON written before this field existed loads as `None`.
+    #[serde(default)]
+    pub prefab_source: Option<usize>,
+    /// Field-level overrides applied to this instance (only instance
+    /// roots carry a list; see [`PrefabOverride`]). Empty for ordinary
+    /// nodes. Additive `#[serde(default)]` field.
+    #[serde(default)]
+    pub prefab_overrides: Vec<PrefabOverride>,
 }
 
 impl Default for NodeData {
@@ -397,8 +411,49 @@ impl Default for NodeData {
             mesh: None,
             skin: None,
             children: Vec::new(),
+            prefab_source: None,
+            prefab_overrides: Vec::new(),
         }
     }
+}
+
+/// One field-level override value on a prefab instance (spec §5 prefab
+/// slice v1): a replacement node transform component. Rotation is a
+/// unit quaternion `(x, y, z, w)` like [`NodeData::rotation_xyzw`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum PrefabOverrideValue {
+    /// Replacement `translation` in meters.
+    Translation([f32; 3]),
+    /// Replacement rotation quaternion `(x, y, z, w)`.
+    Rotation([f32; 4]),
+    /// Replacement per-axis `scale`.
+    Scale([f32; 3]),
+}
+
+/// One field-level override on a prefab instance: `path` is a chain of
+/// child indices from the instance root (empty = the root itself),
+/// addressing nodes inside the prefab template's first-root subtree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrefabOverride {
+    /// Child-index path from the instance root (empty = root).
+    pub path: Vec<usize>,
+    /// Replacement transform component for the addressed node.
+    pub value: PrefabOverrideValue,
+}
+
+/// A named reusable prefab template (spec §5 slice v1): a full
+/// canonical scene acting as the template. Templates produced by the
+/// editor extraction are single-root; hand-authored templates may have
+/// several roots (nodes appearing in no `children` list) — see
+/// `dabi_scene::instantiate_prefab` for the v1 instantiation rules
+/// (all nodes appended, overrides address the first root's subtree).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct PrefabData {
+    /// Prefab name (editor extraction uses the source node's name, or
+    /// `"Prefab"` when the node is unnamed).
+    pub name: String,
+    /// The template scene cloned into an instance on instantiation.
+    pub template: CanonicalScene,
 }
 
 /// A canonical imported scene: the importer-neutral output of an import.
@@ -438,6 +493,13 @@ pub struct CanonicalScene {
     /// pre-1.0).
     #[serde(default)]
     pub bodies: Vec<BodyDef>,
+    /// Prefab templates registered in this scene (prefab slice v1;
+    /// additive `#[serde(default)]` field: scene JSON written before
+    /// prefabs existed loads with no prefabs, exactly as before).
+    /// Instance roots reference entries here via
+    /// [`NodeData::prefab_source`].
+    #[serde(default)]
+    pub prefabs: Vec<PrefabData>,
 }
 
 /// Which node property an [`AnimChannel`] animates (ADR-0005; glTF paths).
@@ -591,6 +653,13 @@ impl CanonicalScene {
     pub fn body_count(&self) -> usize {
         self.bodies.len()
     }
+
+    /// Number of registered prefab templates (prefab slice).
+    #[inline]
+    #[must_use]
+    pub fn prefab_count(&self) -> usize {
+        self.prefabs.len()
+    }
 }
 
 #[cfg(test)]
@@ -619,6 +688,8 @@ mod tests {
         assert_eq!(node.mesh, None);
         assert_eq!(node.skin, None);
         assert_eq!(node.children, Vec::<usize>::new());
+        assert_eq!(node.prefab_source, None);
+        assert_eq!(node.prefab_overrides, Vec::<PrefabOverride>::new());
     }
 
     #[test]
@@ -747,6 +818,69 @@ mod tests {
         // the additive serde-default pattern keeps v1 loadable.
         assert_eq!(scene.bodies, Vec::<BodyDef>::new());
         assert_eq!(scene.body_count(), 0);
+        // Pre-prefab JSON (no `prefabs` key) loads with no prefabs:
+        // the additive serde-default pattern keeps v1 loadable.
+        assert_eq!(scene.prefabs, Vec::<PrefabData>::new());
+        assert_eq!(scene.prefab_count(), 0);
+    }
+
+    #[test]
+    fn prefab_fields_roundtrip_nested_scene() {
+        // A scene carrying a prefab whose template is itself a nested
+        // scene, plus an instance root with overrides, roundtrips
+        // exactly (including equality through the nested template).
+        let mut template = CanonicalScene {
+            name: "crate_template".to_owned(),
+            ..CanonicalScene::default()
+        };
+        template.nodes.push(NodeData {
+            name: "crate".to_owned(),
+            translation: [1.0, 2.0, 3.0],
+            children: vec![1],
+            ..NodeData::default()
+        });
+        template.nodes.push(NodeData {
+            name: "lid".to_owned(),
+            ..NodeData::default()
+        });
+        let prefab = PrefabData {
+            name: "crate".to_owned(),
+            template,
+        };
+        let mut scene = CanonicalScene::default();
+        scene.prefabs.push(prefab);
+        scene.nodes.push(NodeData {
+            name: "instance".to_owned(),
+            prefab_source: Some(0),
+            prefab_overrides: vec![
+                PrefabOverride {
+                    path: Vec::new(),
+                    value: PrefabOverrideValue::Translation([4.0, 5.0, 6.0]),
+                },
+                PrefabOverride {
+                    path: vec![0],
+                    value: PrefabOverrideValue::Rotation([0.0, 0.0, 0.0, 1.0]),
+                },
+                PrefabOverride {
+                    path: vec![0],
+                    value: PrefabOverrideValue::Scale([2.0, 2.0, 2.0]),
+                },
+            ],
+            ..NodeData::default()
+        });
+        assert_eq!(scene.prefab_count(), 1);
+        let text = serde_json::to_string(&scene).expect("serialize");
+        let back: CanonicalScene = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back, scene);
+        assert_eq!(back.prefabs[0].template.nodes[1].name, "lid");
+        assert_eq!(back.nodes[0].prefab_source, Some(0));
+        assert_eq!(back.nodes[0].prefab_overrides.len(), 3);
+
+        // Legacy node JSON without prefab keys loads with defaults.
+        let legacy_node = r#"{"name":"old","translation":[0.0,0.0,0.0],"rotation_xyzw":[0.0,0.0,0.0,1.0],"scale":[1.0,1.0,1.0],"mesh":null,"skin":null,"children":[]}"#;
+        let node: NodeData = serde_json::from_str(legacy_node).expect("legacy node loads");
+        assert_eq!(node.prefab_source, None);
+        assert_eq!(node.prefab_overrides, Vec::<PrefabOverride>::new());
     }
 
     #[test]

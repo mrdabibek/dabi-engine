@@ -44,11 +44,16 @@
 //!   "Save scene (.dabiscene)" button that persists the edited scene
 //!   to the sibling file derived by [`scene_save_path_for`] from the
 //!   loaded model's [`LoadedScene::source_path`] via
-//!   [`apply_save_action`]), and
-//!   **Assets** (a directory of `.glb`, `.dabiscene` and `.luau`
-//!   files from [`list_asset_files`]: editable directory text +
-//!   Refresh, a selectable entry list, click-to-load for scenes via
-//!   [`load_scene_file`] / [`try_replace_model`], and a **Script**
+//!   [`apply_save_action`]) and a "Save selected node as prefab"
+//!   button extracting the selected subtree ([`extract_prefab`]) to
+//!   a sibling `.dabiprefab` ([`prefab_save_path_for`] /
+//!   [`apply_save_prefab_action`]), and
+//!   **Assets** (a directory of `.glb`, `.dabiscene`, `.dabiprefab`
+//!   and `.luau` files from [`list_asset_files`]: editable directory
+//!   text + Refresh, a selectable entry list, click-to-load for
+//!   scenes via [`load_scene_file`] / [`try_replace_model`],
+//!   click-to-instantiate for prefabs via
+//!   [`try_instantiate_prefab`], and a **Script**
 //!   section at the bottom — selected `.luau` file, Run button,
 //!   last-run status, and the last 8 log lines (monospace). Run
 //!   requests travel through [`EditorState::script_run_request`]
@@ -143,9 +148,12 @@
 //!   session, captured by [`update_color_edit_session`] /
 //!   [`finish_color_edit`]; transaction label `"edit material
 //!   color"`), and `editor.replace_scene`
-//!   (whole-scene replacements via [`try_replace_model`], full
+//!   whole-scene replacements via [`try_replace_model`] (full
 //!   before/after [`LoadedScene`] snapshots cloned into the
-//!   document on apply/revert — the documented v1 clone cost).
+//!   document on apply/revert — the documented v1 clone cost), and
+//!   `editor.instantiate_prefab` (prefab instantiation via
+//!   [`try_instantiate_prefab`], append-only apply undone by
+//!   truncating every scene vector to its pre-instantiation length).
 //!   Translation slider/drag mutations still commit directly to
 //!   the scene first; recording then executes the command against
 //!   the document (its `apply` rewrites the same `after` value),
@@ -384,7 +392,10 @@ pub use dabi_ai_protocol::{
     ToolCatalog, ToolExecutor, ToolProposal, ToolResult, ToolRisk, ToolSpec, UsageReport,
     default_catalog,
 };
-use dabi_asset_types::{AnimClip, CanonicalScene, MeshData, NodeData, SkinData, TextureSource};
+use dabi_asset_types::{
+    AnimClip, CanonicalScene, MeshData, NodeData, PrefabData, PrefabOverride, SkinData,
+    TextureSource,
+};
 use dabi_commands::{
     CommandContext, CommandJournal, DynCommand, Permission, Transaction, TransactionReceipt,
     doc_mut,
@@ -536,6 +547,14 @@ pub struct EditorState {
     /// after a successful save ([`apply_save_action`]) and after a
     /// successful [`try_replace_model`].
     pub save_error: Option<String>,
+    /// Last successful Inspector "Save selected node as prefab"
+    /// outcome text (`"Saved prefab: <path>"`), shown in the
+    /// Inspector tab. `None` until a prefab save succeeds; cleared
+    /// by [`try_replace_model`] on a successful replacement (the
+    /// text described the old scene). Prefab-save failures go to
+    /// [`Self::load_error`] instead (see
+    /// [`apply_save_prefab_action`]).
+    pub prefab_status: Option<String>,
     /// Node selected in the Hierarchy tab (index into the loaded
     /// scene's `nodes`), shown/edited in the Inspector. `None` until
     /// the user clicks a hierarchy row. The scene itself is **not**
@@ -551,10 +570,10 @@ pub struct EditorState {
     /// `TextEdit` and read by [`refresh_assets`]. Hosts seed it (the
     /// windowed host from the initial model's parent directory; see
     /// `main.rs`); [`EditorState::new`] leaves it empty, which the
-    /// Assets tab shows alongside "No .glb, .dabiscene or .luau
-    /// assets in this directory".
+    /// Assets tab shows alongside "No .glb, .dabiscene, .dabiprefab
+    /// or .luau assets in this directory".
     pub asset_dir_text: String,
-    /// `.glb`/`.dabiscene`/`.luau` files found by the last
+    /// `.glb`/`.dabiscene`/`.dabiprefab`/`.luau` files found by the last
     /// [`refresh_assets`]
     /// call, in [`list_asset_files`] order (file name ascending,
     /// mixed across extensions). Empty until the host (or the Assets
@@ -741,6 +760,7 @@ impl EditorState {
             material_texture_error: None,
             last_saved_path: None,
             save_error: None,
+            prefab_status: None,
             selected_node: None,
             asset_dir_text: String::new(),
             asset_entries: Vec::new(),
@@ -876,6 +896,7 @@ impl EditorState {
             self.material_texture_error = None;
             self.save_error = None;
             self.last_saved_path = None;
+            self.prefab_status = None;
             // PIE was built from the scene being swapped away:
             // request its stop (the host drops the world after this
             // UI pass, discarding it).
@@ -3593,6 +3614,8 @@ pub const SET_MATERIAL_COLOR_COMMAND_NAME: &str = "editor.set_material_color";
 pub const SET_ROTATION_COMMAND_NAME: &str = "editor.set_rotation";
 /// `DynCommand::name()` of the node-scale edit command.
 pub const SET_SCALE_COMMAND_NAME: &str = "editor.set_scale";
+/// `DynCommand::name()` of the prefab-instantiation command.
+pub const INSTANTIATE_PREFAB_COMMAND_NAME: &str = "editor.instantiate_prefab";
 
 /// Minimum component the Inspector scale sliders *edit* to (v1
 /// chosen bound: edits clamp to `0.01..=5.0`, avoiding a degenerate
@@ -3892,6 +3915,111 @@ impl DynCommand for ReplaceSceneCommand {
         ctx.ensure_write().map_err(|error| error.to_string())?;
         let doc = doc_mut::<SceneDocument>(doc)?;
         doc.loaded = self.before.as_deref().cloned();
+        Ok(())
+    }
+}
+
+/// Scene vector lengths captured before an append-only mutation
+/// (prefab instantiation): `revert` truncates every scene vector
+/// back to these lengths — the documented exact inverse, since
+/// instantiation only appends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SceneVecLens {
+    nodes: usize,
+    meshes: usize,
+    materials: usize,
+    textures: usize,
+    animations: usize,
+    skins: usize,
+    audios: usize,
+    bodies: usize,
+    prefabs: usize,
+}
+
+impl SceneVecLens {
+    fn of(scene: &CanonicalScene) -> Self {
+        Self {
+            nodes: scene.nodes.len(),
+            meshes: scene.meshes.len(),
+            materials: scene.materials.len(),
+            textures: scene.textures.len(),
+            animations: scene.animations.len(),
+            skins: scene.skins.len(),
+            audios: scene.audios.len(),
+            bodies: scene.bodies.len(),
+            prefabs: scene.prefabs.len(),
+        }
+    }
+
+    fn truncate_scene(&self, scene: &mut CanonicalScene) {
+        if scene.nodes.len() > self.nodes {
+            scene.nodes.truncate(self.nodes);
+        }
+        if scene.meshes.len() > self.meshes {
+            scene.meshes.truncate(self.meshes);
+        }
+        if scene.materials.len() > self.materials {
+            scene.materials.truncate(self.materials);
+        }
+        if scene.textures.len() > self.textures {
+            scene.textures.truncate(self.textures);
+        }
+        if scene.animations.len() > self.animations {
+            scene.animations.truncate(self.animations);
+        }
+        if scene.skins.len() > self.skins {
+            scene.skins.truncate(self.skins);
+        }
+        if scene.audios.len() > self.audios {
+            scene.audios.truncate(self.audios);
+        }
+        if scene.bodies.len() > self.bodies {
+            scene.bodies.truncate(self.bodies);
+        }
+        if scene.prefabs.len() > self.prefabs {
+            scene.prefabs.truncate(self.prefabs);
+        }
+    }
+}
+
+/// One prefab instantiation (`editor.instantiate_prefab`): `apply`
+/// appends the prefab via `dabi_scene::instantiate_prefab` (which
+/// validates first, so a failure leaves the scene untouched),
+/// `revert` truncates every scene vector back to `before_lens`
+/// (the documented exact inverse of the append-only apply, the
+/// prefabs vector included — a redo re-registers the prefab).
+/// Unlike the tolerant TRS commands, apply *fails* with no scene
+/// loaded or an invalid prefab; the journal then records nothing.
+#[derive(Debug, Clone)]
+struct InstantiatePrefabCommand {
+    prefab: Box<PrefabData>,
+    overrides: Vec<PrefabOverride>,
+    before_lens: SceneVecLens,
+}
+
+impl DynCommand for InstantiatePrefabCommand {
+    fn name(&self) -> &str {
+        INSTANTIATE_PREFAB_COMMAND_NAME
+    }
+
+    fn apply(&mut self, doc: &mut dyn std::any::Any, ctx: &CommandContext) -> Result<(), String> {
+        ctx.ensure_write().map_err(|error| error.to_string())?;
+        let doc = doc_mut::<SceneDocument>(doc)?;
+        let scene = &mut doc
+            .loaded
+            .as_mut()
+            .ok_or_else(|| "no scene loaded".to_owned())?
+            .scene;
+        dabi_scene::instantiate_prefab(scene, &self.prefab, &self.overrides)?;
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut dyn std::any::Any, ctx: &CommandContext) -> Result<(), String> {
+        ctx.ensure_write().map_err(|error| error.to_string())?;
+        let doc = doc_mut::<SceneDocument>(doc)?;
+        if let Some(loaded) = doc.loaded.as_mut() {
+            self.before_lens.truncate_scene(&mut loaded.scene);
+        }
         Ok(())
     }
 }
@@ -5052,12 +5180,298 @@ pub fn apply_save_action(state: &mut EditorState, loaded: &LoadedScene) -> Resul
     }
 }
 
-/// One `.glb`/`.dabiscene`/`.luau` file listed by the Assets tab
-/// (see [`list_asset_files`]).
+/// Pre-order DFS worker for [`extract_prefab`]: records visit
+/// order, old→new positions, and the traversed tree edges
+/// (shared/cycle/OOB children skipped).
+fn collect_prefab_subtree(
+    scene: &CanonicalScene,
+    node: usize,
+    order: &mut Vec<usize>,
+    position: &mut [Option<usize>],
+    tree_children: &mut [Vec<usize>],
+) {
+    position[node] = Some(order.len());
+    order.push(node);
+    for &child in &scene.nodes[node].children {
+        if child >= scene.nodes.len() || position[child].is_some() {
+            continue;
+        }
+        tree_children[node].push(child);
+        collect_prefab_subtree(scene, child, order, position, tree_children);
+    }
+}
+
+/// Extract the subtree rooted at `root` into a standalone
+/// [`PrefabData`] template (Inspector "Save selected node as
+/// prefab"; pure, unit-tested below).
+///
+/// Rules (v1, documented losses included):
+/// - **Nodes:** pre-order DFS from `root` (children in source order),
+///   each reachable node copied once (shared/cycle back-edges are
+///   single-copy tree edges, mirroring [`flatten_hierarchy`]'s
+///   cycle omission). Template children are remapped by old→new
+///   position; the subtree root becomes template node 0. Instance
+///   bookkeeping (`prefab_source`/`prefab_overrides`) is cleared on
+///   every template node — the prefab becomes a plain template.
+/// - **Meshes/materials/textures:** only entries referenced by
+///   subtree nodes/meshes are collected (first-appearance order) and
+///   remapped. Out-of-range references are dropped to `None`
+///   (defensive; importers validate).
+/// - **Animations:** *all* scene clips are included with samplers
+///   cloned verbatim (even if a clip ends up with no channels);
+///   channels targeting nodes outside the subtree are filtered out,
+///   the rest remapped to template-local indices.
+/// - **Skins:** a skin referenced by a subtree node's `skin` is
+///   included only when *every* joint lies inside the subtree
+///   (all-or-nothing v1 rule: joints outside would dangle); skipped
+///   skins leave the template node's `skin` as `None`. An included
+///   skin's `skeleton` is kept only when it also lies inside the
+///   subtree, else dropped to `None`.
+/// - **Bodies:** bodies bound to subtree nodes are included,
+///   remapped. **Audios:** always empty — the schema binds no audio
+///   to a node, so nothing is "referenced by the subtree".
+///
+/// The prefab name is the root node's name, or `"Prefab"` when
+/// unnamed. `Err` only when `root` is out of range.
+#[allow(clippy::too_many_lines)]
+pub fn extract_prefab(scene: &CanonicalScene, root: usize) -> Result<PrefabData, String> {
+    let Some(root_node) = scene.nodes.get(root) else {
+        return Err(format!("node {root} out of range"));
+    };
+    let name = if root_node.name.is_empty() {
+        "Prefab".to_owned()
+    } else {
+        root_node.name.clone()
+    };
+
+    // Pre-order DFS collecting the subtree exactly once.
+    let mut order: Vec<usize> = Vec::new();
+    let mut position: Vec<Option<usize>> = vec![None; scene.nodes.len()];
+    let mut tree_children: Vec<Vec<usize>> = vec![Vec::new(); scene.nodes.len()];
+    collect_prefab_subtree(scene, root, &mut order, &mut position, &mut tree_children);
+    let in_subtree = |node: usize| position.get(node).copied().flatten();
+
+    // Referenced meshes/materials/textures, first-appearance order.
+    let mut mesh_map: Vec<Option<usize>> = vec![None; scene.meshes.len()];
+    let mut material_map: Vec<Option<usize>> = vec![None; scene.materials.len()];
+    let mut texture_map: Vec<Option<usize>> = vec![None; scene.textures.len()];
+    let mut meshes_old: Vec<usize> = Vec::new();
+    let mut materials_old: Vec<usize> = Vec::new();
+    let mut textures_old: Vec<usize> = Vec::new();
+    for &old in &order {
+        if let Some(mesh) = scene.nodes[old].mesh
+            && mesh < scene.meshes.len()
+            && mesh_map[mesh].is_none()
+        {
+            mesh_map[mesh] = Some(meshes_old.len());
+            meshes_old.push(mesh);
+            if let Some(mat) = scene.meshes[mesh].material
+                && mat < scene.materials.len()
+                && material_map[mat].is_none()
+            {
+                material_map[mat] = Some(materials_old.len());
+                materials_old.push(mat);
+                if let Some(tex) = scene.materials[mat].base_color_texture
+                    && tex < scene.textures.len()
+                    && texture_map[tex].is_none()
+                {
+                    texture_map[tex] = Some(textures_old.len());
+                    textures_old.push(tex);
+                }
+            }
+        }
+    }
+
+    // Skins: all-or-nothing on joints (see docs).
+    let mut skin_map: Vec<Option<usize>> = vec![None; scene.skins.len()];
+    let mut skin_decided: Vec<bool> = vec![false; scene.skins.len()];
+    let mut skins: Vec<SkinData> = Vec::new();
+    for &old in &order {
+        let Some(old_skin) = scene.nodes[old].skin else {
+            continue;
+        };
+        if old_skin >= scene.skins.len() || skin_decided[old_skin] {
+            continue;
+        }
+        skin_decided[old_skin] = true;
+        let skin = &scene.skins[old_skin];
+        if skin.joints.iter().all(|joint| in_subtree(*joint).is_some()) {
+            skin_map[old_skin] = Some(skins.len());
+            skins.push(SkinData {
+                name: skin.name.clone(),
+                joints: skin.joints.iter().filter_map(|j| in_subtree(*j)).collect(),
+                inverse_bind_matrices: skin.inverse_bind_matrices.clone(),
+                skeleton: skin.skeleton.and_then(in_subtree),
+            });
+        }
+    }
+
+    let materials = materials_old
+        .iter()
+        .map(|&old| {
+            let mut cloned = scene.materials[old].clone();
+            cloned.base_color_texture = scene.materials[old]
+                .base_color_texture
+                .and_then(|tex| texture_map[tex]);
+            cloned
+        })
+        .collect();
+    let meshes = meshes_old
+        .iter()
+        .map(|&old| {
+            let mut cloned = scene.meshes[old].clone();
+            cloned.material = scene.meshes[old].material.and_then(|mat| material_map[mat]);
+            cloned
+        })
+        .collect();
+    let textures = textures_old
+        .iter()
+        .map(|&old| scene.textures[old].clone())
+        .collect();
+
+    let nodes = order
+        .iter()
+        .map(|&old| {
+            let mut cloned = scene.nodes[old].clone();
+            cloned.children = tree_children[old]
+                .iter()
+                .filter_map(|c| position[*c])
+                .collect();
+            cloned.mesh = scene.nodes[old]
+                .mesh
+                .and_then(|mesh| mesh_map.get(mesh).copied().flatten());
+            cloned.skin = scene.nodes[old]
+                .skin
+                .and_then(|skin| skin_map.get(skin).copied().flatten());
+            cloned.prefab_source = None;
+            cloned.prefab_overrides = Vec::new();
+            cloned
+        })
+        .collect();
+
+    let animations = scene
+        .animations
+        .iter()
+        .map(|clip| {
+            let mut cloned = clip.clone();
+            cloned
+                .channels
+                .retain(|channel| in_subtree(channel.target_node).is_some());
+            for channel in &mut cloned.channels {
+                channel.target_node = in_subtree(channel.target_node).unwrap_or(0);
+            }
+            cloned
+        })
+        .collect();
+
+    let bodies = scene
+        .bodies
+        .iter()
+        .filter_map(|body| {
+            in_subtree(body.node).map(|node| dabi_asset_types::BodyDef { node, ..*body })
+        })
+        .collect();
+
+    Ok(PrefabData {
+        name: name.clone(),
+        template: CanonicalScene {
+            name,
+            nodes,
+            meshes,
+            materials,
+            textures,
+            animations,
+            skins,
+            audios: Vec::new(),
+            bodies,
+            prefabs: Vec::new(),
+        },
+    })
+}
+
+/// Deterministic sibling `.dabiprefab` path for saving node `node_name`
+/// from the scene at `source_path` (pure path computation; tested):
+/// `<source dir>/<source stem>_<sanitized node name>.dabiprefab`,
+/// where sanitization keeps ASCII alphanumerics, `-` and `_`, maps
+/// every other character to `_`, and an empty node name falls back to
+/// `"Prefab"`. A source path without a file stem uses stem `"scene"`.
+#[must_use]
+pub fn prefab_save_path_for(source_path: &Path, node_name: &str) -> PathBuf {
+    let sanitized: String = node_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let sanitized = if sanitized.is_empty() {
+        "Prefab".to_owned()
+    } else {
+        sanitized
+    };
+    let stem = source_path.file_stem().map_or_else(
+        || "scene".to_owned(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    let file_name = format!("{stem}_{sanitized}.dabiprefab");
+    match source_path.parent() {
+        Some(parent) => parent.join(file_name),
+        None => PathBuf::from(file_name),
+    }
+}
+
+/// Perform one Inspector "Save selected node as prefab" action:
+/// extract the subtree at `root` ([`extract_prefab`]), save it
+/// atomically to [`prefab_save_path_for`] beside
+/// `loaded.source_path` via `dabi_scene::save_prefab`, and record the
+/// outcome in `state`.
+///
+/// - On `Ok`: `state.prefab_status` becomes
+///   `"Saved prefab: <path>"`, `state.load_error` clears, the asset
+///   list refreshes ([`refresh_assets`]) so the new file appears,
+///   and `Ok(path)` is returned.
+/// - On `Err`: `state.load_error` is set (previous `prefab_status`
+///   kept) and the error text is returned. This is the exact logic
+///   the Inspector button runs, factored out for headless tests.
+pub fn apply_save_prefab_action(
+    state: &mut EditorState,
+    loaded: &LoadedScene,
+    root: usize,
+) -> Result<PathBuf, String> {
+    let prefab = match extract_prefab(&loaded.scene, root) {
+        Ok(prefab) => prefab,
+        Err(error) => {
+            state.load_error = Some(error.clone());
+            return Err(error);
+        }
+    };
+    let target = prefab_save_path_for(&loaded.source_path, &prefab.name);
+    match dabi_scene::save_prefab(&target, &prefab) {
+        Ok(()) => {
+            state.prefab_status = Some(format!("Saved prefab: {}", target.display()));
+            state.load_error = None;
+            refresh_assets(state);
+            Ok(target)
+        }
+        Err(error) => {
+            let message = error.to_string();
+            state.load_error = Some(message.clone());
+            Err(message)
+        }
+    }
+}
+
+/// One `.glb`/`.dabiscene`/`.dabiprefab`/`.luau` file listed by the
+/// Assets tab (see [`list_asset_files`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetEntry {
-    /// Full path (`dir.join(file_name)` shape); the path
-    /// [`load_scene_file`] is called with when the entry is clicked.
+    /// Full path (`dir.join(file_name)` shape); the path the Assets
+    /// tab dispatches on click (`load_scene_file` for scenes,
+    /// `dabi_scene::load_prefab` for prefabs, script selection for
+    /// `.luau`).
     pub path: PathBuf,
     /// Bare file name (e.g. `"Box.glb"`), used for sorting and labels.
     pub file_name: String,
@@ -5067,18 +5481,19 @@ pub struct AssetEntry {
 }
 
 /// List the asset files directly inside `dir` (non-recursive),
-/// for the Assets tab: `.glb`, `.dabiscene` and `.luau` files
-/// (`.luau` entries are runnable scripts, not loadable scenes —
-/// see [`is_script_asset`]). Pure filesystem read: no GPU/UI
-/// access.
+/// for the Assets tab: `.glb`, `.dabiscene`, `.dabiprefab` and
+/// `.luau` files (`.luau` entries are runnable scripts, not loadable
+/// scenes — see [`is_script_asset`]; `.dabiprefab` entries instantiate
+/// on click — see [`is_prefab_asset`]). Pure filesystem read: no
+/// GPU/UI access.
 ///
 /// Rules:
 /// - Files only (`Path::is_file`, which follows symlinks): a
-///   directory named `x.glb`/`x.dabiscene`/`x.luau` is ignored, as
-///   are other non-files.
-/// - Extension must be `glb`, `dabiscene` or `luau`,
-///   case-insensitive (`.GLB`/`.DABISCENE`/`.LUAU` count);
-///   non-UTF-8 extensions are skipped.
+///   directory named `x.glb`/`x.dabiscene`/`x.dabiprefab`/`x.luau` is
+///   ignored, as are other non-files.
+/// - Extension must be `glb`, `dabiscene`, `dabiprefab` or `luau`,
+///   case-insensitive (`.GLB`/`.DABISCENE`/`.DABIPREFAB`/`.LUAU`
+///   count); non-UTF-8 extensions are skipped.
 /// - Sorted by `file_name` ascending (plain `String` order, mixed
 ///   across extensions: e.g. `Box.dabiscene` sorts beside
 ///   `Box.glb`, not in a separate group).
@@ -5087,7 +5502,8 @@ pub struct AssetEntry {
 ///   stat), the size falls back to `0` — documented, never panics.
 /// - An unreadable/missing `dir` yields an empty `Vec` (documented):
 ///   the Assets tab then shows the directory text plus its
-///   "No .glb, .dabiscene or .luau assets in this directory" label.
+///   "No .glb, .dabiscene, .dabiprefab or .luau assets in this
+///   directory" label.
 ///   Individual unreadable directory entries are likewise skipped.
 #[must_use]
 pub fn list_asset_files(dir: &Path) -> Vec<AssetEntry> {
@@ -5109,6 +5525,7 @@ pub fn list_asset_files(dir: &Path) -> Vec<AssetEntry> {
             .is_some_and(|extension| {
                 extension.eq_ignore_ascii_case("glb")
                     || extension.eq_ignore_ascii_case("dabiscene")
+                    || extension.eq_ignore_ascii_case("dabiprefab")
                     || extension.eq_ignore_ascii_case("luau")
             });
         if !is_loadable {
@@ -5169,6 +5586,17 @@ pub fn is_script_asset(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("luau"))
+}
+
+/// Whether `path` names a prefab asset (extension `dabiprefab`,
+/// case-insensitive). The Assets tab routes a click on one to
+/// instantiation ([`try_instantiate_prefab`]) instead of scene
+/// loading ([`load_scene_file`] rejects `.dabiprefab` as a scene).
+#[must_use]
+pub fn is_prefab_asset(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("dabiprefab"))
 }
 
 /// Read a script file for [`execute_script_request`], bounded by
@@ -6534,6 +6962,74 @@ pub fn try_replace_model(
     }
 }
 
+/// Instantiate a prefab `result` (typically `dabi_scene::load_prefab`
+/// of the clicked `.dabiprefab` Assets entry) into the loaded scene
+/// through one `editor.instantiate_prefab` journal transaction
+/// (label `"instantiate prefab"`, no overrides in v1).
+///
+/// - On success: the new first root becomes
+///   [`EditorState::selected_node`], the frozen fit centre clears
+///   ([`EditorState::camera_target`] → `None`, fresh-content framing
+///   like [`try_replace_model`]), and `load_error` clears.
+///   `model_generation` is deliberately **not** bumped: the scene is
+///   mutated in place, and the host's viewport refresh keys on the
+///   world-snapshot/draws signature (which changes when nodes are
+///   appended), not only on the generation counter.
+/// - On `Err(error)` (invalid prefab file, no scene loaded, or an
+///   instantiation failure — `dabi_scene::instantiate_prefab`
+///   validates before mutating, so the scene is untouched): only
+///   `load_error` is set.
+///
+/// Undo truncates every scene vector to its pre-instantiation length
+/// (see [`InstantiatePrefabCommand`]); redo re-instantiates. Pure
+/// logic over document + state, factored out of the tab for headless
+/// tests.
+pub fn try_instantiate_prefab(
+    state: &mut EditorState,
+    doc: &mut SceneDocument,
+    result: Result<PrefabData, String>,
+) {
+    match result {
+        Ok(prefab) => {
+            let Some(loaded) = doc.loaded.as_ref() else {
+                state.load_error = Some("no scene loaded".to_owned());
+                return;
+            };
+            let before_lens = SceneVecLens::of(&loaded.scene);
+            // Deterministic: successful instantiation appends the
+            // whole template after the existing nodes, so the first
+            // root lands at before_len + its template index.
+            let expected_root = hierarchy_roots(&prefab.template.nodes)
+                .first()
+                .copied()
+                .map(|root| before_lens.nodes + root);
+            let command = InstantiatePrefabCommand {
+                prefab: Box::new(prefab),
+                overrides: Vec::new(),
+                before_lens,
+            };
+            match execute_editor_transaction(
+                &mut state.journal,
+                doc,
+                "instantiate prefab",
+                Box::new(command),
+            ) {
+                Ok(_) => {
+                    state.selected_node = expected_root;
+                    state.camera_target = None;
+                    state.load_error = None;
+                }
+                Err(error) => {
+                    state.load_error = Some(format!("instantiate prefab failed: {error}"));
+                }
+            }
+        }
+        Err(error) => {
+            state.load_error = Some(error);
+        }
+    }
+}
+
 /// Maximum depth the Hierarchy tab expands (roots are depth 0).
 /// Defensive bound for malformed/cyclic node graphs: nodes at this
 /// depth render as leaves (their children are not expanded).
@@ -6662,10 +7158,34 @@ fn node_display_label(nodes: &[NodeData], index: usize) -> String {
     }
 }
 
+/// Hierarchy label for `scene.nodes[index]`: the display label plus,
+/// for prefab-instance roots, a `" [prefab:<name>]"` suffix (the name
+/// from `scene.prefabs[prefab_source]`, or `"#<idx>"` when that index
+/// is out of range or the prefab is unnamed — defensive).
+#[must_use]
+pub fn node_label(scene: &CanonicalScene, index: usize) -> String {
+    let base = node_display_label(&scene.nodes, index);
+    let Some(node) = scene.nodes.get(index) else {
+        return base;
+    };
+    match node.prefab_source {
+        None => base,
+        Some(prefab_index) => {
+            let name = scene
+                .prefabs
+                .get(prefab_index)
+                .filter(|prefab| !prefab.name.is_empty())
+                .map_or_else(|| format!("#{prefab_index}"), |prefab| prefab.name.clone());
+            format!("{base} [prefab:{name}]")
+        }
+    }
+}
+
 /// Draw the Hierarchy tab content: one recursive row per node under
 /// each root (see [`hierarchy_roots`]). Renders defensively — never
 /// panics on out-of-range children, cycles, or deep graphs.
-fn draw_hierarchy_tab(ui: &mut egui::Ui, nodes: &[NodeData], selected: &mut Option<usize>) {
+fn draw_hierarchy_tab(ui: &mut egui::Ui, scene: &CanonicalScene, selected: &mut Option<usize>) {
+    let nodes = &scene.nodes;
     if nodes.is_empty() {
         ui.label("No scene loaded");
         return;
@@ -6678,7 +7198,7 @@ fn draw_hierarchy_tab(ui: &mut egui::Ui, nodes: &[NodeData], selected: &mut Opti
     egui::ScrollArea::vertical().show(ui, |ui| {
         let mut path: Vec<usize> = Vec::new();
         for root in roots {
-            render_hierarchy_node(ui, nodes, root, 0, &mut path, selected);
+            render_hierarchy_node(ui, scene, root, 0, &mut path, selected);
         }
     });
 }
@@ -6696,12 +7216,13 @@ fn draw_hierarchy_tab(ui: &mut egui::Ui, nodes: &[NodeData], selected: &mut Opti
 /// [`HIERARCHY_MAX_DEPTH`] the row is a leaf (children not expanded).
 fn render_hierarchy_node(
     ui: &mut egui::Ui,
-    nodes: &[NodeData],
+    scene: &CanonicalScene,
     index: usize,
     depth: usize,
     path: &mut Vec<usize>,
     selected: &mut Option<usize>,
 ) {
+    let nodes = &scene.nodes;
     let Some(node) = nodes.get(index) else {
         ui.add_enabled(false, egui::Label::new(format!("(missing child #{index})")));
         return;
@@ -6709,11 +7230,11 @@ fn render_hierarchy_node(
     if path.contains(&index) {
         ui.add_enabled(
             false,
-            egui::Label::new(format!("(cycle) {}", node_display_label(nodes, index))),
+            egui::Label::new(format!("(cycle) {}", node_label(scene, index))),
         );
         return;
     }
-    let label = node_display_label(nodes, index);
+    let label = node_label(scene, index);
     let is_selected = *selected == Some(index);
     if node.children.is_empty() || depth >= HIERARCHY_MAX_DEPTH {
         if ui.selectable_label(is_selected, label).clicked() {
@@ -6733,7 +7254,7 @@ fn render_hierarchy_node(
         .default_open(true)
         .show(ui, |ui| {
             for &child in &nodes[index].children {
-                render_hierarchy_node(ui, nodes, child, depth + 1, path, selected);
+                render_hierarchy_node(ui, scene, child, depth + 1, path, selected);
             }
         });
     path.pop();
@@ -7486,6 +8007,28 @@ fn draw_viewport_image(
     }
 }
 
+/// Draw the Inspector's "Save selected node as prefab" button:
+/// enabled only with a selection in a loaded scene; the outcome
+/// lands in [`EditorState::prefab_status`] (shown in the save
+/// section) or [`EditorState::load_error`].
+fn draw_save_prefab_button(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    document: &mut SceneDocument,
+) {
+    let can_save_prefab = state.selected_node.is_some() && document.loaded.is_some();
+    if ui
+        .add_enabled(
+            can_save_prefab,
+            egui::Button::new("Save selected node as prefab"),
+        )
+        .clicked()
+        && let (Some(index), Some(loaded)) = (state.selected_node, document.loaded.as_ref())
+    {
+        let _saved = apply_save_prefab_action(state, loaded, index);
+    }
+}
+
 impl EditorViewer<'_> {
     /// Draw the Viewport tab: load error, animation transport (when
     /// a model is loaded), skinning-limitation note, then the
@@ -7672,6 +8215,9 @@ impl EditorViewer<'_> {
                     egui::RichText::new(format!("Save failed: {error}")).color(egui::Color32::RED),
                 );
             }
+            if let Some(status) = &state.prefab_status {
+                ui.label(status.as_str());
+            }
         }
         ui.separator();
         // Disjoint field split: the selected-node section edits the
@@ -7713,6 +8259,7 @@ impl EditorViewer<'_> {
                 ui.label("Select a node in Hierarchy");
             }
         }
+        draw_save_prefab_button(ui, state, document);
     }
 
     /// Draw the AI tab (Phase 7 ASK mode v1): the environment
@@ -7799,6 +8346,103 @@ impl EditorViewer<'_> {
             "Approvals: read-only tools auto-approved; staged tools ask here (scene.plan validates plans, applies nothing; approved transaction.apply runs on the live scene)",
         );
     }
+    /// Draw the Assets tab: directory text + Refresh, the entry
+    /// list (scene clicks replace, `.dabiprefab` clicks instantiate,
+    /// `.luau` clicks select the script), and the Script section.
+    fn draw_assets_tab(&mut self, ui: &mut egui::Ui) {
+        // Disjoint field split: `state` (dir text, entries,
+        // errors, generation, script selection/log) and
+        // `loaded` (the slot a click replaces) are borrowed
+        // side by side; the clicked path is copied out of
+        // the entry list first, so the load +
+        // `try_replace_model` below run after the entries
+        // borrow has ended.
+        let Self {
+            state, document, ..
+        } = self;
+        ui.add(
+            egui::TextEdit::singleline(&mut state.asset_dir_text)
+                .hint_text("directory with .glb / .dabiscene / .dabiprefab / .luau files"),
+        );
+        if ui.button("Refresh").clicked() {
+            refresh_assets(state);
+        }
+        ui.label(format!("Directory: {}", state.asset_dir_text));
+        if let Some(error) = &state.load_error {
+            ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
+        }
+        if state.asset_entries.is_empty() {
+            ui.label("No .glb, .dabiscene, .dabiprefab or .luau assets in this directory");
+        } else {
+            // `.luau` clicks select the script (never load
+            // it as a scene — `load_scene_file` rejects it);
+            // `.dabiprefab` clicks instantiate into the loaded
+            // scene (never replace it — `try_instantiate_prefab`);
+            // scene clicks load. Selection is a selectable
+            // label, runs only via the explicit Run button
+            // below (documented: no accidental runs).
+            let mut clicked_scene: Option<PathBuf> = None;
+            let mut clicked_prefab: Option<PathBuf> = None;
+            let mut clicked_script: Option<PathBuf> = None;
+            for entry in &state.asset_entries {
+                let label = format!("{} ({} bytes)", entry.file_name, entry.size_bytes);
+                if is_script_asset(&entry.path) {
+                    let selected = state.selected_script.as_deref() == Some(entry.path.as_path());
+                    if ui.selectable_label(selected, label).clicked() {
+                        clicked_script = Some(entry.path.clone());
+                    }
+                } else if is_prefab_asset(&entry.path) {
+                    if ui.selectable_label(false, label).clicked() {
+                        clicked_prefab = Some(entry.path.clone());
+                    }
+                } else if ui.selectable_label(false, label).clicked() {
+                    clicked_scene = Some(entry.path.clone());
+                }
+            }
+            if let Some(path) = clicked_script {
+                state.selected_script = Some(path);
+            }
+            if let Some(path) = clicked_prefab {
+                let result = dabi_scene::load_prefab(&path).map_err(|error| error.to_string());
+                try_instantiate_prefab(state, document, result);
+            }
+            if let Some(path) = clicked_scene {
+                let result = load_scene_file(&path);
+                try_replace_model(state, document, result);
+            }
+        }
+        // Script section (bottom of the Assets tab): the
+        // Run button only sets the request flag; the host
+        // executes it after this UI pass (see
+        // `handle_script_run_request`).
+        ui.separator();
+        ui.label("Script");
+        match &state.selected_script {
+            Some(path) => {
+                ui.label(format!("Selected: {}", path.display()));
+            }
+            None => {
+                ui.label("Selected: none");
+            }
+        }
+        let can_run = state.selected_script.is_some();
+        if ui.add_enabled(can_run, egui::Button::new("Run")).clicked() {
+            state.script_run_request.clone_from(&state.selected_script);
+        }
+        if let Some(status) = &state.script_status {
+            if status.starts_with("Err:") {
+                ui.label(egui::RichText::new(status.clone()).color(egui::Color32::RED));
+            } else {
+                ui.label(status.as_str());
+            }
+        }
+        ui.label("script runs in its own world (v1) — separate from the editor scene and PIE");
+        // Last 8 log lines, oldest first, monospace.
+        let start = state.script_log_lines.len().saturating_sub(8);
+        for line in &state.script_log_lines[start..] {
+            ui.label(egui::RichText::new(line.clone()).monospace().size(11.0));
+        }
+    }
 }
 
 impl egui_dock::TabViewer for EditorViewer<'_> {
@@ -7836,7 +8480,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
                 } = self;
                 match document.loaded.as_ref() {
                     Some(loaded) => {
-                        draw_hierarchy_tab(ui, &loaded.scene.nodes, &mut state.selected_node);
+                        draw_hierarchy_tab(ui, &loaded.scene, &mut state.selected_node);
                     }
                     None => {
                         ui.label("No scene loaded");
@@ -7847,90 +8491,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
                 self.draw_inspector_tab(ui);
             }
             EditorTab::Assets => {
-                // Disjoint field split: `state` (dir text, entries,
-                // errors, generation, script selection/log) and
-                // `loaded` (the slot a click replaces) are borrowed
-                // side by side; the clicked path is copied out of
-                // the entry list first, so the load +
-                // `try_replace_model` below run after the entries
-                // borrow has ended.
-                let Self {
-                    state, document, ..
-                } = self;
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.asset_dir_text)
-                        .hint_text("directory with .glb / .dabiscene / .luau files"),
-                );
-                if ui.button("Refresh").clicked() {
-                    refresh_assets(state);
-                }
-                ui.label(format!("Directory: {}", state.asset_dir_text));
-                if let Some(error) = &state.load_error {
-                    ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
-                }
-                if state.asset_entries.is_empty() {
-                    ui.label("No .glb, .dabiscene or .luau assets in this directory");
-                } else {
-                    // `.luau` clicks select the script (never load
-                    // it as a scene — `load_scene_file` rejects it);
-                    // scene clicks load. Selection is a selectable
-                    // label, runs only via the explicit Run button
-                    // below (documented: no accidental runs).
-                    let mut clicked_scene: Option<PathBuf> = None;
-                    let mut clicked_script: Option<PathBuf> = None;
-                    for entry in &state.asset_entries {
-                        let label = format!("{} ({} bytes)", entry.file_name, entry.size_bytes);
-                        if is_script_asset(&entry.path) {
-                            let selected =
-                                state.selected_script.as_deref() == Some(entry.path.as_path());
-                            if ui.selectable_label(selected, label).clicked() {
-                                clicked_script = Some(entry.path.clone());
-                            }
-                        } else if ui.selectable_label(false, label).clicked() {
-                            clicked_scene = Some(entry.path.clone());
-                        }
-                    }
-                    if let Some(path) = clicked_script {
-                        state.selected_script = Some(path);
-                    }
-                    if let Some(path) = clicked_scene {
-                        let result = load_scene_file(&path);
-                        try_replace_model(state, document, result);
-                    }
-                }
-                // Script section (bottom of the Assets tab): the
-                // Run button only sets the request flag; the host
-                // executes it after this UI pass (see
-                // `handle_script_run_request`).
-                ui.separator();
-                ui.label("Script");
-                match &state.selected_script {
-                    Some(path) => {
-                        ui.label(format!("Selected: {}", path.display()));
-                    }
-                    None => {
-                        ui.label("Selected: none");
-                    }
-                }
-                let can_run = state.selected_script.is_some();
-                if ui.add_enabled(can_run, egui::Button::new("Run")).clicked() {
-                    state.script_run_request.clone_from(&state.selected_script);
-                }
-                if let Some(status) = &state.script_status {
-                    if status.starts_with("Err:") {
-                        ui.label(egui::RichText::new(status.clone()).color(egui::Color32::RED));
-                    } else {
-                        ui.label(status.as_str());
-                    }
-                }
-                ui.label(
-                    "script runs in its own world (v1) — separate from the editor scene and PIE",
-                );
-                // Last 8 log lines, oldest first, monospace.
-                let start = state.script_log_lines.len().saturating_sub(8);
-                for line in &state.script_log_lines[start..] {
-                    ui.label(egui::RichText::new(line.clone()).monospace().size(11.0));
-                }
+                self.draw_assets_tab(ui);
             }
             EditorTab::Ai => {
                 self.draw_ai_tab(ui);
@@ -8708,6 +9269,8 @@ mod tests {
         children: Vec<usize>,
     ) -> NodeData {
         NodeData {
+            prefab_source: None,
+            prefab_overrides: Vec::new(),
             name: name.to_owned(),
             translation,
             rotation_xyzw,
@@ -16810,6 +17373,341 @@ mod tests {
             "draw alone appends no transcript lines"
         );
         assert_eq!(state.ai.spawn_request, None);
+    }
+
+    #[test]
+    fn extract_prefab_box_whole_scene_and_fox_bone_subtree() {
+        // Box root 0 spans the whole 2-node / 1-mesh scene.
+        let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let prefab = extract_prefab(&loaded.scene, 0).expect("extract Box root");
+        assert_eq!(prefab.name, "Prefab", "unnamed root falls back to Prefab");
+        assert_eq!(prefab.template.nodes.len(), 2);
+        assert_eq!(prefab.template.meshes.len(), 1);
+        assert_eq!(prefab.template.nodes[0].children, vec![1]);
+        assert_eq!(prefab.template.nodes[1].mesh, Some(0));
+
+        // Fox node 2 is the `_rootJoint` bone subtree: the skin is
+        // referenced by the mesh node outside the subtree, so the
+        // v1 all-or-nothing rule skips it (documented loss).
+        let fox = load_scene(&fox_glb_path()).expect("real Fox.glb must load");
+        assert_eq!(fox.scene.nodes[2].name, "_rootJoint");
+        let bones = extract_prefab(&fox.scene, 2).expect("extract Fox bones");
+        assert_eq!(bones.name, "_rootJoint");
+        assert!(bones.template.nodes.len() > 1);
+        assert_eq!(bones.template.skins.len(), 0);
+        assert!(
+            bones.template.nodes.iter().all(|node| node.skin.is_none()),
+            "skipped skin leaves template node.skin None"
+        );
+        // All clips ride along (channels filtered to the subtree).
+        assert_eq!(bones.template.animations.len(), fox.scene.animations.len());
+        assert!(
+            bones
+                .template
+                .animations
+                .iter()
+                .flat_map(|clip| &clip.channels)
+                .all(|channel| channel.target_node < bones.template.nodes.len())
+        );
+        // Out-of-range root is an Err, not a panic.
+        assert!(extract_prefab(&fox.scene, 999).is_err());
+    }
+
+    #[test]
+    fn extract_prefab_skin_all_or_nothing_and_body_filter() {
+        use dabi_asset_types::{BodyDef, BodyKindData, ShapeData, SkinData};
+        let scene = CanonicalScene {
+            nodes: vec![
+                NodeData {
+                    name: "root".to_owned(),
+                    children: vec![1],
+                    ..NodeData::default()
+                },
+                NodeData {
+                    name: "j".to_owned(),
+                    skin: Some(0),
+                    ..NodeData::default()
+                },
+            ],
+            skins: vec![SkinData {
+                name: "s".to_owned(),
+                joints: vec![0, 1],
+                inverse_bind_matrices: vec![[1.0; 16], [1.0; 16]],
+                skeleton: Some(0),
+            }],
+            bodies: vec![
+                BodyDef {
+                    node: 0,
+                    kind: BodyKindData::Static,
+                    shape: ShapeData::Ball { radius: 1.0 },
+                    ccd: false,
+                },
+                BodyDef {
+                    node: 1,
+                    kind: BodyKindData::Static,
+                    shape: ShapeData::Ball { radius: 1.0 },
+                    ccd: false,
+                },
+            ],
+            ..CanonicalScene::default()
+        };
+        // Whole-scene extraction: every joint inside -> skin kept.
+        let whole = extract_prefab(&scene, 0).expect("extract whole");
+        assert_eq!(whole.template.skins.len(), 1);
+        assert_eq!(whole.template.skins[0].joints, vec![0, 1]);
+        assert_eq!(whole.template.bodies.len(), 2);
+        assert!(
+            whole.template.audios.is_empty(),
+            "audios are not node-bound"
+        );
+        // Bone-only extraction: joint 0 is outside -> skin skipped,
+        // and only the body bound inside survives.
+        let bone = extract_prefab(&scene, 1).expect("extract bone");
+        assert_eq!(bone.template.skins.len(), 0);
+        assert_eq!(bone.template.nodes[0].skin, None);
+        assert_eq!(bone.template.bodies.len(), 1);
+        assert_eq!(bone.template.bodies[0].node, 0);
+    }
+
+    #[test]
+    fn prefab_save_path_naming_table() {
+        let cases: [(PathBuf, &str, PathBuf); 3] = [
+            (
+                PathBuf::from("fixtures/glb/Box.glb"),
+                "crate",
+                PathBuf::from("fixtures/glb/Box_crate.dabiprefab"),
+            ),
+            (
+                PathBuf::from("Box.glb"),
+                "My Node!",
+                PathBuf::from("Box_My_Node_.dabiprefab"),
+            ),
+            (
+                PathBuf::from("/tmp/models/Fox.glb"),
+                "",
+                PathBuf::from("/tmp/models/Fox_Prefab.dabiprefab"),
+            ),
+        ];
+        for (source, node_name, expected) in cases {
+            assert_eq!(
+                prefab_save_path_for(&source, node_name),
+                expected,
+                "source={source:?} node={node_name:?}"
+            );
+        }
+        // `_`/`-` survive, `.`/`/` sanitize to `_`.
+        assert_eq!(
+            prefab_save_path_for(Path::new("archive.tar.glb"), "_rootJoint-1.a/b"),
+            PathBuf::from("archive.tar__rootJoint-1_a_b.dabiprefab")
+        );
+    }
+
+    #[test]
+    fn node_label_prefab_suffix_and_fallbacks() {
+        let mut scene = CanonicalScene::default();
+        scene.prefabs.push(PrefabData {
+            name: "crate".to_owned(),
+            template: CanonicalScene::default(),
+        });
+        scene.nodes = vec![
+            NodeData {
+                name: "inst".to_owned(),
+                prefab_source: Some(0),
+                ..NodeData::default()
+            },
+            NodeData {
+                name: "plain".to_owned(),
+                ..NodeData::default()
+            },
+            NodeData {
+                name: String::new(),
+                prefab_source: Some(9),
+                ..NodeData::default()
+            },
+        ];
+        assert_eq!(node_label(&scene, 0), "inst [prefab:crate]");
+        assert_eq!(node_label(&scene, 1), "plain");
+        assert_eq!(node_label(&scene, 2), "#2 [prefab:#9]");
+        assert_eq!(node_label(&scene, 99), "#99");
+    }
+
+    fn synthetic_prefab() -> PrefabData {
+        PrefabData {
+            name: "crate".to_owned(),
+            template: CanonicalScene {
+                name: "crate".to_owned(),
+                nodes: vec![
+                    NodeData {
+                        name: "crate".to_owned(),
+                        children: vec![1],
+                        ..NodeData::default()
+                    },
+                    NodeData {
+                        name: "lid".to_owned(),
+                        mesh: Some(0),
+                        ..NodeData::default()
+                    },
+                ],
+                meshes: vec![MeshData {
+                    name: "box".to_owned(),
+                    ..MeshData::default()
+                }],
+                materials: vec![dabi_asset_types::MaterialData::default()],
+                ..CanonicalScene::default()
+            },
+        }
+    }
+
+    #[test]
+    fn try_instantiate_prefab_journal_undo_redo_truncates() {
+        let mut state = EditorState::new();
+        let mut doc = SceneDocument {
+            loaded: Some(load_scene(&box_glb_path()).expect("real Box.glb must load")),
+        };
+        let before = doc.loaded.as_ref().expect("loaded").scene.clone();
+        state.camera_target = Some([1.0, 2.0, 3.0]);
+
+        try_instantiate_prefab(&mut state, &mut doc, Ok(synthetic_prefab()));
+        let scene = &doc.loaded.as_ref().expect("loaded").scene;
+        assert_eq!(scene.prefabs.len(), 1);
+        assert_eq!(scene.nodes.len(), before.nodes.len() + 2);
+        assert_eq!(scene.meshes.len(), before.meshes.len() + 1);
+        // First root (template node 0 appended after Box's 2 nodes).
+        assert_eq!(state.selected_node, Some(2));
+        assert_eq!(state.camera_target, None, "fresh content framing");
+        assert_eq!(
+            scene.nodes[2].prefab_source,
+            Some(0),
+            "instance root marked"
+        );
+        assert_eq!(state.model_generation, 0, "in-place mutation: no bump");
+        assert_eq!(state.journal.undo_depth(), 1);
+
+        assert!(state.apply_undo(&mut doc));
+        assert_eq!(
+            doc.loaded.as_ref().expect("loaded").scene,
+            before,
+            "undo truncates every vector back to the pre-instantiation scene"
+        );
+        assert!(state.apply_redo(&mut doc));
+        let scene = &doc.loaded.as_ref().expect("loaded").scene;
+        assert_eq!(scene.prefabs.len(), 1, "redo re-registers the prefab");
+        assert_eq!(scene.nodes.len(), before.nodes.len() + 2);
+    }
+
+    #[test]
+    fn try_instantiate_prefab_errors_leave_scene_untouched() {
+        let mut state = EditorState::new();
+        let mut doc = SceneDocument {
+            loaded: Some(load_scene(&box_glb_path()).expect("real Box.glb must load")),
+        };
+        let before = doc.loaded.as_ref().expect("loaded").scene.clone();
+        // Zero-node prefab: instantiate validation Err, no mutation,
+        // no journal entry.
+        try_instantiate_prefab(
+            &mut state,
+            &mut doc,
+            Ok(PrefabData {
+                name: "empty".to_owned(),
+                template: CanonicalScene::default(),
+            }),
+        );
+        assert_eq!(doc.loaded.as_ref().expect("loaded").scene, before);
+        assert!(state.load_error.is_some());
+        assert_eq!(state.journal.undo_depth(), 0);
+        assert_eq!(state.selected_node, None);
+
+        // Load failure (invalid prefab file) sets load_error only.
+        state.load_error = None;
+        try_instantiate_prefab(&mut state, &mut doc, Err("bad prefab file".to_owned()));
+        assert_eq!(state.load_error.as_deref(), Some("bad prefab file"));
+        assert_eq!(doc.loaded.as_ref().expect("loaded").scene, before);
+
+        // No scene loaded at all.
+        let mut empty_doc = SceneDocument::default();
+        try_instantiate_prefab(&mut state, &mut empty_doc, Ok(synthetic_prefab()));
+        assert_eq!(state.load_error.as_deref(), Some("no scene loaded"));
+    }
+
+    #[test]
+    fn apply_save_prefab_action_writes_sibling_and_refreshes() {
+        let dir = TempDir::new("save_prefab");
+        let mut loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        loaded.source_path = dir.path.join("Box.glb");
+        let mut state = EditorState::new();
+        state.asset_dir_text = dir.path.to_string_lossy().into_owned();
+
+        let target = apply_save_prefab_action(&mut state, &loaded, 0).expect("save prefab");
+        assert_eq!(target, dir.path.join("Box_Prefab.dabiprefab"));
+        assert_eq!(
+            state.prefab_status.as_deref(),
+            Some(format!("Saved prefab: {}", target.display()).as_str())
+        );
+        let saved = dabi_scene::load_prefab(&target).expect("saved prefab loads");
+        assert_eq!(saved.template.nodes.len(), 2);
+        assert_eq!(saved.template.meshes.len(), 1);
+        assert!(
+            state
+                .asset_entries
+                .iter()
+                .any(|entry| entry.file_name == "Box_Prefab.dabiprefab"),
+            "refresh_assets must list the new prefab: {:?}",
+            state.asset_entries
+        );
+
+        // Out-of-range root: Err recorded in load_error.
+        let error = apply_save_prefab_action(&mut state, &loaded, 99).expect_err("bad root");
+        assert!(error.contains("out of range"), "{error}");
+        assert_eq!(state.load_error.as_deref(), Some(error.as_str()));
+    }
+
+    #[test]
+    fn list_asset_files_includes_dabiprefab_case_insensitive() {
+        let dir = TempDir::new("list_prefab");
+        for name in ["a.dabiprefab", "B.DABIPREFAB", "c.glb", "d.txt"] {
+            std::fs::write(dir.path.join(name), b"x").expect("write fixture");
+        }
+        std::fs::create_dir(dir.path.join("e.dabiprefab")).expect("prefab-named dir");
+        let entries = list_asset_files(&dir.path);
+        let names: Vec<&str> = entries.iter().map(|e| e.file_name.as_str()).collect();
+        assert_eq!(names, vec!["B.DABIPREFAB", "a.dabiprefab", "c.glb"]);
+        // The glb-only filter still excludes prefabs.
+        let glb_names: Vec<String> = list_glb_assets(&dir.path)
+            .into_iter()
+            .map(|entry| entry.file_name)
+            .collect();
+        assert_eq!(glb_names, vec!["c.glb"]);
+        assert!(is_prefab_asset(Path::new("x.DABIPREFAB")));
+        assert!(!is_prefab_asset(Path::new("x.glb")));
+    }
+
+    #[test]
+    fn assets_tab_draws_with_dabiprefab_entry_without_click() {
+        // Draw-only proof (no click injection, same convention as the
+        // other tab draw tests): a `.dabiprefab` entry lists and the
+        // tab draws; the scene is untouched until a real click.
+        let dir = TempDir::new("draw_prefab");
+        let prefab_path = dir.path.join("crate.dabiprefab");
+        dabi_scene::save_prefab(&prefab_path, &synthetic_prefab()).expect("write prefab");
+        let mut state = EditorState::new();
+        state.asset_dir_text = dir.path.to_string_lossy().into_owned();
+        refresh_assets(&mut state);
+        assert!(
+            state
+                .asset_entries
+                .iter()
+                .any(|entry| entry.file_name == "crate.dabiprefab")
+        );
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Assets]);
+        let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        let nodes_before = loaded_slot.as_ref().expect("loaded").scene.nodes.len();
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert_eq!(
+            loaded_slot.as_ref().expect("loaded").scene.nodes.len(),
+            nodes_before,
+            "draw alone must not instantiate (no click)"
+        );
+        assert_eq!(state.load_error, None);
     }
 
     #[test]

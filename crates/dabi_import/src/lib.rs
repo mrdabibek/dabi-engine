@@ -627,6 +627,7 @@ fn import_from_json(
     let triangle_count: usize = meshes.iter().map(MeshData::triangle_count).sum();
     let vertex_count: usize = meshes.iter().map(MeshData::vertex_count).sum();
     let scene = CanonicalScene {
+        prefabs: Vec::new(),
         name: scene_name.to_owned(),
         nodes,
         meshes,
@@ -3091,6 +3092,8 @@ fn parse_nodes(
         };
 
         out.push(NodeData {
+            prefab_source: None,
+            prefab_overrides: Vec::new(),
             name,
             translation,
             rotation_xyzw,

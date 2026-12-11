@@ -544,6 +544,8 @@ mod tests {
         children: Vec<usize>,
     ) -> NodeData {
         NodeData {
+            prefab_source: None,
+            prefab_overrides: Vec::new(),
             name: name.to_owned(),
             translation,
             rotation_xyzw,

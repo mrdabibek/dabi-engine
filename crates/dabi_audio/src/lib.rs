@@ -6,9 +6,13 @@
 //!   [`PcmData`] (WAV/OGG Vorbis/FLAC/MP3 baseline per the probe feature
 //!   set), bounded by [`MAX_PCM_FRAMES`] / [`MAX_CHANNELS`]. No symphonia
 //!   type appears in any public signature.
-//! - [`mixer`] — deterministic offline pull mixer. Voices whose
-//!   sample-rate/channels differ from the mixer are skipped (no
-//!   resampling in this slice).
+//! - [`mixer`] — deterministic offline pull mixer with append-only
+//!   gain buses (bus 0 is always the master bus) and constant-power pan
+//!   for mono voices in a stereo mixer (center pan is unity-gain by
+//!   convention, so the default path stays bit-identical to plain
+//!   summing). Voices whose sample-rate/channels differ from the mixer
+//!   are skipped (no resampling; mono→stereo upmix excepted). EQ,
+//!   reverb/compression, and spatial/HRTF remain deferred per ADR-0011.
 //! - [`ring`] — lock-free SPSC f32 ring ([`SampleRing`]) behind the
 //!   realtime callback contract: no locks, allocation, or panics in
 //!   `push_slice`/`pop_slice`.
@@ -32,7 +36,7 @@ pub mod ring;
 pub mod sink;
 
 pub use decode::{AudioError, MAX_CHANNELS, MAX_PCM_FRAMES, PcmData, decode_audio, decode_wav};
-pub use mixer::{Mixer, Voice, VoiceId};
+pub use mixer::{BusId, Mixer, Voice, VoiceId};
 pub use ring::SampleRing;
 pub use sink::{AudioSink, NullSink};
 #[cfg(feature = "cpal")]

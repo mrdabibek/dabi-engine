@@ -18,9 +18,22 @@
 //! [`UiRenderer::handle_pointer`] (tree-aware tier). Still deferred
 //! in v1: selection / shift-extend, IME/composition, caret blink
 //! (ADR-0012 §6).
-//! Still deferred: IME, localization, themes, and virtualized lists.
-//! Pointer input is left-button only in v1 (see [`PointerEvent`] /
-//! [`UiKey`]).
+//! Virtualized lists (`Element::List`, slice 3): the element carries
+//! only `id` / `item_height` / `item_count`; the scroll offset is
+//! view state in [`UiState::list_scroll`] (see [`UiState::scroll_of`]).
+//! [`visible_range`] computes the visible window purely in CPU, and
+//! row text comes from a caller closure passed to
+//! [`prepare_draws_with_lists`] / [`UiRenderer::prepare_draws_with_lists`]
+//! (called only for visible rows, so shaping/atlas work is
+//! O(visible rows)); the plain [`prepare_draws`] delegates with a
+//! blank-row closure (backgrounds drawn, no glyphs). Wheel scrolling
+//! is [`PointerEvent::Wheel`] through the tree-aware tier
+//! ([`apply_pointer_to_tree`] / [`UiRenderer::handle_pointer`]) via
+//! [`apply_wheel_scroll`]; there is no scrollbar widget and rows are
+//! not focusable/clickable in v1 (documented limitations).
+//! Still deferred: IME, localization, themes.
+//! Pointer buttons are left-button only in v1 (see [`PointerEvent`] /
+//! [`UiKey`]); wheel events carry a caller-defined `delta_y` unit.
 //!
 //! Performance (v1, documented): the free functions
 //! ([`compute_layout`], [`prepare_draws`], [`render_to_image`]) create
@@ -88,6 +101,30 @@ pub const TEXT_INPUT_CARET_COLOR: [f32; 4] = [0.9, 0.9, 0.9, 1.0];
 /// Caret width in px for a focused `TextInput`. Caret height is
 /// one line (`TEXT_INPUT_FONT_SIZE * 1.25`).
 pub const TEXT_INPUT_CARET_WIDTH: f32 = 2.0;
+
+/// Font size (px) used to draw `Element::List` row text in v1
+/// (the variant carries no font size of its own).
+pub const LIST_FONT_SIZE: f32 = 16.0;
+
+/// Background color (linear RGBA) of even-indexed list rows.
+pub const LIST_ROW_BG_EVEN: [f32; 4] = [0.16, 0.16, 0.19, 1.0];
+
+/// Background color (linear RGBA) of odd-indexed list rows.
+pub const LIST_ROW_BG_ODD: [f32; 4] = [0.13, 0.13, 0.16, 1.0];
+
+/// Color of list row glyphs (linear RGBA).
+pub const LIST_ROW_TEXT_COLOR: [f32; 4] = [0.9, 0.9, 0.9, 1.0];
+
+/// Inset in px applied on all sides of a list row before its text
+/// is shaped/drawn (row rect shrunk by this on every side).
+pub const LIST_ROW_INSET: f32 = 4.0;
+
+/// Rows scrolled per unit of wheel `delta_y` in
+/// [`apply_wheel_scroll`]: the scroll delta applied is
+/// `delta_y * item_height * LIST_WHEEL_ROWS_PER_DELTA`. The unit of
+/// `delta_y` itself is caller-defined (documented v1 limitation:
+/// winit/egui producers translate their native deltas).
+pub const LIST_WHEEL_ROWS_PER_DELTA: f32 = 3.0;
 
 /// Line-height factor for shaped text: `line_height = font_size * 1.25`
 /// (the probe's 24px/30px metrics ratio).
@@ -194,6 +231,14 @@ pub enum ElementKind {
         /// Opaque caller id of the text-input element.
         id: u32,
     },
+    /// `Element::List`, carrying the list's opaque `id` so wheel
+    /// handling / scroll-state lookup can resolve it from a
+    /// [`ComputedLayout`] alone. Item geometry lives on the element
+    /// (the tree-aware wheel tier reads it there).
+    List {
+        /// Opaque caller id of the list element.
+        id: u32,
+    },
 }
 
 /// One node of the retained UI tree.
@@ -274,6 +319,41 @@ pub enum Element {
         /// placeholder still has a visible, clickable rect.
         placeholder: String,
     },
+    /// A virtualized list: `item_count` uniform-height rows, of
+    /// which only the visible window (see [`visible_range`]) is
+    /// drawn. The element carries geometry only — the scroll offset
+    /// is view state in [`UiState::list_scroll`] keyed by `id`, so
+    /// rebuilding the tree does not reset scroll, and several lists
+    /// scroll independently. Row *content* is not stored here: the
+    /// caller supplies it per visible row through the closure of
+    /// [`prepare_draws_with_lists`] (called only for visible rows).
+    ///
+    /// Layout (v1, documented): height is `style.height` when set,
+    /// otherwise the full content height `item_count * item_height`
+    /// (the parent clips nothing in v1, so an auto-height list is
+    /// exactly as tall as its content and typically shows every
+    /// row — virtualization wins when `style.height` bounds the
+    /// viewport); width is `style.width` when set, otherwise the
+    /// available width offered by the parent.
+    ///
+    /// Rows are not focusable and emit no click/selection events in
+    /// v1, and there is no scrollbar widget (scroll via
+    /// [`PointerEvent::Wheel`] / [`UiState::set_scroll`] /
+    /// [`apply_wheel_scroll`]).
+    List {
+        /// Layout style of this list (its rect is the viewport).
+        style: LayoutStyle,
+        /// Opaque caller id keying [`UiState::list_scroll`] and the
+        /// row-text closure.
+        id: u32,
+        /// Uniform row height in px. Must be finite and >= 0
+        /// (0 yields an empty visible window; see
+        /// [`visible_range`]).
+        item_height: f32,
+        /// Total number of rows (the closure is *not* called for
+        /// rows outside the visible window).
+        item_count: usize,
+    },
 }
 
 impl Element {
@@ -285,7 +365,8 @@ impl Element {
             | Self::Text { style, .. }
             | Self::Image { style, .. }
             | Self::Button { style, .. }
-            | Self::TextInput { style, .. } => style,
+            | Self::TextInput { style, .. }
+            | Self::List { style, .. } => style,
         }
     }
 
@@ -298,6 +379,7 @@ impl Element {
             Self::Image { .. } => ElementKind::Image,
             Self::Button { id, .. } => ElementKind::Button { id: *id },
             Self::TextInput { id, .. } => ElementKind::TextInput { id: *id },
+            Self::List { id, .. } => ElementKind::List { id: *id },
         }
     }
 }
@@ -375,8 +457,19 @@ impl ComputedRect {
         }
     }
 
+    /// The `List` id of this rect, or `None` for non-list rects.
+    #[must_use]
+    pub fn list_id(&self) -> Option<u32> {
+        match self.kind {
+            ElementKind::List { id } => Some(id),
+            _ => None,
+        }
+    }
+
     /// Whether this rect takes keyboard focus (`Button` and
-    /// `TextInput` kinds; Tab order is pre-order among these).
+    /// `TextInput` kinds; Tab order is pre-order among these.
+    /// Lists are intentionally not focusable in v1: rows have no
+    /// selection/keyboard model yet).
     #[must_use]
     pub fn is_focusable(&self) -> bool {
         matches!(
@@ -386,9 +479,12 @@ impl ComputedRect {
     }
 }
 
-/// A pointer event in UI pixels (root-relative, Y down). Left button
-/// only in v1 (documented limitation): there is no button/chord
-/// field, and right/middle presses are not modelled.
+/// A pointer event in UI pixels (root-relative, Y down). Buttons
+/// are left-button only in v1 (documented limitation): there is no
+/// button/chord field, and right/middle presses are not modelled.
+/// Wheel events ([`PointerEvent::Wheel`]) exist for list scrolling;
+/// their `delta_y` unit is caller-defined (the winit/egui producers
+/// that will feed this API translate their native deltas).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PointerEvent {
     /// Pointer moved to `(x, y)`.
@@ -411,6 +507,27 @@ pub enum PointerEvent {
         x: f32,
         /// Absolute Y in UI pixels.
         y: f32,
+    },
+    /// Mouse wheel at `(x, y)`. Over a [`ElementKind::List`] rect
+    /// the tree-aware tier ([`apply_pointer_to_tree`] /
+    /// [`UiRenderer::handle_pointer`]) scrolls that list by
+    /// `delta_y * item_height *` [`LIST_WHEEL_ROWS_PER_DELTA`]
+    /// (see [`apply_wheel_scroll`]); the tree-less
+    /// [`UiState::handle_pointer`] only updates `hovered` (it has
+    /// no element geometry to scale/clamp with). Positive
+    /// `delta_y` scrolls *down* (the offset increases) in this
+    /// crate's convention — producers whose native sign is
+    /// up-positive must invert. The unit of `delta_y` is
+    /// caller-defined in v1 (documented): a producer may send
+    /// lines/notches or pixels, and the scale above applies either
+    /// way, so the caller owns the feel.
+    Wheel {
+        /// Absolute X in UI pixels.
+        x: f32,
+        /// Absolute Y in UI pixels.
+        y: f32,
+        /// Wheel delta in caller-defined units (see variant docs).
+        delta_y: f32,
     },
 }
 
@@ -529,6 +646,145 @@ pub struct UiState {
     /// clamped to the char count at use. Only meaningful while a
     /// text input is focused (see [`apply_key_to_tree`]).
     pub cursor: Option<usize>,
+    /// Scroll offset (px, >= 0) per `Element::List` id — the view
+    /// state the element itself deliberately does not carry (the
+    /// tree is data; scrolling is interaction state, like
+    /// `hovered`/`focused`). Missing ids read as 0 via
+    /// [`scroll_of`](Self::scroll_of); write through
+    /// [`set_scroll`](Self::set_scroll) (clamps >= 0, non-finite
+    /// becomes 0) or [`apply_wheel_scroll`]. This map is *not*
+    /// clamped to the maximum scroll (that needs the viewport,
+    /// which this state does not know) — [`visible_range`] clamps
+    /// at use.
+    pub list_scroll: HashMap<u32, f32>,
+}
+
+/// The visible window of a virtualized list, computed purely by
+/// [`visible_range`]: which row indices intersect the viewport and
+/// where the first of them sits relative to the viewport top.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VisibleRange {
+    /// First visible row index (inclusive).
+    pub first: usize,
+    /// One past the last visible row index (exclusive):
+    /// visible rows are `first..last_exclusive`.
+    pub last_exclusive: usize,
+    /// Y of the first visible row's top edge relative to the
+    /// viewport (list rect) top, in px: `first * item_height -
+    /// clamped_scroll`. Always `<= 0` (0 when the scroll lands
+    /// exactly on a row boundary, negative when the first row is
+    /// partially scrolled off the top). Row `i`'s viewport-relative
+    /// top is `offset_y + (i - first) * item_height`.
+    pub offset_y: f32,
+}
+
+/// Clamps a raw scroll offset into `[0, max(0, total - viewport)]`,
+/// where `total = item_count * item_height`. A non-finite scroll
+/// reads as 0. Callers must have validated `item_height > 0`
+/// (finite) and `viewport_height > 0` (finite).
+#[allow(clippy::cast_precision_loss)]
+fn clamp_list_scroll(
+    scroll_offset: f32,
+    item_height: f32,
+    item_count: usize,
+    viewport_height: f32,
+) -> f32 {
+    let total = item_count as f32 * item_height;
+    let max_scroll = (total - viewport_height).max(0.0);
+    let raw = if scroll_offset.is_finite() {
+        scroll_offset
+    } else {
+        0.0
+    };
+    raw.clamp(0.0, max_scroll)
+}
+
+/// Computes the visible row window of a virtualized list.
+///
+/// The scroll offset is clamped inside this function to
+/// `[0, max(0, total - viewport)]` (`total = item_count *
+/// item_height`): scrolling past the end shows the last full
+/// viewport instead of blank space, and when the content fits the
+/// viewport the offset is forced to 0.
+///
+/// Degenerate inputs yield the empty range
+/// `first == last_exclusive == 0`, `offset_y == 0` (documented):
+/// `item_height <= 0` or non-finite, `item_count == 0`, or
+/// `viewport_height <= 0` or non-finite. A non-finite
+/// `scroll_offset` reads as 0.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[must_use]
+pub fn visible_range(
+    item_height: f32,
+    item_count: usize,
+    scroll_offset: f32,
+    viewport_height: f32,
+) -> VisibleRange {
+    if !item_height.is_finite()
+        || item_height <= 0.0
+        || item_count == 0
+        || !viewport_height.is_finite()
+        || viewport_height <= 0.0
+    {
+        return VisibleRange {
+            first: 0,
+            last_exclusive: 0,
+            offset_y: 0.0,
+        };
+    }
+    let clamped = clamp_list_scroll(scroll_offset, item_height, item_count, viewport_height);
+    let first = ((clamped / item_height).floor() as usize).min(item_count - 1);
+    let last_exclusive =
+        (((clamped + viewport_height) / item_height).ceil() as usize).clamp(first, item_count);
+    #[allow(clippy::cast_precision_loss)]
+    let offset_y = first as f32 * item_height - clamped;
+    VisibleRange {
+        first,
+        last_exclusive,
+        offset_y,
+    }
+}
+
+/// Applies a wheel delta to list `id`'s scroll offset in `state`
+/// and returns the new (clamped) offset.
+///
+/// Pure with respect to geometry — everything needed is passed in
+/// (the element's `item_height`/`item_count` and the viewport
+/// height, typically the list rect's height from the layout):
+/// `next = clamp(current + delta_y * item_height *
+/// `[`LIST_WHEEL_ROWS_PER_DELTA`]`, 0, max(0, total - viewport))`
+/// with `total = item_count * item_height`. Positive `delta_y`
+/// scrolls down (see [`PointerEvent::Wheel`]). The tree-aware
+/// pointer tier calls this for wheel events over a list rect;
+/// applications may also call it directly (e.g. keyboard
+/// scrolling, where `delta_y` is in rows).
+///
+/// Degenerate geometry (`item_height <= 0`/non-finite,
+/// `item_count == 0`, `viewport_height <= 0`/non-finite) or a
+/// non-finite `delta_y` leaves the offset unchanged and returns
+/// the current [`UiState::scroll_of`] value.
+pub fn apply_wheel_scroll(
+    state: &mut UiState,
+    id: u32,
+    delta_y: f32,
+    item_height: f32,
+    item_count: usize,
+    viewport_height: f32,
+) -> f32 {
+    if !delta_y.is_finite()
+        || !item_height.is_finite()
+        || item_height <= 0.0
+        || item_count == 0
+        || !viewport_height.is_finite()
+        || viewport_height <= 0.0
+    {
+        return state.scroll_of(id);
+    }
+    let current = state.scroll_of(id);
+    let next = current + delta_y * item_height * LIST_WHEEL_ROWS_PER_DELTA;
+    let clamped = clamp_list_scroll(next, item_height, item_count, viewport_height);
+    state.set_scroll(id, clamped);
+    clamped
 }
 
 /// Hit-tests `(x, y)` (UI pixels) against `layout`: the **last**
@@ -554,6 +810,32 @@ pub fn hit_test(layout: &ComputedLayout, x: f32, y: f32) -> Option<usize> {
 }
 
 impl UiState {
+    /// Scroll offset (px) of list `id`: the stored
+    /// [`list_scroll`](Self::list_scroll) value, or 0 when absent.
+    /// The result is sanitized to `>= 0` (a negative or non-finite
+    /// value inserted directly into the pub map reads as 0), but
+    /// is *not* clamped to the maximum scroll — that needs the
+    /// viewport; [`visible_range`] clamps at use.
+    #[must_use]
+    pub fn scroll_of(&self, id: u32) -> f32 {
+        match self.list_scroll.get(&id) {
+            Some(&value) if value.is_finite() && value > 0.0 => value,
+            _ => 0.0,
+        }
+    }
+
+    /// Sets list `id`'s scroll offset, clamping to `>= 0` (a
+    /// non-finite `value` stores 0). No maximum clamp here — see
+    /// [`scroll_of`](Self::scroll_of).
+    pub fn set_scroll(&mut self, id: u32, value: f32) {
+        let clamped = if value.is_finite() && value > 0.0 {
+            value
+        } else {
+            0.0
+        };
+        self.list_scroll.insert(id, clamped);
+    }
+
     /// Handles a pointer event against `layout`, updating
     /// `hovered` / `focused` / `pressed_button` and returning a
     /// [`UiEvent`] when a click completes.
@@ -579,9 +861,15 @@ impl UiState {
     ///   pressed and the release hits a `Button` with the **same**
     ///   id, emits [`UiEvent::Clicked`]; `pressed_button` is
     ///   cleared in all cases.
+    /// - `Wheel`: `hovered = hit_test(..)` only. This tree-less
+    ///   tier has no element geometry (item height/count) to scale
+    ///   or clamp a scroll delta, so the offset is left unchanged;
+    ///   the tree-aware tier ([`apply_pointer_to_tree`] /
+    ///   [`UiRenderer::handle_pointer`]) applies wheel scrolling
+    ///   via [`apply_wheel_scroll`] before delegating here.
     pub fn handle_pointer(&mut self, layout: &ComputedLayout, ev: PointerEvent) -> Option<UiEvent> {
         match ev {
-            PointerEvent::Moved { x, y } => {
+            PointerEvent::Moved { x, y } | PointerEvent::Wheel { x, y, .. } => {
                 self.hovered = hit_test(layout, x, y);
                 None
             }
@@ -918,6 +1206,24 @@ fn cursor_char_index_for_x(
     best
 }
 
+/// `(item_height, item_count)` of the first `Element::List` with
+/// `id` in pre-order, if any (duplicate ids resolve to the first,
+/// like the text-input finders).
+fn find_list(element: &Element, id: u32) -> Option<(f32, usize)> {
+    match element {
+        Element::List {
+            id: element_id,
+            item_height,
+            item_count,
+            ..
+        } if *element_id == id => Some((*item_height, *item_count)),
+        Element::Container { children, .. } => {
+            children.iter().find_map(|child| find_list(child, id))
+        }
+        _ => None,
+    }
+}
+
 /// [`apply_pointer_to_tree`] with caller-owned fonts (the
 /// [`UiRenderer`] path, reusing its long-lived `FontSystem`).
 fn apply_pointer_to_tree_with_fonts(
@@ -942,8 +1248,25 @@ fn apply_pointer_to_tree_with_fonts(
                     )
                 })
             }),
-        PointerEvent::Moved { .. } | PointerEvent::Released { .. } => None,
+        PointerEvent::Moved { .. } | PointerEvent::Released { .. } | PointerEvent::Wheel { .. } => {
+            None
+        }
     };
+    // Wheel over a list rect: apply the scroll here (this tier
+    // owns the tree, hence the item geometry and the clamp), then
+    // delegate so `hovered` updates as usual. A wheel over any
+    // other rect (or a list id missing from the tree) scrolls
+    // nothing.
+    if let PointerEvent::Wheel { x, y, delta_y } = ev {
+        let hit = hit_test(layout, x, y)
+            .and_then(|index| layout.rects.get(index))
+            .and_then(|rect| rect.list_id().map(|id| (id, *rect)));
+        if let Some((id, rect)) = hit
+            && let Some((item_height, item_count)) = find_list(root, id)
+        {
+            apply_wheel_scroll(state, id, delta_y, item_height, item_count, rect.height);
+        }
+    }
     let event = state.handle_pointer(layout, ev);
     if let Some((index, count)) = clicked_cursor {
         store_cursor(state, index, count);
@@ -1290,6 +1613,16 @@ fn validate_element(element: &Element, depth: usize) -> Result<(), UiError> {
                 ));
             }
         }
+        Element::List { item_height, .. } => {
+            // Zero is allowed (empty visible window — see
+            // `visible_range`); negative/non-finite is a layout
+            // error like other style numbers.
+            if !item_height.is_finite() || *item_height < 0.0 {
+                return Err(UiError::Layout(format!(
+                    "list item_height must be finite and >= 0, got {item_height}"
+                )));
+            }
+        }
         Element::Image { .. } | Element::Button { .. } | Element::TextInput { .. } => {}
     }
     Ok(())
@@ -1305,6 +1638,7 @@ enum LeafMeasure {
     Text { text: String, font_size: f32 },
     Button { label: String },
     TextInput { value: String, placeholder: String },
+    List { item_height: f32, item_count: usize },
 }
 
 /// Converts one [`LayoutStyle`] to a `taffy::Style` (private: taffy
@@ -1417,6 +1751,20 @@ fn build_taffy_tree(
                 },
             )
             .map_err(|e| UiError::Layout(format!("taffy text input leaf creation failed: {e}"))),
+        Element::List {
+            style,
+            item_height,
+            item_count,
+            ..
+        } => tree
+            .new_leaf_with_context(
+                to_taffy_style(style, is_root),
+                LeafMeasure::List {
+                    item_height: *item_height,
+                    item_count: *item_count,
+                },
+            )
+            .map_err(|e| UiError::Layout(format!("taffy list leaf creation failed: {e}"))),
     }
 }
 
@@ -1590,6 +1938,31 @@ fn compute_layout_with_fonts(
                     let Some(measure) = context.as_deref() else {
                         return taffy::Size::ZERO;
                     };
+                    // Lists measure as their full content: height
+                    // `item_count * item_height` (a set
+                    // `style.height` overrides this in taffy via
+                    // the known dimension, bounding the viewport),
+                    // width = the available width taffy offers
+                    // (a set `style.width` likewise overrides).
+                    // For min/max-content requests the known width
+                    // (or the root available width) stands in for
+                    // "available", mirroring the text wrap below.
+                    if let LeafMeasure::List {
+                        item_height,
+                        item_count,
+                    } = measure
+                    {
+                        let width = match available.width {
+                            AvailableSpace::Definite(w) => w,
+                            AvailableSpace::MinContent | AvailableSpace::MaxContent => {
+                                known.width.unwrap_or(fallback_width).max(0.0)
+                            }
+                        };
+                        return taffy::Size {
+                            width,
+                            height: usize_px(*item_count) * *item_height,
+                        };
+                    }
                     // Text inputs are single-line (v1): height is
                     // always one line, and the measured width is the
                     // wider of value/placeholder shaping (so an empty
@@ -1621,8 +1994,10 @@ fn compute_layout_with_fonts(
                         };
                     }
                     let (text, font_size) = match measure {
-                        // TextInput returned above; kept for exhaustiveness.
-                        LeafMeasure::Empty | LeafMeasure::TextInput { .. } => {
+                        // TextInput/List returned above; kept for exhaustiveness.
+                        LeafMeasure::Empty
+                        | LeafMeasure::TextInput { .. }
+                        | LeafMeasure::List { .. } => {
                             return taffy::Size::ZERO;
                         }
                         LeafMeasure::Text { text, font_size } => (text.as_str(), *font_size),
@@ -1660,6 +2035,10 @@ fn compute_layout_with_fonts(
 /// is one line and auto width is the wider of the value and
 /// placeholder shaping (an input with both empty measures width
 /// 0; give it `style.width` if it must be clickable then).
+/// `List` leaves measure as full content (height
+/// `item_count * item_height`, width = available width); a set
+/// `style.width`/`style.height` overrides either dimension in
+/// taffy as usual (see `Element::List`).
 ///
 /// # Errors
 ///
@@ -1682,7 +2061,8 @@ fn count_elements(element: &Element) -> usize {
         Element::Text { .. }
         | Element::Image { .. }
         | Element::Button { .. }
-        | Element::TextInput { .. } => 1,
+        | Element::TextInput { .. }
+        | Element::List { .. } => 1,
     }
 }
 
@@ -1856,6 +2236,104 @@ fn emit_text_input_draws(
     Ok(())
 }
 
+/// Emits one list's draws: for each row in the visible window
+/// ([`visible_range`] against the rect height and the scroll in
+/// `state`), an alternating background [`UiDraw::SolidRect`]
+/// clipped to the list rect, then the row's text glyphs shaped
+/// through the shared [`emit_text_draws`] path (font
+/// [`LIST_FONT_SIZE`], color [`LIST_ROW_TEXT_COLOR`], row rect
+/// inset by [`LIST_ROW_INSET`] on all sides).
+///
+/// `row_text(id, index)` supplies the label and is called **only
+/// for visible rows** — that is the virtualization contract:
+/// shaping/atlas work is O(visible rows), never `O(item_count)`.
+/// Glyph quads that are not fully inside the list rect are
+/// dropped (v1 has no partial-quad clipping; edge rows therefore
+/// lose the glyphs that cross the viewport boundary, while their
+/// backgrounds are clipped exactly). An empty label draws the
+/// background only.
+#[allow(clippy::too_many_arguments)]
+fn emit_list_draws(
+    id: u32,
+    item_height: f32,
+    item_count: usize,
+    state: &UiState,
+    rect: &ComputedRect,
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    atlas: &mut GlyphAtlas,
+    draws: &mut Vec<UiDraw>,
+    row_text: &dyn Fn(u32, usize) -> String,
+) -> Result<(), UiError> {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return Ok(());
+    }
+    let range = visible_range(item_height, item_count, state.scroll_of(id), rect.height);
+    for index in range.first..range.last_exclusive {
+        let row_top = rect.y + range.offset_y + usize_px(index - range.first) * item_height;
+        // Background clipped to the viewport (list) rect: the
+        // first/last visible rows are partially scrolled.
+        let clipped_top = row_top.max(rect.y);
+        let clipped_bottom = (row_top + item_height).min(rect.y + rect.height);
+        if clipped_bottom <= clipped_top {
+            continue;
+        }
+        let color = if index % 2 == 0 {
+            LIST_ROW_BG_EVEN
+        } else {
+            LIST_ROW_BG_ODD
+        };
+        draws.push(UiDraw::SolidRect {
+            dst: [
+                rect.x,
+                clipped_top,
+                rect.width,
+                clipped_bottom - clipped_top,
+            ],
+            color,
+        });
+        let text = row_text(id, index);
+        if text.is_empty() {
+            continue;
+        }
+        let text_rect = ComputedRect {
+            x: rect.x + LIST_ROW_INSET,
+            y: row_top + LIST_ROW_INSET,
+            width: (rect.width - 2.0 * LIST_ROW_INSET).max(0.0),
+            height: (item_height - 2.0 * LIST_ROW_INSET).max(0.0),
+            kind: ElementKind::List { id },
+        };
+        let mut row_draws = Vec::new();
+        emit_text_draws(
+            fonts,
+            swash,
+            atlas,
+            &text,
+            LIST_FONT_SIZE,
+            LIST_ROW_TEXT_COLOR,
+            &text_rect,
+            &mut row_draws,
+        )?;
+        // Drop glyph quads not fully inside the list rect (see
+        // fn docs: no partial-quad clipping in v1).
+        for draw in row_draws {
+            let inside = match draw {
+                UiDraw::TextGlyph { dst, .. } => {
+                    dst[0] >= rect.x
+                        && dst[1] >= rect.y
+                        && dst[0] + dst[2] <= rect.x + rect.width
+                        && dst[1] + dst[3] <= rect.y + rect.height
+                }
+                UiDraw::Image { .. } | UiDraw::SolidRect { .. } => false,
+            };
+            if inside {
+                draws.push(draw);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Pre-order walk pairing elements with layout rects, emitting
 /// draws. `index` advances in lockstep with [`count_elements`].
 #[allow(clippy::too_many_arguments)]
@@ -1868,6 +2346,7 @@ fn walk_for_draws(
     swash: &mut SwashCache,
     atlas: &mut GlyphAtlas,
     draws: &mut Vec<UiDraw>,
+    row_text: &dyn Fn(u32, usize) -> String,
 ) -> Result<(), UiError> {
     let rect_index = *index;
     let rect = layout.rects.get(rect_index).copied().ok_or_else(|| {
@@ -1885,7 +2364,9 @@ fn walk_for_draws(
     match element {
         Element::Container { children, .. } => {
             for child in children {
-                walk_for_draws(child, layout, state, index, fonts, swash, atlas, draws)?;
+                walk_for_draws(
+                    child, layout, state, index, fonts, swash, atlas, draws, row_text,
+                )?;
             }
         }
         Element::Text {
@@ -1940,6 +2421,23 @@ fn walk_for_draws(
             atlas,
             draws,
         )?,
+        Element::List {
+            id,
+            item_height,
+            item_count,
+            ..
+        } => emit_list_draws(
+            *id,
+            *item_height,
+            *item_count,
+            state,
+            &rect,
+            fonts,
+            swash,
+            atlas,
+            draws,
+            row_text,
+        )?,
     }
     Ok(())
 }
@@ -1953,6 +2451,7 @@ fn prepare_draws_with_fonts(
     atlas: &mut GlyphAtlas,
     fonts: &mut FontSystem,
     swash: &mut SwashCache,
+    row_text: &dyn Fn(u32, usize) -> String,
 ) -> Result<Vec<UiDraw>, UiError> {
     validate_element(root, 0)?;
     if layout.rects.len() != count_elements(root) {
@@ -1965,15 +2464,26 @@ fn prepare_draws_with_fonts(
     let mut draws = Vec::new();
     let mut index = 0_usize;
     walk_for_draws(
-        root, layout, state, &mut index, fonts, swash, atlas, &mut draws,
+        root, layout, state, &mut index, fonts, swash, atlas, &mut draws, row_text,
     )?;
     Ok(draws)
+}
+
+/// Row-text closure that yields no text: list rows draw their
+/// backgrounds only. Used by the plain (closure-less) entry points.
+fn blank_row_text(_id: u32, _index: usize) -> String {
+    String::new()
 }
 
 /// Prepares draw commands for `root` under `layout`, packing glyph
 /// rasters into `atlas` as needed (entries persist in the atlas
 /// across calls). Creates a fresh `FontSystem`/`SwashCache` per
 /// call (v1 cost — prefer [`UiRenderer::prepare_draws`]).
+///
+/// Lists under this entry point get a blank row-text closure:
+/// their visible row backgrounds are drawn but no glyphs (there is
+/// no caller data to shape). Use [`prepare_draws_with_lists`] to
+/// supply row labels.
 ///
 /// # Errors
 ///
@@ -1986,9 +2496,28 @@ pub fn prepare_draws(
     state: &UiState,
     atlas: &mut GlyphAtlas,
 ) -> Result<Vec<UiDraw>, UiError> {
+    prepare_draws_with_lists(root, layout, state, atlas, &blank_row_text)
+}
+
+/// Like [`prepare_draws`], but `row_text(id, index)` supplies the
+/// label of list row `index` of the list with opaque `id`.
+/// The closure is called **only for visible rows** (see
+/// [`visible_range`] against each list rect and the scroll in
+/// `state`): glyph shaping and atlas growth are therefore
+/// O(visible rows), which is the virtualization contract — a
+/// 100k-row list shapes only the handful of rows on screen per
+/// frame. Returning an empty string draws that row's background
+/// only.
+pub fn prepare_draws_with_lists(
+    root: &Element,
+    layout: &ComputedLayout,
+    state: &UiState,
+    atlas: &mut GlyphAtlas,
+    row_text: &dyn Fn(u32, usize) -> String,
+) -> Result<Vec<UiDraw>, UiError> {
     let mut fonts = FontSystem::new();
     let mut swash = SwashCache::new();
-    prepare_draws_with_fonts(root, layout, state, atlas, &mut fonts, &mut swash)
+    prepare_draws_with_fonts(root, layout, state, atlas, &mut fonts, &mut swash, row_text)
 }
 
 /// Converts a UI-pixel destination rect `[x, y, w, h]` (top-left
@@ -2035,6 +2564,7 @@ fn render_to_image_with_fonts(
     fonts: &mut FontSystem,
     swash: &mut SwashCache,
     atlas: &mut GlyphAtlas,
+    row_text: &dyn Fn(u32, usize) -> String,
 ) -> Result<(RenderedImage, ComputedLayout), UiError> {
     if !available_width.is_finite() || available_width <= 0.0 {
         return Err(UiError::Layout(format!(
@@ -2061,7 +2591,7 @@ fn render_to_image_with_fonts(
     let height_u32 = target_height as u32;
 
     let layout = compute_layout_with_fonts(root, available_width, available_height, fonts)?;
-    let draws = prepare_draws_with_fonts(root, &layout, state, atlas, fonts, swash)?;
+    let draws = prepare_draws_with_fonts(root, &layout, state, atlas, fonts, swash, row_text)?;
 
     // Upload the atlas page once per render call (documented v1
     // inefficiency; the page itself is caller-owned CPU data).
@@ -2143,6 +2673,9 @@ fn render_to_image_with_fonts(
 /// `FontSystem` and atlas per call (v1 cost — prefer
 /// [`UiRenderer::render_to_image`]).
 ///
+/// Lists under this entry point get blank row text (backgrounds
+/// only); use [`render_to_image_with_lists`] for row labels.
+///
 /// # Errors
 ///
 /// [`UiError::Layout`] for invalid sizes/styles,
@@ -2159,6 +2692,34 @@ pub fn render_to_image(
     renderer: &SpriteRenderer,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+) -> Result<RenderedImage, UiError> {
+    render_to_image_with_lists(
+        root,
+        available_width,
+        available_height,
+        state,
+        textures,
+        renderer,
+        device,
+        queue,
+        &blank_row_text,
+    )
+}
+
+/// Like [`render_to_image`], but `row_text(id, index)` supplies
+/// list row labels, called only for visible rows (see
+/// [`prepare_draws_with_lists`]).
+#[allow(clippy::too_many_arguments)]
+pub fn render_to_image_with_lists(
+    root: &Element,
+    available_width: f32,
+    available_height: f32,
+    state: &UiState,
+    textures: &[SpriteTexture],
+    renderer: &SpriteRenderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    row_text: &dyn Fn(u32, usize) -> String,
 ) -> Result<RenderedImage, UiError> {
     let mut fonts = FontSystem::new();
     let mut swash = SwashCache::new();
@@ -2177,6 +2738,7 @@ pub fn render_to_image(
         &mut fonts,
         &mut swash,
         &mut atlas,
+        row_text,
     )?;
     Ok(image)
 }
@@ -2307,6 +2869,22 @@ impl UiRenderer {
         root: &Element,
         layout: &ComputedLayout,
     ) -> Result<Vec<UiDraw>, UiError> {
+        self.prepare_draws_with_lists(root, layout, &blank_row_text)
+    }
+
+    /// Like [`prepare_draws`](Self::prepare_draws), but
+    /// `row_text(id, index)` supplies list row labels, called only
+    /// for visible rows (see [`prepare_draws_with_lists`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`prepare_draws`](Self::prepare_draws).
+    pub fn prepare_draws_with_lists(
+        &mut self,
+        root: &Element,
+        layout: &ComputedLayout,
+        row_text: &dyn Fn(u32, usize) -> String,
+    ) -> Result<Vec<UiDraw>, UiError> {
         let draws = prepare_draws_with_fonts(
             root,
             layout,
@@ -2314,6 +2892,7 @@ impl UiRenderer {
             &mut self.atlas,
             &mut self.fonts,
             &mut self.swash,
+            row_text,
         )?;
         self.last_layout = Some(layout.clone());
         Ok(draws)
@@ -2338,6 +2917,37 @@ impl UiRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<RenderedImage, UiError> {
+        self.render_to_image_with_lists(
+            root,
+            available_width,
+            available_height,
+            textures,
+            renderer,
+            device,
+            queue,
+            &blank_row_text,
+        )
+    }
+
+    /// Like [`render_to_image`](Self::render_to_image), but
+    /// `row_text(id, index)` supplies list row labels, called only
+    /// for visible rows (see [`prepare_draws_with_lists`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`render_to_image`](Self::render_to_image).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_image_with_lists(
+        &mut self,
+        root: &Element,
+        available_width: f32,
+        available_height: f32,
+        textures: &[SpriteTexture],
+        renderer: &SpriteRenderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        row_text: &dyn Fn(u32, usize) -> String,
+    ) -> Result<RenderedImage, UiError> {
         let (image, layout) = render_to_image_with_fonts(
             root,
             available_width,
@@ -2351,6 +2961,7 @@ impl UiRenderer {
             &mut self.fonts,
             &mut self.swash,
             &mut self.atlas,
+            row_text,
         )?;
         self.last_layout = Some(layout);
         Ok(image)
@@ -4294,5 +4905,491 @@ mod tests {
             "focus outline blue must be near 255 for linear 1.0, got {outline:?}"
         );
         assert_eq!(outline[3], 255);
+    }
+
+    fn list_root(style: LayoutStyle, id: u32, item_height: f32, item_count: usize) -> Element {
+        Element::List {
+            style,
+            id,
+            item_height,
+            item_count,
+        }
+    }
+
+    #[test]
+    fn visible_range_table_and_clamps() {
+        // h=20, count=100 (total 2000), viewport 100.
+        assert_eq!(
+            visible_range(20.0, 100, 0.0, 100.0),
+            VisibleRange {
+                first: 0,
+                last_exclusive: 5,
+                offset_y: 0.0
+            },
+            "scroll 0 shows rows 0..5"
+        );
+        // scroll 55: row 2 (40..60) is partially visible at top;
+        // last = ceil((55+100)/20) = ceil(7.75) = 8.
+        assert_eq!(
+            visible_range(20.0, 100, 55.0, 100.0),
+            VisibleRange {
+                first: 2,
+                last_exclusive: 8,
+                offset_y: -15.0
+            },
+            "scroll 55 shows rows 2..8, first row 15px above viewport"
+        );
+        // Scroll exactly on a boundary.
+        assert_eq!(
+            visible_range(20.0, 100, 60.0, 100.0),
+            VisibleRange {
+                first: 3,
+                last_exclusive: 8,
+                offset_y: 0.0
+            },
+            "scroll 60 shows rows 3..8"
+        );
+        // Scroll beyond the end clamps to total-viewport = 1900:
+        // last full viewport 95..100.
+        assert_eq!(
+            visible_range(20.0, 100, 10_000.0, 100.0),
+            VisibleRange {
+                first: 95,
+                last_exclusive: 100,
+                offset_y: 0.0
+            },
+            "scroll past end clamps to the final viewport"
+        );
+        // Partial row at the very end.
+        assert_eq!(
+            visible_range(20.0, 100, 1895.0, 100.0),
+            VisibleRange {
+                first: 94,
+                last_exclusive: 100,
+                offset_y: -15.0
+            },
+            "scroll 1895 shows rows 94..100"
+        );
+        // Negative and non-finite scrolls read as 0.
+        let top = VisibleRange {
+            first: 0,
+            last_exclusive: 5,
+            offset_y: 0.0,
+        };
+        assert_eq!(visible_range(20.0, 100, -50.0, 100.0), top);
+        assert_eq!(visible_range(20.0, 100, f32::NAN, 100.0), top);
+        // Content shorter than the viewport: offset forced to 0,
+        // every row visible.
+        assert_eq!(
+            visible_range(20.0, 3, 500.0, 100.0),
+            VisibleRange {
+                first: 0,
+                last_exclusive: 3,
+                offset_y: 0.0
+            },
+            "short content shows all rows from the top"
+        );
+        // Degenerate inputs: the documented empty range.
+        let empty = VisibleRange {
+            first: 0,
+            last_exclusive: 0,
+            offset_y: 0.0,
+        };
+        assert_eq!(visible_range(20.0, 0, 0.0, 100.0), empty, "count 0");
+        assert_eq!(visible_range(0.0, 100, 0.0, 100.0), empty, "item_h 0");
+        assert_eq!(visible_range(-20.0, 100, 0.0, 100.0), empty, "item_h < 0");
+        assert_eq!(visible_range(20.0, 100, 0.0, 0.0), empty, "viewport 0");
+        eprintln!(
+            "visible_range(20,100,55,100) = {:?}",
+            visible_range(20.0, 100, 55.0, 100.0)
+        );
+    }
+
+    #[test]
+    fn list_scroll_state_and_wheel_clamp() {
+        let mut state = UiState::default();
+        assert_eq!(state.scroll_of(9), 0.0, "absent list reads 0");
+        state.set_scroll(9, -5.0);
+        assert_eq!(state.scroll_of(9), 0.0, "set_scroll clamps >= 0");
+        state.set_scroll(9, f32::NAN);
+        assert_eq!(state.scroll_of(9), 0.0, "non-finite stores 0");
+        state.set_scroll(9, 42.5);
+        assert_eq!(state.scroll_of(9), 42.5);
+        // A value poked straight into the pub map is sanitized on
+        // read (negative -> 0); no max clamp at this tier.
+        state.list_scroll.insert(9, -1.0);
+        assert_eq!(state.scroll_of(9), 0.0);
+
+        // Wheel: delta 1 = 3 rows = 60px at item_h 20.
+        state.set_scroll(9, 0.0);
+        assert_eq!(
+            apply_wheel_scroll(&mut state, 9, 1.0, 20.0, 100, 100.0),
+            60.0,
+            "one wheel delta scrolls 3 rows"
+        );
+        assert_eq!(state.scroll_of(9), 60.0);
+        // Beyond the max (total 2000 - viewport 100 = 1900) clamps.
+        assert_eq!(
+            apply_wheel_scroll(&mut state, 9, 1000.0, 20.0, 100, 100.0),
+            1900.0,
+            "huge delta clamps to total-viewport"
+        );
+        // Back above the top clamps to 0.
+        assert_eq!(
+            apply_wheel_scroll(&mut state, 9, -1000.0, 20.0, 100, 100.0),
+            0.0,
+            "huge negative delta clamps to 0"
+        );
+        // Degenerate geometry / delta leave the offset unchanged.
+        state.set_scroll(9, 30.0);
+        assert_eq!(
+            apply_wheel_scroll(&mut state, 9, 1.0, 0.0, 100, 100.0),
+            30.0
+        );
+        assert_eq!(
+            apply_wheel_scroll(&mut state, 9, f32::NAN, 20.0, 100, 100.0),
+            30.0
+        );
+        assert_eq!(apply_wheel_scroll(&mut state, 9, 1.0, 20.0, 0, 100.0), 30.0);
+        assert_eq!(state.scroll_of(9), 30.0, "degenerate wheels must not move");
+        // Ids are independent.
+        assert_eq!(
+            apply_wheel_scroll(&mut state, 10, 1.0, 20.0, 100, 100.0),
+            60.0
+        );
+        assert_eq!(state.scroll_of(9), 30.0, "other list untouched");
+        eprintln!("wheel: +1 -> 60, clamp max 1900, ids independent");
+    }
+
+    #[test]
+    fn list_layout_measures_content_and_style_viewport() {
+        // Bounded viewport: style size wins over content size.
+        let root = list_root(styled(Some(200.0), Some(100.0)), 7, 20.0, 1000);
+        let layout = compute_layout(&root, 400.0, 300.0).expect("list layout");
+        let rect = layout.rects[0];
+        eprintln!("bounded list rect: {rect:?}");
+        assert_eq!(rect.kind, ElementKind::List { id: 7 });
+        assert_eq!(rect.list_id(), Some(7));
+        assert!(!rect.is_focusable(), "lists are not focusable in v1");
+        assert_rect_near(&rect, 0.0, 0.0, 200.0, 100.0, "style-bounded list");
+
+        // Auto height: full content height 10 * 20 = 200 (within a
+        // 300px available height).
+        let root = list_root(styled(Some(200.0), None), 7, 20.0, 10);
+        let layout = compute_layout(&root, 400.0, 300.0).expect("auto-height list");
+        eprintln!("auto-height list rect: {:?}", layout.rects[0]);
+        assert_rect_near(
+            &layout.rects[0],
+            0.0,
+            0.0,
+            200.0,
+            200.0,
+            "auto height = full content",
+        );
+
+        // Auto width inside a column: takes the available width.
+        let root = Element::Container {
+            style: LayoutStyle {
+                width: Some(300.0),
+                height: Some(300.0),
+                ..LayoutStyle::default()
+            },
+            children: vec![list_root(styled(None, Some(100.0)), 7, 20.0, 5)],
+        };
+        let layout = compute_layout(&root, 400.0, 300.0).expect("auto-width list");
+        eprintln!("auto-width list rect: {:?}", layout.rects[1]);
+        assert_rect_near(
+            &layout.rects[1],
+            0.0,
+            0.0,
+            300.0,
+            100.0,
+            "auto width = available width",
+        );
+
+        // Negative item_height is a layout error (0 is allowed and
+        // yields an empty window — covered by visible_range).
+        let bad = list_root(styled(Some(200.0), Some(100.0)), 7, -20.0, 10);
+        assert!(
+            matches!(compute_layout(&bad, 400.0, 300.0), Err(UiError::Layout(_))),
+            "negative item_height must be a Layout error"
+        );
+    }
+
+    #[test]
+    fn prepare_list_draws_virtualizes_rows() {
+        // 1000 rows of 20px in a 200x100 viewport, scrolled 55px:
+        // visible rows are 2..8 (see visible_range_table_and_clamps).
+        let root = list_root(styled(Some(200.0), Some(100.0)), 3, 20.0, 1000);
+        let layout = compute_layout(&root, 400.0, 300.0).expect("list layout");
+        let rect = layout.rects[0];
+        let mut state = UiState::default();
+        state.set_scroll(3, 55.0);
+
+        let calls = std::cell::RefCell::new(Vec::new());
+        let row_text = |id: u32, index: usize| {
+            calls.borrow_mut().push((id, index));
+            format!("Row {index}")
+        };
+        let row_text: &dyn Fn(u32, usize) -> String = &row_text;
+        let mut atlas = GlyphAtlas::new();
+        let draws = prepare_draws_with_lists(&root, &layout, &state, &mut atlas, row_text)
+            .expect("list draws");
+        eprintln!(
+            "list draws: {} solids/glyphs, atlas entries {}",
+            draws.len(),
+            atlas.len()
+        );
+
+        // Virtualization proof: the closure saw exactly rows 2..8
+        // of list 3 — never the other 994 rows.
+        let recorded: Vec<(u32, usize)> = calls.borrow().clone();
+        assert_eq!(
+            recorded,
+            vec![(3, 2), (3, 3), (3, 4), (3, 5), (3, 6), (3, 7)],
+            "row closure must be called only for visible rows"
+        );
+
+        // Exactly 6 row backgrounds, alternating by absolute index
+        // parity, clipped to the viewport: row 2 keeps only its
+        // bottom 5px (40..60 content vs scroll 55), row 7 its top
+        // 15px (85..100 of the 100px viewport).
+        let rows: Vec<([f32; 4], [f32; 4])> = solid_rects(&draws)
+            .into_iter()
+            .map(|(_, dst, color)| (dst, color))
+            .collect();
+        assert_eq!(
+            rows.len(),
+            6,
+            "one background per visible row, got {rows:?}"
+        );
+        let expected: Vec<([f32; 4], [f32; 4])> = vec![
+            ([rect.x, rect.y, 200.0, 5.0], LIST_ROW_BG_EVEN),
+            ([rect.x, rect.y + 5.0, 200.0, 20.0], LIST_ROW_BG_ODD),
+            ([rect.x, rect.y + 25.0, 200.0, 20.0], LIST_ROW_BG_EVEN),
+            ([rect.x, rect.y + 45.0, 200.0, 20.0], LIST_ROW_BG_ODD),
+            ([rect.x, rect.y + 65.0, 200.0, 20.0], LIST_ROW_BG_EVEN),
+            ([rect.x, rect.y + 85.0, 200.0, 15.0], LIST_ROW_BG_ODD),
+        ];
+        for (actual, wanted) in rows.iter().zip(expected.iter()) {
+            assert_dst_near(actual.0, wanted.0, "row bg dst");
+            assert_color_near(actual.1, wanted.1, "row bg color");
+        }
+
+        // Glyphs only for visible rows' texts (never row 8+ or
+        // row 1-), all fully inside the list rect, all row color.
+        let glyphs: Vec<[f32; 4]> = draws
+            .iter()
+            .filter_map(|draw| match *draw {
+                UiDraw::TextGlyph { dst, color, .. } => {
+                    assert_color_near(color, LIST_ROW_TEXT_COLOR, "row glyph color");
+                    Some(dst)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!glyphs.is_empty(), "visible row labels must shape glyphs");
+        for dst in &glyphs {
+            assert!(
+                dst[0] >= rect.x
+                    && dst[1] >= rect.y
+                    && dst[0] + dst[2] <= rect.x + rect.width
+                    && dst[1] + dst[3] <= rect.y + rect.height,
+                "glyph dst {dst:?} must lie fully inside the list rect {rect:?}"
+            );
+        }
+        assert!(!atlas.is_empty(), "visible glyphs must pack the atlas");
+
+        // The closure-less entry point draws the same 6
+        // backgrounds with no glyphs (documented blank rows).
+        let mut blank_atlas = GlyphAtlas::new();
+        let blank = prepare_draws(&root, &layout, &state, &mut blank_atlas).expect("blank draws");
+        assert_eq!(
+            solid_rects(&blank).len(),
+            6,
+            "blank path still draws row bgs"
+        );
+        assert!(
+            blank
+                .iter()
+                .all(|draw| !matches!(draw, UiDraw::TextGlyph { .. })),
+            "blank path must emit no glyphs"
+        );
+        assert!(blank_atlas.is_empty(), "blank path packs no glyphs");
+    }
+
+    #[test]
+    fn wheel_over_list_scrolls_via_renderer_not_over_container() {
+        let root = Element::Container {
+            style: LayoutStyle {
+                width: Some(400.0),
+                height: Some(200.0),
+                ..LayoutStyle::default()
+            },
+            children: vec![list_root(styled(Some(200.0), Some(100.0)), 4, 20.0, 100)],
+        };
+        let mut ui = UiRenderer::new();
+        let layout = ui.compute_layout(&root, 400.0, 200.0).expect("list layout");
+        assert_eq!(layout.rects[1].kind, ElementKind::List { id: 4 });
+        assert_eq!(ui.state.scroll_of(4), 0.0);
+
+        // Wheel over the list (y=50 is inside its 100px rect):
+        // +1 delta = +3 rows = +60px.
+        assert_eq!(
+            ui.handle_pointer(
+                &root,
+                PointerEvent::Wheel {
+                    x: 10.0,
+                    y: 50.0,
+                    delta_y: 1.0
+                }
+            ),
+            None,
+            "wheel emits no UiEvent"
+        );
+        assert_eq!(ui.state.hovered, Some(1), "wheel updates hovered");
+        assert_eq!(ui.state.scroll_of(4), 60.0);
+        // Huge delta clamps to total-viewport = 2000-100 = 1900.
+        assert_eq!(
+            ui.handle_pointer(
+                &root,
+                PointerEvent::Wheel {
+                    x: 10.0,
+                    y: 50.0,
+                    delta_y: 1000.0
+                }
+            ),
+            None
+        );
+        assert_eq!(ui.state.scroll_of(4), 1900.0, "wheel clamps at the end");
+        // Wheel below the list (inside the container only) does
+        // not scroll it.
+        assert_eq!(
+            ui.handle_pointer(
+                &root,
+                PointerEvent::Wheel {
+                    x: 10.0,
+                    y: 150.0,
+                    delta_y: -1.0
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            ui.state.scroll_of(4),
+            1900.0,
+            "wheel off-list must not scroll"
+        );
+
+        // Tree-less tier: hovered only, offset untouched (it has
+        // no item geometry — documented).
+        let mut tree_less = UiState::default();
+        assert_eq!(
+            tree_less.handle_pointer(
+                &layout,
+                PointerEvent::Wheel {
+                    x: 10.0,
+                    y: 50.0,
+                    delta_y: 1.0
+                }
+            ),
+            None
+        );
+        assert_eq!(tree_less.hovered, Some(1));
+        assert_eq!(tree_less.scroll_of(4), 0.0, "tree-less wheel never scrolls");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gpu_list_rows_render_inside_viewport_only() {
+        let Some(gpu) = request_gpu() else {
+            return;
+        };
+        let renderer = SpriteRenderer::new_with_blend(
+            gpu.device(),
+            gpu.queue(),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            SpriteBlend::Alpha,
+        );
+        assert!(
+            !renderer.shader_fallback_active(),
+            "real sprite WGSL must not fall back"
+        );
+        let clear_image = renderer
+            .render_sprites(&[], 400, 200)
+            .expect("clear reference render");
+        let clear = clear_image.pixel(0, 0).expect("clear pixel");
+
+        // List occupies the top 100px of a 200px target; x=190 is
+        // right of every row label (text starts at inset 4), so
+        // probes there read pure row backgrounds. Scroll 55 ->
+        // rows 2..8 in bands: 2:0-5 (even), 3:5-25 (odd),
+        // 4:25-45 (even), 7:85-100 (odd, clipped).
+        let root = Element::Container {
+            style: LayoutStyle {
+                width: Some(400.0),
+                height: Some(200.0),
+                ..LayoutStyle::default()
+            },
+            children: vec![list_root(styled(Some(200.0), Some(100.0)), 3, 20.0, 1000)],
+        };
+        let mut ui = UiRenderer::new();
+        ui.state.set_scroll(3, 55.0);
+        let row_text = |_id: u32, index: usize| format!("Row {index}");
+        let image = ui
+            .render_to_image_with_lists(
+                &root,
+                400.0,
+                200.0,
+                &[],
+                &renderer,
+                gpu.device(),
+                gpu.queue(),
+                &row_text,
+            )
+            .expect("list render");
+        eprintln!(
+            "gpu list: atlas_entries={} clear={clear:?}",
+            ui.atlas().len()
+        );
+        assert!(!ui.atlas().is_empty(), "visible row glyphs must rasterize");
+
+        let row2 = image.pixel(190, 2).expect("row 2 band pixel");
+        let row3 = image.pixel(190, 10).expect("row 3 band pixel");
+        let row4 = image.pixel(190, 30).expect("row 4 band pixel");
+        let row7 = image.pixel(190, 90).expect("row 7 band pixel");
+        let below = image.pixel(190, 150).expect("below-list pixel");
+        eprintln!(
+            "gpu list pixels: row2(even,y2)={row2:?} row3(odd,y10)={row3:?} \
+             row4(even,y30)={row4:?} row7(odd,y90)={row7:?} below(y150)={below:?}"
+        );
+        for (name, pixel) in [
+            ("row2 band", row2),
+            ("row3 band", row3),
+            ("row4 band", row4),
+            ("row7 band", row7),
+        ] {
+            assert_ne!(pixel, clear, "{name} must be drawn, got clear");
+            assert_eq!(pixel[3], 255, "{name} alpha must be opaque");
+        }
+        assert_ne!(
+            row3, row4,
+            "alternating row shades must differ (odd vs even)"
+        );
+        assert_ne!(
+            row2, row3,
+            "alternating row shades must differ (even vs odd)"
+        );
+        assert_eq!(
+            below, clear,
+            "rows outside the visible window must not draw below the list rect"
+        );
+        // Right of the list (x=300) at a row band is also clear:
+        // row backgrounds span only the list width.
+        assert_eq!(
+            image.pixel(300, 10).expect("right-of-list pixel"),
+            clear,
+            "row backgrounds must end at the list right edge"
+        );
     }
 }

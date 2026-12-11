@@ -13,9 +13,12 @@
 //!
 //! What is real in this slice:
 //! - [`load_scene_any`]: `.glb` (via `dabi_import`), `.dabiscene`
-//!   (via `dabi_scene`), and `.dabipak` (via [`load_scene_from_pak`])
-//!   loading to a [`LoadedRuntimeScene`] — the first mesh plus its
-//!   material base color, mirroring the editor's load semantics.
+//!   (via `dabi_scene`), and `.dabipak` (via
+//!   [`load_scene_from_pak_manifest`] / [`load_scene_from_pak`]:
+//!   manifest-guided when an `export.json` entry is present, scan
+//!   fallback otherwise) loading to a [`LoadedRuntimeScene`] — the
+//!   first mesh plus its material base color, mirroring the
+//!   editor's load semantics.
 //! - [`PlaybackState`]: clip selection + play/pause + looping time,
 //!   advanced per frame by [`PlaybackState::advance`].
 //! - [`runtime_mesh_draws`]: hierarchy-aware, posed union-fit draws
@@ -226,10 +229,11 @@ fn finish_loaded(
 /// - `glb` → [`dabi_import::import_glb`] over the file bytes.
 /// - `dabiscene` → `dabi_scene::load_scene` (the canonical
 ///   `.dabiscene` load-back of a previously saved scene).
-/// - `dabipak` → [`load_scene_from_pak`] over the file bytes (the
-///   `dabi export` bundle; `source_path` is still `path` verbatim,
-///   not `"<pak>"` — the synthetic tag is only for the in-memory
-///   API).
+/// - `dabipak` → [`load_scene_from_pak_manifest`] over the file
+///   bytes (the `dabi export` bundle: manifest-guided when an
+///   `export.json` entry is present, scan fallback otherwise;
+///   `source_path` is still `path` verbatim, not `"<pak>"` — the
+///   synthetic tag is only for the in-memory API).
 /// - anything else (including a missing or non-UTF-8 extension) →
 ///   `Err("unsupported scene file extension: …")`. Extension
 ///   dispatch happens before any filesystem access, so an
@@ -258,7 +262,7 @@ pub fn load_scene_any(path: &Path) -> Result<LoadedRuntimeScene, String> {
     } else if extension.eq_ignore_ascii_case("dabipak") {
         let bytes =
             std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
-        let mut loaded = load_scene_from_pak(&bytes)
+        let mut loaded = load_scene_from_pak_manifest(&bytes)
             .map_err(|error| format!("load {}: {error}", path.display()))?;
         // File dispatch keeps the verbatim-path invariant above;
         // the in-memory API tags its result `"<pak>"` instead.
@@ -298,34 +302,266 @@ pub fn load_scene_from_glb_bytes(
     finish_loaded(outcome.scene, PathBuf::from(source_hint))
 }
 
-/// Load a runtime scene from in-memory `.dabipak` `bytes` (no
-/// filesystem access), tagging the result `source_path = "<pak>"`.
+/// The only supported `export.json` manifest `format_version`
+/// (v1). Mirrors `EXPORT_FORMAT_VERSION` in `dabi_cli` (the writer
+/// in `run_export`): if the writer's schema changes, bump both
+/// versions and update [`parse_export_manifest`] together — the
+/// version guard makes a mismatch an error instead of a misread.
+pub const EXPORT_MANIFEST_FORMAT_VERSION: u32 = 1;
+
+/// One texture entry reference from an `export.json` manifest:
+/// `{"key", "source_index", "bytes"}` as written by
+/// `dabi_cli::run_export` (the key is the cooked-texture pack
+/// entry key, `source_index` indexes the scene's textures, and
+/// `bytes` is the payload length). Mirrored here for future
+/// render wiring; scene loading itself does not resolve texture
+/// entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportTextureRef {
+    /// Cook key (64 lowercase hex) of the texture pack entry.
+    pub key: String,
+    /// Index into the scene's textures (`scene.textures`).
+    pub source_index: usize,
+    /// Texture payload length in bytes.
+    pub bytes: usize,
+}
+
+/// One audio entry reference from an `export.json` manifest:
+/// `{"key", "source_index", "bytes"}` as written by
+/// `dabi_cli::run_export` (the key is the passthrough pack entry
+/// key, `source_index` indexes the scene's audios, and `bytes`
+/// is the payload length). Mirrored here for future audio
+/// wiring; scene loading itself does not resolve audio entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportAudioRef {
+    /// Cook key (64 lowercase hex) of the audio pack entry.
+    pub key: String,
+    /// Index into the scene's audios (`scene.audios`).
+    pub source_index: usize,
+    /// Audio payload length in bytes.
+    pub bytes: usize,
+}
+
+/// Parsed `export.json` manifest (pack entry written by
+/// `dabi_cli::run_export`): `{"project", "target", "scene_key",
+/// "textures": [{"key", "source_index", "bytes"}], "audios":
+/// [{"key", "source_index", "bytes"}], "format_version": 1}`.
 ///
-/// Scan heuristic (v1, honest — this is a scan, not a manifest
-/// lookup): entries are tried in pack-index order, and the first
-/// entry whose payload parses as a
-/// [`dabi_scene_types::SceneFile`] with `format_version ==
-/// 1` ([`dabi_scene_types::SCENE_FORMAT_VERSION`]) and a non-empty
-/// `scene.meshes` wins. Texture (`KTX2`), `export.json`, and any
-/// other payloads simply fail that parse (or its checks) and are
-/// skipped; so are entries whose checksum fails. The pack's
-/// `export.json` manifest entry is **not** consulted in v1, so a
-/// pack carrying several scene entries resolves to the first in
-/// key order — export bundles carry exactly one scene, which is
-/// what this heuristic is for.
-///
-/// The winning scene finishes through the shared [`finish_loaded`]
-/// rule (mesh index 0, material base color), exactly like
-/// [`load_scene_any`]'s other paths.
+/// Sync obligation: the writer schema lives in `dabi_cli`
+/// (`run_export`, its `export.json` construction, and
+/// `EXPORT_FORMAT_VERSION`); this runtime reader mirrors the v1
+/// shape. A writer schema change must bump `format_version` and
+/// update [`parse_export_manifest`] in the same change — the
+/// format-version guard (see [`EXPORT_MANIFEST_FORMAT_VERSION`])
+/// turns any drift into an error rather than a silent misread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportManifest {
+    /// Project name from the `.dabiproject` manifest (`project`).
+    pub project: String,
+    /// Cook target label (`target`): `"desktop"` or `"mobile"`.
+    pub target: String,
+    /// Cook key (64 lowercase hex) of the scene pack entry
+    /// (`scene_key`).
+    pub scene_key: String,
+    /// Cooked texture entries, in scene-texture order.
+    pub textures: Vec<ExportTextureRef>,
+    /// Passthrough audio entries, in scene-audio order.
+    pub audios: Vec<ExportAudioRef>,
+    /// Manifest format version (`format_version`); only
+    /// [`EXPORT_MANIFEST_FORMAT_VERSION`] (= 1) is accepted.
+    pub format_version: u32,
+}
+
+/// Cook key of the `export.json` manifest pack entry for
+/// `target`, mirroring `dabi_cli`'s `export_manifest_key`
+/// exactly: `CookKey::compute(b"dabi-export-manifest",
+/// "dabi_export", "1", "", 1, target)` — arguments in
+/// `CookKey::compute(source, importer_id, importer_version,
+/// settings_json, schema_version, target)` order, so the empty
+/// settings string and fixed source bytes make the key depend
+/// only on the target (`"desktop"` / `"mobile"`).
+fn export_manifest_key(target: &str) -> dabi_assets::CookKey {
+    dabi_assets::CookKey::compute(b"dabi-export-manifest", "dabi_export", "1", "", 1, target)
+}
+
+/// Required field `field` of a manifest JSON object (`context`
+/// is `""` for the top level, or e.g. `"textures[0]"` for an
+/// entry). The error names the field: `export manifest missing
+/// <field>` at the top level (so a missing `scene_key` reads
+/// exactly `export manifest missing scene_key`).
+fn manifest_required<'a>(
+    object: &'a serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    context: &str,
+) -> Result<&'a serde_json::Value, String> {
+    object.get(field).ok_or_else(|| {
+        if context.is_empty() {
+            format!("export manifest missing {field}")
+        } else {
+            format!("export manifest {context} missing {field}")
+        }
+    })
+}
+
+/// Required string field of a manifest JSON object (see
+/// [`manifest_required`]).
+fn manifest_string_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    context: &str,
+) -> Result<String, String> {
+    let label = if context.is_empty() {
+        field.to_owned()
+    } else {
+        format!("{context}.{field}")
+    };
+    manifest_required(object, field, context)?
+        .as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("export manifest field {label} must be a string"))
+}
+
+/// Required non-negative integer field of a manifest JSON
+/// object, converted to `usize` (see [`manifest_required`]).
+fn manifest_usize_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    context: &str,
+) -> Result<usize, String> {
+    let label = if context.is_empty() {
+        field.to_owned()
+    } else {
+        format!("{context}.{field}")
+    };
+    let value = manifest_required(object, field, context)?
+        .as_u64()
+        .ok_or_else(|| format!("export manifest field {label} must be a non-negative integer"))?;
+    usize::try_from(value)
+        .map_err(|_| format!("export manifest field {label} must be a non-negative integer"))
+}
+
+/// Parses and validates an `export.json` manifest payload (the
+/// v1 shape documented on [`ExportManifest`]): every field is
+/// required and typed, and `format_version` must be
+/// [`EXPORT_MANIFEST_FORMAT_VERSION`]. Strict-ish by design —
+/// this parser is the reader guard for the writer schema in
+/// `dabi_cli`, so a wrong shape is an error naming the field,
+/// never a partial manifest.
 ///
 /// # Errors
 ///
-/// Strings: `open pack: …` when `bytes` are not a valid v1 pack,
-/// or exactly `"no scene entry found in pack"` when no entry
-/// matches the scene heuristic.
-pub fn load_scene_from_pak(bytes: &[u8]) -> Result<LoadedRuntimeScene, String> {
-    let reader =
-        dabi_assets::PackReader::open(bytes).map_err(|error| format!("open pack: {error}"))?;
+/// Strings: `parse export manifest: …` for invalid JSON;
+/// `export manifest missing <field>` for a missing required
+/// field (top-level and per-entry); `export manifest field
+/// <label> must be …` for a mistyped field; and `unsupported
+/// export format_version <n>` when `format_version` is not 1.
+pub fn parse_export_manifest(bytes: &[u8]) -> Result<ExportManifest, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|error| format!("parse export manifest: {error}"))?;
+    let Some(object) = value.as_object() else {
+        return Err("export manifest must be a JSON object".to_owned());
+    };
+    let version = manifest_required(object, "format_version", "")?
+        .as_u64()
+        .ok_or_else(|| {
+            "export manifest field format_version must be a non-negative integer".to_owned()
+        })?;
+    if version != u64::from(EXPORT_MANIFEST_FORMAT_VERSION) {
+        return Err(format!("unsupported export format_version {version}"));
+    }
+    let project = manifest_string_field(object, "project", "")?;
+    let target = manifest_string_field(object, "target", "")?;
+    let scene_key = manifest_string_field(object, "scene_key", "")?;
+    let Some(texture_entries) = manifest_required(object, "textures", "")?.as_array() else {
+        return Err("export manifest field textures must be an array".to_owned());
+    };
+    let mut textures = Vec::with_capacity(texture_entries.len());
+    for (index, entry) in texture_entries.iter().enumerate() {
+        let context = format!("textures[{index}]");
+        let Some(entry_object) = entry.as_object() else {
+            return Err(format!("export manifest {context} must be a JSON object"));
+        };
+        textures.push(ExportTextureRef {
+            key: manifest_string_field(entry_object, "key", &context)?,
+            source_index: manifest_usize_field(entry_object, "source_index", &context)?,
+            bytes: manifest_usize_field(entry_object, "bytes", &context)?,
+        });
+    }
+    let Some(audio_entries) = manifest_required(object, "audios", "")?.as_array() else {
+        return Err("export manifest field audios must be an array".to_owned());
+    };
+    let mut audios = Vec::with_capacity(audio_entries.len());
+    for (index, entry) in audio_entries.iter().enumerate() {
+        let context = format!("audios[{index}]");
+        let Some(entry_object) = entry.as_object() else {
+            return Err(format!("export manifest {context} must be a JSON object"));
+        };
+        audios.push(ExportAudioRef {
+            key: manifest_string_field(entry_object, "key", &context)?,
+            source_index: manifest_usize_field(entry_object, "source_index", &context)?,
+            bytes: manifest_usize_field(entry_object, "bytes", &context)?,
+        });
+    }
+    Ok(ExportManifest {
+        project,
+        target,
+        scene_key,
+        textures,
+        audios,
+        // `version` was just checked equal to the supported
+        // version, so the constant is the parsed value.
+        format_version: EXPORT_MANIFEST_FORMAT_VERSION,
+    })
+}
+
+/// Finds and parses the `export.json` manifest entry of an open
+/// pack, trying both targets in order (`"desktop"`, then
+/// `"mobile"`; the key mirrors `dabi_cli`'s
+/// `export_manifest_key` — see [`export_manifest_key`]).
+///
+/// - Neither target's entry present → `Ok(None)` (the caller
+///   may fall back to scanning a plain handwritten pack).
+/// - An entry present → `Ok(Some(manifest))`, or a parse error
+///   from [`parse_export_manifest`] propagated as `Err`.
+///
+/// Strictness (pinned by tests): a present-but-corrupt manifest
+/// (invalid JSON, a missing field, an unsupported
+/// `format_version`, or a checksum failure when reading the
+/// entry) is an `Err`, **not** `None` — callers must not
+/// silently scan-fallback past a broken manifest. Only its
+/// absence falls back.
+pub fn manifest_for_pack(
+    pack: &dabi_assets::PackReader<'_>,
+) -> Result<Option<ExportManifest>, String> {
+    for target in ["desktop", "mobile"] {
+        let key = export_manifest_key(target);
+        let payload = pack.get(&key).map_err(|error| {
+            format!(
+                "read export manifest entry {target} ({}): {error}",
+                key.as_str()
+            )
+        })?;
+        if let Some(payload) = payload {
+            return Ok(Some(parse_export_manifest(payload)?));
+        }
+    }
+    Ok(None)
+}
+
+/// Scan-heuristic scene load over an open pack: entries are
+/// tried in pack-index order, and the first entry whose payload
+/// parses as a [`dabi_scene_types::SceneFile`] with
+/// `format_version == 1`
+/// ([`dabi_scene_types::SCENE_FORMAT_VERSION`]) and a non-empty
+/// `scene.meshes` wins; texture (`KTX2`), manifest, and any
+/// other payloads simply fail that parse (or its checks) and
+/// are skipped, as are entries whose checksum fails. This is
+/// the legacy path for plain handwritten packs with no
+/// `export.json` manifest entry — see
+/// [`load_scene_from_pak_manifest`] for when it runs.
+fn load_scene_from_pak_scan(
+    reader: &dabi_assets::PackReader<'_>,
+) -> Result<LoadedRuntimeScene, String> {
     for entry in reader.entries() {
         let key = dabi_assets::CookKey(entry.key.clone());
         // Entries that fail their checksum (or vanish, which
@@ -345,6 +581,94 @@ pub fn load_scene_from_pak(bytes: &[u8]) -> Result<LoadedRuntimeScene, String> {
         return finish_loaded(file.scene, PathBuf::from("<pak>"));
     }
     Err("no scene entry found in pack".to_owned())
+}
+
+/// Load a runtime scene from in-memory `.dabipak` `bytes`
+/// (no filesystem access), tagging the result
+/// `source_path = "<pak>"`, guided by the pack's `export.json`
+/// manifest entry when one is present.
+///
+/// Manifest-guided path: the manifest entry is located by key
+/// (`"desktop"` then `"mobile"`, via [`manifest_for_pack`]),
+/// parsed strictly ([`parse_export_manifest`]), and its
+/// `scene_key` selects exactly one pack entry, whose payload
+/// must parse as a [`dabi_scene_types::SceneFile`] with
+/// `format_version == 1` and non-empty meshes. This makes
+/// multi-scene packs deterministic (the scan heuristic alone
+/// resolves to the first scene entry in key order).
+///
+/// Strictness: a present-but-broken manifest (corrupt JSON,
+/// missing `scene_key`, unsupported `format_version`, a
+/// `scene_key` naming no pack entry, or an unparsable /
+/// wrong-version scene payload) is an `Err` — there is **no**
+/// scan fallback past a broken manifest, so a corrupt export
+/// cannot silently load the wrong scene. The scan fallback
+/// ([`load_scene_from_pak_scan`]) runs only when neither target
+/// has a manifest entry, keeping plain handwritten packs
+/// working exactly as before.
+///
+/// The winning scene finishes through the shared
+/// [`finish_loaded`] rule (mesh index 0, material base color),
+/// exactly like [`load_scene_any`]'s other paths.
+///
+/// # Errors
+///
+/// Strings: `open pack: …` when `bytes` are not a valid v1
+/// pack; the manifest errors documented on
+/// [`parse_export_manifest`] / [`manifest_for_pack`];
+/// `export manifest scene_key <key>: …` for an invalid hex
+/// key, `export manifest scene_key <key> not found in pack`
+/// for a dangling reference, `parse scene entry <key>: …` /
+/// `scene entry <key> has unsupported scene format_version …`
+/// for an invalid guided payload; and, on the scan path only,
+/// exactly `"no scene entry found in pack"`.
+pub fn load_scene_from_pak_manifest(bytes: &[u8]) -> Result<LoadedRuntimeScene, String> {
+    let reader =
+        dabi_assets::PackReader::open(bytes).map_err(|error| format!("open pack: {error}"))?;
+    let Some(manifest) = manifest_for_pack(&reader)? else {
+        return load_scene_from_pak_scan(&reader);
+    };
+    let scene_key = dabi_assets::CookKey::from_hex(&manifest.scene_key)
+        .map_err(|error| format!("export manifest scene_key {}: {error}", manifest.scene_key))?;
+    let payload = reader
+        .get(&scene_key)
+        .map_err(|error| format!("read scene entry {}: {error}", manifest.scene_key))?
+        .ok_or_else(|| {
+            format!(
+                "export manifest scene_key {} not found in pack",
+                manifest.scene_key
+            )
+        })?;
+    let file: dabi_scene_types::SceneFile = serde_json::from_slice(payload)
+        .map_err(|error| format!("parse scene entry {}: {error}", manifest.scene_key))?;
+    if file.format_version != dabi_scene_types::SCENE_FORMAT_VERSION {
+        return Err(format!(
+            "scene entry {} has unsupported scene format_version {}",
+            manifest.scene_key, file.format_version
+        ));
+    }
+    if file.scene.meshes.is_empty() {
+        return Err("no meshes".to_owned());
+    }
+    finish_loaded(file.scene, PathBuf::from("<pak>"))
+}
+
+/// Load a runtime scene from in-memory `.dabipak` `bytes` (no
+/// filesystem access), tagging the result `source_path =
+/// "<pak>"`.
+///
+/// Behavior superset of the original scan-only loader: this is
+/// now a thin wrapper over [`load_scene_from_pak_manifest`] —
+/// packs carrying an `export.json` manifest entry resolve
+/// deterministically through their `scene_key` (a broken
+/// manifest is a strict error, never a silent scan), while
+/// packs without a manifest entry keep the legacy scan
+/// heuristic unchanged (first entry parsing as a v1
+/// [`dabi_scene_types::SceneFile`] with meshes, in pack-index
+/// order). See [`load_scene_from_pak_manifest`] for the full
+/// contract and error strings.
+pub fn load_scene_from_pak(bytes: &[u8]) -> Result<LoadedRuntimeScene, String> {
+    load_scene_from_pak_manifest(bytes)
 }
 
 /// Extract the `scene` query parameter from a URL search string
@@ -2659,9 +2983,45 @@ mod tests {
         );
     }
 
+    /// Serializes a one-mesh scene named `name` as a v1
+    /// `SceneFile` payload (the pack scene-entry shape).
+    fn named_scene_file_json(name: &str) -> Vec<u8> {
+        let scene = CanonicalScene {
+            name: name.to_owned(),
+            meshes: vec![MeshData::default()],
+            ..CanonicalScene::default()
+        };
+        serde_json::to_vec(&dabi_scene_types::SceneFile::new(scene))
+            .expect("named scene serializes")
+    }
+
+    /// Builds a valid v1 `export.json` manifest payload pointing
+    /// at `scene_key` for `target`, with one texture and one
+    /// audio reference (the full writer shape).
+    fn export_manifest_json_bytes(scene_key: &str, target: &str) -> Vec<u8> {
+        let texture_key =
+            dabi_assets::CookKey::compute(b"texture-bytes", "test", "1", "", 1, target);
+        let audio_key = dabi_assets::CookKey::compute(b"audio-bytes", "test", "1", "", 1, target);
+        serde_json::to_vec(&serde_json::json!({
+            "project": "testproj",
+            "target": target,
+            "scene_key": scene_key,
+            "textures": [
+                {"key": texture_key.as_str(), "source_index": 0, "bytes": 3}
+            ],
+            "audios": [
+                {"key": audio_key.as_str(), "source_index": 0, "bytes": 10}
+            ],
+            "format_version": 1,
+        }))
+        .expect("test manifest serializes")
+    }
+
     /// Builds a minimal export-style pack in memory: the Box scene
-    /// as the scene entry plus an `export.json`-style manifest
-    /// entry (a payload that must NOT parse as a scene).
+    /// as the scene entry plus a valid `export.json` manifest
+    /// entry pointing at it (the manifest-guided happy path; a
+    /// present-but-incomplete manifest is a strict error now, so
+    /// the manifest must carry every required field).
     fn test_pack_bytes() -> Vec<u8> {
         use dabi_assets::{CookKey, build_pack};
         let loaded = load_scene_any(&box_glb_path()).expect("real Box.glb must load");
@@ -2674,18 +3034,19 @@ mod tests {
             1,
             "desktop",
         );
-        let manifest_key = CookKey::compute(
-            b"dabi-export-manifest",
-            "dabi_export",
-            "1",
-            "",
-            1,
-            "desktop",
-        );
-        let manifest = br#"{"format_version":1,"project":"test"}"#.to_vec();
+        let manifest_key = export_manifest_key("desktop");
+        let manifest = serde_json::json!({
+            "project": "test",
+            "target": "desktop",
+            "scene_key": scene_key.as_str(),
+            "textures": [],
+            "audios": [],
+            "format_version": 1,
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest).expect("test manifest serializes");
         build_pack(&[
             (scene_key, scene_json.into_bytes()),
-            (manifest_key, manifest),
+            (manifest_key, manifest_bytes),
         ])
         .expect("test pack builds")
     }
@@ -2728,6 +3089,252 @@ mod tests {
         assert_eq!(loaded.source_path, pak_path);
         assert_eq!(loaded.mesh_index, 0);
         assert_eq!(loaded.scene.meshes.len(), 1);
+    }
+
+    #[test]
+    fn manifest_guided_load_prefers_manifest_scene_over_earlier_decoy() {
+        use dabi_assets::{CookKey, PackReader, build_pack};
+        let scene_key = CookKey::compute(b"scene-bytes", "test", "1", "", 1, "desktop");
+        let manifest_key = export_manifest_key("desktop");
+        // Find a decoy key sorting strictly before the real scene
+        // key (deterministic nonce search over computed keys), so
+        // the scan heuristic would pick the decoy by key order.
+        let mut decoy_key = None;
+        for nonce in 0..1000_u32 {
+            let candidate = CookKey::compute(
+                format!("decoy-{nonce}").as_bytes(),
+                "test",
+                "1",
+                "",
+                1,
+                "desktop",
+            );
+            if candidate.as_str() < scene_key.as_str() && candidate != manifest_key {
+                decoy_key = Some(candidate);
+                break;
+            }
+        }
+        let decoy_key = decoy_key.expect("decoy key search must find a smaller key");
+        assert!(
+            decoy_key.as_str() < scene_key.as_str(),
+            "precondition: decoy key {} must sort before scene key {}",
+            decoy_key.as_str(),
+            scene_key.as_str()
+        );
+        let bytes = build_pack(&[
+            (scene_key.clone(), named_scene_file_json("RealScene")),
+            (decoy_key, named_scene_file_json("DecoyScene")),
+            (
+                manifest_key,
+                export_manifest_json_bytes(scene_key.as_str(), "desktop"),
+            ),
+        ])
+        .expect("guided test pack builds");
+        // The scan alone resolves to the decoy (first in key
+        // order) — proving the manifest guidance is what wins.
+        let reader = PackReader::open(&bytes).expect("test pack opens");
+        let scanned = load_scene_from_pak_scan(&reader).expect("scan finds a scene");
+        assert_eq!(scanned.scene.name, "DecoyScene");
+
+        let guided = load_scene_from_pak_manifest(&bytes).expect("manifest-guided load works");
+        assert_eq!(guided.scene.name, "RealScene");
+        assert_eq!(guided.source_path, PathBuf::from("<pak>"));
+        // The legacy entry point is the same guided load (wrapper).
+        let via_wrapper = load_scene_from_pak(&bytes).expect("wrapper load works");
+        assert_eq!(via_wrapper.scene.name, "RealScene");
+
+        let reader = PackReader::open(&bytes).expect("test pack reopens");
+        let manifest = manifest_for_pack(&reader)
+            .expect("manifest lookup works")
+            .expect("desktop manifest present");
+        assert_eq!(manifest.scene_key, scene_key.as_str());
+        assert_eq!(manifest.target, "desktop");
+    }
+
+    #[test]
+    fn pak_without_manifest_falls_back_to_scan() {
+        use dabi_assets::{CookKey, PackReader, build_pack};
+        let scene_key = CookKey::compute(b"scene-bytes", "test", "1", "", 1, "desktop");
+        let bytes = build_pack(&[(scene_key, named_scene_file_json("ScannedScene"))])
+            .expect("scan-only test pack builds");
+        let reader = PackReader::open(&bytes).expect("test pack opens");
+        assert_eq!(
+            manifest_for_pack(&reader).expect("manifest lookup works"),
+            None,
+            "no manifest entry for either target"
+        );
+        let guided = load_scene_from_pak_manifest(&bytes).expect("scan fallback loads");
+        assert_eq!(guided.scene.name, "ScannedScene");
+        let via_wrapper = load_scene_from_pak(&bytes).expect("wrapper scan fallback loads");
+        assert_eq!(via_wrapper.scene.name, "ScannedScene");
+    }
+
+    #[test]
+    fn corrupt_manifest_is_strict_error_without_scan_fallback() {
+        use dabi_assets::{CookKey, PackReader, build_pack};
+        let scene_key = CookKey::compute(b"scene-bytes", "test", "1", "", 1, "desktop");
+        let bytes = build_pack(&[
+            (scene_key, named_scene_file_json("RealScene")),
+            (export_manifest_key("desktop"), b"not json {".to_vec()),
+        ])
+        .expect("corrupt-manifest test pack builds");
+        // The scene itself is scannable...
+        let reader = PackReader::open(&bytes).expect("test pack opens");
+        assert_eq!(
+            load_scene_from_pak_scan(&reader)
+                .expect("scan would find the scene")
+                .scene
+                .name,
+            "RealScene"
+        );
+        assert!(
+            manifest_for_pack(&reader).is_err(),
+            "corrupt manifest must Err"
+        );
+        // ...but the manifest-guided load refuses to fall back.
+        let error = load_scene_from_pak_manifest(&bytes)
+            .expect_err("corrupt manifest must Err, no scan fallback");
+        assert!(
+            error.contains("export manifest"),
+            "error must name the manifest: {error}"
+        );
+        let error =
+            load_scene_from_pak(&bytes).expect_err("wrapper must also refuse corrupt manifest");
+        assert!(error.contains("export manifest"), "error: {error}");
+    }
+
+    #[test]
+    fn manifest_format_version_99_is_rejected() {
+        use dabi_assets::{CookKey, build_pack};
+        let scene_key = CookKey::compute(b"scene-bytes", "test", "1", "", 1, "desktop");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&export_manifest_json_bytes(scene_key.as_str(), "desktop"))
+                .expect("valid manifest parses");
+        manifest["format_version"] = serde_json::json!(99);
+        let bytes = build_pack(&[
+            (scene_key, named_scene_file_json("RealScene")),
+            (
+                export_manifest_key("desktop"),
+                serde_json::to_vec(&manifest).expect("manifest serializes"),
+            ),
+        ])
+        .expect("test pack builds");
+        let error = load_scene_from_pak_manifest(&bytes).expect_err("version 99 must Err");
+        assert!(error.contains("format_version"), "error: {error}");
+        assert!(error.contains("99"), "error must name the version: {error}");
+    }
+
+    #[test]
+    fn manifest_missing_scene_key_is_rejected() {
+        use dabi_assets::{CookKey, build_pack};
+        let scene_key = CookKey::compute(b"scene-bytes", "test", "1", "", 1, "desktop");
+        let manifest = serde_json::json!({
+            "project": "testproj",
+            "target": "desktop",
+            "textures": [],
+            "audios": [],
+            "format_version": 1,
+        });
+        let bytes = build_pack(&[
+            (scene_key, named_scene_file_json("RealScene")),
+            (
+                export_manifest_key("desktop"),
+                serde_json::to_vec(&manifest).expect("manifest serializes"),
+            ),
+        ])
+        .expect("test pack builds");
+        let error = load_scene_from_pak_manifest(&bytes).expect_err("missing scene_key must Err");
+        assert!(error.contains("scene_key"), "error: {error}");
+    }
+
+    #[test]
+    fn manifest_scene_key_without_pack_entry_is_rejected() {
+        use dabi_assets::{CookKey, build_pack};
+        let ghost_key = CookKey::compute(b"ghost-scene", "test", "1", "", 1, "desktop");
+        let scene_key = CookKey::compute(b"scene-bytes", "test", "1", "", 1, "desktop");
+        let bytes = build_pack(&[
+            (scene_key, named_scene_file_json("RealScene")),
+            (
+                export_manifest_key("desktop"),
+                export_manifest_json_bytes(ghost_key.as_str(), "desktop"),
+            ),
+        ])
+        .expect("test pack builds");
+        let error = load_scene_from_pak_manifest(&bytes).expect_err("dangling scene_key must Err");
+        assert!(
+            error.contains(ghost_key.as_str()),
+            "error must contain the missing key {}: {error}",
+            ghost_key.as_str()
+        );
+    }
+
+    #[test]
+    fn mobile_manifest_key_guides_load() {
+        use dabi_assets::{CookKey, PackReader, build_pack};
+        let scene_key = CookKey::compute(b"scene-bytes", "test", "1", "", 1, "mobile");
+        let bytes = build_pack(&[
+            (scene_key.clone(), named_scene_file_json("MobileScene")),
+            (
+                export_manifest_key("mobile"),
+                export_manifest_json_bytes(scene_key.as_str(), "mobile"),
+            ),
+        ])
+        .expect("mobile test pack builds");
+        let reader = PackReader::open(&bytes).expect("test pack opens");
+        let manifest = manifest_for_pack(&reader)
+            .expect("manifest lookup works")
+            .expect("mobile manifest present");
+        assert_eq!(manifest.target, "mobile");
+        let loaded = load_scene_from_pak_manifest(&bytes).expect("mobile-guided load works");
+        assert_eq!(loaded.scene.name, "MobileScene");
+    }
+
+    #[test]
+    fn parse_export_manifest_valid_full_json() {
+        let valid = r#"{"project":"proj","target":"mobile","scene_key":"abc123","textures":[{"key":"aa","source_index":2,"bytes":34}],"audios":[{"key":"bb","source_index":1,"bytes":56}],"format_version":1}"#;
+        let parsed = parse_export_manifest(valid.as_bytes()).expect("valid manifest parses");
+        assert_eq!(parsed.project, "proj");
+        assert_eq!(parsed.target, "mobile");
+        assert_eq!(parsed.scene_key, "abc123");
+        assert_eq!(parsed.format_version, 1);
+        assert_eq!(parsed.textures.len(), 1);
+        assert_eq!(parsed.textures[0].key, "aa");
+        assert_eq!(parsed.textures[0].source_index, 2);
+        assert_eq!(parsed.textures[0].bytes, 34);
+        assert_eq!(parsed.audios.len(), 1);
+        assert_eq!(parsed.audios[0].key, "bb");
+        assert_eq!(parsed.audios[0].source_index, 1);
+        assert_eq!(parsed.audios[0].bytes, 56);
+    }
+
+    #[test]
+    fn parse_export_manifest_missing_fields_name_the_field() {
+        let valid = r#"{"project":"proj","target":"mobile","scene_key":"abc123","textures":[],"audios":[],"format_version":1}"#;
+        for field in [
+            "project",
+            "target",
+            "scene_key",
+            "format_version",
+            "textures",
+            "audios",
+        ] {
+            let mut value: serde_json::Value =
+                serde_json::from_str(valid).expect("valid manifest parses");
+            value
+                .as_object_mut()
+                .expect("manifest is an object")
+                .remove(field);
+            let bytes = serde_json::to_vec(&value).expect("manifest serializes");
+            let error = parse_export_manifest(&bytes).expect_err("missing field must Err");
+            assert!(
+                error.contains(field),
+                "missing {field} must Err naming it: {error}"
+            );
+        }
+        let invalid = parse_export_manifest(b"not json").expect_err("invalid JSON must Err");
+        assert!(invalid.contains("export manifest"), "error: {invalid}");
+        let non_object = parse_export_manifest(b"[1,2]").expect_err("non-object must Err");
+        assert!(non_object.contains("JSON object"), "error: {non_object}");
     }
 
     #[test]
@@ -3735,6 +4342,8 @@ mod tests {
     /// centred at y=-0.5).
     fn physics_test_scene() -> CanonicalScene {
         let node = |name: &str, translation: [f32; 3]| NodeData {
+            prefab_source: None,
+            prefab_overrides: Vec::new(),
             name: name.to_owned(),
             translation,
             rotation_xyzw: [0.0, 0.0, 0.0, 1.0],

@@ -216,6 +216,7 @@ pub fn import_fbx(bytes: &[u8]) -> Result<ImportOutcome, ImportError> {
     note_unsupported_scene_features(scene, &mut diagnostics);
 
     let scene_out = CanonicalScene {
+        prefabs: Vec::new(),
         name: FBX_SCENE_NAME.to_owned(),
         nodes,
         meshes,
@@ -1027,6 +1028,8 @@ fn convert_nodes(
             }
         }
         out.push(NodeData {
+            prefab_source: None,
+            prefab_overrides: Vec::new(),
             name: raw_name.to_owned(),
             translation,
             rotation_xyzw,

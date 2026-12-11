@@ -23,12 +23,18 @@
 
 #![forbid(unsafe_code)]
 
-use dabi_asset_types::CanonicalScene;
+use dabi_asset_types::{CanonicalScene, PrefabData};
 use serde::{Deserialize, Serialize};
 
 /// Current `.dabiscene` format version written by
 /// [`SceneFile::new`] and required by [`SceneFile::validate`].
 pub const SCENE_FORMAT_VERSION: u32 = 1;
+
+/// Current `.dabiprefab` format version written by
+/// [`PrefabFile::new`] and required by the prefab loader in
+/// `dabi_scene` (whose error is its own
+/// `UnsupportedPrefabVersion` variant).
+pub const PREFAB_FORMAT_VERSION: u32 = 1;
 
 /// The only supported `.dabiproject` manifest `format_version`
 /// (v1, as written by `dabi new`).
@@ -112,6 +118,29 @@ impl SceneFile {
             Ok(())
         } else {
             Err(SceneFormatError::UnsupportedVersion(self.format_version))
+        }
+    }
+}
+
+/// A versioned prefab file: the `.dabiprefab` envelope (prefab slice).
+/// Serializes as JSON with `format_version` first, then `prefab`
+/// (mirrors [`SceneFile`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrefabFile {
+    /// Schema version of the envelope; see [`PREFAB_FORMAT_VERSION`].
+    pub format_version: u32,
+    /// The persisted prefab (name + template scene).
+    pub prefab: PrefabData,
+}
+
+impl PrefabFile {
+    /// Wraps `prefab` in an envelope stamped with
+    /// [`PREFAB_FORMAT_VERSION`].
+    #[must_use]
+    pub fn new(prefab: PrefabData) -> Self {
+        Self {
+            format_version: PREFAB_FORMAT_VERSION,
+            prefab,
         }
     }
 }
@@ -207,6 +236,28 @@ mod tests {
         );
         let back: ProjectManifest = serde_json::from_str(&json).expect("manifest parses back");
         assert_eq!(back, manifest);
+    }
+
+    #[test]
+    fn prefab_file_stamps_version_and_roundtrips() {
+        let prefab = PrefabData {
+            name: "crate".to_owned(),
+            template: CanonicalScene {
+                name: "crate_template".to_owned(),
+                ..CanonicalScene::default()
+            },
+        };
+        let file = PrefabFile::new(prefab.clone());
+        assert_eq!(file.format_version, PREFAB_FORMAT_VERSION);
+        assert_eq!(file.format_version, 1);
+        let text = serde_json::to_string_pretty(&file).expect("prefab serializes");
+        assert!(
+            text.find("\"format_version\"").expect("fv field")
+                < text.find("\"prefab\"").expect("prefab field"),
+            "format_version must precede prefab: {text}"
+        );
+        let back: PrefabFile = serde_json::from_str(&text).expect("prefab parses back");
+        assert_eq!(back, file);
     }
 
     #[test]

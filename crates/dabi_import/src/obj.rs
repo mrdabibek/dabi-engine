@@ -105,6 +105,7 @@ pub fn import_obj(obj_text: &str, mtl_text: Option<&str>) -> Result<ImportOutcom
     state.push_summary_diagnostics();
 
     let scene = CanonicalScene {
+        prefabs: Vec::new(),
         name: OBJ_SCENE_NAME.to_owned(),
         nodes: Vec::new(),
         meshes: state.meshes,

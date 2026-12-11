@@ -1134,6 +1134,7 @@ pub fn starter_scene() -> dabi_asset_types::CanonicalScene {
         ..NodeData::default()
     };
     dabi_asset_types::CanonicalScene {
+        prefabs: Vec::new(),
         name: "main".to_owned(),
         nodes: vec![node],
         meshes: vec![mesh],

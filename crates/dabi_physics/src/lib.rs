@@ -99,9 +99,39 @@
 //! **not** use `max_slope_climb`, so a surface steeper than the climb
 //! limit can still report grounded while blocking/climbing fails.
 //!
-//! # Limitations (slice 1 + character slice)
+//! # Joints (v1)
 //!
-//! No joints, vehicles, sensors/events, queries, 2D world, debug
+//! [`PhysicsWorld::spawn_joint`] creates a Rapier impulse joint
+//! between two existing bodies, either [`JointKind::Fixed`] (weld:
+//! all six relative degrees of freedom locked — a spherical joint
+//! plus an orientation lock) or [`JointKind::Spherical`]
+//! (ball-and-socket: the two anchor points coincide, relative
+//! rotation free). Anchors are in **body-local** space:
+//! `anchor_a` is a point fixed in body A's local frame, `anchor_b`
+//! in body B's; at spawn their world positions should coincide for
+//! a slack-free joint (the solver pulls them together otherwise —
+//! for [`JointKind::Fixed`] that means anchoring both centres of
+//! two separated bodies welds their centres together, measured in
+//! `tests/joints.rs`; the weld preserves the offset only when the
+//! anchor points coincide at spawn).
+//! V1 sets only the anchor translations of the Rapier local frames
+//! (identity local-frame orientations; no relative-rotation offset
+//! beyond the anchors), so a fixed joint preserves the bodies'
+//! relative orientation as identity-relative — spawn the bodies
+//! already in the relative pose you want welded.
+//! [`JointDesc::collide_connected`] maps to Rapier's joint
+//! `contacts_enabled`: `false` disables contact generation between
+//! the two connected bodies (they can pass through each other),
+//! `true` leaves their colliders interacting normally.
+//! [`PhysicsWorld::despawn_body`] removes every joint touching the
+//! body (cascade); the other endpoint survives, unconstrained by
+//! that joint. No joint limits, motors, springs, ropes, enabled
+//! toggles, rewiring, or joint-impulse queries in v1 — those arrive
+//! as their own slices, not as placeholder API.
+//!
+//! # Limitations (slice 1 + character + joints slices)
+//!
+//! No vehicles, sensors/events, queries, 2D world, debug
 //! rendering, or snapshot/serialization yet — each arrives as its own
 //! slice with its own probe (ADR-0009). `spawn_body` still cannot
 //! create kinematic bodies; kinematics exist only for characters.
@@ -113,10 +143,10 @@
 
 use rapier3d::control::{CharacterLength, KinematicCharacterController};
 use rapier3d::prelude::{
-    CCDSolver, ColliderBuilder, ColliderSet, DefaultBroadPhase, ImpulseJointSet,
-    IntegrationParameters, IslandManager, MultibodyJointSet, NarrowPhase, PhysicsPipeline, Pose,
-    QueryFilter, RigidBody, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Rotation, SoftBodySet,
-    Vector,
+    CCDSolver, ColliderBuilder, ColliderSet, DefaultBroadPhase, FixedJointBuilder,
+    ImpulseJointHandle, ImpulseJointSet, IntegrationParameters, IslandManager, MultibodyJointSet,
+    NarrowPhase, PhysicsPipeline, Pose, QueryFilter, RigidBody, RigidBodyBuilder, RigidBodyHandle,
+    RigidBodySet, Rotation, SoftBodySet, SphericalJointBuilder, Vector,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -322,6 +352,63 @@ struct CharacterState {
     last_move: Option<CharacterMove>,
 }
 
+/// Sequential joint identifier owned by this facade.
+///
+/// Ids are handed out `0, 1, 2, …` in spawn order and are never reused
+/// within a [`PhysicsWorld`]: a removed joint's id stays invalid
+/// forever, so stale ids fail loudly with
+/// [`PhysicsError::UnknownJoint`] instead of silently aliasing a
+/// newer joint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JointId(pub u32);
+
+impl fmt::Display for JointId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "JointId({})", self.0)
+    }
+}
+
+/// Which impulse-joint constraint [`PhysicsWorld::spawn_joint`]
+/// installs between two bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JointKind {
+    /// Weld: locks all relative translation *and* rotation (Rapier
+    /// `FixedJoint`, all six axes locked).
+    Fixed,
+    /// Ball-and-socket: locks relative translation at the anchor
+    /// point only; relative rotation is free (Rapier
+    /// `SphericalJoint`, linear axes locked, angular axes free).
+    Spherical,
+}
+
+/// Description of a joint to spawn with [`PhysicsWorld::spawn_joint`].
+///
+/// Anchors are body-local points (meters): `anchor_a` is fixed in
+/// body A's local frame, `anchor_b` in body B's. This facade sets
+/// no local-frame orientation (identity in both frames — see the
+/// crate-level Joints section), so for [`JointKind::Fixed`] the
+/// bodies' spawn relative orientation is the welded orientation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JointDesc {
+    /// First endpoint body.
+    pub body_a: BodyId,
+    /// Second endpoint body; must differ from `body_a`.
+    pub body_b: BodyId,
+    /// Constraint kind to install.
+    pub kind: JointKind,
+    /// Anchor point in body A's local space (meters); every
+    /// component must be finite.
+    pub anchor_a: [f32; 3],
+    /// Anchor point in body B's local space (meters); every
+    /// component must be finite.
+    pub anchor_b: [f32; 3],
+    /// Whether contacts between the two connected bodies are
+    /// enabled (Rapier joint `contacts_enabled`). `false` lets the
+    /// connected bodies pass through each other; `true` leaves
+    /// their colliders interacting normally.
+    pub collide_connected: bool,
+}
+
 /// Errors returned by [`PhysicsWorld`] operations.
 #[derive(Debug, thiserror::Error)]
 pub enum PhysicsError {
@@ -340,6 +427,16 @@ pub enum PhysicsError {
     /// instead of silently treating it as a character.
     #[error("body {0} is not a character")]
     NotCharacter(BodyId),
+    /// The [`JointId`] does not refer to a live joint in this world
+    /// (never spawned, already removed, or removed by a
+    /// [`PhysicsWorld::despawn_body`] cascade; ids are never reused).
+    #[error("unknown joint {0}")]
+    UnknownJoint(JointId),
+    /// A joint description failed validation (non-finite anchor
+    /// component, or a body jointed to itself). The payload names
+    /// the specific problem.
+    #[error("invalid joint: {0}")]
+    InvalidJoint(&'static str),
 }
 
 /// ECS component pairing an entity with its facade body.
@@ -362,6 +459,15 @@ struct BodyEntry {
     handle: RigidBodyHandle,
     /// Effective CCD request (dynamic bodies only).
     ccd: bool,
+}
+
+/// One live-joint record in the facade's id table. The Rapier
+/// handle stays private; only the sequential [`JointId`] is public.
+#[derive(Debug, Clone, Copy)]
+struct JointEntry {
+    handle: ImpulseJointHandle,
+    body_a: BodyId,
+    body_b: BodyId,
 }
 
 /// A physics world: Rapier's distinct components (pipeline, islands,
@@ -395,6 +501,11 @@ pub struct PhysicsWorld {
     /// are removed on despawn; presence in this map is what makes a
     /// body a character for `move_character`/`character_grounded`.
     characters: HashMap<BodyId, CharacterState>,
+    /// Joint id table: index is `JointId.0`; `None` after removal
+    /// (including despawn cascades). Append only — ids are never
+    /// reused, mirroring `entries`.
+    joint_entries: Vec<Option<JointEntry>>,
+    live_joint_count: usize,
 }
 
 impl Default for PhysicsWorld {
@@ -447,6 +558,8 @@ impl PhysicsWorld {
             live_count: 0,
             ccd_body_count: 0,
             characters: HashMap::new(),
+            joint_entries: Vec::new(),
+            live_joint_count: 0,
         }
     }
 
@@ -712,8 +825,9 @@ impl PhysicsWorld {
         Ok(state.last_move.is_some_and(|last| last.grounded))
     }
 
-    /// Remove a body and its collider from the world. The id is never
-    /// reused; later operations on it return
+    /// Remove a body and its collider from the world, cascading to
+    /// every joint touching it (see the crate-level Joints section).
+    /// The id is never reused; later operations on it return
     /// [`PhysicsError::UnknownBody`].
     ///
     /// # Errors
@@ -733,6 +847,29 @@ impl PhysicsWorld {
         if entry.ccd {
             self.ccd_body_count = self.ccd_body_count.saturating_sub(1);
         }
+        // Cascade: remove every joint touching this body from the
+        // facade table and the Rapier joint set, so no joint id
+        // outlives its endpoint. (Rapier's body removal below would
+        // also drop the Rapier-side joints; clearing ours first
+        // keeps the two tables in lockstep and the count exact.)
+        let doomed: Vec<usize> = self
+            .joint_entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, joint)| {
+                joint
+                    .filter(|joint| joint.body_a == id || joint.body_b == id)
+                    .map(|_| index)
+            })
+            .collect();
+        for index in doomed {
+            if let Some(slot) = self.joint_entries.get_mut(index)
+                && let Some(joint) = slot.take()
+            {
+                let _removed = self.impulse_joints.remove(joint.handle, true);
+                self.live_joint_count = self.live_joint_count.saturating_sub(1);
+            }
+        }
         self.bodies.remove(
             entry.handle,
             &mut self.islands,
@@ -749,6 +886,103 @@ impl PhysicsWorld {
     #[must_use]
     pub const fn body_count(&self) -> usize {
         self.live_count
+    }
+
+    /// Spawn a joint between two live bodies from `desc` (see the
+    /// crate-level Joints section for anchor spaces, the identity
+    /// local-frame orientation limitation, and the contact flag).
+    /// On success returns the joint's sequential [`JointId`];
+    /// nothing is spawned on error.
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::InvalidJoint`] if any anchor component is
+    /// non-finite, or if `body_a == body_b` (a body cannot joint to
+    /// itself); [`PhysicsError::UnknownBody`] (naming the offending
+    /// endpoint) if either body is not live in this world.
+    pub fn spawn_joint(&mut self, desc: &JointDesc) -> Result<JointId, PhysicsError> {
+        if !desc.anchor_a.iter().all(|component| component.is_finite())
+            || !desc.anchor_b.iter().all(|component| component.is_finite())
+        {
+            return Err(PhysicsError::InvalidJoint(
+                "anchor components must be finite",
+            ));
+        }
+        let entry_a = *self.entry(desc.body_a)?;
+        let entry_b = *self.entry(desc.body_b)?;
+        if desc.body_a == desc.body_b {
+            return Err(PhysicsError::InvalidJoint("body cannot joint to itself"));
+        }
+        // Reserve the id before mutating Rapier state so the
+        // id-space overflow cannot leak a half-spawned joint
+        // (mirrors `spawn_body`).
+        let raw_id = u32::try_from(self.joint_entries.len())
+            .map_err(|_| PhysicsError::InvalidJoint("joint id space exhausted"))?;
+        let id = JointId(raw_id);
+
+        let anchor_a = Vector::new(desc.anchor_a[0], desc.anchor_a[1], desc.anchor_a[2]);
+        let anchor_b = Vector::new(desc.anchor_b[0], desc.anchor_b[1], desc.anchor_b[2]);
+        // Rapier 0.36.1: FixedJointBuilder/SphericalJointBuilder set
+        // the GenericJoint local frames' translations via
+        // local_anchor1/2 (frame orientations stay identity) and
+        // contacts_enabled; inserting converts into GenericJoint.
+        let handle = match desc.kind {
+            JointKind::Fixed => self.impulse_joints.insert(
+                entry_a.handle,
+                entry_b.handle,
+                FixedJointBuilder::new()
+                    .local_anchor1(anchor_a)
+                    .local_anchor2(anchor_b)
+                    .contacts_enabled(desc.collide_connected)
+                    .build(),
+                true,
+            ),
+            JointKind::Spherical => self.impulse_joints.insert(
+                entry_a.handle,
+                entry_b.handle,
+                SphericalJointBuilder::new()
+                    .local_anchor1(anchor_a)
+                    .local_anchor2(anchor_b)
+                    .contacts_enabled(desc.collide_connected)
+                    .build(),
+                true,
+            ),
+        };
+
+        self.live_joint_count = self.live_joint_count.saturating_add(1);
+        self.joint_entries.push(Some(JointEntry {
+            handle,
+            body_a: desc.body_a,
+            body_b: desc.body_b,
+        }));
+        Ok(id)
+    }
+
+    /// Remove a joint by id, waking both endpoint bodies. The id is
+    /// never reused; later operations on it return
+    /// [`PhysicsError::UnknownJoint`].
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::UnknownJoint`] if `id` is not a live joint
+    /// (never spawned, already removed, or removed by a
+    /// [`PhysicsWorld::despawn_body`] cascade).
+    pub fn remove_joint(&mut self, id: JointId) -> Result<(), PhysicsError> {
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        let slot = self
+            .joint_entries
+            .get_mut(index)
+            .ok_or(PhysicsError::UnknownJoint(id))?;
+        let entry = slot.take().ok_or(PhysicsError::UnknownJoint(id))?;
+        let _removed = self.impulse_joints.remove(entry.handle, true);
+        self.live_joint_count = self.live_joint_count.saturating_sub(1);
+        Ok(())
+    }
+
+    /// Number of live joints in this world.
+    #[must_use]
+    pub const fn joint_count(&self) -> usize {
+        self.live_joint_count
     }
 
     /// Current world-space position `[x, y, z]` (meters) of a body,

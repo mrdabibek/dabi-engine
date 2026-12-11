@@ -74,6 +74,15 @@
 //! `Alpha` variant (ADR-0012 Decision 5 prerequisite for `dabi_ui`
 //! glyph atlases) alpha-blends, back-compatibly.
 //!
+//! CPU particle slice (additive, v1): [`ParticleSystem`] simulates
+//! [`Particle`]s on the CPU (semi-implicit Euler, exponential drag,
+//! linear alpha fade-out, deterministic seeded
+//! [`ParticleSystem::emit_burst`]) and renders them as
+//! camera-facing billboard sprites through the unchanged batched
+//! sprite path ([`ParticleSystem::build_draws`] /
+//! [`render_particles_offscreen`]). No new pipeline: existing
+//! sprite/mesh renders are byte-identical.
+//!
 //! Metallic-roughness PBR slice (additive, non-skinned v1): a
 //! Cook-Torrance direct-lighting pipeline ([`PBR_WGSL`] /
 //! [`PbrRenderer`] / [`PbrMeshDraw`]) coexisting with the lambert
@@ -183,6 +192,12 @@ pub use dabi_math::Mat4;
 /// Re-exported 2D transform (via `dabi_math`), converted to a sprite
 /// `MVP` by [`sprite_mvp`].
 pub use dabi_math::Transform2;
+
+/// CPU particle system (v1): [`Particle`] pool simulated on the CPU
+/// ([`ParticleSystem`]) and drawn as camera-facing billboards
+/// through the batched sprite path — see the `particles` module.
+pub mod particles;
+pub use particles::{Particle, ParticleSystem, render_particles_offscreen};
 
 /// Dark-blue clear color, matching the `dabi_platform` clear-window demo.
 ///

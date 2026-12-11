@@ -230,7 +230,12 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | Arena replication sim (snapshot codec + 8-client headless) | VERIFIED (headless) | lead re-run identical: max_divergence 0.009953m, snapshots 94–100/100, bit-deterministic |
 | Directional shadow map (PBR key light, PCF) | VERIFIED (scoped) | shadow pixel [115,118,123] vs lit [230,230,230] measured; existing PBR pixels unchanged (bias+front-cull) |
 
-Workspace gate: 1095 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Physics joints (fixed/spherical) | VERIFIED (scoped) | pendulum distance 2.0001 measured; fixed-frame coincidence semantics pinned by tripwire test |
+| UI caret movement + virtual list + particles + audio buses/pan | VERIFIED (headless) | caret unicode/click tests; list virtualization GPU-verified; particle centroid measured; pan center-unity deviation documented |
+| Prefab system v1 (types/scene/editor instantiate+extract) | VERIFIED (headless) | remap-exact instantiate tests; skin extraction all-or-nothing documented |
+| Runtime manifest-guided pak load | VERIFIED (headless Chromium) | decoy-beating guided load + strict corrupt-manifest tests |
+
+Workspace gate: 1161 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -239,7 +244,8 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Prefab system v1 (canonical prefabs + editor instantiate/override basics)
-and physics joints in `dabi_physics` (fixed/spherical, pendulum measured) —
-parallel. GPU ASTC upload remains blocked (no ARM device; emulator
-translation only). Windowed runtime still needs user-desktop confirmation.
+Prefab override editing UI (inspector), snapshot delta compression in
+`dabi_net`, terrain mesh generation in `dabi_render`, runtime spatial audio
+(camera-relative pan/gain) — four parallel slices. GPU ASTC upload remains
+blocked (no ARM device; emulator translation only). Windowed runtime still
+needs user-desktop confirmation.
