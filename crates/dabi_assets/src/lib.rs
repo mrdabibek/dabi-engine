@@ -76,6 +76,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod pack;
+
+pub use pack::{
+    PACK_VERSION, PackError, PackIndexEntry, PackReader, build_pack, read_pack_file,
+    write_pack_file,
+};
+
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Write};

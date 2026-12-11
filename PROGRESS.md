@@ -101,9 +101,13 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | Blender converter worker `dabi_import_worker` (ADR-0007) | VERIFIED | lead re-run: cube.fbx -> 1964 B GLB -> asset_gallery render 52549 px; -Y autoexec-off, argv-only, timeout-kill, staged publish, fake-blender tests (28) |
 | Automated golden comparison | VERIFIED | byte-exact on RTX 3070 (adapter-gated skip elsewhere) |
 
-Workspace gate: 366 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| `.dabipak` bundle v1 (in `dabi_assets::pack`) | VERIFIED (scoped) | 16 tests; deterministic sorted index, SHA-256 payload checks, overlap/OOB validation |
+| egui editor-stack probe | VERIFIED (research) | egui 0.38 requires wgpu ^30 — NO wgpu-31-compatible release exists (compile probes A/B/C); ADR-0008 PROPOSED: manual egui-wgpu in our loop + workspace pin rollback 31→30.0.2 |
+
+Workspace gate: 382 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 ## Next action
 
-`.dabipak` bundle format (in `dabi_assets`) + Phase 3 egui feasibility probe
-(parallel). ASTC Stage-3 and editor MVP after.
+Execute ADR-0008: roll workspace wgpu 31.0.1 → 30.0.2, re-verify platform/render
+incl. golden pixels (explain any diff before touching baselines), accept ADR;
+then Phase 3 first editor slice (egui shell in `run_windowed` host).
