@@ -125,6 +125,9 @@ pub fn import_fbx(bytes: &[u8]) -> Result<ImportOutcome, ImportError> {
         nodes,
         meshes,
         materials,
+        textures: Vec::new(),
+        animations: Vec::new(),
+        skins: Vec::new(),
     };
     let report = ImportReport {
         mesh_count: scene_out.mesh_count(),
@@ -338,6 +341,8 @@ fn convert_mesh(
         indices,
         bounds_min,
         bounds_max,
+        uvs: Vec::new(),
+        material: None,
     }))
 }
 
@@ -549,6 +554,7 @@ fn convert_materials(scene: &ufbx::Scene, diagnostics: &mut Vec<String>) -> Vec<
         out.push(MaterialData {
             name: raw_name.to_owned(),
             base_color_factor,
+            base_color_texture: None,
         });
     }
     out

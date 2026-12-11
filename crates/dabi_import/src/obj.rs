@@ -95,6 +95,9 @@ pub fn import_obj(obj_text: &str, mtl_text: Option<&str>) -> Result<ImportOutcom
         nodes: Vec::new(),
         meshes: state.meshes,
         materials: state.materials,
+        textures: Vec::new(),
+        animations: Vec::new(),
+        skins: Vec::new(),
     };
     let report = ImportReport {
         mesh_count: scene.mesh_count(),
@@ -303,6 +306,7 @@ fn parse_mtl(
                     materials.push(MaterialData {
                         name: name.clone(),
                         base_color_factor: white,
+                        base_color_texture: None,
                     });
                     by_name.insert(name, material_index);
                     Some(material_index)
@@ -472,6 +476,8 @@ impl ObjParseState {
                 indices: builder.indices,
                 bounds_min,
                 bounds_max,
+                uvs: Vec::new(),
+                material: None,
             });
         }
     }
@@ -511,6 +517,7 @@ impl ObjParseState {
             self.materials.push(MaterialData {
                 name: name.clone(),
                 base_color_factor: MaterialData::default().base_color_factor,
+                base_color_texture: None,
             });
             self.material_by_name.insert(name, material_index);
         }

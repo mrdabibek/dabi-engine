@@ -1162,6 +1162,8 @@ mod tests {
             indices: vec![0, 1, 2],
             bounds_min: [-0.8, -0.8, 0.0],
             bounds_max: [0.8, 0.8, 0.0],
+            uvs: Vec::new(),
+            material: None,
         }
     }
 

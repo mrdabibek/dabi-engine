@@ -14,12 +14,16 @@
 //! translations, and scales are in meters; rotations are unit quaternions in
 //! `(x, y, z, w)` order.
 //!
-//! # Scope (Phase 1)
+//! # Scope
 //!
-//! This slice represents nodes, meshes (positions / normals / indices), and
-//! material base-color factors. Textures, skins, animations, morph targets,
-//! cameras, and lights are not represented yet; importers must report such
-//! source data as diagnostics rather than silently dropping it (spec §6.3).
+//! Phase 1: nodes, meshes (positions / normals / indices), material
+//! base-color factors. Phase 2 (ADR-0005, additive `#[serde(default)]`
+//! fields so `.dabiscene` v1 stays loadable): per-mesh UVs + material
+//! binding, scene textures, glTF-shaped animations, skin representation.
+//! Importers must report still-unrepresented source data (morphs, cameras,
+//! lights, sampler state) as diagnostics rather than silently dropping it
+//! (spec §6.3). Downgrade note: old binaries reading new JSON silently drop
+//! the additive fields (acceptable pre-1.0; see ADR-0005).
 
 #![forbid(unsafe_code)]
 
@@ -58,6 +62,13 @@ pub struct MeshData {
     pub bounds_min: [f32; 3],
     /// Largest corner of the axis-aligned bounds (`[0, 0, 0]` when empty).
     pub bounds_max: [f32; 3],
+    /// Per-vertex UVs parallel to `positions`; empty = no UVs (ADR-0005).
+    /// Invariant (importer-enforced): either empty or `len == positions.len()`.
+    #[serde(default)]
+    pub uvs: Vec<[f32; 2]>,
+    /// Index into the owning scene's `materials`, or `None` (ADR-0005).
+    #[serde(default)]
+    pub material: Option<usize>,
 }
 
 impl MeshData {
@@ -95,6 +106,59 @@ impl MeshData {
     pub fn vertex_count(&self) -> usize {
         self.positions.len()
     }
+
+    /// Whether UVs are present (non-empty; see the `uvs` invariant).
+    #[inline]
+    #[must_use]
+    pub fn has_uvs(&self) -> bool {
+        !self.uvs.is_empty()
+    }
+}
+
+/// Texture color space (ADR-0005). glTF base-color textures are sRGB by
+/// spec; sources that do not label maps must use `Unknown`, not guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ColorSpace {
+    /// sRGB-encoded texture data.
+    SRgb,
+    /// Linear texture data.
+    Linear,
+    /// Source did not label the color space.
+    #[default]
+    Unknown,
+}
+
+/// Where a texture's pixel data lives (ADR-0005).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum TextureSource {
+    /// Bytes copied out of the source container at import time.
+    Embedded {
+        /// Raw encoded image bytes (e.g. PNG/JPEG as stored in source).
+        bytes: Vec<u8>,
+        /// Source MIME type when known (glTF `mimeType`; FBX has none).
+        mime: Option<String>,
+    },
+    /// Path relative to the scene/source root; never fetched by import.
+    External {
+        /// Relative path recorded from the source, unresolved.
+        relative_path: String,
+    },
+}
+
+/// A canonical texture referenced by materials (ADR-0005).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextureData {
+    /// Texture/image name (empty when the source provides none).
+    pub name: String,
+    /// Where the pixel data lives.
+    pub source: TextureSource,
+    /// Decoded width when known without decoding; `None` in Phase 2
+    /// importers (glTF/FBX core objects carry no dims — ADR-0005).
+    pub width: Option<u32>,
+    /// Decoded height when known; see `width`.
+    pub height: Option<u32>,
+    /// Color space of the data (see [`ColorSpace`]).
+    pub color_space: ColorSpace,
 }
 
 /// A canonical material: only the glTF-style PBR base-color factor is
@@ -107,14 +171,19 @@ pub struct MaterialData {
     pub name: String,
     /// Linear RGBA base-color factor, components expected in `0.0..=1.0`.
     pub base_color_factor: [f32; 4],
+    /// Index into the owning scene's `textures` (base-color map), or
+    /// `None` (ADR-0005).
+    #[serde(default)]
+    pub base_color_texture: Option<usize>,
 }
 
 impl Default for MaterialData {
-    /// Default material: empty name, opaque white `(1, 1, 1, 1)`.
+    /// Default material: empty name, opaque white `(1, 1, 1, 1)`, no texture.
     fn default() -> Self {
         Self {
             name: String::new(),
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            base_color_texture: None,
         }
     }
 }
@@ -171,6 +240,104 @@ pub struct CanonicalScene {
     pub meshes: Vec<MeshData>,
     /// All canonical materials, in source order.
     pub materials: Vec<MaterialData>,
+    /// All canonical textures (ADR-0005); material `base_color_texture`
+    /// indices refer here.
+    #[serde(default)]
+    pub textures: Vec<TextureData>,
+    /// All canonical animation clips (ADR-0005).
+    #[serde(default)]
+    pub animations: Vec<AnimClip>,
+    /// All canonical skins (ADR-0005 representation; execution deferred).
+    #[serde(default)]
+    pub skins: Vec<SkinData>,
+}
+
+/// Which node property an [`AnimChannel`] animates (ADR-0005; glTF paths).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnimPath {
+    /// Node translation values (`Vec<[f32; 3]>` outputs).
+    Translation,
+    /// Node rotation quaternions `(x, y, z, w)` (`Vec<[f32; 4]>` outputs).
+    Rotation,
+    /// Node scale values (`Vec<[f32; 3]>` outputs).
+    Scale,
+    /// Morph-target weights (`Vec<f32>` outputs); morphs not yet imported.
+    Weights,
+}
+
+/// Sampler interpolation mode (ADR-0005; glTF values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Interpolation {
+    /// Hold each value until the next keyframe.
+    Step,
+    /// Linear interpolation between keyframes.
+    #[default]
+    Linear,
+    /// Cubic Hermite spline (glTF Appendix C in/value/out triples).
+    CubicSpline,
+}
+
+/// Typed sampler outputs (ADR-0005): the variant must match the consuming
+/// channel's [`AnimPath`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AnimOutputs {
+    /// Translation keyframe values.
+    Translation(Vec<[f32; 3]>),
+    /// Rotation quaternion keyframes `(x, y, z, w)`.
+    Rotation(Vec<[f32; 4]>),
+    /// Scale keyframe values.
+    Scale(Vec<[f32; 3]>),
+    /// Morph weight keyframe values (flattened per keyframe).
+    Weights(Vec<f32>),
+}
+
+/// A timed keyframe sampler (ADR-0005): `times` ascending seconds,
+/// `outputs` holding one value set per time (triples for `CubicSpline`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnimSampler {
+    /// Keyframe times in seconds, ascending.
+    pub times: Vec<f32>,
+    /// Interpolation between keyframes.
+    pub interpolation: Interpolation,
+    /// Typed keyframe outputs.
+    pub outputs: AnimOutputs,
+}
+
+/// Binds one sampler to a node property (ADR-0005).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnimChannel {
+    /// Index into the owning scene's `nodes`.
+    pub target_node: usize,
+    /// Which node property is animated.
+    pub path: AnimPath,
+    /// Index into the owning clip's `samplers`.
+    pub sampler: usize,
+}
+
+/// A canonical animation clip (ADR-0005; glTF-shaped channels/samplers).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AnimClip {
+    /// Clip name (empty when the source provides none).
+    pub name: String,
+    /// Channels binding samplers to node properties.
+    pub channels: Vec<AnimChannel>,
+    /// Keyframe samplers.
+    pub samplers: Vec<AnimSampler>,
+}
+
+/// A canonical skin (ADR-0005 representation sketch; skinning execution is
+/// deferred — matrix layout/order must be pinned by the skin slice with a
+/// nontrivial-transform fixture before importers fill these).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SkinData {
+    /// Skin name (empty when the source provides none).
+    pub name: String,
+    /// Joint node indices, in joint order.
+    pub joints: Vec<usize>,
+    /// Inverse bind matrices per joint (layout TBD by the skin slice).
+    pub inverse_bind_matrices: Vec<[f32; 16]>,
+    /// Common-root node index, if known.
+    pub skeleton: Option<usize>,
 }
 
 impl CanonicalScene {
@@ -199,6 +366,27 @@ impl CanonicalScene {
     /// [`MeshData::triangle_count`]).
     pub fn triangle_count(&self) -> usize {
         self.meshes.iter().map(MeshData::triangle_count).sum()
+    }
+
+    /// Number of textures (ADR-0005).
+    #[inline]
+    #[must_use]
+    pub fn texture_count(&self) -> usize {
+        self.textures.len()
+    }
+
+    /// Number of animation clips (ADR-0005).
+    #[inline]
+    #[must_use]
+    pub fn animation_count(&self) -> usize {
+        self.animations.len()
+    }
+
+    /// Number of skins (ADR-0005).
+    #[inline]
+    #[must_use]
+    pub fn skin_count(&self) -> usize {
+        self.skins.len()
     }
 }
 
@@ -304,5 +492,62 @@ mod tests {
         assert_eq!(scene.mesh_count(), 1);
         assert_eq!(scene.material_count(), 1);
         assert_eq!(scene.triangle_count(), 2);
+        assert_eq!(scene.texture_count(), 0);
+        assert_eq!(scene.animation_count(), 0);
+        assert_eq!(scene.skin_count(), 0);
+    }
+
+    #[test]
+    fn phase2_defaults_are_empty() {
+        let mesh = MeshData::default();
+        assert!(!mesh.has_uvs());
+        assert_eq!(mesh.material, None);
+        assert_eq!(MaterialData::default().base_color_texture, None);
+        assert_eq!(ColorSpace::default(), ColorSpace::Unknown);
+        assert_eq!(Interpolation::default(), Interpolation::Linear);
+    }
+
+    #[test]
+    fn pre_phase2_json_still_loads() {
+        // JSON written before the ADR-0005 fields existed (no uvs/material/
+        // textures/animations/skins keys) must deserialize with defaults.
+        let old_json = r#"{"name":"legacy","nodes":[],"meshes":[{"name":"m","positions":[[0.0,0.0,0.0]],"normals":[[0.0,0.0,1.0]],"indices":[0],"bounds_min":[0.0,0.0,0.0],"bounds_max":[0.0,0.0,0.0]}],"materials":[{"name":"red","base_color_factor":[1.0,0.0,0.0,1.0]}]}"#;
+        let scene: CanonicalScene =
+            serde_json::from_str(old_json).expect("legacy scene JSON must load");
+        assert_eq!(scene.name, "legacy");
+        assert_eq!(scene.meshes[0].uvs, Vec::<[f32; 2]>::new());
+        assert_eq!(scene.meshes[0].material, None);
+        assert_eq!(scene.materials[0].base_color_texture, None);
+        assert_eq!(scene.textures, Vec::<TextureData>::new());
+        assert_eq!(scene.animations, Vec::<AnimClip>::new());
+        assert_eq!(scene.skins, Vec::<SkinData>::new());
+    }
+
+    #[test]
+    fn phase2_fields_roundtrip() {
+        let mut scene = CanonicalScene::default();
+        scene.textures.push(TextureData {
+            name: "base".into(),
+            source: TextureSource::Embedded {
+                bytes: vec![137, 80, 78, 71],
+                mime: Some("image/png".into()),
+            },
+            width: None,
+            height: None,
+            color_space: ColorSpace::SRgb,
+        });
+        scene.materials.push(MaterialData {
+            base_color_texture: Some(0),
+            ..MaterialData::default()
+        });
+        let mesh = MeshData {
+            uvs: vec![[0.0, 0.0]],
+            material: Some(0),
+            ..MeshData::default()
+        };
+        scene.meshes.push(mesh);
+        let text = serde_json::to_string(&scene).expect("serialize");
+        let back: CanonicalScene = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back, scene);
     }
 }

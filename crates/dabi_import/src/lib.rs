@@ -454,6 +454,9 @@ fn import_from_json(
         nodes,
         meshes,
         materials,
+        textures: Vec::new(),
+        animations: Vec::new(),
+        skins: Vec::new(),
     };
     let report = ImportReport {
         mesh_count: scene.mesh_count(),
@@ -1398,6 +1401,7 @@ fn parse_materials(
         out.push(MaterialData {
             name,
             base_color_factor,
+            base_color_texture: None,
         });
     }
     Ok(out)
@@ -1717,6 +1721,8 @@ fn parse_one_mesh(
         indices: merged_indices,
         bounds_min,
         bounds_max,
+        uvs: Vec::new(),
+        material: None,
     }))
 }
 

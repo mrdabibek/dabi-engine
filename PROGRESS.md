@@ -75,9 +75,13 @@ centre pixel exactly (255,0,255)), real shader unaffected (52549 px regression).
 | FBX fixture (generated) | VERIFIED (generated) | `fixtures/fbx/cube.fbx` via committed Blender generator script, sha256 in MANIFEST; probe proved same-method file loads via ufbx crate |
 | FBX importer (`ufbx = "=0.11.7"` safe wrappers) in `dabi_import` | VERIFIED (scoped) | 10 new tests; Blender cube.fbx → 1 mesh/12 tris/bounds extent 2.0 m/material (0.8,0.2,0.1) via AdjustTransforms conversion; garbage/truncated → clean Err; textures/skin/anim diagnostics; no unsafe in our code |
 
-Workspace gate: 221 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| `dabi_assets` content-addressed cache (CookKey + integrity blob store) | VERIFIED (scoped) | 18 tests; length-prefix framing, Corrupt-on-tamper, traversal keys rejected |
+| ADR-0005 canonical UV/texture/animation + types migration | VERIFIED (types) | additive serde-default fields (uvs/material/textures/animations/skins); legacy JSON compat test; 17 literals migrated |
+| GLB UV + embedded-texture import | PLANNED | next slice (parallel with OBJ/FBX UV storage) |
+
+Workspace gate: 242 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 ## Next action
 
-Content-addressed asset cache (`dabi_assets`, Tier 3) + ADR for canonical
-UV/texture representation (needed for the textured-FBX gate item).
+Importer UV/texture storage per ADR-0005: GLB (TEXCOORD_0 + embedded images),
+OBJ (vt + usemtl binding + map_Kd record), FBX (uv_sets + embedded textures).

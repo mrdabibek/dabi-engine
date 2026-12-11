@@ -67,6 +67,8 @@ fn populated_scene(name: &str) -> CanonicalScene {
         bounds_min: [0.0, 0.0, 0.0],
         bounds_max: [1.0, 1.0, 0.0],
         positions,
+        uvs: Vec::new(),
+        material: None,
     };
     let node = NodeData {
         name: "quad_node".to_string(),
@@ -80,12 +82,16 @@ fn populated_scene(name: &str) -> CanonicalScene {
     let material = MaterialData {
         name: "matte".to_string(),
         base_color_factor: [0.25, 0.5, 0.75, 1.0],
+        base_color_texture: None,
     };
     CanonicalScene {
         name: name.to_string(),
         nodes: vec![node],
         meshes: vec![mesh],
         materials: vec![material],
+        textures: Vec::new(),
+        animations: Vec::new(),
+        skins: Vec::new(),
     }
 }
 
