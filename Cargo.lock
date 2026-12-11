@@ -1070,7 +1070,9 @@ version = "0.1.0"
 dependencies = [
  "cosmic-text",
  "dabi_math",
+ "dabi_platform",
  "dabi_render",
+ "pollster",
  "taffy",
  "thiserror 2.0.21",
  "wgpu",

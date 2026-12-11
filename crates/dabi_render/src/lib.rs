@@ -58,10 +58,12 @@
 //! calls into one encoder would clear each other, so multi-sprite
 //! targets should use the batched API. Known remaining v1
 //! limitations: one uniform buffer + bind group is still created per
-//! draw (batched or not), no mipmaps (single-level
+//! draw (batched or not), and no mipmaps (single-level
 //! `Rgba8UnormSrgb` textures, linear filtering without mip
-//! sampling), and `REPLACE` blending (tint alpha is written, not
-//! alpha-blended).
+//! sampling). Blending is selected per renderer ([`SpriteBlend`]):
+//! the default `Replace` writes tint alpha as-is; the additive
+//! `Alpha` variant (ADR-0012 Decision 5 prerequisite for `dabi_ui`
+//! glyph atlases) alpha-blends, back-compatibly.
 //!
 //! Shader validation / fallback (spec §7, Phase 1 gate slice): every
 //! pipeline is built from a shader module compiled through
@@ -1189,6 +1191,7 @@ pub(crate) fn create_sprite_pipeline_from(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     wgsl: &str,
+    blend: SpriteBlend,
 ) -> (SpritePipeline, ShaderDiagnostics) {
     let (shader, mut diagnostics) = compile_shader_checked(device, wgsl);
 
@@ -1257,9 +1260,7 @@ pub(crate) fn create_sprite_pipeline_from(
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                // v1: REPLACE (no alpha blending yet); the tint
-                // alpha is written to the target as-is.
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: Some(blend.wgpu_state()),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -1299,13 +1300,16 @@ pub(crate) fn build_sprite_pipeline_with_fallback(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     wgsl: &str,
+    blend: SpriteBlend,
 ) -> (SpritePipeline, ShaderDiagnostics, bool) {
-    let (pipeline, diagnostics) = create_sprite_pipeline_from(device, format, wgsl);
+    let (pipeline, diagnostics) = create_sprite_pipeline_from(device, format, wgsl, blend);
     if !diagnostics.has_errors() {
         return (pipeline, diagnostics, false);
     }
+    // The fallback pipeline carries the same blend as the candidate
+    // so a fallback renderer blends exactly like the real one.
     let (fallback_pipeline, fallback_diagnostics) =
-        create_sprite_pipeline_from(device, format, SPRITE_FALLBACK_WGSL);
+        create_sprite_pipeline_from(device, format, SPRITE_FALLBACK_WGSL, blend);
     let mut diagnostics = diagnostics;
     diagnostics.errors.extend(fallback_diagnostics.errors);
     diagnostics.warnings.extend(fallback_diagnostics.warnings);
@@ -2245,6 +2249,38 @@ pub struct SpriteDraw<'a> {
     pub uv_rect: [f32; 4],
 }
 
+/// Blend mode for a [`SpriteRenderer`]'s pipeline (ADR-0012
+/// Decision 5: the `Alpha` variant is the prerequisite that lets
+/// `dabi_ui` glyph-atlas masks composite over a background instead
+/// of overwriting it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpriteBlend {
+    /// `wgpu::BlendState::REPLACE` (source `One`, destination
+    /// `Zero`, `Add` for color and alpha): the fragment output,
+    /// tint alpha included, overwrites the target. This is the
+    /// historical default — [`SpriteRenderer::new`] and
+    /// [`SpriteRenderer::new_for_format`] use it, so existing
+    /// renders are byte-identical.
+    #[default]
+    Replace,
+    /// `wgpu::BlendState::ALPHA_BLENDING` (verified in the
+    /// `wgpu-types` 30.0.2 registry source, `src/render.rs`):
+    /// color blends `SrcAlpha` / `OneMinusSrcAlpha` (`Add`), and
+    /// alpha blends `OVER` (`One` / `OneMinusSrcAlpha`, `Add`) —
+    /// standard non-premultiplied alpha compositing, so over an
+    /// opaque destination the resulting alpha stays opaque.
+    Alpha,
+}
+
+impl SpriteBlend {
+    fn wgpu_state(self) -> wgpu::BlendState {
+        match self {
+            Self::Replace => wgpu::BlendState::REPLACE,
+            Self::Alpha => wgpu::BlendState::ALPHA_BLENDING,
+        }
+    }
+}
+
 /// 2D sprite renderer holding one sprite pipeline.
 ///
 /// The `wgpu` device/queue handles are cloned at construction
@@ -2261,6 +2297,7 @@ pub struct SpriteRenderer {
     queue: wgpu::Queue,
     format: wgpu::TextureFormat,
     pipeline: SpritePipeline,
+    blend: SpriteBlend,
     used_fallback_shader: bool,
     shader_diagnostics: ShaderDiagnostics,
 }
@@ -2290,18 +2327,43 @@ impl SpriteRenderer {
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
     ) -> Self {
+        Self::new_with_blend(device, queue, format, SpriteBlend::Replace)
+    }
+
+    /// Creates the renderer and its sprite pipeline for target
+    /// `format` with the given blend mode (see [`SpriteBlend`]).
+    /// [`Self::new`] / [`Self::new_for_format`] delegate here with
+    /// [`SpriteBlend::Replace`], so their behaviour is unchanged;
+    /// pass [`SpriteBlend::Alpha`] for alpha-composited draws (e.g.
+    /// `dabi_ui` glyph atlases). The magenta fallback pipeline, if
+    /// the real shader ever failed validation, carries the same
+    /// blend mode.
+    #[must_use]
+    pub fn new_with_blend(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        blend: SpriteBlend,
+    ) -> Self {
         let device = device.clone();
         let queue = queue.clone();
         let (pipeline, shader_diagnostics, used_fallback_shader) =
-            build_sprite_pipeline_with_fallback(&device, format, SPRITE_WGSL);
+            build_sprite_pipeline_with_fallback(&device, format, SPRITE_WGSL, blend);
         Self {
             device,
             queue,
             format,
             pipeline,
+            blend,
             used_fallback_shader,
             shader_diagnostics,
         }
+    }
+
+    /// The blend mode this renderer's pipeline was built with.
+    #[must_use]
+    pub fn blend(&self) -> SpriteBlend {
+        self.blend
     }
 
     /// `true` when this renderer's pipeline is the magenta
@@ -2467,10 +2529,10 @@ impl SpriteRenderer {
     /// records the clear pass (with no draws), so the target is
     /// cleared exactly as a frame with no sprites should be.
     /// Unlike [`Self::draw_sprite`] (own clear pass per call), the
-    /// draws here compose: later draws' `REPLACE` writes win where
-    /// quads overlap (no depth attachment; caller order is the only
-    /// ordering — there is no texture sorting or atlas merging in
-    /// v1).
+    /// draws here compose in caller order where quads overlap (with
+    /// the default [`SpriteBlend::Replace`] later writes win; with
+    /// [`SpriteBlend::Alpha`] later draws blend over earlier ones;
+    /// no depth attachment and no texture sorting in v1).
     ///
     /// * `view`'s format must equal [`Self::target_format`], and
     ///   every draw's texture must have been created on the same
@@ -3610,8 +3672,12 @@ mod tests {
         let Some(gpu) = request_test_gpu() else {
             return;
         };
-        let (_pipeline, diagnostics, used_fallback) =
-            build_sprite_pipeline_with_fallback(gpu.device(), TARGET_FORMAT, SPRITE_WGSL);
+        let (_pipeline, diagnostics, used_fallback) = build_sprite_pipeline_with_fallback(
+            gpu.device(),
+            TARGET_FORMAT,
+            SPRITE_WGSL,
+            SpriteBlend::Replace,
+        );
         eprintln!("good sprite WGSL diagnostics: {diagnostics:?}");
         assert!(
             !used_fallback,
@@ -3629,8 +3695,12 @@ mod tests {
         let Some(gpu) = request_test_gpu() else {
             return;
         };
-        let (pipeline, diagnostics, used_fallback) =
-            build_sprite_pipeline_with_fallback(gpu.device(), TARGET_FORMAT, BAD_WGSL);
+        let (pipeline, diagnostics, used_fallback) = build_sprite_pipeline_with_fallback(
+            gpu.device(),
+            TARGET_FORMAT,
+            BAD_WGSL,
+            SpriteBlend::Replace,
+        );
         eprintln!(
             "injected bad sprite WGSL diagnostics — errors={:?} warnings={:?}",
             diagnostics.errors, diagnostics.warnings
@@ -3648,6 +3718,7 @@ mod tests {
             queue: gpu.queue().clone(),
             format: TARGET_FORMAT,
             pipeline,
+            blend: SpriteBlend::Replace,
             used_fallback_shader: used_fallback,
             shader_diagnostics: diagnostics,
         };

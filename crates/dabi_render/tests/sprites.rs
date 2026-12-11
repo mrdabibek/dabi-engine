@@ -23,7 +23,8 @@ use dabi_asset_types::MeshData;
 use dabi_math::{Mat4, Transform2, Vec2};
 use dabi_platform::{GpuDevice, PlatformError};
 use dabi_render::{
-    OffscreenRenderer, RenderError, SpriteDraw, SpriteRenderer, SpriteTexture, sprite_mvp,
+    OffscreenRenderer, RenderError, SpriteBlend, SpriteDraw, SpriteRenderer, SpriteTexture,
+    sprite_mvp,
 };
 
 /// `None` means "no adapter on this machine; skip the GPU tests".
@@ -409,5 +410,102 @@ fn render_sprite_rejects_zero_size() {
             })
         ),
         "expected InvalidSize{{0, 64}}, got {result:?}"
+    );
+}
+
+/// sRGB byte -> linear float (IEC 61966-2-1 decode).
+fn srgb_byte_to_linear(byte: u8) -> f32 {
+    let c = f32::from(byte) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Linear float -> sRGB byte (IEC 61966-2-1 encode, rounded).
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn linear_to_srgb_byte(linear: f32) -> u8 {
+    let c = if linear <= 0.003_130_8 {
+        12.92 * linear
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    (c.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+#[test]
+fn alpha_blend_semi_transparent_white_over_clear() {
+    let Some(gpu) = request_gpu() else {
+        return;
+    };
+    let renderer = SpriteRenderer::new_with_blend(
+        gpu.device(),
+        gpu.queue(),
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        SpriteBlend::Alpha,
+    );
+    assert_eq!(renderer.blend(), SpriteBlend::Alpha);
+    assert!(
+        !renderer.shader_fallback_active(),
+        "real sprite WGSL must not fall back to magenta"
+    );
+    let clear = clear_pixel(&gpu, 64, 64);
+    eprintln!("measured clear bytes: {clear:?}");
+    let texture = solid_texture(&gpu, 4, 4, [255, 255, 255, 255]);
+    // White texel (linear 1.0) x tint [1,1,1,0.5]: source colour is
+    // linear white, source alpha 0.5. ALPHA_BLENDING colour =>
+    // 0.5*src + 0.5*dst over the linearised clear bytes; alpha
+    // OVER => 0.5*1 + 0.5*clear_alpha(=1) = 1.0. Derivation (clear
+    // bytes measured above, nominally [63,97,153] from
+    // CLEAR_COLOR): linear clear ~= [0.05,0.12,0.32], blended
+    // linear ~= [0.525,0.56,0.66], re-encoded ~= [192,197,212,255]
+    // (measured on RTX 3070/Vulkan 2026-12-11: [191,197,212,255] —
+    // red is 1 below the rounded ideal, GPU encode truncation).
+    let image = renderer
+        .render_sprite(
+            &texture,
+            Mat4::IDENTITY,
+            [1.0, 1.0, 1.0, 0.5],
+            FULL_UV,
+            64,
+            64,
+        )
+        .expect("alpha-blended sprite render");
+    let center = image.pixel(32, 32).expect("center pixel");
+    eprintln!("measured alpha-blended centre pixel: {center:?} (clear {clear:?})");
+    let mut expected = [0_u8; 4];
+    for channel in 0..3 {
+        let clear_linear = srgb_byte_to_linear(clear[channel]);
+        let blended = 0.5 * 1.0 + 0.5 * clear_linear;
+        expected[channel] = linear_to_srgb_byte(blended);
+    }
+    expected[3] = 255;
+    eprintln!("computed expected centre pixel: {expected:?}");
+    assert_pixel_near(
+        center,
+        expected,
+        3,
+        "alpha-blended semi-transparent white centre",
+    );
+    // REPLACE default must be unaffected for the same inputs.
+    let replace_renderer = SpriteRenderer::new(gpu.device(), gpu.queue());
+    assert_eq!(replace_renderer.blend(), SpriteBlend::Replace);
+    let replace_image = replace_renderer
+        .render_sprite(
+            &texture,
+            Mat4::IDENTITY,
+            [1.0, 1.0, 1.0, 0.5],
+            FULL_UV,
+            64,
+            64,
+        )
+        .expect("replace sprite render");
+    let replace_center = replace_image.pixel(32, 32).expect("replace centre");
+    assert_pixel_near(
+        replace_center,
+        [255, 255, 255, 128],
+        3,
+        "REPLACE default writes tint alpha 0.5 as-is (~128)",
     );
 }

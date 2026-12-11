@@ -16,3 +16,8 @@ thiserror.workspace = true
 taffy.workspace = true
 cosmic-text.workspace = true
 wgpu.workspace = true
+
+[dev-dependencies]
+# Test-only GPU device acquisition (same pattern as dabi_render tests).
+dabi_platform = { path = "../dabi_platform" }
+pollster.workspace = true

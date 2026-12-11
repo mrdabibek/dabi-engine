@@ -171,6 +171,8 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 
 | Viewport freeze-fit camera target | VERIFIED (headless) | GPU proof: +0.6x translation visible only with frozen centre (centre pixel exact clear vs mesh); auto-fit path byte-identical |
 | Runtime-UI probe (taffy+cosmic-text) | VERIFIED (research) | ADR-0012 ACCEPTED (subtier 3b + alpha-blend prerequisite signed off); pins taffy =0.16.1, cosmic-text =0.19.0 |
+| `dabi_render` sprite alpha-blend variant (ADR-0012 Decision 5) | VERIFIED | `SpriteBlend::{Replace,Alpha}` + `SpriteRenderer::new_with_blend`; `new`/`new_for_format` delegate Replace (golden byte-exact, editor 103 tests unchanged); alpha test measured centre [191,197,212,255] vs linear-derived [192,197,212,255] over clear [63,97,153,255] on RTX 3070/Vulkan |
+| `dabi_ui` first slice (taffy layout + cosmic-text measure/shaping/atlas + offscreen HUD) | VERIFIED (headless) / windowed IMPLEMENTED-UNVERIFIED | 9 tests: sidebar 200+main 600@800, column stack, absolute badge (736,8); RTL mixed string 14 glyph draws (zero-width skipped); shelf atlas disjoint/full; HUD "Dabi" 711 non-clear px in text rect, red badge exact [255,0,0,255] @ (360,20), total 1511; 'L' orientation probe upright (throwaway, removed). No input/focus/IME/i18n; free fns recreate FontSystem+atlas per call, UiRenderer owns state (atlas page still re-uploaded per render) |
 
 Workspace gate: 759 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
@@ -181,7 +183,7 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-First `dabi_ui` slice (alpha-blend sprite variant + taffy layout + cosmic-text
-atlas + offscreen HUD render). GPU ASTC upload remains blocked (no ARM
-device; emulator translation only). Windowed runtime still needs
-user-desktop confirmation.
+`dabi_ui` slice 2 (input/focus/hit-testing via `dabi_input`, per ADR-0012
+Decision 6 — needs its own evidence bar) or bundled-font export path.
+GPU ASTC upload remains blocked (no ARM device; emulator translation
+only). Windowed runtime still needs user-desktop confirmation.
