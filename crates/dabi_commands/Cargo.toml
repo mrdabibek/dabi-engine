@@ -1,0 +1,13 @@
+[package]
+name = "dabi_commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine command/transaction contracts: registry + journal (Tier 2)"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true

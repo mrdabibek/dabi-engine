@@ -162,7 +162,9 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | PIE skinning normalization fix | VERIFIED | proof-first: pre-fix delta error 2.0000064 → post-fix 9.98e-6; rest delta 1.0e-5 |
 | Audio probe (cpal/symphonia) | VERIFIED (research) | ADR-0011 ACCEPTED with MPL linking condition (unmodified dep + NOTICE); cpal enumeration/build silent PASS, symphonia decode exact incl. FLAC=WAV checksum |
 
-Workspace gate: 706 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| `dabi_audio` first slice (decode/mixer/ring/cpal-sink) | VERIFIED (scoped) | decode exact (s16/32768 bit-exact, 9ch cap Err), mixer exact sums, SPSC ring scoped-thread proof; cpal runtime UNVERIFIED (build-only, never played) |
+
+Workspace gate: 729 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -171,7 +173,8 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-First `dabi_audio` slice (symphonia decode + offline mixer + RT ring +
-optional cpal sink building silent streams). GPU ASTC upload remains blocked
-(no ARM device; emulator translation only). Windowed runtime still needs
-user-desktop confirmation.
+Editor Alt-drag mesh translation (viewport direct manipulation feeding the
+undo journal) + Tier-2 `dabi_commands` foundation (typed command registry +
+transaction journal with rollback semantics) — parallel. GPU ASTC upload
+remains blocked (no ARM device; emulator translation only). Windowed runtime
+still needs user-desktop confirmation.

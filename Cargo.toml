@@ -21,6 +21,7 @@ members = [
     "crates/dabi_input",
     "crates/dabi_jobs",
     "crates/dabi_anim",
+    "crates/dabi_commands",
     "crates/dabi_runtime",
     "crates/dabi_audio",
     "samples/asset_gallery",
