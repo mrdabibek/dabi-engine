@@ -5,7 +5,10 @@
 //! "`Cube`" of size 2 with UVs, one material "`ProbeMat`" with base color
 //! (0.8, 0.2, 0.1)) and `fixtures/fbx/textured_cube.fbx` (same cube plus a
 //! packed checker image embedded in the file and bound to the material's
-//! base color). Negative cases use garbage, truncated, and empty inputs
+//! base color) and `fixtures/fbx/skinned_cube.fbx` (subdivided cube
+//! skinned to a two-bone vertical armature chain "`BoneA`" -> "`BoneB`":
+//! top verts weight `BoneB` 1.0, bottom verts `BoneA` 1.0, middle ring
+//! 0.5/0.5). Negative cases use garbage, truncated, and empty inputs
 //! and must fail cleanly with `ImportError::FbxLoadFailed`.
 
 use dabi_asset_types::{ColorSpace, TextureSource};
@@ -13,6 +16,7 @@ use dabi_import::{FBX_SCENE_NAME, ImportError, import_fbx};
 
 const CUBE_FBX: &[u8] = include_bytes!("../../../fixtures/fbx/cube.fbx");
 const TEXTURED_CUBE_FBX: &[u8] = include_bytes!("../../../fixtures/fbx/textured_cube.fbx");
+const SKINNED_CUBE_FBX: &[u8] = include_bytes!("../../../fixtures/fbx/skinned_cube.fbx");
 
 fn has_diagnostic(diagnostics: &[String], needle: &str) -> bool {
     diagnostics.iter().any(|entry| entry.contains(needle))
@@ -245,6 +249,91 @@ fn textured_cube_fixture_imports_embedded_texture() {
         diagnostics,
         "material assignment not bound to mesh in canonical data (Phase 2)"
     ));
+}
+
+#[test]
+fn skinned_cube_fixture_imports_skin() {
+    let outcome = import_fbx(SKINNED_CUBE_FBX).expect("committed skinned fixture must import");
+    let scene = &outcome.scene;
+
+    assert_eq!(scene.meshes.len(), 1);
+    assert_eq!(scene.skins.len(), 1);
+    assert_eq!(outcome.report.mesh_count, 1);
+    assert_eq!(scene.skin_count(), 1);
+
+    let skin = &scene.skins[0];
+    assert_eq!(skin.name, "Armature");
+    assert!(skin.joints.len() >= 2, "expected at least 2 joints");
+    assert_eq!(skin.joints.len(), 2);
+    // Joints are canonical node indices resolved by identity: the
+    // fixture node order is root, Armature, SkinnedCube, BoneA, BoneB,
+    // BoneB_end (ufbx probe dump).
+    assert_eq!(skin.joints, vec![3, 4]);
+    assert_eq!(scene.nodes[skin.joints[0]].name, "BoneA");
+    assert_eq!(scene.nodes[skin.joints[1]].name, "BoneB");
+    assert_eq!(skin.skeleton, None);
+    assert_eq!(skin.inverse_bind_matrices.len(), skin.joints.len());
+    for matrix in &skin.inverse_bind_matrices {
+        assert!(
+            matrix.iter().all(|component| component.is_finite()),
+            "inverse bind matrices must be finite"
+        );
+    }
+    // Measured `geometry_to_bone` fields (probe dump): cluster 0 basis
+    // columns (1,0,0), (0,0,-1), (0,1,0) with translation (0,1,0);
+    // cluster 1 the same rotation with zero translation. Column-major
+    // storage places -1 at index 6, +1 at index 9, and the translation
+    // column at indices 12..16 — this pins the non-transposed layout.
+    let ibm0 = &skin.inverse_bind_matrices[0];
+    assert_approx(ibm0[0], 1.0, 1e-5, "ibm0 m00");
+    assert_approx(ibm0[6], -1.0, 1e-5, "ibm0 m21");
+    assert_approx(ibm0[9], 1.0, 1e-5, "ibm0 m12");
+    assert_approx(ibm0[12], 0.0, 1e-5, "ibm0 tx");
+    assert_approx(ibm0[13], 1.0, 1e-5, "ibm0 ty");
+    assert_approx(ibm0[14], 0.0, 1e-5, "ibm0 tz");
+    assert_approx(ibm0[15], 1.0, 1e-5, "ibm0 tw");
+    let ibm1 = &skin.inverse_bind_matrices[1];
+    assert_approx(ibm1[6], -1.0, 1e-5, "ibm1 m21");
+    assert_approx(ibm1[9], 1.0, 1e-5, "ibm1 m12");
+    assert_approx(ibm1[13], 0.0, 1e-5, "ibm1 ty");
+
+    let mesh = &scene.meshes[0];
+    assert!(mesh.has_skinning());
+    assert_eq!(mesh.joint_indices.len(), mesh.positions.len());
+    assert_eq!(mesh.joint_weights.len(), mesh.positions.len());
+    let joint_count = skin.joints.len();
+    for (joints, weights) in mesh.joint_indices.iter().zip(&mesh.joint_weights) {
+        for &joint in joints {
+            assert!(
+                (joint as usize) < joint_count,
+                "joint index {joint} must be below skin joint count {joint_count}"
+            );
+        }
+        let sum: f32 = weights.iter().sum();
+        assert!(
+            (0.99..=1.01).contains(&sum),
+            "fixture weights are untruncated and must sum to ~1, got {sum} (row {weights:?})"
+        );
+    }
+    // The fixture has rigid top/bottom rows (one 1.0 influence) and
+    // blended middle rows (0.5/0.5): both shapes must be present.
+    assert!(
+        mesh.joint_weights.iter().any(|row| row.contains(&1.0)),
+        "expected a rigid row with a single 1.0 weight"
+    );
+    assert!(
+        mesh.joint_weights.iter().any(|row| row
+            .iter()
+            .filter(|&&w| (w - 0.5).abs() <= 1e-6)
+            .count()
+            == 2),
+        "expected a blended row with two 0.5 weights"
+    );
+
+    let diagnostics = &outcome.report.diagnostics;
+    assert!(!has_diagnostic(diagnostics, "skins are not imported"));
+    assert!(!has_diagnostic(diagnostics, "skin deformer"));
+    assert!(!has_diagnostic(diagnostics, "truncated to the 4 strongest"));
 }
 
 #[test]

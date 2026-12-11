@@ -12,8 +12,8 @@
 use std::collections::HashMap;
 
 use dabi_asset_types::{
-    CanonicalScene, ColorSpace, MaterialData, MeshData, NodeData, TextureData, TextureSource,
-    compute_bounds,
+    CanonicalScene, ColorSpace, MaterialData, MeshData, NodeData, SkinData, TextureData,
+    TextureSource, compute_bounds,
 };
 
 use crate::{ImportError, ImportOutcome, ImportReport};
@@ -114,8 +114,44 @@ const MAX_EMBEDDED_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
 ///   aggregated diagnostic. A material's `base_color_texture` resolves
 ///   `pbr.base_color.texture` by identity against the scene textures;
 ///   a reference that was not imported is diagnosed and left unset.
+/// * Skins: each mesh binds the first ufbx `SkinDeformer` with clusters
+///   in its `skin_deformers` list (a diagnostic fires when a mesh has
+///   more than one such deformer). One canonical [`SkinData`] is created
+///   per distinct bound deformer, shared by meshes binding the same
+///   deformer: its `joints` are the cluster bone nodes resolved by
+///   pointer identity against the scene node list (the same identity
+///   mapping as node children), in cluster order, and each
+///   `inverse_bind_matrices` entry is the cluster's `geometry_to_bone`
+///   matrix (the binding matrix from local mesh vertices to the bone —
+///   ufbx documents it in preference to `bind_to_world` /
+///   `mesh_node_to_bone`). ufbx `Matrix` stores four 3-component columns
+///   (`cols[0..2]` are the X/Y/Z basis vectors, `cols[3]` the
+///   translation; the homogeneous row is implicit), so conversion to
+///   the canonical glTF column-major `[f32; 16]` inserts a zero into
+///   each column and appends the homogeneous `1` — see
+///   `matrix_to_column_major`. Clusters whose bone node does not
+///   resolve against the scene node list are dropped (with their
+///   weights) under aggregated diagnostics, and the remaining clusters
+///   are renumbered contiguously. Per-vertex influences come from the
+///   deformer's `SkinVertex`/`SkinWeight` chains indexed by logical
+///   vertex (`vertex_position` value index, which ufbx guarantees is
+///   unique per logical vertex): influences are sorted by descending
+///   weight, truncated to the 4 strongest WITHOUT renormalization
+///   (stored verbatim, trimmed; a diagnostic fires per affected vertex
+///   row), and padded with joint `0` / weight `0.0`. `joint_indices`
+///   values are cluster slots in the bound skin (matching `joints`
+///   order), so they are below `skin.joints.len()` by construction.
+///   `skeleton` stays `None`: FBX clusters carry no explicit common
+///   root and none is inferred in this slice. Canonical `MeshData` has
+///   no mesh→skin link (nor does `NodeData` carry a skin reference), so
+///   with several distinct skins a consumer cannot tell from a mesh
+///   alone which skin its cluster-local joint indices belong to; skins
+///   are recorded in first-binding order. Non-linear skinning methods
+///   (rigid / dual-quaternion / blended) are recorded as the same
+///   linear weights + bind matrices under a diagnostic; skinning is
+///   not executed.
 ///
-/// Everything else the loader exposes — animation stacks, skin/blend
+/// Everything else the loader exposes — animation stacks, blend
 /// deformers, lights, cameras — is reported as an aggregated diagnostic
 /// with counts and is not imported in this slice.
 ///
@@ -142,9 +178,23 @@ pub fn import_fbx(bytes: &[u8]) -> Result<ImportOutcome, ImportError> {
 
     let mut mesh_counters = MeshCounters::default();
     let mut meshes = Vec::new();
+    let mut skins: Vec<SkinData> = Vec::new();
+    // Deformer identity -> (canonical skin index, cluster->joint-slot map),
+    // so meshes sharing one deformer share one canonical skin.
+    let mut skin_registry: SkinRegistry<'_> = Vec::new();
+    let scene_node_refs: Vec<&ufbx::Node> =
+        scene.nodes.iter().map(|node_ref| &**node_ref).collect();
     let mut canonical_mesh_by_scene: Vec<Option<usize>> = Vec::with_capacity(scene.meshes.count);
     for (mesh_index, mesh) in scene.meshes.iter().enumerate() {
-        match convert_mesh(mesh, mesh_index, &scene_materials, &mut mesh_counters)? {
+        match convert_mesh(
+            mesh,
+            mesh_index,
+            &scene_materials,
+            &scene_node_refs,
+            &mut skins,
+            &mut skin_registry,
+            &mut mesh_counters,
+        )? {
             Some(data) => {
                 canonical_mesh_by_scene.push(Some(meshes.len()));
                 meshes.push(data);
@@ -172,7 +222,7 @@ pub fn import_fbx(bytes: &[u8]) -> Result<ImportOutcome, ImportError> {
         materials,
         textures,
         animations: Vec::new(),
-        skins: Vec::new(),
+        skins,
     };
     let report = ImportReport {
         mesh_count: scene_out.mesh_count(),
@@ -262,6 +312,12 @@ struct MeshCounters {
     unresolved_material_meshes: usize,
     reversed_winding_meshes: usize,
     degenerate_faces: usize,
+    multiple_skin_meshes: usize,
+    clusterless_skin_meshes: usize,
+    nonlinear_skin_meshes: usize,
+    truncated_skin_vertices: usize,
+    dropped_skin_clusters: usize,
+    dropped_skin_weights: usize,
 }
 
 impl MeshCounters {
@@ -309,6 +365,42 @@ impl MeshCounters {
             diagnostics.push(format!(
                 "degenerate faces with fewer than 3 vertices skipped ({} face(s))",
                 self.degenerate_faces
+            ));
+        }
+        if self.multiple_skin_meshes > 0 {
+            diagnostics.push(format!(
+                "meshes with multiple skin deformers are bound to the first skin deformer with clusters only ({} mesh(es))",
+                self.multiple_skin_meshes
+            ));
+        }
+        if self.clusterless_skin_meshes > 0 {
+            diagnostics.push(format!(
+                "skin deformers without clusters are not imported ({} mesh(es))",
+                self.clusterless_skin_meshes
+            ));
+        }
+        if self.nonlinear_skin_meshes > 0 {
+            diagnostics.push(format!(
+                "non-linear FBX skinning methods are recorded as linear weights and inverse bind matrices; skinning execution is not performed ({} mesh(es))",
+                self.nonlinear_skin_meshes
+            ));
+        }
+        if self.truncated_skin_vertices > 0 {
+            diagnostics.push(format!(
+                "skin weights truncated to the 4 strongest influences per vertex without renormalization ({} vertex row(s))",
+                self.truncated_skin_vertices
+            ));
+        }
+        if self.dropped_skin_clusters > 0 {
+            diagnostics.push(format!(
+                "skin clusters without a corresponding scene bone node were dropped ({} cluster(s))",
+                self.dropped_skin_clusters
+            ));
+        }
+        if self.dropped_skin_weights > 0 {
+            diagnostics.push(format!(
+                "skin weights referencing dropped skin clusters were dropped ({} weight(s))",
+                self.dropped_skin_weights
             ));
         }
     }
@@ -359,12 +451,25 @@ impl NodeCounters {
     }
 }
 
+/// Skin deformer identity -> (canonical skin index, cluster->joint-slot
+/// map) registry, shared across meshes in one import.
+type SkinRegistry<'a> = Vec<(&'a ufbx::SkinDeformer, usize, Vec<Option<usize>>)>;
+
+/// Per-vertex skin arrays for one mesh: (joint indices, joint weights).
+type SkinWeights = (Vec<[u16; 4]>, Vec<[f32; 4]>);
+
+/// One canonical skin plus its cluster->joint-slot map.
+type CanonicalSkin = (SkinData, Vec<Option<usize>>);
+
 /// Converts one ufbx mesh, or returns `None` (with a counter bumped) when
 /// the mesh carries no usable geometry.
-fn convert_mesh(
-    mesh: &ufbx::Mesh,
+fn convert_mesh<'a>(
+    mesh: &'a ufbx::Mesh,
     mesh_index: usize,
     scene_materials: &[&ufbx::Material],
+    scene_node_refs: &[&ufbx::Node],
+    skins: &mut Vec<SkinData>,
+    skin_registry: &mut SkinRegistry<'a>,
     counters: &mut MeshCounters,
 ) -> Result<Option<MeshData>, ImportError> {
     let raw_name: &str = mesh.element.name.as_ref();
@@ -393,10 +498,19 @@ fn convert_mesh(
         raw_name.to_owned()
     };
 
-    let (positions, normals, uvs, corner_canonical) =
+    let (positions, normals, uvs, corner_canonical, source_vertices) =
         build_canonical_vertices(mesh, &name, has_normals)?;
     let indices = triangulate_mesh(mesh, &name, &corner_canonical, counters)?;
     let material = resolve_mesh_material(mesh, scene_materials, counters);
+    let (joint_indices, joint_weights) = convert_mesh_skin(
+        mesh,
+        &name,
+        &source_vertices,
+        scene_node_refs,
+        skins,
+        skin_registry,
+        counters,
+    )?;
 
     let (bounds_min, bounds_max) = compute_bounds(&positions);
     Ok(Some(MeshData {
@@ -408,8 +522,8 @@ fn convert_mesh(
         bounds_max,
         uvs,
         material,
-        joint_indices: Vec::new(),
-        joint_weights: Vec::new(),
+        joint_indices,
+        joint_weights,
     }))
 }
 
@@ -468,10 +582,224 @@ fn first_resolved_material<'m>(
     })
 }
 
+/// Binds a mesh's first skin deformer with clusters and converts its
+/// per-vertex weights, returning empty arrays when the mesh is not
+/// skinned (no deformers, only clusterless deformers, or every cluster
+/// dropped for lack of a resolvable bone node). See the module docs for
+/// the full policy: descending-weight order, top-4 truncation without
+/// renormalization, zero padding, and cluster-local joint indices.
+#[allow(clippy::too_many_arguments)]
+fn convert_mesh_skin<'a>(
+    mesh: &'a ufbx::Mesh,
+    mesh_name: &str,
+    source_vertices: &[u32],
+    scene_node_refs: &[&ufbx::Node],
+    skins: &mut Vec<SkinData>,
+    skin_registry: &mut SkinRegistry<'a>,
+    counters: &mut MeshCounters,
+) -> Result<SkinWeights, ImportError> {
+    if mesh.skin_deformers.count == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let deformers: Vec<&ufbx::SkinDeformer> = mesh
+        .skin_deformers
+        .iter()
+        .map(|deformer_ref| {
+            let deformer: &ufbx::SkinDeformer = deformer_ref;
+            deformer
+        })
+        .collect();
+    let with_clusters: Vec<&ufbx::SkinDeformer> = deformers
+        .iter()
+        .copied()
+        .filter(|deformer| deformer.clusters.count > 0)
+        .collect();
+    if with_clusters.is_empty() {
+        counters.clusterless_skin_meshes += 1;
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if with_clusters.len() > 1 {
+        counters.multiple_skin_meshes += 1;
+    }
+    let chosen = with_clusters[0];
+    if chosen.skinning_method != ufbx::SkinningMethod::Linear {
+        counters.nonlinear_skin_meshes += 1;
+    }
+    let cluster_map: Vec<Option<usize>> = if let Some((_, _, existing_map)) = skin_registry
+        .iter()
+        .find(|(candidate, _, _)| std::ptr::eq(*candidate, chosen))
+    {
+        existing_map.clone()
+    } else {
+        let Some((skin, map)) =
+            canonical_skin_for_deformer(chosen, mesh_name, scene_node_refs, counters)?
+        else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        skins.push(skin);
+        skin_registry.push((chosen, skins.len() - 1, map.clone()));
+        map
+    };
+
+    let mut joint_indices: Vec<[u16; 4]> = Vec::with_capacity(source_vertices.len());
+    let mut joint_weights: Vec<[f32; 4]> = Vec::with_capacity(source_vertices.len());
+    for &logical_vertex in source_vertices {
+        let mut influences: Vec<(u16, f32)> = Vec::new();
+        let logical = usize::try_from(logical_vertex).unwrap_or(usize::MAX);
+        if let Some(skin_vertex) = chosen.vertices.get(logical).copied() {
+            let begin = usize::try_from(skin_vertex.weight_begin).unwrap_or(usize::MAX);
+            let num = usize::try_from(skin_vertex.num_weights).unwrap_or(usize::MAX);
+            let end = begin
+                .checked_add(num)
+                .ok_or_else(|| invalid_mesh(mesh_name, "skin weight range out of bounds"))?;
+            let weights = chosen
+                .weights
+                .get(begin..end)
+                .ok_or_else(|| invalid_mesh(mesh_name, "skin weight range out of bounds"))?;
+            for weight in weights {
+                let cluster_index = usize::try_from(weight.cluster_index).unwrap_or(usize::MAX);
+                let Some(&slot) = cluster_map.get(cluster_index) else {
+                    return Err(invalid_mesh(
+                        mesh_name,
+                        "skin weight cluster index out of bounds",
+                    ));
+                };
+                let Some(slot) = slot else {
+                    counters.dropped_skin_weights += 1;
+                    continue;
+                };
+                let value = real_to_f32(weight.weight)
+                    .ok_or_else(|| invalid_mesh(mesh_name, "non-finite skin weight"))?;
+                let slot_u16 = u16::try_from(slot)
+                    .map_err(|_| invalid_mesh(mesh_name, "skin joint count exceeds u16 range"))?;
+                influences.push((slot_u16, value));
+            }
+        }
+        let (joints, weights_row, truncated) = top4_influences(influences);
+        if truncated {
+            counters.truncated_skin_vertices += 1;
+        }
+        joint_indices.push(joints);
+        joint_weights.push(weights_row);
+    }
+    Ok((joint_indices, joint_weights))
+}
+
+/// Builds the canonical skin for one deformer: joints are the cluster
+/// bone nodes resolved by identity against the scene node list (in
+/// cluster order), bind matrices are each cluster's `geometry_to_bone`
+/// converted by [`matrix_to_column_major`]. Clusters that do not
+/// resolve are dropped (counter bumped) and get `None` in the returned
+/// cluster→joint-slot map, so remaining slots stay contiguous. Returns
+/// `None` when no cluster resolves.
+fn canonical_skin_for_deformer(
+    deformer: &ufbx::SkinDeformer,
+    mesh_name: &str,
+    scene_node_refs: &[&ufbx::Node],
+    counters: &mut MeshCounters,
+) -> Result<Option<CanonicalSkin>, ImportError> {
+    let raw_name: &str = deformer.element.name.as_ref();
+    let mut joints: Vec<usize> = Vec::new();
+    let mut inverse_bind_matrices: Vec<[f32; 16]> = Vec::new();
+    let mut cluster_map: Vec<Option<usize>> = Vec::with_capacity(deformer.clusters.count);
+    for cluster_ref in deformer.clusters.iter() {
+        let cluster: &ufbx::SkinCluster = cluster_ref;
+        let node_index = cluster.bone_node.as_deref().and_then(|bone_node| {
+            scene_node_refs
+                .iter()
+                .position(|candidate| std::ptr::eq(*candidate, bone_node))
+        });
+        let Some(node_index) = node_index else {
+            counters.dropped_skin_clusters += 1;
+            cluster_map.push(None);
+            continue;
+        };
+        let matrix = matrix_to_column_major(&cluster.geometry_to_bone).ok_or_else(|| {
+            invalid_mesh(
+                mesh_name,
+                &format!("skin deformer '{raw_name}' has a non-finite bind matrix"),
+            )
+        })?;
+        cluster_map.push(Some(joints.len()));
+        joints.push(node_index);
+        inverse_bind_matrices.push(matrix);
+    }
+    if joints.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((
+        SkinData {
+            name: raw_name.to_owned(),
+            joints,
+            inverse_bind_matrices,
+            skeleton: None,
+        },
+        cluster_map,
+    )))
+}
+
+/// Converts a ufbx affine `Matrix` to canonical glTF column-major
+/// `[f32; 16]` storage. ufbx documents its layout as four 3-component
+/// columns — `cols[0..2]` are the X/Y/Z basis vectors and `cols[3]` is
+/// the translation, with the homogeneous row implicit — so the fields
+/// are already in column-major order (`m00, m10, m20` is column 0, …,
+/// `m03, m13, m23` is the translation column); conversion inserts the
+/// implicit `0, 0, 0, 1` homogeneous row. Returns `None` on any
+/// non-finite component.
+fn matrix_to_column_major(matrix: &ufbx::Matrix) -> Option<[f32; 16]> {
+    Some([
+        real_to_f32(matrix.m00)?,
+        real_to_f32(matrix.m10)?,
+        real_to_f32(matrix.m20)?,
+        0.0,
+        real_to_f32(matrix.m01)?,
+        real_to_f32(matrix.m11)?,
+        real_to_f32(matrix.m21)?,
+        0.0,
+        real_to_f32(matrix.m02)?,
+        real_to_f32(matrix.m12)?,
+        real_to_f32(matrix.m22)?,
+        0.0,
+        real_to_f32(matrix.m03)?,
+        real_to_f32(matrix.m13)?,
+        real_to_f32(matrix.m23)?,
+        1.0,
+    ])
+}
+
+/// Sorts influences by descending weight (stable, so source order wins
+/// ties), keeps the 4 strongest verbatim without renormalization, and
+/// pads the rest with joint `0` / weight `0.0`. The returned flag
+/// reports whether any influence was truncated.
+fn top4_influences(mut influences: Vec<(u16, f32)>) -> ([u16; 4], [f32; 4], bool) {
+    influences.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let truncated = influences.len() > 4;
+    let mut joints = [0_u16; 4];
+    let mut weights = [0.0_f32; 4];
+    for (slot, (joint, weight)) in joints
+        .iter_mut()
+        .zip(weights.iter_mut())
+        .zip(influences.into_iter().take(4))
+    {
+        *slot.0 = joint;
+        *slot.1 = weight;
+    }
+    (joints, weights, truncated)
+}
+
 /// Output of [`build_canonical_vertices`]: positions, normals, UVs
 /// (empty when the mesh has no UV set, otherwise parallel to positions),
-/// and the per-corner canonical vertex index for each corner.
-type CanonicalVertices = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<u32>);
+/// the per-corner canonical vertex index for each corner, and per
+/// canonical vertex the source logical vertex index (the
+/// `vertex_position` value index, unique per logical vertex in ufbx —
+/// the index `SkinVertex` chains are keyed by).
+type CanonicalVertices = (
+    Vec<[f32; 3]>,
+    Vec<[f32; 3]>,
+    Vec<[f32; 2]>,
+    Vec<u32>,
+    Vec<u32>,
+);
 
 /// Builds deduplicated canonical vertices by walking every face corner:
 /// the dedup key is the corner's `(position value index, normal value
@@ -496,6 +824,7 @@ fn build_canonical_vertices(
     let mut normals: Vec<[f32; 3]> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut dedup: HashMap<(u32, u32, u32), u32> = HashMap::new();
+    let mut source_vertices: Vec<u32> = Vec::new();
     let mut corner_canonical: Vec<u32> = Vec::with_capacity(mesh.num_indices);
     for corner in 0..mesh.num_indices {
         let pos_idx = *mesh
@@ -557,6 +886,7 @@ fn build_canonical_vertices(
             let index = u32::try_from(positions.len())
                 .map_err(|_| invalid_mesh(name, "vertex count exceeds u32 range"))?;
             positions.push(position);
+            source_vertices.push(pos_idx);
             normals.push(normal);
             if let Some(uv) = uv {
                 uvs.push(uv);
@@ -566,7 +896,7 @@ fn build_canonical_vertices(
         };
         corner_canonical.push(canonical);
     }
-    Ok((positions, normals, uvs, corner_canonical))
+    Ok((positions, normals, uvs, corner_canonical, source_vertices))
 }
 
 /// Triangulates every face into canonical indices. `triangulate_face_vec`
@@ -949,13 +1279,9 @@ fn note_unsupported_scene_features(scene: &ufbx::Scene, diagnostics: &mut Vec<St
             scene.anim_stacks.count
         ));
     }
-    let skin_count = deformer_count(scene.skin_deformers.count, scene, DeformerKind::Skin);
-    if skin_count > 0 {
-        diagnostics.push(format!(
-            "skins are not imported in Phase 2 FBX slice ({skin_count} skin deformer(s) present)"
-        ));
-    }
-    let blend_count = deformer_count(scene.blend_deformers.count, scene, DeformerKind::Blend);
+    // Skin deformers are imported per mesh (see `convert_mesh_skin`);
+    // only blend deformers remain unrepresented here.
+    let blend_count = blend_deformer_count(scene);
     if blend_count > 0 {
         diagnostics.push(format!(
             "blend shapes (morphs) are not imported in Phase 2 FBX slice ({blend_count} blend deformer(s) present)"
@@ -975,26 +1301,16 @@ fn note_unsupported_scene_features(scene: &ufbx::Scene, diagnostics: &mut Vec<St
     }
 }
 
-/// Which per-mesh deformer list a scene-level count should fall back to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeformerKind {
-    Skin,
-    Blend,
-}
-
-/// Scene-level deformer count, falling back to the sum over meshes when
-/// the scene list is empty but meshes reference deformers.
-fn deformer_count(scene_count: usize, scene: &ufbx::Scene, kind: DeformerKind) -> usize {
-    if scene_count > 0 {
-        return scene_count;
+/// Scene-level blend-deformer count, falling back to the sum over
+/// meshes when the scene list is empty but meshes reference deformers.
+fn blend_deformer_count(scene: &ufbx::Scene) -> usize {
+    if scene.blend_deformers.count > 0 {
+        return scene.blend_deformers.count;
     }
     scene
         .meshes
         .iter()
-        .map(|mesh| match kind {
-            DeformerKind::Skin => mesh.skin_deformers.count,
-            DeformerKind::Blend => mesh.blend_deformers.count,
-        })
+        .map(|mesh| mesh.blend_deformers.count)
         .sum()
 }
 
@@ -1147,5 +1463,59 @@ mod tests {
         assert!((diag[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
         assert_eq!(normalize_quat([0.0, 0.0, 0.0, 0.0]), None);
         assert_eq!(normalize_quat([f64::NAN, 0.0, 0.0, 1.0]), None);
+    }
+
+    #[test]
+    fn matrix_to_column_major_expands_fixture_bind_matrix() {
+        // Non-symmetric matrix measured on fixtures/fbx/skinned_cube.fbx
+        // cluster 0 (`geometry_to_bone`): basis columns (1,0,0), (0,0,-1),
+        // (0,1,0) with translation (0,1,0). The -1 at field m21 and +1 at
+        // m12 distinguish column-major storage from its transpose.
+        let matrix = ufbx::Matrix {
+            m00: 1.0,
+            m10: 0.0,
+            m20: 0.0,
+            m01: 0.0,
+            m11: 0.0,
+            m21: -1.0,
+            m02: 0.0,
+            m12: 1.0,
+            m22: 0.0,
+            m03: 0.0,
+            m13: 1.0,
+            m23: 0.0,
+        };
+        assert_eq!(
+            matrix_to_column_major(&matrix),
+            Some([
+                1.0, 0.0, 0.0, 0.0, //
+                0.0, 0.0, -1.0, 0.0, //
+                0.0, 1.0, 0.0, 0.0, //
+                0.0, 1.0, 0.0, 1.0,
+            ])
+        );
+        let mut bad = matrix;
+        bad.m13 = f64::INFINITY;
+        assert_eq!(matrix_to_column_major(&bad), None);
+    }
+
+    #[test]
+    fn top4_influences_sorts_truncates_and_pads() {
+        // Descending order, stable for ties, top 4 verbatim (no renorm).
+        let (joints, weights, truncated) =
+            top4_influences(vec![(3, 0.1), (0, 0.5), (2, 0.5), (1, 0.25), (4, 0.05)]);
+        assert!(truncated);
+        assert_eq!(joints, [0, 2, 1, 3]);
+        assert_eq!(weights, [0.5, 0.5, 0.25, 0.1]);
+
+        let (joints, weights, truncated) = top4_influences(vec![(1, 1.0)]);
+        assert!(!truncated);
+        assert_eq!(joints, [1, 0, 0, 0]);
+        assert_eq!(weights, [1.0, 0.0, 0.0, 0.0]);
+
+        let (joints, weights, truncated) = top4_influences(Vec::new());
+        assert!(!truncated);
+        assert_eq!(joints, [0, 0, 0, 0]);
+        assert_eq!(weights, [0.0, 0.0, 0.0, 0.0]);
     }
 }

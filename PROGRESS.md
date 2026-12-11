@@ -92,9 +92,13 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | Real Fox.glb fixture (CC0/CC-BY) + non-indexed support | VERIFIED | sha256 `d97044e7…`; lead integration test: 1 skin/24 joints, 1728 verts, weights≈1, 3 anim clips; non-indexed primitives now synthesize sequential indices |
 | FBX skins | PLANNED | diagnostic remains in FBX importer |
 
-Workspace gate: 306 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| FBX skin import (ufbx clusters) + Blender skinned fixture | VERIFIED (scoped) | sha256 `50ad8d80…`; top-4 verbatim weights, IBM column conversion pinned by non-symmetric fixture matrix |
+| Texture-cook feasibility (KTX2) | VERIFIED (research) | ADR-0006 PROPOSED + research note: `image` 0.25.10 decode/mips probe PASS, `ktx2` 0.5.0 reader-only, basis-universal native encode PASS in probe; Stage-1 uncompressed KTX2 writer is next implementation |
+
+Workspace gate: 309 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 ## Next action
 
-Texture cook decision (KTX2 encoder crate probe) + FBX skin import via ufbx
-clusters; then Phase 3 editor MVP scaffolding (egui probe).
+Stage-1 texture cook in new Tier-4 `dabi_cook`: `image` decode -> linear-space
+mip chain -> hand-written uncompressed KTX2 (validated by ktx2 Reader in tests) ->
+then Phase 3 editor MVP (egui probe).
