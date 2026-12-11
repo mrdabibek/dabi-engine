@@ -145,7 +145,9 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | `dabi_anim` extraction (Tier-3 sampling/pose/skin) | VERIFIED | editor behavior identical (smoke counts unchanged); moved tests in new crate |
 | Doctor Android-depth (sdk/target/java checks) | VERIFIED | lead re-run: 9/9 ok on host, --strict exit 0 |
 
-Workspace gate: 598 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| `dabi_runtime` desktop loop (posed+skinned playback player) | VERIFIED (headless) | lead smoke Fox identical to editor (5300/5201 cross-validated); windowed IMPLEMENTED-UNVERIFIED |
+
+Workspace gate: 619 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -154,7 +156,8 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-`dabi_runtime` desktop loop (Tier-6 player: .dabiscene/.glb load, posed+
-skinned playback, WASD orbit — the exportable runtime core Android reuses).
-GPU ASTC upload remains blocked (no Android device). Windowed runtime still
+Android APK slice (runtime cdylib + native-activity + manual aapt2/apksigner
+debug APK, emulator install/run attempt) and editor PIE physics play
+(isolated Play/Stop world, discarded on stop) — parallel. GPU ASTC upload
+remains blocked (no ARM device; x86_64 AVD only). Windowed runtime still
 needs user-desktop confirmation.
