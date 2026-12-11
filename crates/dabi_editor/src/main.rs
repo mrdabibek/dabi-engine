@@ -7,9 +7,10 @@
 //!   model at `--model` (default `fixtures/glb/Box.glb` relative to
 //!   the current working directory) is loaded before the window loop
 //!   and rendered into the egui viewport (fixed 640x480 texture,
-//!   drag-to-orbit; re-rendered only when the orbit angles or the
-//!   loaded model change). The Assets tab starts in that model's
-//!   parent directory (`fixtures/glb` for the default), refreshed
+//!   drag-to-orbit; re-rendered only when the orbit angles, the
+//!   loaded model, or the mesh node's world transform change).
+//!   The Assets tab starts in that model's parent directory
+//!   (`fixtures/glb` for the default), refreshed
 //!   once at startup; clicking an entry loads that `.glb` in place.
 //! - `--headless-smoke [--model <path>]`: one real egui frame on a
 //!   headless GPU device plus the offscreen viewport render proof
@@ -48,7 +49,8 @@ const DEFAULT_MODEL: &str = "fixtures/glb/Box.glb";
 
 /// Windowed viewport texture size in pixels (fixed v1; displayed at
 /// 480x360 in the UI). The texture is recreated only when the orbit
-/// angles or the loaded model (`EditorState::model_generation`)
+/// angles, the loaded model (`EditorState::model_generation`), or
+/// the mesh node's world transform (Inspector translation edits)
 /// change — per-change cost is a new texture, a full `draw_mesh`
 /// pipeline/buffer creation, and egui texture
 /// deregistration/registration (see `refresh_viewport_texture`).
@@ -156,6 +158,51 @@ struct EditorInner {
     /// generation, which must re-render even at an unchanged orbit.
     /// Set together with `viewport_last_bits` on attempt.
     viewport_last_generation: Option<u64>,
+    /// Local `translation` of the mesh node (first node referencing
+    /// the viewport mesh, see `dabi_editor::find_mesh_node`) at the
+    /// last viewport render attempt, compared by bit pattern. An
+    /// Inspector slider edit of that node's translation therefore
+    /// re-renders on the next frame even at an unchanged orbit.
+    /// Set together with `viewport_last_bits` on attempt.
+    viewport_last_translation: Option<[f32; 3]>,
+    /// Column array of the mesh node's world matrix at the last
+    /// attempt, compared by bit pattern alongside the translation
+    /// snapshot. This superset catches edits to *ancestor* nodes
+    /// (rotation/scale/translation of a parent changes the world
+    /// matrix even when the mesh node's local translation is
+    /// untouched), so any hierarchy edit affecting the drawn mesh
+    /// refreshes the viewport. Set together with the other
+    /// snapshots on attempt.
+    viewport_last_world: Option<[f32; 16]>,
+}
+
+/// Snapshot of what the viewport draw depends on besides orbit and
+/// generation: the mesh node's local translation and its world
+/// matrix columns (see the `EditorInner` field docs). Copied out as
+/// owned values so the refresh check needs no borrow of `loaded`.
+fn mesh_node_snapshots(loaded: &dabi_editor::LoadedScene) -> ([f32; 3], [f32; 16]) {
+    let scene = &loaded.scene;
+    let node_idx = dabi_editor::find_mesh_node(scene, loaded.mesh_index);
+    let local_translation = node_idx
+        .and_then(|index| scene.nodes.get(index))
+        .map_or([0.0, 0.0, 0.0], |node| node.translation);
+    let world = node_idx.map_or(dabi_math::Mat4::IDENTITY, |index| {
+        dabi_editor::node_world_matrix(scene, index)
+    });
+    (local_translation, world.to_cols_array())
+}
+
+/// Bit-pattern equality for a translation snapshot: `NaN` components
+/// compare unequal with `!=`, which would refresh every frame, so
+/// snapshots are compared through `to_bits`.
+fn translation_bits_equal(a: [f32; 3], b: [f32; 3]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// Bit-pattern equality for a world-matrix snapshot (same `NaN`
+/// rationale as [`translation_bits_equal`]).
+fn world_cols_bits_equal(a: [f32; 16], b: [f32; 16]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
 impl EditorInner {
@@ -181,6 +228,8 @@ impl EditorInner {
             viewport_wgpu_texture: None,
             viewport_last_bits: None,
             viewport_last_generation: None,
+            viewport_last_translation: None,
+            viewport_last_world: None,
         }
     }
 
@@ -193,28 +242,48 @@ impl EditorInner {
         }
     }
 
-    /// Re-render the viewport texture iff the orbit angles **or the
-    /// loaded model** changed since the last attempt (bits comparison
-    /// on `yaw`/`pitch`, plus `EditorState::model_generation`).
+    /// Re-render the viewport texture iff the orbit angles, **the
+    /// loaded model**, or **the mesh node's transform** changed
+    /// since the last attempt: bits comparisons on `yaw`/`pitch`,
+    /// `EditorState::model_generation`, the mesh node's local
+    /// translation snapshot, and its world-matrix snapshot (the
+    /// latter also catches ancestor edits). An Inspector
+    /// translation edit made during one frame's UI pass therefore
+    /// re-renders here on the next frame.
     ///
     /// On change: free the old egui texture id
     /// (`Renderer::free_texture`), render a fresh 640x480 texture via
-    /// `render_mesh_texture` at the current orbit, and register it
+    /// `render_mesh_texture` at `dabi_editor::viewport_mvp` (mesh
+    /// node's world matrix applied, static pose), and register it
     /// with `register_native_texture(device, view, FilterMode::Linear)`
     /// (egui-wgpu 0.38, `renderer.rs:870`). Per-change cost: texture
     /// creation + a submitted mesh draw (pipeline + buffers recreated
     /// inside `draw_mesh`, no cache in this slice) + sampler/bind-group
-    /// creation — paid once per drag frame or model swap, never on
-    /// idle frames. On render failure the previous texture (if any)
-    /// stays registered and the error is logged to stderr; no retry
-    /// until the orbit or generation changes again.
+    /// creation — paid once per drag frame, model swap, or transform
+    /// edit, never on idle frames. On render failure the previous
+    /// texture (if any) stays registered and the error is logged to
+    /// stderr; no retry until the orbit, generation, or transform
+    /// snapshot changes again.
     // 640/480 are exact in f32 (far below 2^24).
     #[allow(clippy::cast_precision_loss)]
     fn refresh_viewport_texture(&mut self, device: &wgpu::Device) {
         let bits = (self.editor.yaw.to_bits(), self.editor.pitch.to_bits());
         let generation = self.editor.model_generation;
+        let snapshot = self.loaded.as_ref().map(mesh_node_snapshots);
+        let transform_unchanged = match (
+            self.viewport_last_translation,
+            self.viewport_last_world,
+            snapshot,
+        ) {
+            (Some(last_translation), Some(last_world), Some((translation, world_cols))) => {
+                translation_bits_equal(last_translation, translation)
+                    && world_cols_bits_equal(last_world, world_cols)
+            }
+            _ => false,
+        };
         if self.viewport_last_bits == Some(bits)
             && self.viewport_last_generation == Some(generation)
+            && transform_unchanged
         {
             return;
         }
@@ -223,6 +292,10 @@ impl EditorInner {
         }
         self.viewport_last_bits = Some(bits);
         self.viewport_last_generation = Some(generation);
+        if let Some((translation, world_cols)) = snapshot {
+            self.viewport_last_translation = Some(translation);
+            self.viewport_last_world = Some(world_cols);
+        }
         // Scoped immutable borrows produce an owned texture; the
         // &mut registration below happens after they end.
         let rendered = {
@@ -230,8 +303,9 @@ impl EditorInner {
                 return;
             };
             let mesh = loaded.viewport_mesh();
-            let mvp = dabi_editor::orbit_mvp(
-                mesh,
+            let mvp = dabi_editor::viewport_mvp(
+                &loaded.scene,
+                loaded,
                 self.editor.yaw,
                 self.editor.pitch,
                 VIEWPORT_WIDTH as f32 / VIEWPORT_HEIGHT as f32,
@@ -402,10 +476,11 @@ fn draw_frame(
     inner.ensure_egui_state(ctx.window);
     inner.ensure_renderer(ctx.device, ctx.format);
     inner.ensure_mesh_renderer(ctx.device, ctx.queue);
-    // Re-render the viewport texture iff the orbit or the loaded
-    // model changed since the last attempt (a drag or an Assets-tab
-    // load in the previous frame's UI pass shows up here; busy
-    // repaint presents it on the next frame).
+    // Re-render the viewport texture iff the orbit, the loaded
+    // model, or the mesh node's transform changed since the last
+    // attempt (a drag, an Assets-tab load, or an Inspector
+    // translation edit in the previous frame's UI pass shows up
+    // here; busy repaint presents it on the next frame).
     inner.refresh_viewport_texture(ctx.device);
     let viewport_texture = inner.viewport_texture_id;
 

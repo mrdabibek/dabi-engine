@@ -118,7 +118,9 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 
 | Editor asset browser (GLB listing + click-to-load) | VERIFIED (headless) | smoke shapes=40; replace-keeps-old-on-error semantics tested |
 
-Workspace gate: 447 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Editor node world transforms in viewport | VERIFIED (headless) | Box smoke unchanged 52549 (identity world), Fox unchanged 5300 (mesh node is root w/o TRS, lead-note verified by agent JSON parse); inspector edits now visible next frame |
+
+Workspace gate: 457 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -127,9 +129,8 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Node-transform application in editor viewport (world matrices from hierarchy;
-inspector translation edits become visible). Windowed runtime still needs
-user-desktop confirmation.
-GPU ASTC upload remains blocked (no Android device; TEXTURE_COMPRESSION_ASTC
-unverified, though SDK/NDK/JDK present). Windowed editor runtime still needs
+Editor animation playback (AnimClip sampling applied to viewport pose +
+transport UI) and Rapier physics feasibility probe — parallel. GPU ASTC
+upload remains blocked (no Android device; TEXTURE_COMPRESSION_ASTC
+unverified, though SDK/NDK/JDK present). Windowed runtime still needs
 user-desktop confirmation.

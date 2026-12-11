@@ -22,7 +22,8 @@
 //!   **Assets** (a directory of `.glb` files from [`list_glb_assets`]:
 //!   editable directory text + Refresh, a selectable entry list, and
 //!   click-to-load via [`load_scene`] / [`try_replace_model`]). See
-//!   [`apply_orbit_drag`] / [`orbit_mvp`] for the viewport orbit.
+//!   [`apply_orbit_drag`] / [`orbit_mvp`] / [`viewport_mvp`] for the
+//!   viewport orbit.
 //! - [`load_scene`]: GLB-only v1 scene loading (other formats arrive
 //!   worker-converted to GLB; see `dabi_import_worker`) returning the
 //!   full canonical scene, the first-mesh index the viewport draws,
@@ -44,8 +45,9 @@
 //! Explicitly deferred (documented, not stubbed):
 //! - **Viewport size/orbit**: the windowed viewport texture is a
 //!   fixed 640x480 (displayed at 480x360) re-rendered only when the
-//!   orbit angles or the loaded model change
-//!   ([`EditorState::model_generation`]; per-change cost: new texture +
+//!   orbit angles, the loaded model, or the mesh node's world
+//!   transform change ([`EditorState::model_generation`] plus the
+//!   host's transform snapshot; per-change cost: new texture +
 //!   pipeline via `dabi_render::draw_mesh` + egui texture registration —
 //!   see `main.rs`); orbiting is drag-only in v1 (no wheel zoom/pan).
 //! - **Asset browser (v1 limits)**: GLB files only, no thumbnails, no
@@ -53,10 +55,14 @@
 //!   from the initial model path, then the user edits it in the tab).
 //! - **Hierarchy/Inspector editing limits (documented, wired data)**: the
 //!   Inspector edits the selected node's `translation` in the loaded
-//!   scene directly (real scene data, mutated in place), but the
-//!   viewport orbit MVP does **not** apply node transforms yet — that
-//!   is the scene-graph-transform slice. Rotation and scale are shown
-//!   read-only (quaternion editing UI is deferred). Hierarchy rows
+//!   scene directly (real scene data, mutated in place), and the
+//!   viewport applies the mesh node's world matrix (see
+//!   [`viewport_mvp`] / [`node_world_matrix`]) on its next refresh, so
+//!   translation edits on the mesh node or an ancestor are visible in
+//!   the viewport. Only the static imported node-TRS pose is applied:
+//!   animation channels are **not** applied (static pose only, no
+//!   skinning/morph evaluation in this slice). Rotation and scale are
+//!   shown read-only (quaternion editing UI is deferred). Hierarchy rows
 //!   expand/collapse via `egui` collapsing headers (parent-row click
 //!   toggles **and** selects; leaf rows are `selectable_label`s);
 //!   malformed scenes are rendered defensively (out-of-range children
@@ -96,7 +102,7 @@
 use std::path::{Path, PathBuf};
 
 use dabi_asset_types::{CanonicalScene, MeshData, NodeData};
-use dabi_math::{EulerRot, Mat4, Quat, Vec3};
+use dabi_math::{EulerRot, Mat4, Quat, Transform3, Vec3};
 
 /// Default viewport orbit yaw (radians), matching the sample fit
 /// rotation's Y angle (`samples/asset_gallery` `fit_mvp`).
@@ -283,19 +289,16 @@ pub fn apply_orbit_drag(state: &mut EditorState, dx: f32, dy: f32) {
     state.pitch = (state.pitch + dy * 0.01).clamp(-PITCH_LIMIT, PITCH_LIMIT);
 }
 
-/// Fit `mesh` into view for the given orbit angles, mirroring the
-/// sample `fit_mvp` formula (`samples/asset_gallery`): centre the
-/// mesh bounds at the origin, scale the largest extent (floored at
-/// `1e-6`) to `1.4`, rotate YXZ `(yaw, pitch, 0)`, then place it in
-/// front of a perspective camera (`view` translates `z` by `-2.4`;
+/// Bounds-centred orbit fit shared by [`orbit_mvp`] (mesh-local
+/// bounds) and [`viewport_mvp`] (world bounds): centre the given
+/// bounds, scale the largest extent (floored at `1e-6`) to `1.4`,
+/// rotate YXZ `(yaw, pitch, 0)`, then place the result in front of a
+/// perspective camera (`view` translates `z` by `-2.4`;
 /// `perspective_rh` 45° vertical FOV, near `0.1`, far `10.0`).
-///
-/// `aspect` is width/height and must be positive/finite (callers pass
-/// `1.0` for square targets or `width/height` for the viewport).
-#[must_use]
-pub fn orbit_mvp(mesh: &MeshData, yaw: f32, pitch: f32, aspect: f32) -> Mat4 {
-    let center = Vec3::from(mesh.bounds_min).lerp(Vec3::from(mesh.bounds_max), 0.5);
-    let extent = Vec3::from(mesh.bounds_max) - Vec3::from(mesh.bounds_min);
+/// Expands to `P * T(0,0,-2.4) * R_yxz * S * T(-centre)`.
+fn orbit_mvp_bounds(min: [f32; 3], max: [f32; 3], yaw: f32, pitch: f32, aspect: f32) -> Mat4 {
+    let center = Vec3::from(min).lerp(Vec3::from(max), 0.5);
+    let extent = Vec3::from(max) - Vec3::from(min);
     let max_extent = extent.x.max(extent.y).max(extent.z).max(1e-6);
     let scale = 1.4 / max_extent;
     let rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
@@ -304,6 +307,184 @@ pub fn orbit_mvp(mesh: &MeshData, yaw: f32, pitch: f32, aspect: f32) -> Mat4 {
     let view = Mat4::from_translation(Vec3::new(0.0, 0.0, -2.4));
     let proj = dabi_math::perspective_rh(45f32.to_radians(), aspect, 0.1, 10.0);
     proj * view * model
+}
+
+/// Fit `mesh` into view for the given orbit angles, mirroring the
+/// sample `fit_mvp` formula (`samples/asset_gallery`): centre the
+/// mesh bounds at the origin, scale the largest extent (floored at
+/// `1e-6`) to `1.4`, rotate YXZ `(yaw, pitch, 0)`, then place it in
+/// front of a perspective camera (`view` translates `z` by `-2.4`;
+/// `perspective_rh` 45° vertical FOV, near `0.1`, far `10.0`).
+///
+/// This is the mesh-local fit only: no node transform is applied.
+/// [`viewport_mvp`] is the hierarchy-aware generalization the
+/// viewport actually uses (identical when the mesh node's world
+/// matrix is the identity).
+///
+/// `aspect` is width/height and must be positive/finite (callers pass
+/// `1.0` for square targets or `width/height` for the viewport).
+#[must_use]
+pub fn orbit_mvp(mesh: &MeshData, yaw: f32, pitch: f32, aspect: f32) -> Mat4 {
+    orbit_mvp_bounds(mesh.bounds_min, mesh.bounds_max, yaw, pitch, aspect)
+}
+
+/// The local `T * R * S` matrix of one node (scale first, then
+/// rotation, then translation), via
+/// [`Transform3::to_matrix`](dabi_math::Transform3::to_matrix).
+///
+/// The stored quaternion `(x, y, z, w)` is normalized defensively
+/// (glTF importers emit unit quaternions, but a slightly drifted one
+/// must not scale the view). A zero-length, near-zero
+/// (`length² ≤ 1e-12`), or non-finite quaternion falls back to the
+/// identity rotation instead of normalizing garbage — documented
+/// and unit-tested.
+#[must_use]
+pub fn node_local_matrix(node: &NodeData) -> Mat4 {
+    let raw = Quat::from_xyzw(
+        node.rotation_xyzw[0],
+        node.rotation_xyzw[1],
+        node.rotation_xyzw[2],
+        node.rotation_xyzw[3],
+    );
+    let length_squared = raw.length_squared();
+    let rotation = if length_squared.is_finite() && length_squared > 1e-12 {
+        raw.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    Transform3 {
+        translation: Vec3::from(node.translation),
+        rotation,
+        scale: Vec3::from(node.scale),
+    }
+    .to_matrix()
+}
+
+/// Index of the first node (in scene node order) referencing
+/// `mesh_index`, or `None` when no node does. This first-match rule
+/// is the viewport's documented mesh-node selection: a mesh bound by
+/// several nodes renders through the first one only.
+#[must_use]
+pub fn find_mesh_node(scene: &CanonicalScene, mesh_index: usize) -> Option<usize> {
+    scene
+        .nodes
+        .iter()
+        .position(|node| node.mesh == Some(mesh_index))
+}
+
+/// World matrix of `node_idx`: the root-first composition of the
+/// local matrices along its ancestor chain,
+/// `world = local(root) * … * local(node)` (column-vector
+/// convention: the node's own local applies first to its points).
+///
+/// Parent map: built by scanning parents in node-index order; the
+/// **first** parent wins for a child listed under several parents
+/// (later parents are ignored). Out-of-range child indices are
+/// ignored.
+///
+/// Cycles never loop or panic: the ancestor walk stops just before
+/// revisiting a node already on the chain, so that last distinct
+/// ancestor is treated as the root of the remainder (its local
+/// matrix is topmost, included exactly once) and all ancestry beyond
+/// the repeat is omitted. A self-loop therefore contributes its
+/// local matrix exactly once.
+///
+/// An out-of-range `node_idx` yields [`Mat4::IDENTITY`] (documented
+/// fallback: the viewport stays renderable with the mesh-local fit).
+#[must_use]
+pub fn node_world_matrix(scene: &CanonicalScene, node_idx: usize) -> Mat4 {
+    if scene.nodes.get(node_idx).is_none() {
+        return Mat4::IDENTITY;
+    }
+    // Parent map, first parent in node order wins.
+    let mut parent_of: Vec<Option<usize>> = vec![None; scene.nodes.len()];
+    for (parent_idx, node) in scene.nodes.iter().enumerate() {
+        for &child in &node.children {
+            if let Some(slot) = parent_of.get_mut(child)
+                && slot.is_none()
+            {
+                *slot = Some(parent_idx);
+            }
+        }
+    }
+    // Ancestor chain, node-first. `idx` stays in range: the start was
+    // checked above and parents are only assigned in-range indices.
+    let mut chain: Vec<usize> = Vec::new();
+    let mut current = Some(node_idx);
+    while let Some(idx) = current {
+        if chain.contains(&idx) {
+            break;
+        }
+        chain.push(idx);
+        current = parent_of[idx];
+    }
+    let mut world = Mat4::IDENTITY;
+    for &idx in chain.iter().rev() {
+        world *= node_local_matrix(&scene.nodes[idx]);
+    }
+    world
+}
+
+/// Axis-aligned bounds of `mesh` transformed by `world`: all 8
+/// corners of the mesh bounds are transformed and the min/max
+/// recomputed (so rotations correctly grow the box).
+///
+/// An empty mesh (`positions.is_empty()`) yields `([0,0,0], [0,0,0])`
+/// like [`MeshData::compute_bounds`] — even if stale bound values are
+/// stored — because there is nothing to render. For non-empty
+/// meshes the stored `bounds_min`/`bounds_max` are used as-is
+/// (importer-maintained invariant; they are not recomputed here).
+#[must_use]
+pub fn world_bounds(mesh: &MeshData, world: Mat4) -> ([f32; 3], [f32; 3]) {
+    if mesh.positions.is_empty() {
+        return ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+    }
+    let min = Vec3::from(mesh.bounds_min);
+    let max = Vec3::from(mesh.bounds_max);
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for mask in 0..8_u32 {
+        let corner = Vec3::new(
+            if (mask & 1) == 0 { min.x } else { max.x },
+            if (mask & 2) == 0 { min.y } else { max.y },
+            if (mask & 4) == 0 { min.z } else { max.z },
+        );
+        let transformed = world.transform_point3(corner);
+        lo = lo.min(transformed);
+        hi = hi.max(transformed);
+    }
+    ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z])
+}
+
+/// Hierarchy-aware viewport MVP: the mesh-local [`orbit_mvp`] fit
+/// generalized to the mesh node's world transform,
+/// `P * T(0,0,-2.4) * R_yxz(yaw, pitch) * S(fit) * T(-centre_world) * World`,
+/// where `World` is [`node_world_matrix`] of the mesh node and the
+/// fit centre/scale come from the *world* bounds (see
+/// [`world_bounds`]), so a translated/rotated/scaled node stays
+/// framed instead of drifting out of view.
+///
+/// `scene` must be `loaded.scene` (the host passes the same scene
+/// under two borrows); the rendered mesh and its index come from
+/// `loaded`. When no node references `loaded.mesh_index`, `World`
+/// falls back to the identity and the result equals [`orbit_mvp`].
+/// Only the static node-TRS pose is applied — animation channels
+/// are not evaluated (see crate docs).
+///
+/// `aspect` is width/height and must be positive/finite (as in
+/// [`orbit_mvp`]).
+#[must_use]
+pub fn viewport_mvp(
+    scene: &CanonicalScene,
+    loaded: &LoadedScene,
+    yaw: f32,
+    pitch: f32,
+    aspect: f32,
+) -> Mat4 {
+    let world = find_mesh_node(scene, loaded.mesh_index)
+        .map_or(Mat4::IDENTITY, |node| node_world_matrix(scene, node));
+    let (world_min, world_max) = world_bounds(loaded.viewport_mesh(), world);
+    orbit_mvp_bounds(world_min, world_max, yaw, pitch, aspect) * world
 }
 
 /// A scene loaded for the editor: the full canonical scene (kept
@@ -709,7 +890,8 @@ fn draw_selected_node_inspector(ui: &mut egui::Ui, scene: &mut CanonicalScene, i
     }
     ui.label(
         "rotation/scale editing deferred (quaternion UI); \
-         viewport does not apply node transforms yet",
+         translation edits apply in the viewport via the mesh node's \
+         world matrix (static pose; animation not applied)",
     );
 }
 
@@ -971,7 +1153,7 @@ fn viewport_nonclear_count(
     mesh_renderer
         .render_mesh(
             mesh,
-            orbit_mvp(mesh, DEFAULT_YAW, DEFAULT_PITCH, 1.0),
+            viewport_mvp(&loaded.scene, loaded, DEFAULT_YAW, DEFAULT_PITCH, 1.0),
             loaded.base_color,
             256,
             256,
@@ -993,7 +1175,8 @@ fn viewport_nonclear_count(
 /// Steps, all real GPU work: load the model at `model_path` via
 /// [`load_scene`]; request a headless device via `dabi_platform`;
 /// render the model offscreen at 256x256 with
-/// `OffscreenRenderer::render_mesh` at [`orbit_mvp`] of the default
+/// `OffscreenRenderer::render_mesh` at [`viewport_mvp`] (the mesh
+/// node's world matrix applied, static pose) of the default
 /// yaw/pitch and count pixels differing from the clear bytes
 /// `[63, 97, 153, 255]` (the sRGB encoding of `dabi_render`'s clear
 /// color, as used by `asset_gallery`); build `egui_wgpu::Renderer::new(device,
@@ -1292,6 +1475,518 @@ mod tests {
                 "centre NDC must be inside for ({yaw}, {pitch}), got {ndc}"
             );
         }
+    }
+
+    fn trs_node(
+        name: &str,
+        translation: [f32; 3],
+        rotation_xyzw: [f32; 4],
+        scale: [f32; 3],
+        mesh: Option<usize>,
+        children: Vec<usize>,
+    ) -> NodeData {
+        NodeData {
+            name: name.to_owned(),
+            translation,
+            rotation_xyzw,
+            scale,
+            mesh,
+            children,
+        }
+    }
+
+    /// Unit quaternion for +90° about +Y (`(x, y, z, w)`).
+    fn quat_y_90() -> [f32; 4] {
+        let s = core::f32::consts::FRAC_1_SQRT_2;
+        [0.0, s, 0.0, s]
+    }
+
+    fn cube_mesh_with_bounds(bounds_min: [f32; 3], bounds_max: [f32; 3]) -> MeshData {
+        let centre = [
+            f32::midpoint(bounds_min[0], bounds_max[0]),
+            f32::midpoint(bounds_min[1], bounds_max[1]),
+            f32::midpoint(bounds_min[2], bounds_max[2]),
+        ];
+        MeshData {
+            name: "cube".to_owned(),
+            positions: vec![centre],
+            normals: vec![[0.0, 0.0, 1.0]],
+            indices: vec![0],
+            bounds_min,
+            bounds_max,
+            ..MeshData::default()
+        }
+    }
+
+    fn loaded_with(nodes: Vec<NodeData>, mesh: MeshData) -> LoadedScene {
+        LoadedScene {
+            scene: CanonicalScene {
+                nodes,
+                meshes: vec![mesh],
+                ..CanonicalScene::default()
+            },
+            mesh_index: 0,
+            base_color: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+
+    fn assert_vec3_near(actual: Vec3, expected: [f32; 3], eps: f32, what: &str) {
+        let expected = Vec3::from(expected);
+        let diff = (actual - expected).length();
+        assert!(
+            diff <= eps,
+            "{what}: actual {actual:?}, expected {expected:?}, |diff| {diff} > {eps}"
+        );
+    }
+
+    fn project_ndc(mvp: Mat4, point: [f32; 3]) -> Vec3 {
+        let clip = mvp * dabi_math::Vec4::new(point[0], point[1], point[2], 1.0);
+        assert!(clip.w > 0.0, "point must be in front of the camera");
+        clip.truncate() / clip.w
+    }
+
+    #[test]
+    fn node_local_matrix_applies_trs_and_normalizes_quat() {
+        // Default node is the identity transform.
+        assert_eq!(node_local_matrix(&NodeData::default()), Mat4::IDENTITY);
+
+        // T*R*S order with a *non-unit* (2x-scaled) +90°Z quaternion:
+        // (1,1,1) --scale (2,3,4)--> (2,3,4) --rotZ90--> (-3,2,4)
+        // --translate (5,-2,7)--> (2,0,11). Normalization means the
+        // 2x quat scale must not leak into the result.
+        let s2 = 2.0 * core::f32::consts::FRAC_1_SQRT_2;
+        let node = trs_node(
+            "trs",
+            [5.0, -2.0, 7.0],
+            [0.0, 0.0, s2, s2],
+            [2.0, 3.0, 4.0],
+            None,
+            Vec::new(),
+        );
+        assert_vec3_near(
+            node_local_matrix(&node).transform_point3(Vec3::ONE),
+            [2.0, 0.0, 11.0],
+            1e-5,
+            "local T*R*S with normalized quat",
+        );
+
+        // Zero quaternion: documented identity-rotation fallback.
+        let zero_quat = trs_node(
+            "zero",
+            [1.0, 2.0, 3.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            None,
+            Vec::new(),
+        );
+        assert_vec3_near(
+            node_local_matrix(&zero_quat).transform_point3(Vec3::X),
+            [2.0, 2.0, 3.0],
+            1e-6,
+            "zero quat falls back to identity rotation",
+        );
+
+        // Non-finite quaternion: same identity fallback, no NaN spread.
+        let nan_quat = trs_node(
+            "nan",
+            [0.0, 0.0, 0.0],
+            [f32::NAN, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            None,
+            Vec::new(),
+        );
+        assert_vec3_near(
+            node_local_matrix(&nan_quat).transform_point3(Vec3::X),
+            [1.0, 0.0, 0.0],
+            1e-6,
+            "NaN quat falls back to identity rotation",
+        );
+    }
+
+    #[test]
+    fn find_mesh_node_returns_first_match_or_none() {
+        let scene = CanonicalScene {
+            nodes: vec![
+                trs_node(
+                    "plain",
+                    [0.0; 3],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    None,
+                    Vec::new(),
+                ),
+                trs_node(
+                    "m0a",
+                    [0.0; 3],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(0),
+                    Vec::new(),
+                ),
+                trs_node(
+                    "m0b",
+                    [0.0; 3],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(0),
+                    Vec::new(),
+                ),
+                trs_node(
+                    "m1",
+                    [0.0; 3],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(1),
+                    Vec::new(),
+                ),
+            ],
+            ..CanonicalScene::default()
+        };
+        assert_eq!(find_mesh_node(&scene, 0), Some(1));
+        assert_eq!(find_mesh_node(&scene, 1), Some(3));
+        assert_eq!(find_mesh_node(&scene, 99), None);
+        assert_eq!(find_mesh_node(&CanonicalScene::default(), 0), None);
+    }
+
+    #[test]
+    fn node_world_matrix_composes_root_first() {
+        // root T(10,0,0) -> child T(0,2,0): origin lands at (10,2,0).
+        let scene = CanonicalScene {
+            nodes: vec![
+                trs_node(
+                    "root",
+                    [10.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    None,
+                    vec![1],
+                ),
+                trs_node(
+                    "child",
+                    [0.0, 2.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(0),
+                    Vec::new(),
+                ),
+            ],
+            ..CanonicalScene::default()
+        };
+        let world = node_world_matrix(&scene, 1);
+        assert_vec3_near(
+            world.transform_point3(Vec3::ZERO),
+            [10.0, 2.0, 0.0],
+            1e-6,
+            "chain world origin",
+        );
+        assert_vec3_near(
+            world.transform_point3(Vec3::ONE),
+            [11.0, 3.0, 1.0],
+            1e-6,
+            "chain world unit point",
+        );
+        // The root's own world is just its local matrix.
+        assert_vec3_near(
+            node_world_matrix(&scene, 0).transform_point3(Vec3::ZERO),
+            [10.0, 0.0, 0.0],
+            1e-6,
+            "root world origin",
+        );
+    }
+
+    #[test]
+    fn node_world_matrix_parent_rotation_rotates_child_offset() {
+        // Parent +90°Y maps +X to -Z, so child T(1,0,0) lands at -Z.
+        let scene = CanonicalScene {
+            nodes: vec![
+                trs_node("root", [0.0; 3], quat_y_90(), [1.0; 3], None, vec![1]),
+                trs_node(
+                    "child",
+                    [1.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(0),
+                    Vec::new(),
+                ),
+            ],
+            ..CanonicalScene::default()
+        };
+        let world = node_world_matrix(&scene, 1);
+        assert_vec3_near(
+            world.transform_point3(Vec3::ZERO),
+            [0.0, 0.0, -1.0],
+            1e-5,
+            "rotated child offset (origin)",
+        );
+        assert_vec3_near(
+            world.transform_point3(Vec3::X),
+            [0.0, 0.0, -2.0],
+            1e-5,
+            "rotated child offset (point X)",
+        );
+    }
+
+    #[test]
+    fn node_world_matrix_first_parent_wins() {
+        // Node 2 is listed under both node 0 (T x=10) and node 1
+        // (T y=20); the first parent in node order (0) wins.
+        let scene = CanonicalScene {
+            nodes: vec![
+                trs_node(
+                    "p0",
+                    [10.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    None,
+                    vec![2],
+                ),
+                trs_node(
+                    "p1",
+                    [0.0, 20.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    None,
+                    vec![2],
+                ),
+                trs_node(
+                    "leaf",
+                    [0.0, 0.0, 1.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(0),
+                    Vec::new(),
+                ),
+            ],
+            ..CanonicalScene::default()
+        };
+        assert_vec3_near(
+            node_world_matrix(&scene, 2).transform_point3(Vec3::ZERO),
+            [10.0, 0.0, 1.0],
+            1e-6,
+            "first parent wins",
+        );
+    }
+
+    #[test]
+    fn node_world_matrix_cycle_self_loop_and_oob_terminate() {
+        // Two-node cycle 0 <-> 1: each local is included exactly
+        // once (the repeat stops the walk; a duplicated round would
+        // double the offsets to (2,4,0)).
+        let cyclic = CanonicalScene {
+            nodes: vec![
+                trs_node(
+                    "a",
+                    [1.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    None,
+                    vec![1],
+                ),
+                trs_node(
+                    "b",
+                    [0.0, 2.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(0),
+                    vec![0],
+                ),
+            ],
+            ..CanonicalScene::default()
+        };
+        for idx in [0, 1] {
+            assert_vec3_near(
+                node_world_matrix(&cyclic, idx).transform_point3(Vec3::ZERO),
+                [1.0, 2.0, 0.0],
+                1e-6,
+                "cycle includes each local once",
+            );
+        }
+
+        // Self-loop: local applied exactly once.
+        let self_loop = CanonicalScene {
+            nodes: vec![trs_node(
+                "self",
+                [3.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                Some(0),
+                vec![0],
+            )],
+            ..CanonicalScene::default()
+        };
+        assert_vec3_near(
+            node_world_matrix(&self_loop, 0).transform_point3(Vec3::ZERO),
+            [3.0, 0.0, 0.0],
+            1e-6,
+            "self-loop local applied once",
+        );
+
+        // Out-of-range index: documented identity fallback.
+        assert_eq!(node_world_matrix(&cyclic, 99), Mat4::IDENTITY);
+        assert_eq!(
+            node_world_matrix(&CanonicalScene::default(), 0),
+            Mat4::IDENTITY
+        );
+    }
+
+    #[test]
+    fn world_bounds_transforms_all_eight_corners() {
+        let mesh = cube_mesh_with_bounds([-1.0, -2.0, -3.0], [1.0, 2.0, 3.0]);
+
+        // Identity: bounds unchanged.
+        assert_eq!(
+            world_bounds(&mesh, Mat4::IDENTITY),
+            ([-1.0, -2.0, -3.0], [1.0, 2.0, 3.0])
+        );
+
+        // Translation shifts both corners.
+        let (min, max) = world_bounds(&mesh, Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)));
+        assert_eq!(min, [9.0, -2.0, -3.0]);
+        assert_eq!(max, [11.0, 2.0, 3.0]);
+
+        // +90°Y swaps the x/z extents: x' from z, z' from -x.
+        let rot_y_90 = Mat4::from_quat(Quat::from_xyzw(
+            0.0,
+            core::f32::consts::FRAC_1_SQRT_2,
+            0.0,
+            core::f32::consts::FRAC_1_SQRT_2,
+        ));
+        let (min, max) = world_bounds(&mesh, rot_y_90);
+        for (actual, want) in min.iter().zip([-3.0, -2.0, -1.0]) {
+            assert!((actual - want).abs() < 1e-5, "rotated min {min:?}");
+        }
+        for (actual, want) in max.iter().zip([3.0, 2.0, 1.0]) {
+            assert!((actual - want).abs() < 1e-5, "rotated max {max:?}");
+        }
+
+        // Empty mesh: documented zeros even with stale stored bounds
+        // and a translating world (mirrors compute_bounds).
+        let empty = MeshData {
+            bounds_min: [5.0, 5.0, 5.0],
+            bounds_max: [6.0, 6.0, 6.0],
+            ..MeshData::default()
+        };
+        assert_eq!(
+            world_bounds(&empty, Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0))),
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+        );
+    }
+
+    #[test]
+    fn viewport_mvp_identity_world_equals_orbit_mvp() {
+        // Mesh node under an identity root: world == identity, so
+        // the hierarchy-aware fit reduces exactly to orbit_mvp.
+        let mesh = cube_mesh_with_bounds([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]);
+        let loaded = loaded_with(
+            vec![
+                NodeData::default(),
+                trs_node(
+                    "mesh-node",
+                    [0.0; 3],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(0),
+                    Vec::new(),
+                ),
+            ],
+            mesh.clone(),
+        );
+        // Re-parent the mesh node under the identity root.
+        let mut loaded = loaded;
+        loaded.scene.nodes[0].children = vec![1];
+        assert_eq!(
+            viewport_mvp(&loaded.scene, &loaded, DEFAULT_YAW, DEFAULT_PITCH, 1.0),
+            orbit_mvp(&mesh, DEFAULT_YAW, DEFAULT_PITCH, 1.0)
+        );
+
+        // No node references the mesh: identity fallback, same result.
+        let orphan = loaded_with(
+            vec![trs_node(
+                "plain",
+                [7.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                None,
+                Vec::new(),
+            )],
+            mesh.clone(),
+        );
+        assert_eq!(
+            viewport_mvp(&orphan.scene, &orphan, DEFAULT_YAW, DEFAULT_PITCH, 1.0),
+            orbit_mvp(&mesh, DEFAULT_YAW, DEFAULT_PITCH, 1.0)
+        );
+    }
+
+    #[test]
+    fn viewport_mvp_translated_node_centre_stays_in_frame() {
+        // Root T(10,0,0) -> mesh node T(0,2,0): world centre (10,2,0)
+        // must still project inside the frame (fit uses world bounds).
+        let mesh = cube_mesh_with_bounds([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]);
+        let loaded = loaded_with(
+            vec![
+                trs_node(
+                    "root",
+                    [10.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    None,
+                    vec![1],
+                ),
+                trs_node(
+                    "mesh-node",
+                    [0.0, 2.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(0),
+                    Vec::new(),
+                ),
+            ],
+            mesh.clone(),
+        );
+        let mvp = viewport_mvp(&loaded.scene, &loaded, DEFAULT_YAW, DEFAULT_PITCH, 1.0);
+        assert_ne!(mvp, orbit_mvp(&mesh, DEFAULT_YAW, DEFAULT_PITCH, 1.0));
+        // The MVP maps mesh-local points (World is innermost); the
+        // local centre [0,0,0] is the point World sends to (10,2,0).
+        let ndc = project_ndc(mvp, [0.0, 0.0, 0.0]);
+        assert!(
+            ndc.x.abs() <= 1.05 && ndc.y.abs() <= 1.05,
+            "translated centre must stay in frame, got NDC {ndc}"
+        );
+    }
+
+    #[test]
+    fn viewport_mvp_rotated_parent_centre_stays_in_frame() {
+        // Parent T(5,0,0) + rotY90 -> mesh node T(1,0,0): world
+        // centre = (5,0,0) + R_y90*(1,0,0) = (5,0,-1).
+        let mesh = cube_mesh_with_bounds([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]);
+        let loaded = loaded_with(
+            vec![
+                trs_node(
+                    "root",
+                    [5.0, 0.0, 0.0],
+                    quat_y_90(),
+                    [1.0; 3],
+                    None,
+                    vec![1],
+                ),
+                trs_node(
+                    "mesh-node",
+                    [1.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(0),
+                    Vec::new(),
+                ),
+            ],
+            mesh,
+        );
+        let mvp = viewport_mvp(&loaded.scene, &loaded, DEFAULT_YAW, DEFAULT_PITCH, 1.0);
+        // Local centre [0,0,0] again (World maps it to (5,0,-1)).
+        let ndc = project_ndc(mvp, [0.0, 0.0, 0.0]);
+        assert!(
+            ndc.x.abs() <= 1.05 && ndc.y.abs() <= 1.05,
+            "rotated-parent centre must stay in frame, got NDC {ndc}"
+        );
     }
 
     fn box_glb_path() -> std::path::PathBuf {
@@ -1872,7 +2567,13 @@ mod tests {
         let texture = mesh_renderer
             .render_mesh_texture(
                 mesh,
-                orbit_mvp(mesh, DEFAULT_YAW, DEFAULT_PITCH, 640.0 / 480.0),
+                viewport_mvp(
+                    &loaded.scene,
+                    &loaded,
+                    DEFAULT_YAW,
+                    DEFAULT_PITCH,
+                    640.0 / 480.0,
+                ),
                 loaded.base_color,
                 640,
                 480,
