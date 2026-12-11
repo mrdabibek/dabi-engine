@@ -13,10 +13,10 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use dabi_ai_protocol::{
-    AiEvent, AiProvider, AiRunId, AiRunRequest, AiRunner, ApprovalPolicy, CancellationToken,
-    ChatRole, ModelConfig, PermissionRequirement, ProtocolError, ProviderCapabilities,
-    RunnerLimits, RunnerOutcome, ToolCall, ToolCatalog, ToolExecutor, ToolResult, ToolRisk,
-    ToolSpec, UsageReport,
+    AiEvent, AiProvider, AiRunId, AiRunRequest, AiRunner, ApprovalDecision, ApprovalPolicy,
+    CancellationToken, ChatRole, ModelConfig, PermissionRequirement, PolicyApprover,
+    ProposalApprover, ProtocolError, ProviderCapabilities, RunnerLimits, RunnerOutcome, ToolCall,
+    ToolCatalog, ToolExecutor, ToolProposal, ToolResult, ToolRisk, ToolSpec, UsageReport,
 };
 use serde_json::{Value, json};
 
@@ -249,6 +249,72 @@ fn run_runner(
     (result, events)
 }
 
+/// TEST DOUBLE (explicitly labeled, tests only): a scripted
+/// [`ProposalApprover`]. Records the call id + risk of every
+/// proposal it is consulted about and answers from a fixed
+/// decision (or `Reject` once a decision queue runs out).
+struct ScriptedApprover {
+    decisions: VecDeque<ApprovalDecision>,
+    consulted: Vec<(String, ToolRisk)>,
+}
+
+impl ScriptedApprover {
+    fn always(decision: ApprovalDecision) -> Self {
+        Self {
+            decisions: VecDeque::from([decision]),
+            consulted: Vec::new(),
+        }
+    }
+
+    fn scripted<const N: usize>(decisions: [ApprovalDecision; N]) -> Self {
+        Self {
+            decisions: decisions.into(),
+            consulted: Vec::new(),
+        }
+    }
+}
+
+impl ProposalApprover for ScriptedApprover {
+    fn decide(&mut self, proposal: &ToolProposal) -> ApprovalDecision {
+        self.consulted
+            .push((proposal.call.id.clone(), proposal.risk));
+        // A single-decision `always` approver repeats its decision;
+        // a multi-decision queue pops in order, then defaults to
+        // Reject. (Queue length distinguishes the two shapes.)
+        if self.decisions.len() == 1 {
+            self.decisions[0]
+        } else {
+            self.decisions
+                .pop_front()
+                .unwrap_or(ApprovalDecision::Reject)
+        }
+    }
+}
+
+/// Run the runner via `run_with_approver`, collecting events.
+fn run_runner_with_approver(
+    runner: &mut AiRunner,
+    provider: &mut StubProvider,
+    executor: &mut StubExecutor,
+    approver: &mut dyn ProposalApprover,
+    limits: &RunnerLimits,
+    cancel: &CancellationToken,
+) -> (Result<RunnerOutcome, ProtocolError>, Vec<AiEvent>) {
+    let mut events = Vec::new();
+    let result = runner.run_with_approver(
+        provider,
+        executor,
+        request(),
+        approver,
+        limits,
+        cancel,
+        &mut |event| {
+            events.push(event);
+        },
+    );
+    (result, events)
+}
+
 fn read_only_call(id: &str) -> ToolCall {
     call(id, "project.search", json!({"query": "x"}))
 }
@@ -440,6 +506,246 @@ fn stage_tool_executes_when_policy_allows_stage() {
     );
     assert_eq!(executor.calls.len(), 1);
     assert_eq!(executor.spec_names, ["scene.plan"]);
+}
+
+#[test]
+fn approver_approve_stage_executes_executor() {
+    let mut runner = AiRunner::new(test_catalog());
+    let mut provider = StubProvider::new(
+        vec![vec![call(
+            "call-1",
+            "scene.plan",
+            json!({"operations": []}),
+        )]],
+        Vec::new(),
+    );
+    let mut executor = StubExecutor::new();
+    let mut approver = ScriptedApprover::always(ApprovalDecision::Approve);
+
+    let (result, events) = run_runner_with_approver(
+        &mut runner,
+        &mut provider,
+        &mut executor,
+        &mut approver,
+        &RunnerLimits::default(),
+        &CancellationToken::new(),
+    );
+
+    assert!(matches!(result, Ok(RunnerOutcome::Completed { .. })));
+    assert_eq!(
+        event_kinds(&events),
+        ["ToolProposed", "ToolStaged", "ToolApproved", "ToolExecuted"]
+    );
+    assert_eq!(executor.calls.len(), 1);
+    assert_eq!(executor.spec_names, ["scene.plan"]);
+    assert_eq!(
+        approver.consulted,
+        [("call-1".to_owned(), ToolRisk::StageOnly)]
+    );
+}
+
+#[test]
+fn approver_reject_stage_skips_executor_and_continues() {
+    let mut runner = AiRunner::new(test_catalog());
+    let mut provider = StubProvider::new(
+        vec![vec![call(
+            "call-1",
+            "scene.plan",
+            json!({"operations": []}),
+        )]],
+        Vec::new(),
+    );
+    let mut executor = StubExecutor::new();
+    let mut approver = ScriptedApprover::always(ApprovalDecision::Reject);
+
+    let (result, events) = run_runner_with_approver(
+        &mut runner,
+        &mut provider,
+        &mut executor,
+        &mut approver,
+        &RunnerLimits::default(),
+        &CancellationToken::new(),
+    );
+
+    assert!(matches!(result, Ok(RunnerOutcome::Completed { .. })));
+    assert_eq!(provider.call_count(), 2, "run continues to a second round");
+    assert_eq!(
+        event_kinds(&events),
+        ["ToolProposed", "ToolStaged", "ToolRejected"]
+    );
+    assert_eq!(
+        executor.calls.len(),
+        0,
+        "rejected call must never reach the executor"
+    );
+    assert_eq!(
+        approver.consulted,
+        [("call-1".to_owned(), ToolRisk::StageOnly)]
+    );
+    let tool_json = first_tool_message(&provider.requests[1]);
+    assert_eq!(tool_json["ok"], json!(false));
+    assert_eq!(tool_json["output"], json!({"error": "approval required"}));
+    assert_eq!(tool_json["error"], json!("approval required"));
+}
+
+#[test]
+fn approver_is_consulted_even_for_read_only_when_it_rejects_all() {
+    // Pins run_with_approver semantics: EVERY staged proposal goes
+    // through the approver (no policy shortcut inside this entry
+    // point), so a reject-all approver blocks even ReadOnly tools.
+    // Auto behaviour is obtained by using PolicyApprover instead.
+    let mut runner = AiRunner::new(test_catalog());
+    let mut provider = StubProvider::new(vec![vec![read_only_call("call-1")]], Vec::new());
+    let mut executor = StubExecutor::new();
+    let mut approver = ScriptedApprover::always(ApprovalDecision::Reject);
+
+    let (result, events) = run_runner_with_approver(
+        &mut runner,
+        &mut provider,
+        &mut executor,
+        &mut approver,
+        &RunnerLimits::default(),
+        &CancellationToken::new(),
+    );
+
+    assert!(matches!(result, Ok(RunnerOutcome::Completed { .. })));
+    assert_eq!(
+        event_kinds(&events),
+        ["ToolProposed", "ToolStaged", "ToolRejected"]
+    );
+    assert_eq!(executor.calls.len(), 0, "executor must never be called");
+    assert_eq!(
+        approver.consulted,
+        [("call-1".to_owned(), ToolRisk::ReadOnly)]
+    );
+}
+
+#[test]
+fn approver_approve_mutation_executes_executor() {
+    // Explicit approval allows any risk: approving a LocalMutation
+    // proposal (never auto-approved by any policy) executes it.
+    let mut runner = AiRunner::new(test_catalog());
+    let mut provider = StubProvider::new(
+        vec![vec![call(
+            "call-1",
+            "transaction.apply",
+            json!({"plan_id": "p1", "base_revision": 7}),
+        )]],
+        Vec::new(),
+    );
+    let mut executor = StubExecutor::new();
+    let mut approver = ScriptedApprover::always(ApprovalDecision::Approve);
+
+    let (result, events) = run_runner_with_approver(
+        &mut runner,
+        &mut provider,
+        &mut executor,
+        &mut approver,
+        &RunnerLimits::default(),
+        &CancellationToken::new(),
+    );
+
+    assert!(matches!(result, Ok(RunnerOutcome::Completed { .. })));
+    assert_eq!(
+        event_kinds(&events),
+        ["ToolProposed", "ToolStaged", "ToolApproved", "ToolExecuted"]
+    );
+    assert_eq!(executor.calls.len(), 1);
+    assert_eq!(executor.spec_names, ["transaction.apply"]);
+    assert_eq!(
+        approver.consulted,
+        [("call-1".to_owned(), ToolRisk::LocalMutation)]
+    );
+}
+
+#[test]
+fn approver_scripted_decisions_apply_per_proposal_in_order() {
+    let mut runner = AiRunner::new(test_catalog());
+    let mut provider = StubProvider::new(
+        vec![vec![
+            read_only_call("call-1"),
+            call("call-2", "scene.plan", json!({"operations": []})),
+        ]],
+        Vec::new(),
+    );
+    let mut executor = StubExecutor::new();
+    let mut approver =
+        ScriptedApprover::scripted([ApprovalDecision::Reject, ApprovalDecision::Approve]);
+
+    let (result, events) = run_runner_with_approver(
+        &mut runner,
+        &mut provider,
+        &mut executor,
+        &mut approver,
+        &RunnerLimits::default(),
+        &CancellationToken::new(),
+    );
+
+    assert!(matches!(result, Ok(RunnerOutcome::Completed { .. })));
+    assert_eq!(
+        event_kinds(&events),
+        [
+            "ToolProposed",
+            "ToolProposed",
+            "ToolStaged",
+            "ToolRejected",
+            "ToolStaged",
+            "ToolApproved",
+            "ToolExecuted"
+        ]
+    );
+    assert_eq!(executor.calls.len(), 1, "only the approved call executes");
+    assert_eq!(executor.calls[0].id, "call-2");
+    assert_eq!(
+        approver.consulted,
+        [
+            ("call-1".to_owned(), ToolRisk::ReadOnly),
+            ("call-2".to_owned(), ToolRisk::StageOnly),
+        ]
+    );
+}
+
+#[test]
+fn policy_approver_through_run_with_approver_matches_legacy_policy() {
+    // PolicyApprover is how auto behaviour is obtained through
+    // run_with_approver: under the default policy the read-only
+    // call executes and the stage call is rejected, exactly as
+    // run() with the same policy behaves (existing run() tests).
+    let mut runner = AiRunner::new(test_catalog());
+    let mut provider = StubProvider::new(
+        vec![vec![
+            read_only_call("call-1"),
+            call("call-2", "scene.plan", json!({"operations": []})),
+        ]],
+        Vec::new(),
+    );
+    let mut executor = StubExecutor::new();
+    let mut approver = PolicyApprover::new(ApprovalPolicy::default());
+
+    let (result, events) = run_runner_with_approver(
+        &mut runner,
+        &mut provider,
+        &mut executor,
+        &mut approver,
+        &RunnerLimits::default(),
+        &CancellationToken::new(),
+    );
+
+    assert!(matches!(result, Ok(RunnerOutcome::Completed { .. })));
+    assert_eq!(
+        event_kinds(&events),
+        [
+            "ToolProposed",
+            "ToolProposed",
+            "ToolStaged",
+            "ToolApproved",
+            "ToolExecuted",
+            "ToolStaged",
+            "ToolRejected"
+        ]
+    );
+    assert_eq!(executor.calls.len(), 1);
+    assert_eq!(executor.calls[0].id, "call-1");
 }
 
 #[test]

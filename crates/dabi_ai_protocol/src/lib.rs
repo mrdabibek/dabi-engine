@@ -1349,7 +1349,10 @@ pub use provider::OpenAiCompatibleProvider;
 pub mod runner;
 
 /// [`runner::AiRunner`], re-exported at the crate root.
-pub use runner::{AiRunner, RunnerLimits, RunnerOutcome, ToolExecutor};
+pub use runner::{
+    AiRunner, ApprovalDecision, PolicyApprover, ProposalApprover, RunnerLimits, RunnerOutcome,
+    ToolExecutor,
+};
 
 /// Provider contract (spec §10.1). The shipped implementation is
 /// [`OpenAiCompatibleProvider`] behind the `provider-ureq` feature.

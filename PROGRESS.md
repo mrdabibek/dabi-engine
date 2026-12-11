@@ -212,7 +212,9 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 
 | PBR wiring (material fields + GLB fill + editor/runtime PBR draws) | VERIFIED (headless) | Box glTF metallic 0.0 measured; skinned scenes stay lambert whole-frame (documented); runtime local decode (ctt wasm rejection workaround) |
 
-Workspace gate: 992 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| AI interactive approvals (approver callback + editor bridge) | VERIFIED (headless) | channel bridge proven in threaded tests; windowed click path UNVERIFIED; mutations still rejected in-band (next slice) |
+
+Workspace gate: 1007 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,

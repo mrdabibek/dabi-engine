@@ -28,6 +28,9 @@
 //!   scene-snapshot executor + worker thread over an `mpsc`
 //!   channel in `EditorInner::ai_rx`) and `poll_ai_completions`
 //!   folds worker events/outcome back into the panel state.
+//!   Stage+ tool proposals additionally block the worker on the
+//!   AI tab's approval card (`ChannelApprover` + the
+//!   `ai_decision_tx` channel); read-only proposals never ask.
 //!   Frame order:
 //!   `handle_pie_requests` (applies the previous frame UI pass's
 //!   Play/Stop flags) → `handle_script_run_request` (same 1-frame
@@ -367,6 +370,14 @@ struct EditorInner {
     /// button): kept here so the host owns the run's channel/token
     /// pair for its lifetime and clears both together on `Done`.
     ai_cancel: Option<dabi_editor::CancellationToken>,
+    /// Sending end of the approval-decision channel for the
+    /// in-flight run: the receiving end lives in the worker
+    /// thread's `ChannelApprover`. The AI tab's Approve/Reject
+    /// click records `editor.ai.approval_decision` during the UI
+    /// pass; `draw_frame` forwards it here right after the pass.
+    /// Set at spawn (see `handle_ai_spawn_request`), cleared with
+    /// `ai_rx`/`ai_cancel` on `Done`/disconnect.
+    ai_decision_tx: Option<std::sync::mpsc::Sender<dabi_editor::ApprovalDecision>>,
 }
 
 /// Snapshot of what the viewport draw depends on besides orbit and
@@ -446,6 +457,7 @@ impl EditorInner {
             script_host: None,
             ai_rx: None,
             ai_cancel: None,
+            ai_decision_tx: None,
         }
     }
 
@@ -893,6 +905,62 @@ fn encode_clear_and_egui(
     ));
 }
 
+/// Worker-thread-backed [`dabi_editor::ProposalApprover`] bridging
+/// the runner's approval callback to the AI tab's approval card:
+///
+/// - [`dabi_editor::ToolRisk::ReadOnly`] proposals are approved
+///   immediately, with no UI round-trip.
+/// - Every other proposal sends
+///   [`dabi_editor::AiWorkerMsg::ApprovalRequested`] (summary via
+///   [`dabi_editor::PendingApproval::from_proposal`]) over `tx` and
+///   then **blocks the worker thread** polling `rx` with a 50 ms
+///   `recv_timeout`: a received decision is returned as-is; a
+///   cancelled run rejects (checked each timeout, so cancellation
+///   latency is at most ~50 ms once the send has happened); a
+///   disconnected decision channel (host dropped it — run over)
+///   rejects. There is no other timeout: an unanswered card waits
+///   until the user clicks or cancels the run.
+/// - If sending the request itself fails (UI receiver gone), the
+///   decision is reject.
+///
+/// `rx` is the receiving end of the decision channel whose sending
+/// end the host stores in `EditorInner::ai_decision_tx` and feeds
+/// from the UI pass's recorded decision.
+struct ChannelApprover {
+    tx: std::sync::mpsc::Sender<dabi_editor::AiWorkerMsg>,
+    rx: std::sync::mpsc::Receiver<dabi_editor::ApprovalDecision>,
+    cancel: dabi_editor::CancellationToken,
+}
+
+impl dabi_editor::ProposalApprover for ChannelApprover {
+    fn decide(&mut self, proposal: &dabi_editor::ToolProposal) -> dabi_editor::ApprovalDecision {
+        if proposal.risk == dabi_editor::ToolRisk::ReadOnly {
+            return dabi_editor::ApprovalDecision::Approve;
+        }
+        let summary = dabi_editor::PendingApproval::from_proposal(proposal);
+        if self
+            .tx
+            .send(dabi_editor::AiWorkerMsg::ApprovalRequested { summary })
+            .is_err()
+        {
+            return dabi_editor::ApprovalDecision::Reject;
+        }
+        loop {
+            match self.rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(decision) => return decision,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if self.cancel.is_cancelled() {
+                        return dabi_editor::ApprovalDecision::Reject;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return dabi_editor::ApprovalDecision::Reject;
+                }
+            }
+        }
+    }
+}
+
 /// Consume the AI tab's pending Ask (`EditorState::ai.spawn_request`,
 /// set by the previous frame's UI pass — the same 1-frame pattern as
 /// the PIE/script flags below) and spawn the ASK worker thread:
@@ -909,17 +977,23 @@ fn encode_clear_and_egui(
 ///    The snapshot is frozen for the run; later scene edits do not
 ///    leak into it (and the run can never mutate the live scene).
 /// 3. Spawn `dabi-ai-ask`: an `AiRunner` over the default catalog
-///    drives provider ⇄ executor under the ASK policy
-///    (read-only auto-approved, stage+ rejected) with a fresh
-///    cancellation token (cloned into the panel state for its
-///    Cancel button and kept in `inner.ai_cancel`). Every runner
-///    event (an owned `AiEvent` value) is moved into the channel
-///    as [`dabi_editor::AiWorkerMsg::Event`]; the terminal outcome
+///    drives provider ⇄ executor via `run_with_approver` with a
+///    [`ChannelApprover`] (read-only auto-approved in the worker;
+///    stage+ proposals ask the AI tab's approval card and block
+///    the worker until answered — see the struct docs) under a
+///    fresh cancellation token (cloned into the panel state for
+///    its Cancel button and kept in `inner.ai_cancel`). The
+///    decision channel's sending end is kept in
+///    `inner.ai_decision_tx` for `draw_frame` to forward UI
+///    decisions into. Every runner event (an owned `AiEvent`
+///    value) is moved into the channel as
+///    [`dabi_editor::AiWorkerMsg::Event`]; the terminal outcome
 ///    follows as `Done` (`Err` stringified at the send site). The
-///    blocking HTTP exchange happens on this worker thread (the
-///    provider's 30 s timeout applies), never on the UI thread.
-///    A thread-spawn failure folds back into the panel status
-///    instead of panicking the frame loop.
+///    blocking HTTP exchange (and any approval wait) happens on
+///    this worker thread (the provider's 30 s timeout applies to
+///    the HTTP leg), never on the UI thread. A thread-spawn
+///    failure folds back into the panel status instead of
+///    panicking the frame loop.
 fn handle_ai_spawn_request(inner: &mut EditorInner) {
     let Some(request) = inner.editor.ai.spawn_request.take() else {
         return;
@@ -948,28 +1022,35 @@ fn handle_ai_spawn_request(inner: &mut EditorInner) {
     inner.ai_cancel = Some(cancel.clone());
     let (tx, rx) = std::sync::mpsc::channel::<dabi_editor::AiWorkerMsg>();
     inner.ai_rx = Some(rx);
+    // Approval-decision channel: the receiving end moves into the
+    // worker's ChannelApprover; the sending end stays here for
+    // draw_frame to forward the UI pass's recorded decision.
+    let (decision_tx, decision_rx) = std::sync::mpsc::channel::<dabi_editor::ApprovalDecision>();
+    inner.ai_decision_tx = Some(decision_tx);
     let req = dabi_editor::build_ai_run_request(&cfg, &request.prompt);
     let events_tx = tx.clone();
+    let approver_tx = tx.clone();
     let spawn_result = std::thread::Builder::new()
         .name("dabi-ai-ask".to_owned())
         .spawn(move || {
             let mut provider = provider;
             let mut executor = executor;
             let mut runner = dabi_editor::AiRunner::new(dabi_editor::default_catalog());
-            let policy = dabi_editor::ApprovalPolicy {
-                auto_approve_read_only: true,
-                auto_approve_stage: false,
+            let mut approver = ChannelApprover {
+                tx: approver_tx,
+                rx: decision_rx,
+                cancel: cancel.clone(),
             };
             let limits = dabi_editor::RunnerLimits::default();
             let events_tx = events_tx;
             let mut events = |event: dabi_editor::AiEvent| {
                 let _sent = events_tx.send(dabi_editor::AiWorkerMsg::Event(event));
             };
-            let outcome = runner.run(
+            let outcome = runner.run_with_approver(
                 &mut *provider,
                 &mut executor,
                 req,
-                &policy,
+                &mut approver,
                 &limits,
                 &cancel,
                 &mut events,
@@ -983,6 +1064,7 @@ fn handle_ai_spawn_request(inner: &mut EditorInner) {
     if let Err(error) = spawn_result {
         inner.ai_rx = None;
         inner.ai_cancel = None;
+        inner.ai_decision_tx = None;
         inner.editor.ai.cancel_token = None;
         inner.editor.ai.running = false;
         inner.editor.ai.status = Some(format!("failed: could not spawn AI worker: {error}"));
@@ -996,8 +1078,9 @@ fn handle_ai_spawn_request(inner: &mut EditorInner) {
 /// panel borrow never overlaps the channel borrow. On `Done` (or
 /// a worker disconnect without one — e.g. a panicked thread, which
 /// must not leave the panel `running` forever) the host drops the
-/// channel/token pair; a disconnect while running also marks the
-/// panel failed. No worker: a no-op.
+/// channel/token/decision-sender set (and any pending approval);
+/// a disconnect while running also marks the panel failed. No
+/// worker: a no-op.
 fn poll_ai_completions(inner: &mut EditorInner) {
     let mut messages: Vec<dabi_editor::AiWorkerMsg> = Vec::new();
     let mut disconnected = false;
@@ -1021,9 +1104,16 @@ fn poll_ai_completions(inner: &mut EditorInner) {
     if done {
         inner.ai_rx = None;
         inner.ai_cancel = None;
+        inner.ai_decision_tx = None;
     } else if disconnected {
         inner.ai_rx = None;
         inner.ai_cancel = None;
+        inner.ai_decision_tx = None;
+        // No Done message arrives on disconnect, so the pending
+        // approval bookkeeping is cleared here instead (the Done
+        // branch of handle_ai_completion clears it otherwise).
+        inner.editor.ai.pending_approval = None;
+        inner.editor.ai.approval_decision = None;
         if inner.editor.ai.running {
             inner.editor.ai.running = false;
             inner.editor.ai.cancel_token = None;
@@ -1125,6 +1215,7 @@ fn draw_frame(
         adapter_summary,
         viewport_info_initialized,
         document,
+        ai_decision_tx,
         ..
     } = &mut *inner;
 
@@ -1158,6 +1249,16 @@ fn draw_frame(
     });
     editor.frame_count += 1;
     editor.clamp_clear_color();
+    // Forward an approval decision recorded by this frame's UI
+    // pass (AI tab Approve/Reject button) to the worker thread's
+    // blocked approver — same 1-frame pattern as the PIE/script/Ask
+    // flags consumed at frame start. A missing/dead decision
+    // channel (run already over) drops the decision silently.
+    if let Some(decision) = editor.ai.approval_decision.take()
+        && let Some(tx) = ai_decision_tx.as_ref()
+    {
+        let _sent = tx.send(decision);
+    }
     // Read the (possibly just-moved) sliders for this frame's clear.
     let clear_color = editor.wgpu_clear_color();
 
@@ -1559,5 +1660,109 @@ mod tests {
             parse_args(&args(&["--headless-smoke", "--headless-smoke"])),
             Err(())
         );
+    }
+
+    /// Staged proposal for `tool` from the real default catalog
+    /// (bridge-approver tests only; no network).
+    fn staged_proposal(tool: &str) -> dabi_editor::ToolProposal {
+        let spec = dabi_editor::default_catalog()
+            .get(tool)
+            .expect("tool must be in the default catalog")
+            .clone();
+        dabi_editor::ToolProposal::new(
+            dabi_editor::ToolCall {
+                id: "call-1".to_owned(),
+                tool: tool.to_owned(),
+                arguments: serde_json::json!({ "operations": [] }),
+            },
+            &spec,
+            dabi_ai_protocol::WorldRevision(0),
+            dabi_editor::AiRunId(1),
+        )
+    }
+
+    #[test]
+    fn channel_approver_read_only_approves_without_asking_ui() {
+        use dabi_editor::ProposalApprover;
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel::<dabi_editor::AiWorkerMsg>();
+        let (_decision_tx, decision_rx) =
+            std::sync::mpsc::channel::<dabi_editor::ApprovalDecision>();
+        let mut approver = super::ChannelApprover {
+            tx: msg_tx,
+            rx: decision_rx,
+            cancel: dabi_editor::CancellationToken::new(),
+        };
+        let decision = approver.decide(&staged_proposal("scene.inspect"));
+        assert_eq!(decision, dabi_editor::ApprovalDecision::Approve);
+        assert!(
+            matches!(msg_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "read-only approval must not send an approval request"
+        );
+    }
+
+    #[test]
+    fn channel_approver_stage_proposal_waits_for_ui_decision() {
+        use dabi_editor::ProposalApprover;
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel::<dabi_editor::AiWorkerMsg>();
+        let (decision_tx, decision_rx) =
+            std::sync::mpsc::channel::<dabi_editor::ApprovalDecision>();
+        let proposal = staged_proposal("scene.plan");
+        let worker = std::thread::spawn(move || {
+            let mut approver = super::ChannelApprover {
+                tx: msg_tx,
+                rx: decision_rx,
+                cancel: dabi_editor::CancellationToken::new(),
+            };
+            approver.decide(&proposal)
+        });
+        let msg = msg_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("approval request must reach the UI side");
+        match msg {
+            dabi_editor::AiWorkerMsg::ApprovalRequested { summary } => {
+                assert_eq!(summary.call_id, "call-1");
+                assert_eq!(summary.tool, "scene.plan");
+                assert_eq!(summary.risk, dabi_editor::ToolRisk::StageOnly);
+            }
+            other => panic!("expected ApprovalRequested, got {other:?}"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        decision_tx
+            .send(dabi_editor::ApprovalDecision::Approve)
+            .expect("decision send must succeed while worker waits");
+        assert_eq!(
+            worker.join().expect("approver thread must finish"),
+            dabi_editor::ApprovalDecision::Approve
+        );
+    }
+
+    #[test]
+    fn channel_approver_rejects_fast_when_run_cancelled() {
+        use dabi_editor::ProposalApprover;
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel::<dabi_editor::AiWorkerMsg>();
+        let (_decision_tx, decision_rx) =
+            std::sync::mpsc::channel::<dabi_editor::ApprovalDecision>();
+        let cancel = dabi_editor::CancellationToken::new();
+        cancel.cancel();
+        let mut approver = super::ChannelApprover {
+            tx: msg_tx,
+            rx: decision_rx,
+            cancel,
+        };
+        let started = std::time::Instant::now();
+        let decision = approver.decide(&staged_proposal("scene.plan"));
+        assert_eq!(decision, dabi_editor::ApprovalDecision::Reject);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "cancelled wait must reject within the 50 ms poll granularity"
+        );
+        // The request was still sent before the wait began.
+        let msg = msg_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("approval request must have been sent");
+        assert!(matches!(
+            msg,
+            dabi_editor::AiWorkerMsg::ApprovalRequested { .. }
+        ));
     }
 }

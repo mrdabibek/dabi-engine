@@ -69,14 +69,23 @@
 //!   Ask only *sets* [`AiPanelState::spawn_request`]; the windowed
 //!   host consumes it after the UI pass, clones a scene snapshot into
 //!   a read-only [`SceneReadExecutor`], and runs
-//!   [`dabi_ai_protocol::AiRunner`] on a worker thread under a
-//!   read-only auto-approve policy (stage+ tools are rejected by the
-//!   runner and unavailable in the executor). Events flow back over
-//!   an `mpsc` channel and are folded by [`handle_ai_completion`].
-//!   The HTTP call blocks the worker thread (30 s provider timeout),
-//!   not the UI; the executor's scene snapshot is frozen at Ask time
-//!   (like the PIE/script isolated worlds, it never mutates the
-//!   canonical scene). See
+//!   [`dabi_ai_protocol::AiRunner::run_with_approver`] on a worker
+//!   thread with a channel-backed approver (host-side, `main.rs`):
+//!   read-only proposals are auto-approved with no UI, while
+//!   [`dabi_ai_protocol::ToolRisk::StageOnly`]+ proposals send an
+//!   [`AiWorkerMsg::ApprovalRequested`] and block the worker until
+//!   the user answers the AI tab's approval card (or the run is
+//!   cancelled/dropped, which decide as reject; there is no other
+//!   timeout on a pending approval). Approved stage tools execute
+//!   against the frozen snapshot — `scene.plan` validates its
+//!   operations but applies nothing, other stage tools report
+//!   not-implemented, and mutation tools report unavailable in
+//!   panel v1 (mutation execution on the main thread is a later
+//!   slice). Events flow back over an `mpsc` channel and are folded
+//!   by [`handle_ai_completion`]. The HTTP call blocks the worker
+//!   thread (30 s provider timeout), not the UI; the executor's
+//!   scene snapshot is frozen at Ask time (like the PIE/script
+//!   isolated worlds, it never mutates the canonical scene). See
 //!   [`apply_orbit_drag`] / [`orbit_mvp`] / [`viewport_mvp`] for the
 //!   viewport orbit.
 //! - [`load_scene`]: GLB-only v1 scene loading (other formats arrive
@@ -344,9 +353,10 @@ use std::path::{Component, Path, PathBuf};
 /// the runner/provider contract it spawns threads from. The editor
 /// lib itself uses the same names internally.
 pub use dabi_ai_protocol::{
-    AiEvent, AiProvider, AiRunId, AiRunRequest, AiRunner, ApprovalPolicy, CancellationToken,
-    ChatMessage, ChatRole, ModelConfig, OpenAiCompatibleProvider, ProtocolError, RunnerLimits,
-    RunnerOutcome, ToolCall, ToolCatalog, ToolExecutor, ToolResult, ToolSpec, UsageReport,
+    AiEvent, AiProvider, AiRunId, AiRunRequest, AiRunner, ApprovalDecision, ApprovalPolicy,
+    CancellationToken, ChatMessage, ChatRole, ModelConfig, OpenAiCompatibleProvider,
+    PolicyApprover, ProposalApprover, ProtocolError, RunnerLimits, RunnerOutcome, ToolCall,
+    ToolCatalog, ToolExecutor, ToolProposal, ToolResult, ToolRisk, ToolSpec, UsageReport,
     default_catalog,
 };
 use dabi_asset_types::{AnimClip, CanonicalScene, MeshData, NodeData, SkinData, TextureSource};
@@ -4898,10 +4908,27 @@ pub const AI_MESH_SCHEMA_FIELDS: [&str; 10] = [
 /// - `logs.query {limit?}` → the last `limit` script log lines as
 ///   a JSON string array (default [`AI_LOGS_DEFAULT_LIMIT`],
 ///   clamped `1..=100`).
+/// - `scene.plan {operations: [{op: "set_translation", node,
+///   value: [x, y, z]}]}` → validates every operation against the
+///   frozen snapshot (node exists, `value` is a finite 3-number
+///   array) and returns `{valid: true, operations: <echoed>,
+///   summary: "N operation(s) validated (not applied)"}` — a plan
+///   is validated, never applied in panel v1, so nothing mutates.
+///   Any malformed operation (unknown `op`, missing/out-of-range
+///   `node`, non-finite/wrong-shaped `value`, non-array
+///   `operations`) → `ok: false` with a `scene.plan: …` reason.
+/// - other stage-only tools (`material.plan`, `script.stage_patch`,
+///   `asset.plan_import`, `build.plan`, `transaction.preview`) →
+///   `ok: false`, `"not implemented: <name>"` (approving them still
+///   exercises the approval gate; execution arrives in later
+///   slices).
+/// - `transaction.apply` / `transaction.undo` → `ok: false`,
+///   `"mutation tools not available in panel v1"` (a user may
+///   approve them interactively, but mutation execution on the main
+///   thread is a later slice).
 /// - any other tool → `ok: false`,
-///   `"tool not available in ASK mode: <name>"` (stage/execution
-///   tools never reach execution under the ASK policy anyway; this
-///   is the executor-side backstop).
+///   `"tool not available in ASK mode: <name>"` (executor-side
+///   backstop for tools with no panel implementation).
 pub struct SceneReadExecutor {
     /// Frozen scene snapshot taken at Ask time.
     pub scene: CanonicalScene,
@@ -5020,11 +5047,83 @@ fn ai_logs_limit(arguments: &serde_json::Value) -> usize {
     usize::try_from(raw.clamp(1, 100)).unwrap_or(100)
 }
 
+/// Node index from a `scene.plan` operation: a non-negative
+/// integer (or a numeric string) under `node`. `None` when it does
+/// not parse (mirrors [`ai_mesh_index_arg`]'s tolerance).
+fn ai_node_index_arg(operation: &serde_json::Value) -> Option<usize> {
+    let value = operation.get("node")?;
+    if let Some(index) = value.as_u64() {
+        return usize::try_from(index).ok();
+    }
+    if let Some(index) = value.as_i64()
+        && index >= 0
+    {
+        return usize::try_from(index).ok();
+    }
+    value.as_str()?.trim().parse::<usize>().ok()
+}
+
+/// Validate `scene.plan` arguments against the frozen snapshot
+/// `scene`: every operation must be
+/// `{op: "set_translation", node: <index into scene.nodes>,
+/// value: [x, y, z]}` with a finite 3-number value. Returns the
+/// operation count on success, or a `scene.plan: …` failure reason
+/// for the first invalid operation. Validation only — a valid plan
+/// is never applied by the panel executor.
+fn validate_scene_plan(
+    scene: &CanonicalScene,
+    arguments: &serde_json::Value,
+) -> Result<usize, String> {
+    let Some(operations) = arguments.get("operations") else {
+        return Err("scene.plan: missing operations".to_owned());
+    };
+    let Some(operations) = operations.as_array() else {
+        return Err("scene.plan: operations must be an array".to_owned());
+    };
+    for (index, operation) in operations.iter().enumerate() {
+        if !operation.is_object() {
+            return Err(format!("scene.plan: operation {index} must be an object"));
+        }
+        let op = operation
+            .get("op")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        if op != "set_translation" {
+            return Err(format!(
+                "scene.plan: operation {index}: unsupported op: {op}"
+            ));
+        }
+        let Some(node) = ai_node_index_arg(operation) else {
+            return Err(format!("scene.plan: operation {index}: invalid node"));
+        };
+        if scene.nodes.get(node).is_none() {
+            return Err(format!(
+                "scene.plan: operation {index}: node index out of range"
+            ));
+        }
+        let value_is_finite_triple = operation
+            .get("value")
+            .and_then(|value| value.as_array())
+            .is_some_and(|components| {
+                components.len() == 3
+                    && components
+                        .iter()
+                        .all(|component| component.as_f64().is_some_and(f64::is_finite))
+            });
+        if !value_is_finite_triple {
+            return Err(format!(
+                "scene.plan: operation {index}: value must be a finite [x, y, z] array"
+            ));
+        }
+    }
+    Ok(operations.len())
+}
+
 impl ToolExecutor for SceneReadExecutor {
     /// Dispatch by tool name (see the type docs). The `spec`
-    /// parameter is unused: ASK-mode availability is decided by
-    /// name here, and the runner has already applied the approval
-    /// policy before any call reaches the executor.
+    /// parameter is unused: panel availability is decided by
+    /// name here, and the runner has already obtained an approval
+    /// decision before any call reaches the executor.
     fn execute(&mut self, call: &ToolCall, _spec: &ToolSpec) -> Result<ToolResult, ProtocolError> {
         Ok(match call.tool.as_str() {
             "scene.inspect" => ai_tool_ok(call, scene_counts_json(&self.scene)),
@@ -5073,6 +5172,36 @@ impl ToolExecutor for SceneReadExecutor {
                 let start = self.script_logs.len().saturating_sub(limit);
                 ai_tool_ok(call, serde_json::json!(&self.script_logs[start..]))
             }
+            "scene.plan" => match validate_scene_plan(&self.scene, &call.arguments) {
+                Ok(count) => ai_tool_ok(
+                    call,
+                    serde_json::json!({
+                        "valid": true,
+                        "operations": call
+                            .arguments
+                            .get("operations")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                        "summary": format!("{count} operation(s) validated (not applied)"),
+                    }),
+                ),
+                Err(reason) => ai_tool_error(call, reason),
+            },
+            // Stage tools whose execution is not built yet: approval
+            // is still exercised (the user may approve), and the
+            // not-implemented result is fed back so the model adapts.
+            "material.plan"
+            | "script.stage_patch"
+            | "asset.plan_import"
+            | "build.plan"
+            | "transaction.preview" => {
+                ai_tool_error(call, format!("not implemented: {}", call.tool))
+            }
+            // Mutation tools need main-thread execution (a later
+            // slice); approving them interactively reaches here too.
+            "transaction.apply" | "transaction.undo" => {
+                ai_tool_error(call, "mutation tools not available in panel v1".to_owned())
+            }
             other => ai_tool_error(call, format!("tool not available in ASK mode: {other}")),
         })
     }
@@ -5086,6 +5215,52 @@ impl ToolExecutor for SceneReadExecutor {
 pub struct AiSpawnRequest {
     /// The prompt text exactly as submitted (trimmed by the UI).
     pub prompt: String,
+}
+
+/// Maximum characters kept in a [`PendingApproval`]
+/// arguments preview (and shown on the approval card).
+pub const APPROVAL_PREVIEW_MAX_CHARS: usize = 300;
+
+/// Truncate `text` to [`APPROVAL_PREVIEW_MAX_CHARS`] characters
+/// (char-boundary safe: counts `char`s, never bytes).
+#[must_use]
+pub fn truncate_approval_preview(text: &str) -> String {
+    text.chars().take(APPROVAL_PREVIEW_MAX_CHARS).collect()
+}
+
+/// One staged tool proposal awaiting the user's approval decision
+/// in the AI tab. Built worker-side from the staged
+/// [`ToolProposal`] (see [`PendingApproval::from_proposal`]),
+/// carried to the UI over [`AiWorkerMsg::ApprovalRequested`], and
+/// shown as the approval card; the user's click sets
+/// [`AiPanelState::approval_decision`], which the windowed host
+/// forwards to the blocked worker approver after the UI pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    /// [`ToolCall::id`] of the staged proposal.
+    pub call_id: String,
+    /// Dotted tool name (e.g. `scene.plan`).
+    pub tool: String,
+    /// Risk copied from the proposal at staging time.
+    pub risk: ToolRisk,
+    /// Arguments JSON, truncated to [`APPROVAL_PREVIEW_MAX_CHARS`]
+    /// characters.
+    pub arguments_preview: String,
+}
+
+impl PendingApproval {
+    /// Approval summary for a staged `proposal`: call id/tool/risk
+    /// copied over, arguments previewed via
+    /// [`truncate_approval_preview`].
+    #[must_use]
+    pub fn from_proposal(proposal: &ToolProposal) -> Self {
+        Self {
+            call_id: proposal.call.id.clone(),
+            tool: proposal.call.tool.clone(),
+            risk: proposal.risk,
+            arguments_preview: truncate_approval_preview(&proposal.call.arguments.to_string()),
+        }
+    }
 }
 
 /// AI tab panel state (Phase 7 ASK mode v1). Pure UI-boundary
@@ -5115,6 +5290,20 @@ pub struct AiPanelState {
     /// (1-frame transition, like the PIE/script flags) and spawns
     /// the runner thread with it. `None` when no Ask is pending.
     pub spawn_request: Option<AiSpawnRequest>,
+    /// Staged proposal awaiting the user's decision (set by
+    /// [`handle_ai_completion`] on
+    /// [`AiWorkerMsg::ApprovalRequested`], cleared by an
+    /// Approve/Reject click in the AI tab and on run `Done`).
+    /// `None` when no approval is pending — the approval card is
+    /// hidden then, so idle frames draw exactly as before.
+    pub pending_approval: Option<PendingApproval>,
+    /// Decision recorded by the approval card's Approve/Reject
+    /// buttons during the current UI pass; the windowed host takes
+    /// it after the pass (`Option::take`) and forwards it to the
+    /// worker approver over its decision channel — the same
+    /// 1-frame pattern as the PIE/script/Ask flags. `None` when no
+    /// decision is pending.
+    pub approval_decision: Option<ApprovalDecision>,
 }
 
 impl Default for AiPanelState {
@@ -5134,6 +5323,8 @@ impl AiPanelState {
             running: false,
             cancel_token: None,
             spawn_request: None,
+            pending_approval: None,
+            approval_decision: None,
         }
     }
 
@@ -5153,10 +5344,11 @@ pub fn can_ask(panel: &AiPanelState) -> bool {
 }
 
 /// One message from the ASK worker thread back to the UI thread:
-/// a forwarded run [`AiEvent`], or the run's terminal outcome
-/// (`Err` carries the stringified [`ProtocolError`] / provider
-/// construction failure — the worker maps at the send site so the
-/// channel payload stays a plain `String`).
+/// a forwarded run [`AiEvent`], an approval request for a staged
+/// proposal, or the run's terminal outcome (`Err` carries the
+/// stringified [`ProtocolError`] / provider construction failure —
+/// the worker maps at the send site so the channel payload stays a
+/// plain `String`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum AiWorkerMsg {
     /// A run event, forwarded verbatim from the runner's event
@@ -5167,6 +5359,15 @@ pub enum AiWorkerMsg {
     /// (which is `Debug`, so it crosses the channel as-is);
     /// `Err` carries a human-readable failure string.
     Done(Result<RunnerOutcome, String>),
+    /// A staged proposal needs the user's approval decision: the
+    /// worker-side approver sends this and then blocks until the
+    /// UI answers (or the run is cancelled/dropped). Folded into
+    /// [`AiPanelState::pending_approval`] by
+    /// [`handle_ai_completion`].
+    ApprovalRequested {
+        /// Summary of the staged proposal awaiting a decision.
+        summary: PendingApproval,
+    },
 }
 
 /// Append one transcript line to `panel`, dropping oldest past
@@ -5226,24 +5427,38 @@ pub fn format_runner_outcome(outcome: &RunnerOutcome) -> String {
 
 /// Pure reducer folding one worker message into the panel state:
 /// `Event` appends its [`format_ai_event_line`] (capped);
-/// `Done(Ok(outcome))` ends the run (`running = false`, token
-/// cleared, status from [`format_runner_outcome`]);
-/// `Done(Err(e))` ends it with status `failed: <e>`. The host's
-/// per-frame channel poll calls exactly this (see `main.rs`).
+/// `ApprovalRequested` stores the [`PendingApproval`] summary for
+/// the approval card and appends an `approval needed: <tool>`
+/// transcript line (the run stays `running` — the worker is
+/// blocked awaiting the decision);
+/// `Done(Ok(outcome))` ends the run (`running = false`, token and
+/// any pending approval cleared, status from
+/// [`format_runner_outcome`]);
+/// `Done(Err(e))` ends it likewise with status `failed: <e>`. The
+/// host's per-frame channel poll calls exactly this (see
+/// `main.rs`).
 pub fn handle_ai_completion(panel: &mut AiPanelState, msg: AiWorkerMsg) {
     match msg {
         AiWorkerMsg::Event(event) => {
             let line = format_ai_event_line(&event);
             push_ai_output_line(panel, line);
         }
+        AiWorkerMsg::ApprovalRequested { summary } => {
+            push_ai_output_line(panel, format!("approval needed: {}", summary.tool));
+            panel.pending_approval = Some(summary);
+        }
         AiWorkerMsg::Done(Ok(outcome)) => {
             panel.running = false;
             panel.cancel_token = None;
+            panel.pending_approval = None;
+            panel.approval_decision = None;
             panel.status = Some(format_runner_outcome(&outcome));
         }
         AiWorkerMsg::Done(Err(error)) => {
             panel.running = false;
             panel.cancel_token = None;
+            panel.pending_approval = None;
+            panel.approval_decision = None;
             panel.status = Some(format!("failed: {error}"));
         }
     }
@@ -6446,7 +6661,9 @@ impl EditorViewer<'_> {
 
     /// Draw the AI tab (Phase 7 ASK mode v1): the environment
     /// summary line, the single-line prompt field, the Ask/Cancel
-    /// row, the status label, and the last 12 transcript lines.
+    /// row, the status label, the approval card while a staged
+    /// proposal awaits a decision, and the last 12 transcript
+    /// lines.
     ///
     /// Ask only *records intent* — `running`/`status` flip here and
     /// [`AiPanelState::spawn_request`] is set; spawning the worker
@@ -6488,13 +6705,43 @@ impl EditorViewer<'_> {
         if let Some(status) = &self.state.ai.status {
             ui.label(status.as_str());
         }
+        // Approval card: shown only while a staged proposal awaits
+        // the user's decision (the worker thread is blocked on it).
+        // A click records the decision and clears the card UI-side;
+        // the windowed host forwards the decision to the worker
+        // after this UI pass (see `main.rs`).
+        if let Some(pending) = self.state.ai.pending_approval.clone() {
+            let mut decision: Option<ApprovalDecision> = None;
+            ui.group(|ui| {
+                ui.label(format!("Approve {}? risk {:?}", pending.tool, pending.risk));
+                ui.label(
+                    egui::RichText::new(truncate_approval_preview(&pending.arguments_preview))
+                        .monospace()
+                        .size(11.0),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Approve").clicked() {
+                        decision = Some(ApprovalDecision::Approve);
+                    }
+                    if ui.button("Reject").clicked() {
+                        decision = Some(ApprovalDecision::Reject);
+                    }
+                });
+            });
+            if let Some(decision) = decision {
+                self.state.ai.approval_decision = Some(decision);
+                self.state.ai.pending_approval = None;
+            }
+        }
         // Last 12 transcript lines, oldest first, monospace (the
         // panel retains up to `AI_OUTPUT_LINE_CAP`).
         let start = self.state.ai.output_lines.len().saturating_sub(12);
         for line in &self.state.ai.output_lines[start..] {
             ui.label(egui::RichText::new(line.clone()).monospace().size(11.0));
         }
-        ui.label("ASK mode: read-only tools auto-approved; other tools are rejected");
+        ui.label(
+            "Approvals: read-only tools auto-approved; staged tools ask here (scene.plan validates plans, applies nothing)",
+        );
     }
 }
 
@@ -13662,7 +13909,9 @@ mod tests {
     #[test]
     fn scene_read_executor_unavailable_tool_is_inband_error() {
         let (_loaded, mut executor) = box_scene_executor(Vec::new());
-        for tool in ["test.run", "scene.plan", "nope.nope"] {
+        // `scene.plan` left this list when it became implemented
+        // (validated plans; see the scene.plan tests below).
+        for tool in ["test.run", "nope.nope"] {
             let result = execute_ai_tool(&mut executor, tool, serde_json::json!({}));
             assert!(!result.ok, "{tool} must be ok:false in ASK mode");
             let expected = format!("tool not available in ASK mode: {tool}");
@@ -13670,6 +13919,192 @@ mod tests {
             assert_eq!(result.output["error"], expected.as_str());
             assert_eq!(result.call_id, "call-1");
         }
+    }
+
+    #[test]
+    fn scene_read_executor_scene_plan_validates_operations() {
+        let (_loaded, mut executor) = box_scene_executor(Vec::new());
+        // Box.glb has 2 nodes (see hierarchy_roots test).
+        let operations = serde_json::json!([
+            { "op": "set_translation", "node": 0, "value": [1.0, 2.0, 3.0] },
+            { "op": "set_translation", "node": 1, "value": [0, -1, 2] },
+        ]);
+        let result = execute_ai_tool(
+            &mut executor,
+            "scene.plan",
+            serde_json::json!({ "operations": operations.clone() }),
+        );
+        assert!(result.ok, "valid plan must succeed: {:?}", result.error);
+        assert_eq!(result.error, None);
+        assert_eq!(result.call_id, "call-1");
+        assert_eq!(result.output["valid"], true);
+        assert_eq!(result.output["operations"], operations, "operations echoed");
+        assert_eq!(
+            result.output["summary"],
+            "2 operation(s) validated (not applied)"
+        );
+
+        // An empty operations list is a valid (no-op) plan.
+        let empty = execute_ai_tool(
+            &mut executor,
+            "scene.plan",
+            serde_json::json!({ "operations": [] }),
+        );
+        assert!(empty.ok);
+        assert_eq!(empty.output["valid"], true);
+        assert_eq!(
+            empty.output["summary"],
+            "0 operation(s) validated (not applied)"
+        );
+    }
+
+    #[test]
+    fn scene_read_executor_scene_plan_rejects_invalid_operations() {
+        let (_loaded, mut executor) = box_scene_executor(Vec::new());
+        for (arguments, expected) in [
+            (serde_json::json!({}), "scene.plan: missing operations"),
+            (
+                serde_json::json!({ "operations": "nope" }),
+                "scene.plan: operations must be an array",
+            ),
+            (
+                serde_json::json!({ "operations": [42] }),
+                "scene.plan: operation 0 must be an object",
+            ),
+            (
+                serde_json::json!({
+                    "operations": [{ "op": "rotate", "node": 0, "value": [0, 0, 0] }]
+                }),
+                "scene.plan: operation 0: unsupported op: rotate",
+            ),
+            (
+                serde_json::json!({
+                    "operations": [{ "op": "set_translation", "value": [0, 0, 0] }]
+                }),
+                "scene.plan: operation 0: invalid node",
+            ),
+            (
+                serde_json::json!({
+                    "operations": [{ "op": "set_translation", "node": 999, "value": [0, 0, 0] }]
+                }),
+                "scene.plan: operation 0: node index out of range",
+            ),
+            (
+                serde_json::json!({
+                    "operations": [{ "op": "set_translation", "node": 0, "value": [1, 2] }]
+                }),
+                "scene.plan: operation 0: value must be a finite [x, y, z] array",
+            ),
+            (
+                serde_json::json!({
+                    "operations": [{ "op": "set_translation", "node": 0, "value": [1, "x", 3] }]
+                }),
+                "scene.plan: operation 0: value must be a finite [x, y, z] array",
+            ),
+            (
+                serde_json::json!({
+                    "operations": [{ "op": "set_translation", "node": 0 }]
+                }),
+                "scene.plan: operation 0: value must be a finite [x, y, z] array",
+            ),
+        ] {
+            let result = execute_ai_tool(&mut executor, "scene.plan", arguments);
+            assert!(!result.ok, "invalid plan must be ok:false");
+            assert_eq!(result.error.as_deref(), Some(expected));
+            assert_eq!(result.output["error"], expected);
+        }
+    }
+
+    #[test]
+    fn scene_read_executor_stage_and_mutation_tools_report_unavailable() {
+        let (_loaded, mut executor) = box_scene_executor(Vec::new());
+        // Other stage tools: approval is still exercised upstream,
+        // the executor reports not-implemented in-band.
+        for tool in [
+            "material.plan",
+            "script.stage_patch",
+            "asset.plan_import",
+            "build.plan",
+            "transaction.preview",
+        ] {
+            let result = execute_ai_tool(&mut executor, tool, serde_json::json!({}));
+            assert!(!result.ok, "{tool} must be ok:false (not implemented)");
+            let expected = format!("not implemented: {tool}");
+            assert_eq!(result.error.as_deref(), Some(expected.as_str()));
+            assert_eq!(result.output["error"], expected.as_str());
+        }
+        // Mutation tools: even an interactively approved call gets
+        // the panel-v1 unavailable result (mutation execution on
+        // the main thread is a later slice).
+        for tool in ["transaction.apply", "transaction.undo"] {
+            let result = execute_ai_tool(&mut executor, tool, serde_json::json!({}));
+            assert!(!result.ok, "{tool} must be ok:false in panel v1");
+            assert_eq!(
+                result.error.as_deref(),
+                Some("mutation tools not available in panel v1")
+            );
+            assert_eq!(
+                result.output["error"],
+                "mutation tools not available in panel v1"
+            );
+        }
+    }
+
+    #[test]
+    fn handle_ai_completion_approval_requested_sets_pending_and_done_clears() {
+        let mut panel = AiPanelState::new();
+        panel.running = true;
+        let summary = PendingApproval {
+            call_id: "call-9".to_owned(),
+            tool: "scene.plan".to_owned(),
+            risk: ToolRisk::StageOnly,
+            arguments_preview: "{\"operations\":[]}".to_owned(),
+        };
+        handle_ai_completion(
+            &mut panel,
+            AiWorkerMsg::ApprovalRequested {
+                summary: summary.clone(),
+            },
+        );
+        assert_eq!(panel.pending_approval, Some(summary));
+        assert_eq!(panel.output_lines, vec!["approval needed: scene.plan"]);
+        assert!(panel.running, "approval request alone does not end the run");
+        assert_eq!(panel.approval_decision, None);
+
+        handle_ai_completion(&mut panel, AiWorkerMsg::Done(Ok(RunnerOutcome::Cancelled)));
+        assert_eq!(panel.pending_approval, None, "Done clears the pending card");
+        assert_eq!(panel.approval_decision, None);
+        assert!(!panel.running);
+        assert_eq!(panel.status.as_deref(), Some("cancelled"));
+    }
+
+    #[test]
+    fn pending_approval_from_proposal_truncates_preview() {
+        let spec = default_catalog()
+            .get("scene.plan")
+            .expect("scene.plan is in the default catalog")
+            .clone();
+        let long_args = "x".repeat(500);
+        let proposal = ToolProposal::new(
+            ToolCall {
+                id: "call-1".to_owned(),
+                tool: "scene.plan".to_owned(),
+                arguments: serde_json::json!({ "blob": long_args }),
+            },
+            &spec,
+            dabi_ai_protocol::WorldRevision(0),
+            AiRunId(1),
+        );
+        let summary = PendingApproval::from_proposal(&proposal);
+        assert_eq!(summary.call_id, "call-1");
+        assert_eq!(summary.tool, "scene.plan");
+        assert_eq!(summary.risk, ToolRisk::StageOnly);
+        assert_eq!(summary.arguments_preview.chars().count(), 300);
+        assert_eq!(
+            truncate_approval_preview("short"),
+            "short",
+            "short previews pass through unchanged"
+        );
     }
 
     #[test]
@@ -14108,6 +14543,40 @@ mod tests {
         assert_eq!(state.ai.spawn_request, None);
         assert!(can_ask(&state.ai));
         assert!(!state.ai.running);
+    }
+
+    #[test]
+    fn draw_ai_tab_with_pending_approval_executes_and_keeps_pending_without_click() {
+        // egui click injection is not available in these headless
+        // draw tests (same convention as the other tab draw tests):
+        // with a pending approval pre-set, one draw pass must
+        // execute the approval card without panicking and leave
+        // the pending summary, the (unset) decision, the transcript
+        // and the spawn flag untouched — a real click is what sets
+        // `approval_decision` and clears the card (host-forwarded
+        // after the UI pass in `main.rs`).
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Ai]);
+        state.ai.prompt_draft = "plan a move".to_owned();
+        state.ai.running = true;
+        state.ai.output_lines = vec!["approval needed: scene.plan".to_owned()];
+        let pending = PendingApproval {
+            call_id: "call-1".to_owned(),
+            tool: "scene.plan".to_owned(),
+            risk: ToolRisk::StageOnly,
+            arguments_preview: "{\"operations\":[]}".to_owned(),
+        };
+        state.ai.pending_approval = Some(pending.clone());
+        let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert_eq!(state.ai.pending_approval, Some(pending));
+        assert_eq!(state.ai.approval_decision, None, "no click was injected");
+        assert_eq!(
+            state.ai.output_lines,
+            vec!["approval needed: scene.plan"],
+            "draw alone appends no transcript lines"
+        );
+        assert_eq!(state.ai.spawn_request, None);
     }
 
     #[test]

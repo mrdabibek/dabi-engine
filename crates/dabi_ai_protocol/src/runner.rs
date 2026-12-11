@@ -4,8 +4,10 @@
 //! gate trips, or the run is cancelled. This module is the reusable
 //! host loop with no editor coupling: the host supplies the
 //! provider, the executor closure/object that actually runs tools,
-//! the [`ApprovalPolicy`](super::ApprovalPolicy), and the
-//! [`RunnerLimits`]; editor wiring is a later slice.
+//! and the [`RunnerLimits`]; approval comes either from an
+//! [`ApprovalPolicy`](super::ApprovalPolicy) ([`AiRunner::run`]) or
+//! from a [`ProposalApprover`] callback
+//! ([`AiRunner::run_with_approver`]).
 //!
 //! # Event ownership
 //!
@@ -23,22 +25,38 @@
 //! [`RunnerOutcome::Completed`] the host emits `RunFinished` with
 //! the outcome's usage. Cancellation emits nothing extra.
 //!
-//! # Approval (v1: policy only)
+//! # Approval
 //!
-//! Approval sources in v1 are exactly the
-//! [`ApprovalPolicy`](super::ApprovalPolicy) flags via
-//! [`ToolProposal::auto_approve`](super::ToolProposal::auto_approve):
-//! a proposal the policy auto-approves is approved silently and
-//! executed. A proposal the policy does not auto-approve (stage
-//! consent off, or any risk above [`ToolRisk::StageOnly`](super::ToolRisk::StageOnly))
-//! is **rejected**: the executor is not called,
+//! Every staged proposal is decided by a [`ProposalApprover`].
+//! [`AiRunner::run`] keeps the legacy policy-only entry point: it
+//! delegates to [`AiRunner::run_with_approver`] with a
+//! [`PolicyApprover`] built from the supplied
+//! [`ApprovalPolicy`](super::ApprovalPolicy), whose decisions are
+//! exactly the policy flags via
+//! [`ToolProposal::auto_approve`](super::ToolProposal::auto_approve)
+//! (auto-approved risks approve, everything else rejects) — the
+//! pre-approver semantics are preserved exactly.
+//! [`AiRunner::run_with_approver`] instead consults the caller's
+//! approver for **every** staged proposal, with no policy shortcut:
+//! auto-approval behaviour in that entry point is whatever the
+//! approver itself implements (e.g. [`PolicyApprover`], or an
+//! interactive bridge that auto-approves read-only calls and asks
+//! the user about the rest).
+//!
+//! An [`ApprovalDecision::Approve`] decision approves the proposal
+//! through the explicit human path
+//! ([`ToolProposal::approve`](super::ToolProposal::approve), which
+//! allows any risk from the staged state), emits
+//! [`AiEvent::ToolApproved`](super::AiEvent::ToolApproved), and
+//! executes it via the executor.
+//! An [`ApprovalDecision::Reject`] decision rejects the proposal:
+//! the executor is not called,
 //! [`AiEvent::ToolRejected`](super::AiEvent::ToolRejected) is
 //! emitted, and a tool result
 //! `{ok: false, output: {"error": "approval required"}}` is fed
-//! back to the model as a tool message so it can adapt; the host
-//! may approve out-of-band and start a fresh run. Rejection does
-//! not abort the run and does not stop other calls in the round.
-//! There is no interactive approval callback in v1.
+//! back to the model as a tool message so it can adapt. Rejection
+//! does not abort the run and does not stop other calls in the
+//! round.
 //!
 //! # Staging bookkeeping
 //!
@@ -225,8 +243,67 @@ pub trait ToolExecutor {
     fn execute(&mut self, call: &ToolCall, spec: &ToolSpec) -> Result<ToolResult, ProtocolError>;
 }
 
+/// One approval decision for a staged proposal, returned by a
+/// [`ProposalApprover`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ApprovalDecision {
+    /// Approve the proposal and execute it. Approval goes through
+    /// the explicit path
+    /// ([`ToolProposal::approve`](super::ToolProposal::approve)),
+    /// which allows any risk from the staged state.
+    Approve,
+    /// Reject the proposal: the executor is never called and a
+    /// synthetic `approval required` result is fed back instead.
+    Reject,
+}
+
+/// Decides, per staged [`ToolProposal`], whether the runner may
+/// execute it. [`AiRunner::run_with_approver`] consults the
+/// approver for **every** staged proposal — there is no policy
+/// shortcut in that entry point — so an approver that wants
+/// automatic approval for some risks (see [`PolicyApprover`])
+/// implements that logic itself in [`ProposalApprover::decide`].
+///
+/// Implementations may block (an interactive bridge waiting for a
+/// user click blocks its worker thread); the runner makes no
+/// progress on the current call until `decide` returns.
+pub trait ProposalApprover {
+    /// Decide whether the staged `proposal` may execute.
+    fn decide(&mut self, proposal: &ToolProposal) -> ApprovalDecision;
+}
+
+/// [`ProposalApprover`] backed by an [`ApprovalPolicy`]: proposals
+/// the policy auto-approves
+/// ([`ToolProposal::auto_approve`](super::ToolProposal::auto_approve))
+/// are approved, everything else is rejected. This is the approver
+/// [`AiRunner::run`] delegates to, preserving the legacy
+/// policy-only semantics exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyApprover {
+    /// The policy whose auto-approval flags decide each proposal.
+    pub policy: ApprovalPolicy,
+}
+
+impl PolicyApprover {
+    /// An approver deciding from `policy`.
+    #[must_use]
+    pub const fn new(policy: ApprovalPolicy) -> Self {
+        Self { policy }
+    }
+}
+
+impl ProposalApprover for PolicyApprover {
+    fn decide(&mut self, proposal: &ToolProposal) -> ApprovalDecision {
+        if proposal.auto_approve(&self.policy) {
+            ApprovalDecision::Approve
+        } else {
+            ApprovalDecision::Reject
+        }
+    }
+}
+
 /// Generic multi-turn host loop over an owned [`ToolCatalog`]:
-/// provider ⇄ executor with policy and budget gates. One
+/// provider ⇄ executor with approver and budget gates. One
 /// `AiRunner` owns one catalog and may be reused across runs; the
 /// catalog is re-offered to the provider on every round (see the
 /// module docs).
@@ -249,13 +326,48 @@ impl AiRunner {
     ///
     /// `req` is consumed and mutated (tools refreshed, assistant
     /// echoes and tool results appended) but not returned.
+    ///
+    /// Approval is policy-only here: this delegates to
+    /// [`AiRunner::run_with_approver`] with a [`PolicyApprover`]
+    /// over `policy`, preserving the exact pre-approver semantics
+    /// (auto-approved risks execute, everything else is rejected).
     #[allow(clippy::too_many_arguments)]
     pub fn run(
         &mut self,
         provider: &mut dyn AiProvider,
         executor: &mut dyn ToolExecutor,
-        mut req: AiRunRequest,
+        req: AiRunRequest,
         policy: &ApprovalPolicy,
+        limits: &RunnerLimits,
+        cancel: &CancellationToken,
+        events: &mut dyn FnMut(AiEvent),
+    ) -> Result<RunnerOutcome, ProtocolError> {
+        let mut approver = PolicyApprover::new(*policy);
+        self.run_with_approver(
+            provider,
+            executor,
+            req,
+            &mut approver,
+            limits,
+            cancel,
+            events,
+        )
+    }
+
+    /// Like [`AiRunner::run`], but every staged proposal is decided
+    /// by `approver` (see [`ProposalApprover`]): there is no
+    /// policy shortcut, so even read-only proposals are consulted
+    /// unless the approver itself auto-approves them.
+    ///
+    /// `req` is consumed and mutated (tools refreshed, assistant
+    /// echoes and tool results appended) but not returned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_approver(
+        &mut self,
+        provider: &mut dyn AiProvider,
+        executor: &mut dyn ToolExecutor,
+        mut req: AiRunRequest,
+        approver: &mut dyn ProposalApprover,
         limits: &RunnerLimits,
         cancel: &CancellationToken,
         events: &mut dyn FnMut(AiEvent),
@@ -324,7 +436,7 @@ impl AiRunner {
                 tool_calls_made += 1;
 
                 if let CallProcessed::Cancelled =
-                    self.process_call(&call, &mut req, executor, *policy, events)?
+                    self.process_call(&call, &mut req, executor, approver, events)?
                 {
                     return Ok(RunnerOutcome::Cancelled);
                 }
@@ -342,7 +454,7 @@ impl AiRunner {
         call: &ToolCall,
         req: &mut AiRunRequest,
         executor: &mut dyn ToolExecutor,
-        policy: ApprovalPolicy,
+        approver: &mut dyn ProposalApprover,
         events: &mut dyn FnMut(AiEvent),
     ) -> Result<CallProcessed, ProtocolError> {
         let Some(spec) = self.catalog.get(&call.tool) else {
@@ -354,24 +466,31 @@ impl AiRunner {
             call_id: call.id.clone(),
         });
 
-        if proposal.auto_approve(&policy) {
-            proposal.approve(&policy)?;
-            events(AiEvent::ToolApproved {
-                call_id: call.id.clone(),
-            });
-        } else {
-            proposal.reject()?;
-            events(AiEvent::ToolRejected {
-                call_id: call.id.clone(),
-            });
-            let result = ToolResult {
-                call_id: call.id.clone(),
-                ok: false,
-                output: serde_json::json!({"error": "approval required"}),
-                error: Some("approval required".to_owned()),
-            };
-            push_feedback(req, call, &result);
-            return Ok(CallProcessed::Done);
+        match approver.decide(&proposal) {
+            ApprovalDecision::Approve => {
+                // Explicit approval path: approve() allows any risk
+                // from Staged and ignores the policy argument (see
+                // ToolProposal::approve docs), so the default policy
+                // is passed.
+                proposal.approve(&ApprovalPolicy::default())?;
+                events(AiEvent::ToolApproved {
+                    call_id: call.id.clone(),
+                });
+            }
+            ApprovalDecision::Reject => {
+                proposal.reject()?;
+                events(AiEvent::ToolRejected {
+                    call_id: call.id.clone(),
+                });
+                let result = ToolResult {
+                    call_id: call.id.clone(),
+                    ok: false,
+                    output: serde_json::json!({"error": "approval required"}),
+                    error: Some("approval required".to_owned()),
+                };
+                push_feedback(req, call, &result);
+                return Ok(CallProcessed::Done);
+            }
         }
 
         match executor.execute(call, spec) {
