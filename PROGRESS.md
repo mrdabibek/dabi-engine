@@ -97,9 +97,13 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 
 | Stage-1 texture cook `dabi_cook` (uncompressed KTX2 + linear mips) | VERIFIED (scoped) | 18 tests; Fox PNG -> 1024² KTX2/11 levels lead-verified (`file` identifies valid R8G8B8A8_SRGB; vkFormat 43) |
 
-Workspace gate: 327 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| BC7 Stage-2 cook (Desktop) | VERIFIED (scoped) | texture-compressor =0.2.4: Fox 1024² KTX2 BC7 1,398,528 B vs 5,592,840 B uncompressed (lead-verified); decode MAE≤8 gate; Mobile falls back uncompressed (ASTC Stage-3) |
+| Blender converter worker `dabi_import_worker` (ADR-0007) | VERIFIED | lead re-run: cube.fbx -> 1964 B GLB -> asset_gallery render 52549 px; -Y autoexec-off, argv-only, timeout-kill, staged publish, fake-blender tests (28) |
+| Automated golden comparison | VERIFIED | byte-exact on RTX 3070 (adapter-gated skip elsewhere) |
+
+Workspace gate: 366 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 ## Next action
 
-Automated golden comparison test + USD/Blend converter research + BC7 Stage-2
-probe (parallel). Phase 3 editor (egui) after Phase 2 converter decisions.
+`.dabipak` bundle format (in `dabi_assets`) + Phase 3 egui feasibility probe
+(parallel). ASTC Stage-3 and editor MVP after.

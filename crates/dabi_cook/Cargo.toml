@@ -14,6 +14,8 @@ dabi_asset_types = { path = "../dabi_asset_types" }
 dabi_assets = { path = "../dabi_assets" }
 thiserror.workspace = true
 image.workspace = true
+texture-compressor.workspace = true
 
 [dev-dependencies]
 ktx2.workspace = true
+bcdec_rs.workspace = true

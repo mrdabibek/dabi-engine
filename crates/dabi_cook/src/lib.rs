@@ -1,10 +1,36 @@
-//! Dabi Engine texture cooking (Tier 4), Stage 1 per ADR-0006:
-//! decode -> linear-space mip chain -> hand-written uncompressed `KTX2`.
+//! Dabi Engine texture cooking (Tier 4), Stages 1-2 per ADR-0006:
+//! decode -> linear-space mip chain -> per-level encode
+//! (uncompressed RGBA8, or BC7 on desktop) -> hand-written `KTX2`.
 //!
 //! Canonical source bytes stay the source of truth (ADR-0005); a cooked
 //! blob here is a derived, regenerable artifact meant to be published to
 //! `dabi_assets` under [`cook_key`]. This crate only computes the blob
 //! and its key; it performs no I/O.
+//!
+//! # Compression / target behavior matrix (Stage 2)
+//!
+//! [`Compression`] means "use this encoding *where the target supports
+//! it*":
+//!
+//! | `compression` | `target` | Stored format |
+//! |---|---|---|
+//! | `Uncompressed` | Desktop or Mobile | RGBA8 (`VK_FORMAT_R8G8B8A8_SRGB` for sRGB maps, `..._UNORM` otherwise) — the Stage-1 path, byte-identical |
+//! | `Bc7` | Desktop | BC7 blocks (`VK_FORMAT_BC7_SRGB_BLOCK` for sRGB maps, `VK_FORMAT_BC7_UNORM_BLOCK` otherwise), encoded per mip level with [`Bc7Effort`] |
+//! | `Bc7` | Mobile | **Uncompressed RGBA8 fallback** (Stage 2 has no ASTC/ETC2 mobile encoder yet; see Limitations) |
+//!
+//! [`CookedTexture::vk_format_name`] always reports the format actually
+//! stored, so a caller can see the Mobile fallback happened. A BC7
+//! *encode failure* on Desktop is a [`CookError::Encode`] — it never
+//! silently substitutes RGBA8 (ADR-0006 failure modes).
+//!
+//! BC7 blocks come from the pinned `texture-compressor` 0.2.4 crate
+//! (workspace pin: `default-features = false, features = ["std"]`, the
+//! scalar pure-Rust build; the Stage-2 probe verified scalar/SIMD
+//! byte-identical output, `docs/research/texture-bc7-stage2-probe.md`).
+//! Any unsafe/SIMD inside that pinned dependency is confined to the
+//! dependency itself (same rationale as the `ufbx` FFI); this crate's
+//! own code stays `#![forbid(unsafe_code)]`. `bcdec_rs` is a
+//! dev-dependency only, used by tests as an independent BC7 decoder.
 //!
 //! # Color handling (ADR-0006, `KTX2` spec section 3.10.2)
 //!
@@ -55,9 +81,12 @@
 //!
 //! - Identifier `AB 4B 54 58 20 32 30 BB 0D 0A 1A 0A`, then the 80-byte
 //!   header, then a level index of `levelCount` 24-byte entries.
-//! - `vkFormat` is `VK_FORMAT_R8G8B8A8_SRGB` (43 in `ktx2` `enums.rs`:
-//!   `R8G8B8A8_SRGB = 43`; also ADR-0006/research) for sRGB maps and
-//!   `VK_FORMAT_R8G8B8A8_UNORM` (37) otherwise.
+//! - `vkFormat`: uncompressed levels use `VK_FORMAT_R8G8B8A8_SRGB`
+//!   (43 in `ktx2` `enums.rs`: `R8G8B8A8_SRGB = 43`; also
+//!   ADR-0006/research) for sRGB maps and `VK_FORMAT_R8G8B8A8_UNORM`
+//!   (37) otherwise. BC7 levels use `VK_FORMAT_BC7_SRGB_BLOCK` (146,
+//!   `enums.rs:213`) for sRGB maps and `VK_FORMAT_BC7_UNORM_BLOCK`
+//!   (145, `enums.rs:212`) otherwise.
 //! - `typeSize` is 1: `KTX2` spec section 3.3 requires the byte size of
 //!   a single (8-bit) component for unpacked formats, and the `ktx2`
 //!   DFD builder table likewise gives `type_size = 1` for
@@ -69,17 +98,42 @@
 //! - Level index entry 0 is the base (largest) level, but level *data*
 //!   is stored smallest-first in the file (spec section 3.7), each
 //!   level preceded by `mipPadding` aligning it to
-//!   `lcm(texel_block_size = 4, 4) = 4` bytes. Every RGBA8 level length
-//!   is a multiple of 4, so padding is normally zero bytes here.
-//! - The `DFD` is one basic block (92 bytes incl. the leading total-size
-//!   field) for `R8G8B8A8`: vendor 0 / descriptor 0 / version 2 header,
-//!   `KHR_DF_MODEL_RGBSDA` (1), `KHR_DF_PRIMARIES_BT709` (1), transfer
-//!   `KHR_DF_TRANSFER_SRGB` (2) or `LINEAR` (1), straight-alpha flag 0,
-//!   texel block dimensions 1x1x1x1, `bytesPlane0 = 4`, and four
-//!   8-bit samples at bit offsets 0/8/16/24 with channel ids
-//!   R/G/B/alpha (0/1/2/15), lower 0, upper 255. For sRGB formats the
-//!   alpha sample carries the `KHR_DF_SAMPLE_DATATYPE_LINEAR` qualifier
-//!   (alpha is stored linearly), matching the `ktx2` builder table.
+//!   `lcm(texel_block_size, 4)` bytes: 4 for RGBA8 (every level length
+//!   is a multiple of 4, so padding is normally zero there) and 16 for
+//!   BC7 (every level length is a multiple of 16, so padding is
+//!   normally zero except possibly before the first stored level).
+//!   The header `pixelWidth`/`pixelHeight` are always the base level's
+//!   *actual* texel dimensions, even for BC7 levels whose encoded byte
+//!   length is computed from dimensions padded up to a multiple of 4.
+//! - The `DFD` is one basic block. For `R8G8B8A8` it is 92 bytes
+//!   (incl. the leading total-size field): vendor 0 / descriptor 0 /
+//!   version 2 header, `KHR_DF_MODEL_RGBSDA` (1),
+//!   `KHR_DF_PRIMARIES_BT709` (1), transfer `KHR_DF_TRANSFER_SRGB` (2)
+//!   or `LINEAR` (1), straight-alpha flag 0, texel block dimensions
+//!   1x1x1x1, `bytesPlane0 = 4`, and four 8-bit samples at bit offsets
+//!   0/8/16/24 with channel ids R/G/B/alpha (0/1/2/15), lower 0, upper
+//!   255. For sRGB formats the alpha sample carries the
+//!   `KHR_DF_SAMPLE_DATATYPE_LINEAR` qualifier (alpha is stored
+//!   linearly), matching the `ktx2` builder table.
+//! - For BC7 the `DFD` is 44 bytes (probe section 3, byte-identical to
+//!   the `ktx2` 0.5.0 generator in
+//!   `src/dfd/generate.rs:556-557` — `BC7_UNORM_BLOCK` uses the
+//!   `Counterpart` transfer (LINEAR) and `BC7_SRGB_BLOCK` uses SRGB,
+//!   both `Cm::BC7` (134), texel block 4x4x1x1, 16 bytes/block,
+//!   `Dt::Unorm`, one `BC_COLOR` (0) sample): vendor 0 / descriptor 0
+//!   / version 2 header with `descriptorBlockSize = 40`, primaries
+//!   BT709 (1), transfer SRGB (2) or LINEAR (1), straight-alpha flag
+//!   0, texel block dimensions-1 `[3,3,0,0]`, `bytesPlane0 = 16`, and
+//!   one 128-bit sample at bit offset 0 (channel 0, qualifiers 0,
+//!   positions `[0,0,0,0]`, lower 0, upper `0xFFFFFFFF`, from
+//!   `compressed_lower_upper(Unorm)`). Tests byte-compare both BC7
+//!   DFDs against the `ktx2` crate's own generator.
+//! - BC7 level padding: each level's RGBA8 bytes are padded up to
+//!   multiple-of-4 dimensions by edge replication (coordinates
+//!   clamped to the source bounds) before encoding, so a 5x3 level
+//!   encodes as 8x4 = 2 blocks = 32 bytes. (The encoder replicates
+//!   edges internally too; padding explicitly yields the same block
+//!   pixels and makes the byte-length rule local to this crate.)
 //! - Key/value data and supercompression global data are empty
 //!   (offset 0, length 0, per spec sections 3.9.3-3.9.6).
 //!
@@ -88,14 +142,24 @@
 //! this implementation follows the spec/`ktx2`-crate evidence, and the
 //! tests assert the spec values through `ktx2::Reader`.
 //!
-//! # Limitations (Stage 1, by design)
+//! # Limitations (Stages 1-2, by design)
 //!
-//! Uncompressed RGBA8 only: no BC7 (desktop) or ASTC/ETC2 (mobile)
-//! blocks yet (ADR-0006 stages 2-3), no supercompression, no normal-map
-//! renormalization, and both [`CookTarget`]s currently produce the same
-//! blob bytes (the target is recorded in the cook key). External
-//! textures are not fetched: [`cook_texture`] rejects them, while
-//! [`cook_key`] still hashes their relative path deterministically.
+//! No ASTC/ETC2 mobile compression yet (ADR-0006 Stage 3, blocked on
+//! encoder proof + device): `Bc7` on the Mobile target therefore
+//! falls back to uncompressed RGBA8, as documented in the matrix
+//! above. No supercompression, no normal-map renormalization. GPU
+//! upload/sampling of the BC7 blobs (wgpu `TEXTURE_COMPRESSION_BC`
+//! feature negotiation) is a renderer-slice concern and is not
+//! verified here; the BC7 container + blocks are verified by the
+//! `ktx2` Reader and the independent `bcdec_rs` decoder in tests.
+//! `Bc7Effort` is recorded in the cook key even for
+//! [`Compression::Uncompressed`] (where it does not affect blob
+//! bytes), keeping the settings string canonical; the pinned BC7
+//! encoder backend identity is fixed by the exact workspace
+//! dependency pin, so a future backend change must also update the
+//! settings string or schema (see [`cook_key`]). External textures
+//! are not fetched: [`cook_texture`] rejects them, while [`cook_key`]
+//! still hashes their relative path deterministically.
 
 #![forbid(unsafe_code)]
 
@@ -106,7 +170,12 @@ use dabi_assets::CookKey;
 
 /// Cooked-output schema version, folded into [`cook_key`]. Bump on any
 /// `KTX2` writer layout change (old blobs stay addressable under their
-/// old keys).
+/// old keys). Stage 2 keeps this at 1: the container layout is
+/// unchanged (same header/index/DFD sections for both encodings), and
+/// BC7 blobs are distinguished from uncompressed ones by the
+/// compression/effort fields in the settings string (see
+/// [`cook_key`]), so existing uncompressed keys' schema component is
+/// preserved.
 const COOK_SCHEMA_VERSION: u32 = 1;
 
 /// Encoder identity folded into [`cook_key`].
@@ -116,6 +185,10 @@ const ENCODER_ID: &str = "dabi_cook";
 const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43;
 /// `VK_FORMAT_R8G8B8A8_UNORM` (`ktx2` 0.5.0 `enums.rs`: value 37).
 const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
+/// `VK_FORMAT_BC7_SRGB_BLOCK` (`ktx2` 0.5.0 `enums.rs:213`: value 146).
+const VK_FORMAT_BC7_SRGB_BLOCK: u32 = 146;
+/// `VK_FORMAT_BC7_UNORM_BLOCK` (`ktx2` 0.5.0 `enums.rs:212`: value 145).
+const VK_FORMAT_BC7_UNORM_BLOCK: u32 = 145;
 
 /// `KTX2` file identifier (`«KTX 20»`), spec section 3.1.
 const KTX2_IDENTIFIER: [u8; 12] = [
@@ -134,16 +207,102 @@ const DFD_LEN: usize = 92;
 /// `descriptorBlockSize` of the basic block (everything after the
 /// 4-byte total-size field).
 const DFD_BLOCK_LEN: usize = DFD_LEN - 4;
+/// Total `DFD` size for our single basic BC7 block: 4 (total-size
+/// field) + 8 (block header) + 16 (fixed basic fields) + 16 (the one
+/// 128-bit sample).
+const DFD_BC7_LEN: usize = 44;
 
-/// Target platform family a texture is cooked for (ADR-0006). Stage 1
-/// writes the same uncompressed blob for both targets; the target is
-/// recorded in the cook key so later compressed stages (BC7 desktop,
-/// ASTC/ETC2 mobile) can produce distinct blobs per target.
+/// `mipPadding` alignment for uncompressed RGBA8 levels:
+/// `lcm(texel_block_size = 4, 4)`.
+const LEVEL_ALIGNMENT_RGBA8: u64 = 4;
+/// `mipPadding` alignment for BC7 levels: `lcm(16, 4)`.
+const LEVEL_ALIGNMENT_BC7: u64 = 16;
+
+/// Block-compression encoding requested for a cook: "use where the
+/// target supports it" (see the crate-level behavior matrix).
+/// Defaults to [`Compression::Uncompressed`] (the Stage-1 path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Compression {
+    /// Store uncompressed RGBA8 levels (Stage-1 behavior).
+    #[default]
+    Uncompressed,
+    /// Store BC7 blocks on Desktop; fall back to uncompressed RGBA8
+    /// on Mobile (no mobile ASTC/ETC2 encoder in Stage 2).
+    Bc7,
+}
+
+impl Compression {
+    /// Stable settings/key string for this compression.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Uncompressed => "uncompressed",
+            Self::Bc7 => "bc7",
+        }
+    }
+}
+
+impl fmt::Display for Compression {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// BC7 encoder search effort (maps to `texture-compressor`'s
+/// `Effort`). Only affects blobs when [`Compression::Bc7`] is
+/// effective (Desktop target); it is still recorded in the cook key
+/// for uncompressed cooks. Defaults to [`Bc7Effort::Balanced`] (the
+/// Stage-2 probe's recommended default: ~35.5 dB / RMSE 4.30 on the
+/// synthetic gradient, ~41.3 dB on the downscaled Fox fixture).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Bc7Effort {
+    /// Limited search (fastest).
+    Fast,
+    /// Intermediate search budget (default).
+    #[default]
+    Balanced,
+    /// Broader search (slowest; marginal quality gain over Balanced
+    /// in the probe).
+    Quality,
+}
+
+impl Bc7Effort {
+    /// Stable settings/key string for this effort.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Quality => "quality",
+        }
+    }
+
+    /// The pinned `texture-compressor` effort this preset maps to.
+    const fn to_texture_compressor(self) -> texture_compressor::Effort {
+        match self {
+            Self::Fast => texture_compressor::Effort::Fast,
+            Self::Balanced => texture_compressor::Effort::Balanced,
+            Self::Quality => texture_compressor::Effort::Quality,
+        }
+    }
+}
+
+impl fmt::Display for Bc7Effort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Target platform family a texture is cooked for (ADR-0006).
+/// `Desktop` is the only target where BC7 is stored in Stage 2;
+/// `Mobile` currently stores the uncompressed blob even when BC7 is
+/// requested (documented fallback, ASTC/ETC2 is Stage 3). The target
+/// is always recorded in the cook key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CookTarget {
-    /// Desktop (BC7 in a later stage).
+    /// Desktop (BC7 when [`Compression::Bc7`] is requested).
     Desktop,
-    /// Mobile (ASTC/ETC2 in a later stage).
+    /// Mobile (ASTC/ETC2 in a later stage; BC7 falls back to RGBA8).
     Mobile,
 }
 
@@ -172,19 +331,29 @@ pub struct CookSettings {
     /// Cap on the longest decoded side, applied before mip generation.
     /// Must be > 0.
     pub max_dimension: u32,
+    /// Requested block compression (see the crate-level behavior
+    /// matrix). Defaults to [`Compression::Uncompressed`].
+    pub compression: Compression,
+    /// BC7 encoder effort, used when `compression` is
+    /// [`Compression::Bc7`] on Desktop. Defaults to
+    /// [`Bc7Effort::Balanced`].
+    pub bc7_effort: Bc7Effort,
 }
 
 impl Default for CookSettings {
-    /// Mipmaps on, longest side capped at 4096.
+    /// Mipmaps on, longest side capped at 4096, uncompressed RGBA8,
+    /// BC7 effort Balanced.
     fn default() -> Self {
         Self {
             generate_mipmaps: true,
             max_dimension: 4096,
+            compression: Compression::Uncompressed,
+            bc7_effort: Bc7Effort::Balanced,
         }
     }
 }
 
-/// A cooked texture: one hand-written uncompressed `KTX2` blob plus its
+/// A cooked texture: one hand-written `KTX2` blob plus its
 /// base-level dimensions and format name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CookedTexture {
@@ -196,9 +365,13 @@ pub struct CookedTexture {
     pub height: u32,
     /// Number of stored mip levels (>= 1).
     pub mip_level_count: u32,
-    /// Vulkan format name of the stored levels:
-    /// `"VK_FORMAT_R8G8B8A8_SRGB"` for sRGB maps,
-    /// `"VK_FORMAT_R8G8B8A8_UNORM"` otherwise.
+    /// Vulkan format name of the levels *actually stored* (see the
+    /// crate-level behavior matrix): `"VK_FORMAT_R8G8B8A8_SRGB"`
+    /// (sRGB) / `"VK_FORMAT_R8G8B8A8_UNORM"` (otherwise) for the
+    /// uncompressed encoding — including the documented Mobile
+    /// fallback when BC7 was requested — or
+    /// `"VK_FORMAT_BC7_SRGB_BLOCK"` (sRGB) /
+    /// `"VK_FORMAT_BC7_UNORM_BLOCK"` (otherwise) for stored BC7.
     pub vk_format_name: &'static str,
 }
 
@@ -224,12 +397,9 @@ pub enum CookError {
 }
 
 /// Decodes `tex`, applies the `max_dimension` cap, builds the mip chain
-/// (see crate docs for the color-space and filter rules) and wraps the
-/// levels in an uncompressed `KTX2` container.
-///
-/// The `target` does not change Stage-1 blob bytes (both targets are
-/// uncompressed RGBA8 today); it is part of the API so callers cook and
-/// key per target from the start.
+/// (see crate docs for the color-space and filter rules), encodes each
+/// level per `settings.compression`/`target` (see the crate-level
+/// behavior matrix) and wraps the levels in a `KTX2` container.
 ///
 /// # Errors
 ///
@@ -238,15 +408,14 @@ pub enum CookError {
 ///   decodable PNG/JPEG.
 /// - [`CookError::InvalidDimensions`] if `settings.max_dimension` is 0
 ///   or the decoded image has a zero dimension.
-/// - [`CookError::Encode`] if a level size or file offset overflows.
+/// - [`CookError::Encode`] if a level size or file offset overflows,
+///   or if BC7 encoding fails on Desktop (never a silent RGBA8
+///   substitution).
 pub fn cook_texture(
     tex: &TextureData,
     settings: &CookSettings,
     target: CookTarget,
 ) -> Result<CookedTexture, CookError> {
-    // Stage 1: identical uncompressed blob for both targets (see docs).
-    let _ = target;
-
     if settings.max_dimension == 0 {
         return Err(CookError::InvalidDimensions(
             "max_dimension must be greater than 0".to_owned(),
@@ -323,12 +492,14 @@ pub fn cook_texture(
     let mip_level_count = u32::try_from(encoded_levels.len())
         .map_err(|_| CookError::Encode("too many mip levels".to_owned()))?;
 
-    let (vk_format, vk_format_name) = if srgb {
-        (VK_FORMAT_R8G8B8A8_SRGB, "VK_FORMAT_R8G8B8A8_SRGB")
-    } else {
-        (VK_FORMAT_R8G8B8A8_UNORM, "VK_FORMAT_R8G8B8A8_UNORM")
-    };
-    let ktx2_bytes = write_ktx2(&encoded_levels, vk_format, srgb)?;
+    let stored = resolve_stored_encoding(encoded_levels, srgb, *settings, target)?;
+    let ktx2_bytes = write_ktx2(
+        &stored.levels,
+        stored.vk_format,
+        &stored.dfd,
+        stored.level_alignment,
+    )?;
+    let vk_format_name = stored.vk_format_name;
 
     Ok(CookedTexture {
         ktx2_bytes,
@@ -336,6 +507,61 @@ pub fn cook_texture(
         height: capped_h,
         mip_level_count,
         vk_format_name,
+    })
+}
+
+/// The stored level encoding resolved from `(compression, target,
+/// color space)` — see the crate-level behavior matrix. BC7 is
+/// effective only on Desktop when requested; Mobile falls back to
+/// uncompressed RGBA8.
+struct StoredEncoding {
+    vk_format: u32,
+    vk_format_name: &'static str,
+    dfd: Vec<u8>,
+    level_alignment: u64,
+    levels: Vec<LevelBytes>,
+}
+
+/// Resolves the stored encoding for `encoded_levels` (packed RGBA8
+/// per level) and, when BC7 is effective, encodes every level to BC7
+/// blocks. Encoder failures propagate as [`CookError::Encode`].
+fn resolve_stored_encoding(
+    encoded_levels: Vec<LevelBytes>,
+    srgb: bool,
+    settings: CookSettings,
+    target: CookTarget,
+) -> Result<StoredEncoding, CookError> {
+    let use_bc7 =
+        matches!(settings.compression, Compression::Bc7) && matches!(target, CookTarget::Desktop);
+    if !use_bc7 {
+        let (vk_format, vk_format_name) = if srgb {
+            (VK_FORMAT_R8G8B8A8_SRGB, "VK_FORMAT_R8G8B8A8_SRGB")
+        } else {
+            (VK_FORMAT_R8G8B8A8_UNORM, "VK_FORMAT_R8G8B8A8_UNORM")
+        };
+        return Ok(StoredEncoding {
+            vk_format,
+            vk_format_name,
+            dfd: dfd_bytes(srgb).to_vec(),
+            level_alignment: LEVEL_ALIGNMENT_RGBA8,
+            levels: encoded_levels,
+        });
+    }
+    let mut bc7_levels = Vec::with_capacity(encoded_levels.len());
+    for level in &encoded_levels {
+        bc7_levels.push(encode_level_bc7(level, settings.bc7_effort)?);
+    }
+    let (vk_format, vk_format_name) = if srgb {
+        (VK_FORMAT_BC7_SRGB_BLOCK, "VK_FORMAT_BC7_SRGB_BLOCK")
+    } else {
+        (VK_FORMAT_BC7_UNORM_BLOCK, "VK_FORMAT_BC7_UNORM_BLOCK")
+    };
+    Ok(StoredEncoding {
+        vk_format,
+        vk_format_name,
+        dfd: dfd_bytes_bc7(srgb).to_vec(),
+        level_alignment: LEVEL_ALIGNMENT_BC7,
+        levels: bc7_levels,
     })
 }
 
@@ -354,9 +580,20 @@ pub fn cook_texture(
 ///   `env!("CARGO_PKG_VERSION")` (the crate version; encoder changes
 ///   must bump it or the schema below),
 /// - settings string built manually (this crate does not depend on
-///   `serde_json`): `format!("mips={};max={};target={}")`, e.g.
-///   `"mips=true;max=4096;target=desktop"`,
-/// - schema version 1, and the target string (`"desktop"`/`"mobile"`).
+///   `serde_json`):
+///   `format!("mips={};max={};target={};compression={};effort={}")`,
+///   e.g. `"mips=true;max=4096;target=desktop;compression=bc7;effort=balanced"`
+///   or `"mips=true;max=4096;target=mobile;compression=uncompressed;effort=balanced"`.
+///   Compression and effort are always recorded (Stage-2 format;
+///   Stage-1 keys used the shorter `mips=...;max=...;target=...`
+///   string, so uncompressed keys changed when this format was
+///   introduced — old blobs stay addressable under their old keys).
+///   Effort is recorded even for uncompressed cooks, where it does
+///   not affect blob bytes, keeping the string canonical.
+/// - schema version 1 (unchanged in Stage 2: the container layout is
+///   the same for both encodings, and compression/effort above
+///   distinguish BC7 blobs), and the target string
+///   (`"desktop"`/`"mobile"`).
 #[must_use]
 pub fn cook_key(tex: &TextureData, settings: &CookSettings, target: CookTarget) -> CookKey {
     let primary: &[u8] = match &tex.source {
@@ -369,10 +606,12 @@ pub fn cook_key(tex: &TextureData, settings: &CookSettings, target: CookTarget) 
         color_space_label(tex.color_space).as_bytes(),
     ]);
     let settings_str = format!(
-        "mips={};max={};target={}",
+        "mips={};max={};target={};compression={};effort={}",
         settings.generate_mipmaps,
         settings.max_dimension,
-        target.as_str()
+        target.as_str(),
+        settings.compression.as_str(),
+        settings.bc7_effort.as_str()
     );
     CookKey::compute(
         folded.as_bytes(),
@@ -523,11 +762,14 @@ fn mip_chain_dimensions(width: u32, height: u32, generate_mipmaps: bool) -> Vec<
     chain
 }
 
-/// One encoded mip level: dimensions plus packed RGBA8 row bytes.
+/// One encoded mip level: actual texel dimensions plus the stored
+/// level bytes (packed RGBA8 for the uncompressed encoding, BC7
+/// blocks for the BC7 encoding — `data.len()` is then
+/// `ceil(w/4) * ceil(h/4) * 16`, not `w * h * 4`).
 struct LevelBytes {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    data: Vec<u8>,
 }
 
 /// Encodes one working-space level back to RGBA8 bytes. For sRGB maps
@@ -560,7 +802,110 @@ fn encode_level(
     Ok(LevelBytes {
         width,
         height,
-        rgba,
+        data: rgba,
+    })
+}
+
+/// Pads packed RGBA8 level bytes up to multiple-of-4 dimensions by
+/// edge replication: destination texel `(x, y)` copies source texel
+/// `(min(x, width-1), min(y, height-1))`. Returns the padded bytes
+/// and the padded dimensions (which the `KTX2` header must *not*
+/// use — it stores the level's actual dimensions).
+fn pad_rgba_to_block_multiple(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, u32, u32), CookError> {
+    if width == 0 || height == 0 {
+        return Err(CookError::Encode(format!(
+            "cannot BC7-pad a {width}x{height} level"
+        )));
+    }
+    if rgba.len() != checked_rgba_len(width, height)? {
+        return Err(CookError::Encode(format!(
+            "level {width}x{height} has {} RGBA8 bytes",
+            rgba.len()
+        )));
+    }
+    let src_w = usize::try_from(width)
+        .map_err(|_| CookError::Encode("width overflows usize".to_owned()))?;
+    let src_h = usize::try_from(height)
+        .map_err(|_| CookError::Encode("height overflows usize".to_owned()))?;
+    let padded_w = src_w
+        .div_ceil(4)
+        .checked_mul(4)
+        .ok_or_else(|| CookError::Encode("padded width overflows".to_owned()))?;
+    let padded_h = src_h
+        .div_ceil(4)
+        .checked_mul(4)
+        .ok_or_else(|| CookError::Encode("padded height overflows".to_owned()))?;
+    let padded_u32_dims = (
+        u32::try_from(padded_w)
+            .map_err(|_| CookError::Encode("padded width overflows u32".to_owned()))?,
+        u32::try_from(padded_h)
+            .map_err(|_| CookError::Encode("padded height overflows u32".to_owned()))?,
+    );
+    let padded_len = padded_w
+        .checked_mul(padded_h)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| CookError::Encode("padded level length overflows".to_owned()))?;
+    let mut padded = Vec::with_capacity(padded_len);
+    for dy in 0..padded_h {
+        let sy = dy.min(src_h - 1);
+        for dx in 0..padded_w {
+            let sx = dx.min(src_w - 1);
+            let index = sy
+                .checked_mul(src_w)
+                .and_then(|row| row.checked_add(sx))
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| CookError::Encode("padded texel index overflows".to_owned()))?;
+            let texel = rgba
+                .get(index..index + 4)
+                .ok_or_else(|| CookError::Encode("padded texel out of bounds".to_owned()))?;
+            padded.extend_from_slice(texel);
+        }
+    }
+    Ok((padded, padded_u32_dims.0, padded_u32_dims.1))
+}
+
+/// Encodes one RGBA8 mip level to BC7 blocks with the pinned
+/// `texture-compressor` encoder. The level is first padded to
+/// multiple-of-4 dimensions by edge replication (see
+/// [`pad_rgba_to_block_multiple`]); the returned level keeps the
+/// actual dimensions and `data.len() == ceil(w/4) * ceil(h/4) * 16`.
+/// Encoder failures are [`CookError::Encode`] — never a silent
+/// fallback.
+fn encode_level_bc7(level: &LevelBytes, effort: Bc7Effort) -> Result<LevelBytes, CookError> {
+    let context = format!("{}x{}", level.width, level.height);
+    let (padded, padded_w, padded_h) =
+        pad_rgba_to_block_multiple(&level.data, level.width, level.height)?;
+    let stride = usize::try_from(padded_w)
+        .ok()
+        .and_then(|w| w.checked_mul(4))
+        .ok_or_else(|| CookError::Encode("BC7 stride overflows".to_owned()))?;
+    let view = texture_compressor::ImageView::rgba8(&padded, padded_w, padded_h, stride)
+        .map_err(|err| CookError::Encode(format!("BC7 encode view failed for {context}: {err}")))?;
+    let settings = texture_compressor::Settings::new(
+        texture_compressor::Format::Bc7,
+        effort.to_texture_compressor(),
+    );
+    let blocks = texture_compressor::encode(view, &settings)
+        .map_err(|err| CookError::Encode(format!("BC7 encode failed for {context}: {err}")))?;
+    let expected =
+        texture_compressor::encoded_len(texture_compressor::Format::Bc7, padded_w, padded_h)
+            .map_err(|err| {
+                CookError::Encode(format!("BC7 encoded length failed for {context}: {err}"))
+            })?;
+    if blocks.len() != expected {
+        return Err(CookError::Encode(format!(
+            "BC7 level {context} encoded to {} bytes, expected {expected}",
+            blocks.len()
+        )));
+    }
+    Ok(LevelBytes {
+        width: level.width,
+        height: level.height,
+        data: blocks,
     })
 }
 
@@ -756,27 +1101,75 @@ fn dfd_bytes(srgb: bool) -> [u8; DFD_LEN] {
     dfd
 }
 
-/// Serializes the hand-written `KTX2` container (see crate docs for the
-/// layout). `levels` are in base-first order; data is written
-/// smallest-first with 4-byte alignment padding between levels.
-fn write_ktx2(levels: &[LevelBytes], vk_format: u32, srgb: bool) -> Result<Vec<u8>, CookError> {
+/// The 44-byte `DFD` section (total-size field + one basic block)
+/// for BC7, following the layout documented at crate level
+/// (`ktx2` 0.5.0 `dfd/generate.rs:556-557`; byte-identical to that
+/// crate's generator, pinned by tests). `srgb` selects the transfer
+/// function (SRGB=2 vs LINEAR=1); everything else is identical.
+fn dfd_bytes_bc7(srgb: bool) -> [u8; DFD_BC7_LEN] {
+    let mut dfd = [0_u8; DFD_BC7_LEN];
+    // dfdTotalSize=44, then block header: vendorId|descriptorType<<17
+    // = 0, versionNumber = 2, descriptorBlockSize = 40.
+    dfd[0..4].copy_from_slice(&u32::try_from(DFD_BC7_LEN).unwrap_or(u32::MAX).to_le_bytes());
+    dfd[8..10].copy_from_slice(&2_u16.to_le_bytes());
+    dfd[10..12].copy_from_slice(
+        &u16::try_from(DFD_BC7_LEN - 4)
+            .unwrap_or(u16::MAX)
+            .to_le_bytes(),
+    );
+    // Basic fixed fields: colorModel BC7=134, primaries BT709=1,
+    // transfer SRGB=2 / LINEAR=1, flags straight alpha=0,
+    // texelBlockDimensions-1 = [3,3,0,0], bytesPlanes = [16,0,...].
+    dfd[12] = 134;
+    dfd[13] = 1;
+    dfd[14] = if srgb { 2 } else { 1 };
+    dfd[15] = 0;
+    dfd[16] = 3;
+    dfd[17] = 3;
+    dfd[20] = 16;
+    // The one sample: bitOffset 0, bitLength 128 (stored minus 1),
+    // channel BC_COLOR=0 with no qualifiers, positions all zero,
+    // lower 0, upper 0xFFFFFFFF (Unorm compressed bounds).
+    dfd[30] = 127;
+    dfd[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    dfd
+}
+
+/// Serializes the hand-written `KTX2` container (see crate docs for
+/// the layout). Shared by both encodings: the caller supplies the
+/// `vk_format`, the exact `DFD` section bytes (92-byte RGBA8 or
+/// 44-byte BC7), and the level `level_alignment` for `mipPadding`
+/// (4 for RGBA8, 16 for BC7). `levels` are in base-first order with
+/// their actual dimensions; data is written smallest-first.
+fn write_ktx2(
+    levels: &[LevelBytes],
+    vk_format: u32,
+    dfd: &[u8],
+    level_alignment: u64,
+) -> Result<Vec<u8>, CookError> {
+    if level_alignment == 0 {
+        return Err(CookError::Encode(
+            "KTX2 level alignment must be greater than 0".to_owned(),
+        ));
+    }
     let base = levels
         .first()
         .ok_or_else(|| CookError::Encode("no mip levels to write".to_owned()))?;
     let level_count = levels.len();
     let dfd_offset = HEADER_LEN + level_count * LEVEL_INDEX_LEN;
-    let data_start = dfd_offset + DFD_LEN;
+    let data_start = dfd_offset + dfd.len();
 
     // File offsets per level (base-first order). Data is stored
-    // smallest-first, each level aligned up to 4 bytes with mipPadding.
+    // smallest-first, each level aligned up to `level_alignment`
+    // bytes with mipPadding.
     let mut offsets = vec![0_u64; level_count];
     let mut cursor = u64::try_from(data_start)
         .map_err(|_| CookError::Encode("data offset overflows u64".to_owned()))?;
     for (index, level) in levels.iter().enumerate().rev() {
-        let padding = (4 - cursor % 4) % 4;
+        let padding = (level_alignment - cursor % level_alignment) % level_alignment;
         cursor += padding;
         offsets[index] = cursor;
-        cursor += u64::try_from(level.rgba.len())
+        cursor += u64::try_from(level.data.len())
             .map_err(|_| CookError::Encode("level length overflows u64".to_owned()))?;
     }
     let total_len = usize::try_from(cursor)
@@ -805,23 +1198,28 @@ fn write_ktx2(levels: &[LevelBytes], vk_format: u32, srgb: bool) -> Result<Vec<u
     );
     put_u32(&mut header, 44, 0); // supercompressionScheme: none
     put_u32(&mut header, 48, dfd_offset_u32);
-    put_u32(&mut header, 52, u32::try_from(DFD_LEN).unwrap_or(u32::MAX));
+    put_u32(
+        &mut header,
+        52,
+        u32::try_from(dfd.len()).unwrap_or(u32::MAX),
+    );
     // kvd/sgd offsets and lengths stay 0 (absent sections).
     out.extend_from_slice(&header);
 
     // Level index (base first): byteOffset, byteLength,
-    // uncompressedByteLength (equal to byteLength for scheme 0).
+    // uncompressedByteLength (equal to byteLength for scheme 0 — for
+    // BC7 that is the encoded block byte length, not decoded RGBA).
     for (index, level) in levels.iter().enumerate() {
-        let length = u64::try_from(level.rgba.len()).unwrap_or(u64::MAX);
+        let length = u64::try_from(level.data.len()).unwrap_or(u64::MAX);
         out.extend_from_slice(&offsets[index].to_le_bytes());
         out.extend_from_slice(&length.to_le_bytes());
         out.extend_from_slice(&length.to_le_bytes());
     }
 
     // DFD section.
-    out.extend_from_slice(&dfd_bytes(srgb));
+    out.extend_from_slice(dfd);
 
-    // Mip level array: smallest first, 4-byte aligned, zero padding.
+    // Mip level array: smallest first, aligned, zero padding.
     for (index, level) in levels.iter().enumerate().rev() {
         let target = usize::try_from(offsets[index]).unwrap_or(usize::MAX);
         if out.len() > target {
@@ -830,7 +1228,7 @@ fn write_ktx2(levels: &[LevelBytes], vk_format: u32, srgb: bool) -> Result<Vec<u
             ));
         }
         out.resize(target, 0);
-        out.extend_from_slice(&level.rgba);
+        out.extend_from_slice(&level.data);
     }
     if out.len() != total_len {
         return Err(CookError::Encode(format!(
@@ -954,5 +1352,68 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert!((out[0][0] - 0.25).abs() < 1e-7);
         assert!((out[0][3] - 1.0).abs() < 1e-7);
+    }
+
+    #[test]
+    fn compression_and_effort_defaults_match_stage2_contract() {
+        assert_eq!(Compression::default(), Compression::Uncompressed);
+        assert_eq!(Bc7Effort::default(), Bc7Effort::Balanced);
+        assert_eq!(Compression::Uncompressed.as_str(), "uncompressed");
+        assert_eq!(Compression::Bc7.as_str(), "bc7");
+        assert_eq!(Bc7Effort::Fast.as_str(), "fast");
+        assert_eq!(Bc7Effort::Balanced.as_str(), "balanced");
+        assert_eq!(Bc7Effort::Quality.as_str(), "quality");
+        let settings = CookSettings::default();
+        assert_eq!(settings.compression, Compression::Uncompressed);
+        assert_eq!(settings.bc7_effort, Bc7Effort::Balanced);
+    }
+
+    #[test]
+    fn dfd_bc7_layout_for_srgb_and_unorm() {
+        // Expected bytes from the Stage-2 probe (docs/research/
+        // texture-bc7-stage2-probe.md section 3): byte-identical to
+        // the ktx2 0.5.0 generator; integration tests re-check this
+        // against the crate generator itself.
+        let expected_srgb: [u8; 44] = [
+            44, 0, 0, 0, 0, 0, 0, 0, 2, 0, 40, 0, 134, 1, 2, 0, 3, 3, 0, 0, 16, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 127, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255,
+        ];
+        assert_eq!(dfd_bytes_bc7(true), expected_srgb);
+
+        let unorm = dfd_bytes_bc7(false);
+        assert_eq!(unorm[14], 1, "transfer LINEAR for BC7_UNORM_BLOCK");
+        let mut expected_unorm = expected_srgb;
+        expected_unorm[14] = 1;
+        assert_eq!(unorm, expected_unorm);
+    }
+
+    #[test]
+    fn pad_rgba_replicates_edges_to_multiple_of_four() {
+        // 5x3 source, texel (x, y) = [x, y, 0, 255].
+        let mut rgba = Vec::new();
+        for y in 0..3_u8 {
+            for x in 0..5_u8 {
+                rgba.extend_from_slice(&[x, y, 0, 255]);
+            }
+        }
+        let (padded, padded_w, padded_h) = pad_rgba_to_block_multiple(&rgba, 5, 3).unwrap();
+        assert_eq!((padded_w, padded_h), (8, 4));
+        assert_eq!(padded.len(), 8 * 4 * 4);
+        let texel = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 8 + x) * 4;
+            padded[i..i + 4].try_into().unwrap()
+        };
+        // Interior texels unchanged.
+        assert_eq!(texel(0, 0), [0, 0, 0, 255]);
+        assert_eq!(texel(4, 2), [4, 2, 0, 255]);
+        // Right edge replicates column 4; bottom edge replicates row 2.
+        assert_eq!(texel(5, 1), [4, 1, 0, 255]);
+        assert_eq!(texel(7, 1), [4, 1, 0, 255]);
+        assert_eq!(texel(2, 3), [2, 2, 0, 255]);
+        assert_eq!(texel(7, 3), [4, 2, 0, 255]);
+        // Already-multiple-of-4 dimensions pass through unchanged.
+        let (same, same_w, same_h) = pad_rgba_to_block_multiple(&padded[..16 * 4], 4, 4).unwrap();
+        assert_eq!((same_w, same_h), (4, 4));
+        assert_eq!(&same[..], &padded[..16 * 4]);
     }
 }

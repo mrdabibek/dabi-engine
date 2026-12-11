@@ -1,24 +1,46 @@
-//! Probe: cook one image file to a `KTX2` blob with Stage-1 defaults
-//! (sRGB, desktop, mipmaps on, max dimension 4096).
+//! Probe: cook one image file to a `KTX2` blob (sRGB, desktop,
+//! mipmaps on, max dimension 4096, uncompressed unless `--bc7`).
 //!
-//! Usage: `cook_probe <input.png> [output.ktx2]` — the output defaults
-//! to `/tmp/opencode/fox_cook.ktx2`. Exits 2 on usage errors, 1 on any
-//! read/cook/write failure, 0 on success.
+//! Usage: `cook_probe <input.png> [output.ktx2] [--bc7]` — the flag
+//! may appear anywhere after the program name; `--bc7` requests BC7
+//! encoding at the default (Balanced) effort. The output defaults
+//! to `/tmp/opencode/fox_cook.ktx2` (or `..._bc7.ktx2` with
+//! `--bc7`). Prints the stored format name. Exits 2 on usage
+//! errors, 1 on any read/cook/write failure, 0 on success.
 
 use std::process::ExitCode;
 
 use dabi_asset_types::{ColorSpace, TextureData, TextureSource};
-use dabi_cook::{CookSettings, CookTarget, cook_texture};
+use dabi_cook::{Compression, CookSettings, CookTarget, cook_texture};
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
-    let Some(input) = args.get(1) else {
-        eprintln!("usage: cook_probe <input.png> [output.ktx2]");
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut positional: Vec<&String> = Vec::new();
+    let mut bc7 = false;
+    for arg in &raw_args {
+        if arg == "--bc7" {
+            bc7 = true;
+        } else if arg.starts_with("--") {
+            eprintln!("unknown flag {arg}");
+            eprintln!("usage: cook_probe <input.png> [output.ktx2] [--bc7]");
+            return ExitCode::from(2);
+        } else {
+            positional.push(arg);
+        }
+    }
+    let Some(input) = positional.first().copied() else {
+        eprintln!("usage: cook_probe <input.png> [output.ktx2] [--bc7]");
         return ExitCode::from(2);
     };
-    let output = args
-        .get(2)
-        .map_or("/tmp/opencode/fox_cook.ktx2", String::as_str);
+    let default_output = if bc7 {
+        "/tmp/opencode/fox_cook_bc7.ktx2"
+    } else {
+        "/tmp/opencode/fox_cook.ktx2"
+    };
+    let output = positional
+        .get(1)
+        .copied()
+        .map_or(default_output, String::as_str);
 
     let bytes = match std::fs::read(input) {
         Ok(bytes) => bytes,
@@ -37,7 +59,11 @@ fn main() -> ExitCode {
         height: None,
         color_space: ColorSpace::SRgb,
     };
-    let cooked = match cook_texture(&tex, &CookSettings::default(), CookTarget::Desktop) {
+    let mut settings = CookSettings::default();
+    if bc7 {
+        settings.compression = Compression::Bc7;
+    }
+    let cooked = match cook_texture(&tex, &settings, CookTarget::Desktop) {
         Ok(cooked) => cooked,
         Err(err) => {
             eprintln!("cook failed for {input}: {err}");
