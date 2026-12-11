@@ -82,12 +82,16 @@ centre pixel exactly (255,0,255)), real shader unaffected (52549 px regression).
 | FBX UV + embedded textures + textured fixture | VERIFIED (scoped) | Blender-generated `textured_cube.fbx` (sha256 in MANIFEST): PNG texture copied out, binding verified; 7 FBX tests |
 
 Phase 2 gate progress: real textured FBX ✓ (generated fixture), GLB/OBJ/FBX all
-import geometry+UV+materials; remaining: animated rig fixture, stable reimport
-already covered by cache+scene roundtrips, texture COOK (KTX2) not started.
+import geometry+UV+materials; remaining: skinning (Fox fixture candidate),
+texture COOK (KTX2) not started, USD/Blend converters research.
 
-Workspace gate: 274 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| GLB animation import → AnimClip | VERIFIED (scoped) | 17 new tests (LINEAR/STEP/CUBICSPLINE, validation); weights channels skipped+diagnostic (morphs unsupported) |
+| Real animated fixture BoxAnimated.glb (CC-BY-4.0) | VERIFIED | sha256 `ad0d18d9…`; lead-written integration test asserts clip wiring (node2 rotation/node0 translation, LINEAR) |
+
+Workspace gate: 292 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 ## Next action
 
-Animation canonical import (GLB animations → AnimClip; animated Khronos fixture)
-and texture cook design (KTX2 via basis encoder decision). Then Phase 3 editor.
+Skin representation slice: MeshData joint fields (serde-default) + GLB skins
+parse (joints/inverse bind matrices/JOINTS_0/WEIGHTS_0) against the Fox
+skinned fixture; texture-cook (KTX2) design in parallel.

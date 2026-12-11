@@ -24,7 +24,7 @@
 //!
 //!   | `componentType` | meaning     | supported use            |
 //!   |-----------------|-------------|--------------------------|
-//!   | 5126 (`f32`)    | float       | `VEC3` positions/normals, `VEC2` `TEXCOORD_0` |
+//!   | 5126 (`f32`)    | float       | `VEC3` positions/normals, `VEC2` `TEXCOORD_0`, animation times (`SCALAR`), translation/scale (`VEC3`), rotation (`VEC4`), weights (`SCALAR`) |
 //!   | 5125 (`u32`)    | unsigned int| `SCALAR` indices         |
 //!   | 5123 (`u16`)    | unsigned short| `SCALAR` indices (widened); normalized `VEC2` `TEXCOORD_0` (÷65535) |
 //!   | 5121 (`u8`)     | unsigned byte | normalized `VEC2` `TEXCOORD_0` only (÷255) |
@@ -78,9 +78,27 @@
 //!   `color_space` is always `SRgb` for these glTF-sourced textures (see
 //!   [`parse_textures`]). Sampler state is dropped with ONE aggregate
 //!   diagnostic when any `textures[].sampler` is present.
-//! * `animations`, `skins`, `cameras`, `lights`, and primitive morph
-//!   `targets`, when present, are reported as diagnostics and not
-//!   imported in Phase 1/2 (never silently dropped; spec §6.3).
+//! * Animations (ADR-0005): `animations[]` are parsed into
+//!   `CanonicalScene::animations` (glTF-shaped channels/samplers) after
+//!   nodes, validating channel target nodes against the node table.
+//!   Sampler times must be non-empty, finite, non-decreasing `f32`
+//!   `SCALAR`s; outputs must be `f32` accessors matching the consuming
+//!   channel path (`VEC3` translation/scale, `VEC4` rotation, `SCALAR`
+//!   weights) with counts equal to the time count (`3×` for
+//!   `CUBICSPLINE`, stored verbatim as in/value/out triples and not
+//!   evaluated). All declared samplers are stored, even unreferenced
+//!   ones (see [`parse_animations`] for the output-typing rules).
+//!   Unknown interpolation/path strings, sampler or node indices out of
+//!   bounds, count mismatches, non-finite values, and zero-length
+//!   rotation keyframes are hard [`ImportError::InvalidAccessor`]
+//!   errors. Channels with no target node, `weights` channels (morph
+//!   targets are not imported), and duplicate `(node, path)` channels
+//!   (first wins) are skipped with diagnostics. Non-unit (but non-zero)
+//!   rotation keyframes are kept as-is with a diagnostic — never
+//!   silently normalized.
+//! * `skins`, `cameras`, `lights`, and primitive morph `targets`, when
+//!   present, are reported as diagnostics and not imported in Phase 1/2
+//!   (never silently dropped; spec §6.3).
 //!
 //! # External glTF import (Phase 2 slice)
 //!
@@ -163,7 +181,8 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use dabi_asset_types::{
-    CanonicalScene, ColorSpace, MaterialData, MeshData, NodeData, TextureData, TextureSource,
+    AnimChannel, AnimClip, AnimOutputs, AnimPath, AnimSampler, CanonicalScene, ColorSpace,
+    Interpolation, MaterialData, MeshData, NodeData, TextureData, TextureSource,
 };
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -369,7 +388,7 @@ pub enum ImportError {
 ///
 /// Diagnostics collect every lossy or unsupported-but-tolerated decision
 /// (missing normals, skipped primitives, omitted meshes, malformed material
-/// factors, dropped sampler state, unimported animations/skins/…). They
+/// factors, dropped sampler state, unimported skins/…). They
 /// are never used for hard errors — those are [`ImportError`]s instead.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImportReport {
@@ -506,6 +525,9 @@ fn import_from_json(
     let materials = parse_materials(root, textures.len(), &mut diagnostics)?;
     let (meshes, mesh_map) = parse_meshes(root, &buffer_set, materials.len(), &mut diagnostics)?;
     let nodes = parse_nodes(root, &mesh_map, &mut diagnostics)?;
+    // Animations are parsed after nodes so channel target nodes can be
+    // validated against the canonical node table.
+    let animations = parse_animations(root, &buffer_set, nodes.len(), &mut diagnostics)?;
 
     let triangle_count: usize = meshes.iter().map(MeshData::triangle_count).sum();
     let vertex_count: usize = meshes.iter().map(MeshData::vertex_count).sum();
@@ -515,7 +537,7 @@ fn import_from_json(
         meshes,
         materials,
         textures,
-        animations: Vec::new(),
+        animations,
         skins: Vec::new(),
     };
     let report = ImportReport {
@@ -983,9 +1005,14 @@ fn note_extensions_used(root: &Map<String, Value>, diagnostics: &mut Vec<String>
 }
 
 /// Notes top-level feature arrays that Phase 1/2 does not import:
-/// `animations`, `skins`, `cameras`, and `lights`.
+/// `skins`, `cameras`, and `lights`.
 ///
-/// `textures`/`images` are NOT noted here anymore: since the Phase 2
+/// `animations` is NOT noted here anymore: since the Phase 2 animation
+/// slice it is imported by [`parse_animations`] (the former
+/// `animations are not imported in Phase 1` diagnostic is gone;
+/// animation problems are now reported specifically there — hard
+/// errors for malformed data, diagnostics for skipped channels).
+/// `textures`/`images` are NOT noted here either: since the Phase 2
 /// texture slice they are imported by [`parse_textures`] (diagnostic
 /// changes vs. Phase 1: the former per-source `images are not imported`
 /// / `external images not imported` diagnostics and the `textures are
@@ -994,7 +1021,6 @@ fn note_extensions_used(root: &Map<String, Value>, diagnostics: &mut Vec<String>
 /// sampler state gets its own aggregate diagnostic there).
 fn note_unsupported_top_level(root: &Map<String, Value>, diagnostics: &mut Vec<String>) {
     for (key, label) in [
-        ("animations", "animations"),
         ("skins", "skins"),
         ("cameras", "cameras"),
         ("lights", "lights"),
@@ -1127,6 +1153,7 @@ fn expected_type_message(expected: &'static str) -> &'static str {
     match expected {
         "VEC3" => "expected VEC3 accessor",
         "VEC2" => "expected VEC2 accessor",
+        "VEC4" => "expected VEC4 accessor",
         "SCALAR" => "expected SCALAR accessor",
         _ => "unexpected accessor type",
     }
@@ -1369,6 +1396,64 @@ fn read_vec3_f32(
             return Err(ImportError::InvalidAccessor(non_finite_message));
         }
         out.push(point);
+    }
+    Ok(out)
+}
+
+/// Reads a `SCALAR`/`f32` accessor (animation times or morph weights),
+/// requiring every component to be finite.
+fn read_scalar_f32(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    accessor_index: usize,
+    non_finite_message: &'static str,
+) -> Result<Vec<f32>, ImportError> {
+    let (accessor, layout, bin_data) = resolve_accessor(root, buffers, accessor_index, "SCALAR")?;
+    if accessor.component_type != COMPONENT_F32 {
+        return Err(ImportError::InvalidAccessor(
+            "expected componentType 5126 (f32) for scalar accessor",
+        ));
+    }
+    let mut out = Vec::with_capacity(layout.count);
+    for element in 0..layout.count {
+        let bytes = element_slice(bin_data, &layout, element, accessor_index)?;
+        let value = f32_at(bytes, 0)?;
+        if !value.is_finite() {
+            return Err(ImportError::InvalidAccessor(non_finite_message));
+        }
+        out.push(value);
+    }
+    Ok(out)
+}
+
+/// Reads a `VEC4`/`f32` accessor (animation rotation quaternions),
+/// requiring every component to be finite (`zero-length` and non-unit
+/// validation is the caller's job; see [`validate_rotation_keyframes`]).
+fn read_vec4_f32(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    accessor_index: usize,
+    non_finite_message: &'static str,
+) -> Result<Vec<[f32; 4]>, ImportError> {
+    let (accessor, layout, bin_data) = resolve_accessor(root, buffers, accessor_index, "VEC4")?;
+    if accessor.component_type != COMPONENT_F32 {
+        return Err(ImportError::InvalidAccessor(
+            "expected componentType 5126 (f32) for vec4 accessor",
+        ));
+    }
+    let mut out = Vec::with_capacity(layout.count);
+    for element in 0..layout.count {
+        let bytes = element_slice(bin_data, &layout, element, accessor_index)?;
+        let quat = [
+            f32_at(bytes, 0)?,
+            f32_at(bytes, 4)?,
+            f32_at(bytes, 8)?,
+            f32_at(bytes, 12)?,
+        ];
+        if !quat.iter().all(|component| component.is_finite()) {
+            return Err(ImportError::InvalidAccessor(non_finite_message));
+        }
+        out.push(quat);
     }
     Ok(out)
 }
@@ -2391,6 +2476,569 @@ fn parse_node_vec4(
             ))
         }),
     }
+}
+
+/// One declared `animations[i].samplers[j]` before its output accessor
+/// is typed by a consuming channel path.
+struct RawAnimSampler {
+    input: usize,
+    output: usize,
+    interpolation: Interpolation,
+}
+
+/// One declared `animations[i].channels[j]` before skip/duplicate
+/// filtering. `path` is `None` only when the channel had no `target`
+/// object at all (there is then no path to type its sampler by);
+/// `target_node` is `None` when the target or its `node` was absent
+/// (the channel is skipped with a diagnostic in both cases).
+struct RawAnimChannel {
+    sampler: usize,
+    path: Option<AnimPath>,
+    target_node: Option<usize>,
+}
+
+/// Parses `animations[]` into canonical clips (ADR-0005), after nodes
+/// so channel target nodes validate against `node_count`.
+///
+/// Rules (all decided here and pinned by the `glb_import` tests):
+///
+/// * Clip `name` defaults to `""` (a non-string name diagnoses and
+///   also yields `""`). Absent `channels`/`samplers` arrays parse as
+///   empty; a channel referencing a sampler is then out of bounds.
+/// * Samplers: `input`/`output` must be non-negative accessor indices
+///   and `interpolation` must be `STEP`, `LINEAR`, or `CUBICSPLINE`
+///   (absent defaults to `LINEAR`); any other interpolation string or
+///   a non-string value is
+///   `Err(InvalidAccessor("unsupported animation interpolation"))`.
+///   Every declared sampler is read and stored (`clip.samplers` keeps
+///   declaration order), including samplers no kept channel uses.
+/// * Times: the `input` accessor must be `SCALAR`/`f32` (`5126`) with
+///   `count >= 1`; every time must be finite and the sequence
+///   non-decreasing (glTF calls for ascending times; equal neighbours
+///   are tolerated). Empty, non-finite, and decreasing inputs all
+///   fail with
+///   `Err(InvalidAccessor("animation times must be finite and non-decreasing"))`.
+/// * Output typing: a glTF sampler carries no type of its own, so the
+///   output variant comes from the consuming channel's `path`
+///   (`translation`→`VEC3`→[`AnimOutputs::Translation`],
+///   `rotation`→`VEC4`→[`AnimOutputs::Rotation`],
+///   `scale`→`VEC3`→[`AnimOutputs::Scale`],
+///   `weights`→`SCALAR`→[`AnimOutputs::Weights`]). All channels
+///   referencing one sampler must agree on the path, otherwise
+///   `Err(InvalidAccessor(..))` (one sampler can hold only one typed
+///   output list). A sampler referenced by no channel with a path
+///   (unreferenced, or referenced only by a target-less channel) is
+///   typed by its output accessor instead: `SCALAR`→`Weights`,
+///   `VEC4`→`Rotation`, `VEC3`→`Translation` (the documented default
+///   for the ambiguous `VEC3` case). Channels later skipped for a
+///   missing node / `weights` / duplication still type their sampler.
+/// * Counts: for `translation`/`rotation`/`scale`, the output count
+///   must equal the time count for `STEP`/`LINEAR` and `3×` the time
+///   count for `CUBICSPLINE` (in-tangent/value/out-tangent triples
+///   stored verbatim in declaration order; cubic curves are recorded,
+///   not evaluated), else
+///   `Err(InvalidAccessor("animation sampler output count does not match input count"))`.
+///   `weights` outputs skip this check entirely: the expected count
+///   is `times × morph targets`, morph targets are not imported, and
+///   the morph count is therefore unknown — the flattened values are
+///   stored as-is (see the channel rule below).
+/// * Channels: `sampler` must be a non-negative index into this
+///   clip's samplers (out of bounds is an error). A present `target`
+///   must be an object with a `path` of `translation`, `rotation`,
+///   `scale`, or `weights` (missing/non-string/unknown paths are
+///   `Err(InvalidAccessor("unknown animation channel path"))` or the
+///   missing-path analogue). `target.node`, when present, must be a
+///   non-negative node index below `node_count` (out of bounds is
+///   `Err(InvalidAccessor(..))`). When the whole `target` or its
+///   `node` is absent the channel cannot bind to any node, so it is
+///   skipped with a diagnostic (glTF makes `target.node` optional;
+///   the canonical channel type has no whole-scene target). A present
+///   but non-object `target` is a hard error instead.
+/// * `weights` channels are skipped (morph targets are not imported
+///   in Phase 2) under ONE aggregate diagnostic per clip; their
+///   samplers are still stored (typed `Weights`). Skipping never
+///   fails the clip.
+/// * Duplicate `(node, path)` channels within one clip keep the
+///   FIRST channel; later duplicates are skipped with a diagnostic
+///   (glTF forbids repeats; the importer tolerates them lossily
+///   rather than rejecting an otherwise usable clip).
+/// * Rotation keyframes must be finite (reader-enforced) and
+///   non-zero: a zero-length value quaternion is
+///   `Err(InvalidAccessor("animation rotation keyframe is zero-length"))`.
+///   Non-unit but non-zero quaternions are kept verbatim — never
+///   silently normalized — with one `non-unit rotation keyframes`
+///   diagnostic per sampler (length deviating from `1.0` by more
+///   than `1e-6`). For `CUBICSPLINE` only the value entry of each
+///   triple is checked; tangents are derivatives and may be zero.
+fn parse_animations(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    node_count: usize,
+    diagnostics: &mut Vec<String>,
+) -> Result<Vec<AnimClip>, ImportError> {
+    let Some(animations_value) = root.get("animations") else {
+        return Ok(Vec::new());
+    };
+    let Some(animations) = animations_value.as_array() else {
+        return Err(ImportError::InvalidJson(
+            "animations must be an array".to_owned(),
+        ));
+    };
+    let mut out = Vec::with_capacity(animations.len());
+    for (clip_index, entry) in animations.iter().enumerate() {
+        out.push(parse_one_animation(
+            root,
+            buffers,
+            node_count,
+            clip_index,
+            entry,
+            diagnostics,
+        )?);
+    }
+    Ok(out)
+}
+
+/// Parses one `animations[i]` entry; see [`parse_animations`] for rules.
+fn parse_one_animation(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    node_count: usize,
+    clip_index: usize,
+    entry: &Value,
+    diagnostics: &mut Vec<String>,
+) -> Result<AnimClip, ImportError> {
+    let Some(clip_obj) = entry.as_object() else {
+        return Err(ImportError::InvalidJson(format!(
+            "animation {clip_index} must be an object"
+        )));
+    };
+    let name = match clip_obj.get("name") {
+        None => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => {
+            diagnostics.push(format!(
+                "animation {clip_index} name is not a string; using empty name"
+            ));
+            String::new()
+        }
+    };
+    let raw_samplers = parse_raw_anim_samplers(clip_obj, clip_index)?;
+    let raw_channels = parse_raw_anim_channels(
+        clip_obj,
+        clip_index,
+        raw_samplers.len(),
+        node_count,
+        diagnostics,
+    )?;
+
+    // Type each sampler by the (agreeing) path of its referencing
+    // channels; skipped channels still count (see parse_animations).
+    let mut sampler_paths: Vec<Option<AnimPath>> = vec![None; raw_samplers.len()];
+    for channel in &raw_channels {
+        let Some(path) = channel.path else {
+            continue;
+        };
+        let Some(slot) = sampler_paths.get_mut(channel.sampler) else {
+            continue;
+        };
+        match *slot {
+            None => *slot = Some(path),
+            Some(existing) if existing == path => {}
+            Some(_) => {
+                return Err(ImportError::InvalidAccessor(
+                    "animation sampler referenced by channels with incompatible paths",
+                ));
+            }
+        }
+    }
+
+    // Kept channels: node-bound, non-weights, first per (node, path).
+    let mut channels: Vec<AnimChannel> = Vec::new();
+    let mut seen: Vec<(usize, AnimPath)> = Vec::new();
+    let mut weights_skipped = 0_usize;
+    for (channel_index, raw) in raw_channels.iter().enumerate() {
+        let (Some(path), Some(target_node)) = (raw.path, raw.target_node) else {
+            continue;
+        };
+        if path == AnimPath::Weights {
+            weights_skipped += 1;
+            continue;
+        }
+        if seen.contains(&(target_node, path)) {
+            diagnostics.push(format!(
+                "animation {clip_index} channel {channel_index}: duplicate (node {target_node}, {}) channel skipped; keeping first channel",
+                anim_path_name(path)
+            ));
+            continue;
+        }
+        seen.push((target_node, path));
+        channels.push(AnimChannel {
+            target_node,
+            path,
+            sampler: raw.sampler,
+        });
+    }
+    if weights_skipped > 0 {
+        diagnostics.push(format!(
+            "animation {clip_index}: {weights_skipped} weights channel(s) skipped; morph targets are not imported in Phase 2"
+        ));
+    }
+
+    let mut samplers: Vec<AnimSampler> = Vec::with_capacity(raw_samplers.len());
+    for (sampler_index, raw) in raw_samplers.iter().enumerate() {
+        let declared_path = sampler_paths.get(sampler_index).copied().flatten();
+        samplers.push(read_anim_sampler(
+            root,
+            buffers,
+            raw,
+            declared_path,
+            clip_index,
+            sampler_index,
+            diagnostics,
+        )?);
+    }
+
+    Ok(AnimClip {
+        name,
+        channels,
+        samplers,
+    })
+}
+
+/// Parses the raw `samplers[]` of one clip (indices not yet resolved).
+fn parse_raw_anim_samplers(
+    clip_obj: &Map<String, Value>,
+    clip_index: usize,
+) -> Result<Vec<RawAnimSampler>, ImportError> {
+    let Some(samplers_value) = clip_obj.get("samplers") else {
+        return Ok(Vec::new());
+    };
+    let Some(samplers) = samplers_value.as_array() else {
+        return Err(ImportError::InvalidJson(format!(
+            "animation {clip_index} samplers must be an array"
+        )));
+    };
+    let mut out = Vec::with_capacity(samplers.len());
+    for (sampler_index, entry) in samplers.iter().enumerate() {
+        let Some(sampler_obj) = entry.as_object() else {
+            return Err(ImportError::InvalidJson(format!(
+                "animation {clip_index} sampler {sampler_index} must be an object"
+            )));
+        };
+        let input =
+            sampler_obj
+                .get("input")
+                .and_then(json_usize)
+                .ok_or(ImportError::InvalidAccessor(
+                    "animation sampler input must be a non-negative integer",
+                ))?;
+        let output =
+            sampler_obj
+                .get("output")
+                .and_then(json_usize)
+                .ok_or(ImportError::InvalidAccessor(
+                    "animation sampler output must be a non-negative integer",
+                ))?;
+        let interpolation = parse_anim_interpolation(sampler_obj.get("interpolation"))?;
+        out.push(RawAnimSampler {
+            input,
+            output,
+            interpolation,
+        });
+    }
+    Ok(out)
+}
+
+/// Parses one sampler `interpolation` value (absent ⇒ `LINEAR`).
+fn parse_anim_interpolation(value: Option<&Value>) -> Result<Interpolation, ImportError> {
+    match value {
+        None => Ok(Interpolation::Linear),
+        Some(Value::String(text)) => match text.as_str() {
+            "STEP" => Ok(Interpolation::Step),
+            "LINEAR" => Ok(Interpolation::Linear),
+            "CUBICSPLINE" => Ok(Interpolation::CubicSpline),
+            _ => Err(ImportError::InvalidAccessor(
+                "unsupported animation interpolation",
+            )),
+        },
+        Some(_) => Err(ImportError::InvalidAccessor(
+            "unsupported animation interpolation",
+        )),
+    }
+}
+
+/// Parses the raw `channels[]` of one clip, emitting the
+/// missing-target/node skip diagnostics (see [`parse_animations`]).
+fn parse_raw_anim_channels(
+    clip_obj: &Map<String, Value>,
+    clip_index: usize,
+    sampler_count: usize,
+    node_count: usize,
+    diagnostics: &mut Vec<String>,
+) -> Result<Vec<RawAnimChannel>, ImportError> {
+    let Some(channels_value) = clip_obj.get("channels") else {
+        return Ok(Vec::new());
+    };
+    let Some(channels) = channels_value.as_array() else {
+        return Err(ImportError::InvalidJson(format!(
+            "animation {clip_index} channels must be an array"
+        )));
+    };
+    let mut out = Vec::with_capacity(channels.len());
+    for (channel_index, entry) in channels.iter().enumerate() {
+        let Some(channel_obj) = entry.as_object() else {
+            return Err(ImportError::InvalidJson(format!(
+                "animation {clip_index} channel {channel_index} must be an object"
+            )));
+        };
+        let sampler =
+            channel_obj
+                .get("sampler")
+                .and_then(json_usize)
+                .ok_or(ImportError::InvalidAccessor(
+                    "animation channel sampler must be a non-negative integer",
+                ))?;
+        if sampler >= sampler_count {
+            return Err(ImportError::InvalidAccessor(
+                "animation channel sampler index out of bounds",
+            ));
+        }
+        let Some(target_value) = channel_obj.get("target") else {
+            diagnostics.push(format!(
+                "animation {clip_index} channel {channel_index}: target node missing; channel skipped"
+            ));
+            out.push(RawAnimChannel {
+                sampler,
+                path: None,
+                target_node: None,
+            });
+            continue;
+        };
+        let Some(target_obj) = target_value.as_object() else {
+            return Err(ImportError::InvalidAccessor(
+                "animation channel target must be an object",
+            ));
+        };
+        let path_value = target_obj.get("path").ok_or(ImportError::InvalidAccessor(
+            "animation channel target missing path",
+        ))?;
+        let path = parse_anim_path(path_value)?;
+        let target_node = match target_obj.get("node") {
+            None => {
+                diagnostics.push(format!(
+                    "animation {clip_index} channel {channel_index}: target node missing; channel skipped"
+                ));
+                None
+            }
+            Some(node_value) => {
+                let node = json_usize(node_value).ok_or(ImportError::InvalidAccessor(
+                    "animation channel target node must be a non-negative integer",
+                ))?;
+                if node >= node_count {
+                    return Err(ImportError::InvalidAccessor(
+                        "animation channel target node out of bounds",
+                    ));
+                }
+                Some(node)
+            }
+        };
+        out.push(RawAnimChannel {
+            sampler,
+            path: Some(path),
+            target_node,
+        });
+    }
+    Ok(out)
+}
+
+/// Parses one channel `target.path` string.
+fn parse_anim_path(value: &Value) -> Result<AnimPath, ImportError> {
+    let Some(text) = value.as_str() else {
+        return Err(ImportError::InvalidAccessor(
+            "unknown animation channel path",
+        ));
+    };
+    match text {
+        "translation" => Ok(AnimPath::Translation),
+        "rotation" => Ok(AnimPath::Rotation),
+        "scale" => Ok(AnimPath::Scale),
+        "weights" => Ok(AnimPath::Weights),
+        _ => Err(ImportError::InvalidAccessor(
+            "unknown animation channel path",
+        )),
+    }
+}
+
+/// The glTF spelling of an [`AnimPath`] (for diagnostics).
+fn anim_path_name(path: AnimPath) -> &'static str {
+    match path {
+        AnimPath::Translation => "translation",
+        AnimPath::Rotation => "rotation",
+        AnimPath::Scale => "scale",
+        AnimPath::Weights => "weights",
+    }
+}
+
+/// Reads one sampler's times and outputs; see [`parse_animations`]
+/// for the typing and counting rules.
+#[allow(clippy::too_many_arguments)]
+fn read_anim_sampler(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    raw: &RawAnimSampler,
+    declared_path: Option<AnimPath>,
+    clip_index: usize,
+    sampler_index: usize,
+    diagnostics: &mut Vec<String>,
+) -> Result<AnimSampler, ImportError> {
+    let times = read_anim_times(root, buffers, raw.input)?;
+    let path = match declared_path {
+        Some(path) => path,
+        None => infer_anim_output_path(root, raw.output)?,
+    };
+    let outputs = match path {
+        AnimPath::Translation => {
+            let values = read_vec3_f32(root, buffers, raw.output, "non-finite animation output")?;
+            check_anim_output_count(values.len(), &times, raw.interpolation)?;
+            AnimOutputs::Translation(values)
+        }
+        AnimPath::Scale => {
+            let values = read_vec3_f32(root, buffers, raw.output, "non-finite animation output")?;
+            check_anim_output_count(values.len(), &times, raw.interpolation)?;
+            AnimOutputs::Scale(values)
+        }
+        AnimPath::Rotation => {
+            let values = read_vec4_f32(root, buffers, raw.output, "non-finite animation output")?;
+            check_anim_output_count(values.len(), &times, raw.interpolation)?;
+            validate_rotation_keyframes(
+                &values,
+                raw.interpolation,
+                clip_index,
+                sampler_index,
+                diagnostics,
+            )?;
+            AnimOutputs::Rotation(values)
+        }
+        // Morph count unknown (morphs unimported): no count check.
+        AnimPath::Weights => {
+            let values = read_scalar_f32(root, buffers, raw.output, "non-finite animation output")?;
+            AnimOutputs::Weights(values)
+        }
+    };
+    Ok(AnimSampler {
+        times,
+        interpolation: raw.interpolation,
+        outputs,
+    })
+}
+
+/// Reads and validates sampler times (non-empty, finite, non-decreasing).
+fn read_anim_times(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    accessor_index: usize,
+) -> Result<Vec<f32>, ImportError> {
+    let invalid =
+        || ImportError::InvalidAccessor("animation times must be finite and non-decreasing");
+    let times = read_scalar_f32(
+        root,
+        buffers,
+        accessor_index,
+        "animation times must be finite and non-decreasing",
+    )?;
+    if times.is_empty() {
+        return Err(invalid());
+    }
+    for (previous, next) in times.iter().zip(times.iter().skip(1)) {
+        if next < previous {
+            return Err(invalid());
+        }
+    }
+    Ok(times)
+}
+
+/// Types an unreferenced sampler's output by accessor type (see
+/// [`parse_animations`]): `SCALAR`→weights, `VEC4`→rotation,
+/// `VEC3`→translation.
+fn infer_anim_output_path(
+    root: &Map<String, Value>,
+    accessor_index: usize,
+) -> Result<AnimPath, ImportError> {
+    let accessor = get_accessor(root, accessor_index)?;
+    match accessor.ty.as_str() {
+        "SCALAR" => Ok(AnimPath::Weights),
+        "VEC3" => Ok(AnimPath::Translation),
+        "VEC4" => Ok(AnimPath::Rotation),
+        other => {
+            // Rejects unknown types (e.g. MAT4) with the shared
+            // accessor message; supported-but-unusable types (VEC2)
+            // fall through to the animation-specific error.
+            components_for_type(other)?;
+            Err(ImportError::InvalidAccessor(
+                "unsupported animation sampler output accessor type",
+            ))
+        }
+    }
+}
+
+/// Requires `actual` outputs for `times_len` keyframes (`3×` for
+/// `CUBICSPLINE`, whose triples are stored verbatim).
+fn check_anim_output_count(
+    actual: usize,
+    times: &[f32],
+    interpolation: Interpolation,
+) -> Result<(), ImportError> {
+    let multiplier = if interpolation == Interpolation::CubicSpline {
+        3
+    } else {
+        1
+    };
+    let expected = times
+        .len()
+        .checked_mul(multiplier)
+        .ok_or(ImportError::InvalidAccessor(
+            "animation sampler output count does not match input count",
+        ))?;
+    if actual != expected {
+        return Err(ImportError::InvalidAccessor(
+            "animation sampler output count does not match input count",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates rotation value keyframes: zero-length is an error,
+/// non-unit (beyond `1e-6` in length) diagnoses once per sampler and
+/// keeps the values as-is. `CUBICSPLINE` checks only each triple's
+/// value entry (index `≡ 1 (mod 3)`); tangents may be zero.
+fn validate_rotation_keyframes(
+    values: &[[f32; 4]],
+    interpolation: Interpolation,
+    clip_index: usize,
+    sampler_index: usize,
+    diagnostics: &mut Vec<String>,
+) -> Result<(), ImportError> {
+    let mut non_unit = false;
+    for (index, quat) in values.iter().enumerate() {
+        if interpolation == Interpolation::CubicSpline && index % 3 != 1 {
+            continue;
+        }
+        let length_squared: f32 = quat.iter().map(|component| component * component).sum();
+        if length_squared <= 0.0 {
+            return Err(ImportError::InvalidAccessor(
+                "animation rotation keyframe is zero-length",
+            ));
+        }
+        if (length_squared.sqrt() - 1.0).abs() > 1e-6 {
+            non_unit = true;
+        }
+    }
+    if non_unit {
+        diagnostics.push(format!(
+            "animation {clip_index} sampler {sampler_index}: non-unit rotation keyframes kept as-is (not normalized)"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

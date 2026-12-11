@@ -10,7 +10,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use dabi_asset_types::{ColorSpace, TextureSource};
+use dabi_asset_types::{
+    AnimChannel, AnimOutputs, AnimPath, ColorSpace, Interpolation, TextureSource,
+};
 use dabi_import::{
     GLTF_IMPORTED_SCENE_NAME, ImportError, MAX_GLTF_JSON_BYTES, import_glb, import_gltf,
 };
@@ -455,6 +457,65 @@ fn glb_buffer_uri_is_ignored_with_diagnostic() {
             .diagnostics
             .iter()
             .any(|d| d.contains("uri ignored")),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn animation_in_external_buffer_imports() {
+    // Animation accessors resolve through the same BufferSet machinery
+    // as GLB: times (SCALAR f32) and translation outputs (VEC3 f32)
+    // live in the external .bin after the triangle bytes.
+    let dir = TempDir::new("animation");
+    let times = [0.0, 1.0];
+    let translations = [[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]];
+    let mut bin = triangle_bin();
+    bin.extend_from_slice(&f32le(&times));
+    bin.extend_from_slice(&f32le(&flatten(&translations)));
+    dir.write("model.bin", &bin);
+    let times_offset = TRIANGLE_BYTE_LENGTH;
+    let outputs_offset = times_offset + times.len() * 4;
+    let json = format!(
+        "{{\"asset\":{{\"version\":\"2.0\"}},\
+         \"buffers\":[{{\"uri\":\"model.bin\",\"byteLength\":{}}}],\
+         \"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}},\
+         {{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36}},\
+         {{\"buffer\":0,\"byteOffset\":72,\"byteLength\":6}},\
+         {{\"buffer\":0,\"byteOffset\":{times_offset},\"byteLength\":8}},\
+         {{\"buffer\":0,\"byteOffset\":{outputs_offset},\"byteLength\":24}}],\
+         \"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}},\
+         {{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}},\
+         {{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}},\
+         {{\"bufferView\":3,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"}},\
+         {{\"bufferView\":4,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}}],\
+         \"meshes\":[{{\"name\":\"Tri\",\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"NORMAL\":1}},\"indices\":2,\"mode\":4,\"material\":0}}]}}],\
+         \"materials\":[{{\"name\":\"Mat\",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[1.0,0.5,0.25,1.0]}}}}],\
+         \"nodes\":[{{\"name\":\"Root\",\"mesh\":0,\"children\":[]}}],\
+         \"animations\":[{{\"name\":\"ExtWalk\",\"channels\":[{{\"sampler\":0,\"target\":{{\"node\":0,\"path\":\"translation\"}}}}],\"samplers\":[{{\"input\":3,\"output\":4}}]}}]}}",
+        bin.len()
+    );
+    let outcome = import_written(&dir, &json).expect("external animation glTF must import");
+    assert_eq!(outcome.scene.animations.len(), 1);
+    let clip = &outcome.scene.animations[0];
+    assert_eq!(clip.name, "ExtWalk");
+    assert_eq!(
+        clip.channels,
+        vec![AnimChannel {
+            target_node: 0,
+            path: AnimPath::Translation,
+            sampler: 0,
+        }]
+    );
+    assert_eq!(clip.samplers.len(), 1);
+    assert_eq!(clip.samplers[0].times, times.to_vec());
+    assert_eq!(clip.samplers[0].interpolation, Interpolation::Linear);
+    assert_eq!(
+        clip.samplers[0].outputs,
+        AnimOutputs::Translation(translations.to_vec())
+    );
+    assert!(
+        outcome.report.diagnostics.is_empty(),
         "diagnostics: {:?}",
         outcome.report.diagnostics
     );

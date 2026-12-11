@@ -4,7 +4,9 @@
 //! file (12-byte header, JSON chunk padded with spaces, BIN chunk padded
 //! with zeros), then parsed exclusively through `dabi_import::import_glb`.
 
-use dabi_asset_types::{CanonicalScene, ColorSpace, TextureSource};
+use dabi_asset_types::{
+    AnimChannel, AnimOutputs, AnimPath, CanonicalScene, ColorSpace, Interpolation, TextureSource,
+};
 use dabi_import::{ImportError, import_glb};
 
 const POSITIONS: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
@@ -998,4 +1000,488 @@ fn canonical_scene_serde_roundtrip() {
     let parsed: CanonicalScene =
         serde_json::from_str(&text).expect("serialized scene must deserialize");
     assert_eq!(parsed, outcome.scene);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 animation slice (ADR-0005) fixtures.
+//
+// Segmented builder reused from the UV/texture slice: the shared
+// triangle (accessors 0/1/2, views 0/1/2) plus a times segment
+// (accessor 3) and an output segment (accessor 4) appended to the BIN.
+// `animations_json` is a complete `animations` array value.
+// ---------------------------------------------------------------------------
+
+fn animated_triangle_glb(
+    times: &[f32],
+    output_type: &str,
+    output_count: usize,
+    output_bytes: &[u8],
+    animations_json: &str,
+) -> Vec<u8> {
+    let pos = f32le(&flatten(&POSITIONS));
+    let nor = f32le(&flatten(&NORMALS));
+    let idx = u16le(&[0, 1, 2]);
+    let times_bytes = f32le(times);
+    let (bin, views) = segment_views(&[&pos, &nor, &idx, &times_bytes, output_bytes]);
+    let accessors = vec![
+        accessor_json(0, 5126, 3, "VEC3"),
+        accessor_json(1, 5126, 3, "VEC3"),
+        accessor_json(2, 5123, 3, "SCALAR"),
+        accessor_json(3, 5126, times.len(), "SCALAR"),
+        accessor_json(4, 5126, output_count, output_type),
+    ];
+    let meshes = format!(
+        r#"[{{"name":"Tri","primitives":[{}]}}]"#,
+        primitive_json(r#"{"POSITION":0,"NORMAL":1}"#, 2, 0)
+    );
+    let extra_top = format!(r#","animations":{animations_json}"#);
+    make_glb(
+        &views,
+        &accessors,
+        &meshes,
+        &one_material_json("Mat", ""),
+        &extra_top,
+        &bin,
+    )
+}
+
+/// One clip ("Walk"), one sampler (input 3, output 4), one channel to
+/// `node`/`path`; `interpolation: None` omits the field (LINEAR).
+fn single_channel_animation(interpolation: Option<&str>, path: &str, node: usize) -> String {
+    let interpolation_fragment = match interpolation {
+        Some(text) => format!(r#","interpolation":"{text}""#),
+        None => String::new(),
+    };
+    format!(
+        r#"[{{"name":"Walk","channels":[{{"sampler":0,"target":{{"node":{node},"path":"{path}"}}}}],"samplers":[{{"input":3,"output":4{interpolation_fragment}}}]}}]"#
+    )
+}
+
+#[test]
+fn linear_translation_animation_imports_exact_clip() {
+    let outputs = [[0.0, 0.0, 0.0], [1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
+    let glb = animated_triangle_glb(
+        &[0.0, 1.0, 2.0],
+        "VEC3",
+        3,
+        &f32le(&flatten(&outputs)),
+        &single_channel_animation(None, "translation", 0),
+    );
+    let outcome = import_glb(&glb).expect("LINEAR translation animation must import");
+    assert_eq!(outcome.scene.animations.len(), 1);
+    let clip = &outcome.scene.animations[0];
+    assert_eq!(clip.name, "Walk");
+    assert_eq!(
+        clip.channels,
+        vec![AnimChannel {
+            target_node: 0,
+            path: AnimPath::Translation,
+            sampler: 0,
+        }]
+    );
+    assert_eq!(clip.samplers.len(), 1);
+    let sampler = &clip.samplers[0];
+    assert_eq!(sampler.times, vec![0.0, 1.0, 2.0]);
+    // Absent interpolation defaults to LINEAR.
+    assert_eq!(sampler.interpolation, Interpolation::Linear);
+    assert_eq!(sampler.outputs, AnimOutputs::Translation(outputs.to_vec()));
+    assert!(
+        outcome.report.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn step_rotation_animation_imports_exact_clip() {
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let outputs = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, half, half]];
+    let output_bytes = f32le(&outputs.iter().flatten().copied().collect::<Vec<_>>());
+    let glb = animated_triangle_glb(
+        &[0.0, 1.0],
+        "VEC4",
+        2,
+        &output_bytes,
+        &single_channel_animation(Some("STEP"), "rotation", 0),
+    );
+    let outcome = import_glb(&glb).expect("STEP rotation animation must import");
+    let clip = &outcome.scene.animations[0];
+    assert_eq!(
+        clip.channels,
+        vec![AnimChannel {
+            target_node: 0,
+            path: AnimPath::Rotation,
+            sampler: 0,
+        }]
+    );
+    assert_eq!(clip.samplers[0].interpolation, Interpolation::Step);
+    assert_eq!(clip.samplers[0].times, vec![0.0, 1.0]);
+    assert_eq!(
+        clip.samplers[0].outputs,
+        AnimOutputs::Rotation(outputs.to_vec())
+    );
+    assert!(
+        outcome.report.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn cubicspline_scale_animation_stores_triples_verbatim() {
+    // 2 keyframes × (in-tangent, value, out-tangent) = 6 VEC3 outputs,
+    // stored in declaration order without evaluation.
+    let outputs = [
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        [2.0, 2.0, 2.0],
+        [3.0, 3.0, 3.0],
+        [4.0, 4.0, 4.0],
+        [5.0, 5.0, 5.0],
+    ];
+    let glb = animated_triangle_glb(
+        &[0.0, 0.5],
+        "VEC3",
+        6,
+        &f32le(&flatten(&outputs)),
+        &single_channel_animation(Some("CUBICSPLINE"), "scale", 0),
+    );
+    let outcome = import_glb(&glb).expect("CUBICSPLINE scale animation must import");
+    let clip = &outcome.scene.animations[0];
+    assert_eq!(
+        clip.channels,
+        vec![AnimChannel {
+            target_node: 0,
+            path: AnimPath::Scale,
+            sampler: 0,
+        }]
+    );
+    assert_eq!(clip.samplers[0].interpolation, Interpolation::CubicSpline);
+    assert_eq!(clip.samplers[0].times, vec![0.0, 0.5]);
+    assert_eq!(
+        clip.samplers[0].outputs,
+        AnimOutputs::Scale(outputs.to_vec())
+    );
+    assert!(
+        outcome.report.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn non_ascending_animation_times_are_rejected() {
+    let outputs = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+    let glb = animated_triangle_glb(
+        &[0.0, 2.0, 1.0],
+        "VEC3",
+        3,
+        &f32le(&flatten(&outputs)),
+        &single_channel_animation(None, "translation", 0),
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "animation times must be finite and non-decreasing"
+        ))
+    ));
+}
+
+#[test]
+fn empty_animation_times_are_rejected() {
+    let glb = animated_triangle_glb(
+        &[],
+        "VEC3",
+        0,
+        &[],
+        &single_channel_animation(None, "translation", 0),
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "animation times must be finite and non-decreasing"
+        ))
+    ));
+}
+
+#[test]
+fn animation_output_count_mismatch_is_rejected() {
+    // 3 times but only 2 translation outputs (LINEAR).
+    let outputs = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+    let glb = animated_triangle_glb(
+        &[0.0, 1.0, 2.0],
+        "VEC3",
+        2,
+        &f32le(&flatten(&outputs)),
+        &single_channel_animation(None, "translation", 0),
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "animation sampler output count does not match input count"
+        ))
+    ));
+}
+
+#[test]
+fn unknown_animation_interpolation_is_rejected() {
+    let outputs = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+    let glb = animated_triangle_glb(
+        &[0.0, 1.0],
+        "VEC3",
+        2,
+        &f32le(&flatten(&outputs)),
+        &single_channel_animation(Some("SMOOTH"), "translation", 0),
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "unsupported animation interpolation"
+        ))
+    ));
+}
+
+#[test]
+fn unknown_animation_path_is_rejected() {
+    let outputs = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+    let glb = animated_triangle_glb(
+        &[0.0, 1.0],
+        "VEC3",
+        2,
+        &f32le(&flatten(&outputs)),
+        &single_channel_animation(None, "bogus", 0),
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "unknown animation channel path"
+        ))
+    ));
+}
+
+#[test]
+fn weights_channel_is_skipped_with_aggregate_diagnostic() {
+    // Morph targets are not imported, so the channel is dropped (one
+    // aggregate diagnostic) while its flattened weights sampler is
+    // still stored verbatim and the clip imports successfully.
+    let weights = [0.25, 0.75, 0.5, 0.5];
+    let glb = animated_triangle_glb(
+        &[0.0, 1.0],
+        "SCALAR",
+        4,
+        &f32le(&weights),
+        &single_channel_animation(None, "weights", 0),
+    );
+    let outcome = import_glb(&glb).expect("weights-only animation must still import");
+    assert_eq!(outcome.scene.animations.len(), 1);
+    let clip = &outcome.scene.animations[0];
+    assert!(clip.channels.is_empty(), "weights channel must be skipped");
+    assert_eq!(clip.samplers.len(), 1);
+    assert_eq!(
+        clip.samplers[0].outputs,
+        AnimOutputs::Weights(weights.to_vec())
+    );
+    assert!(
+        outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("weights channel(s) skipped")),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+    assert!(
+        !outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("animations are not imported")),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn animation_target_node_out_of_bounds_is_rejected() {
+    // The fixture scene has exactly one node (index 0).
+    let outputs = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+    let glb = animated_triangle_glb(
+        &[0.0, 1.0],
+        "VEC3",
+        2,
+        &f32le(&flatten(&outputs)),
+        &single_channel_animation(None, "translation", 7),
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "animation channel target node out of bounds"
+        ))
+    ));
+}
+
+#[test]
+fn animation_channel_sampler_out_of_bounds_is_rejected() {
+    let outputs = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+    let animations = r#"[{"name":"Walk","channels":[{"sampler":5,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":3,"output":4}]}]"#;
+    let glb = animated_triangle_glb(
+        &[0.0, 1.0],
+        "VEC3",
+        2,
+        &f32le(&flatten(&outputs)),
+        animations,
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "animation channel sampler index out of bounds"
+        ))
+    ));
+}
+
+#[test]
+fn non_unit_rotation_keyframes_are_kept_with_diagnostic() {
+    // Decided policy: never silently normalize. The length-2
+    // quaternion is stored as-is; the unit one raises no diagnostic.
+    let outputs = [[0.0, 0.0, 0.0, 2.0], [0.0, 0.0, 0.0, 1.0]];
+    let output_bytes = f32le(&outputs.iter().flatten().copied().collect::<Vec<_>>());
+    let glb = animated_triangle_glb(
+        &[0.0, 1.0],
+        "VEC4",
+        2,
+        &output_bytes,
+        &single_channel_animation(None, "rotation", 0),
+    );
+    let outcome = import_glb(&glb).expect("non-unit rotation animation must import");
+    assert_eq!(
+        outcome.scene.animations[0].samplers[0].outputs,
+        AnimOutputs::Rotation(outputs.to_vec())
+    );
+    let mentions: Vec<&String> = outcome
+        .report
+        .diagnostics
+        .iter()
+        .filter(|d| d.contains("non-unit rotation keyframes"))
+        .collect();
+    assert_eq!(
+        mentions.len(),
+        1,
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn zero_length_rotation_keyframe_is_rejected() {
+    let outputs = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let output_bytes = f32le(&outputs.iter().flatten().copied().collect::<Vec<_>>());
+    let glb = animated_triangle_glb(
+        &[0.0, 1.0],
+        "VEC4",
+        2,
+        &output_bytes,
+        &single_channel_animation(None, "rotation", 0),
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "animation rotation keyframe is zero-length"
+        ))
+    ));
+}
+
+#[test]
+fn duplicate_animation_channel_keeps_first_with_diagnostic() {
+    let outputs = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+    let animations = r#"[{"name":"Walk","channels":[{"sampler":0,"target":{"node":0,"path":"translation"}},{"sampler":1,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":3,"output":4},{"input":3,"output":4}]}]"#;
+    let glb = animated_triangle_glb(
+        &[0.0, 1.0],
+        "VEC3",
+        2,
+        &f32le(&flatten(&outputs)),
+        animations,
+    );
+    let outcome = import_glb(&glb).expect("duplicate-channel animation must import");
+    let clip = &outcome.scene.animations[0];
+    assert_eq!(
+        clip.channels,
+        vec![AnimChannel {
+            target_node: 0,
+            path: AnimPath::Translation,
+            sampler: 0,
+        }],
+        "first (node, path) channel wins"
+    );
+    assert_eq!(clip.samplers.len(), 2, "all declared samplers are stored");
+    assert!(
+        outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("duplicate (node 0, translation)")),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn animation_channel_without_target_node_is_skipped_with_diagnostic() {
+    let outputs = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+    let animations = r#"[{"name":"Walk","channels":[{"sampler":0,"target":{"path":"translation"}}],"samplers":[{"input":3,"output":4}]}]"#;
+    let glb = animated_triangle_glb(
+        &[0.0, 1.0],
+        "VEC3",
+        2,
+        &f32le(&flatten(&outputs)),
+        animations,
+    );
+    let outcome = import_glb(&glb).expect("node-less channel animation must import");
+    let clip = &outcome.scene.animations[0];
+    assert!(
+        clip.channels.is_empty(),
+        "node-less channel must be skipped"
+    );
+    // The skipped channel still types its (stored) sampler.
+    assert_eq!(
+        clip.samplers[0].outputs,
+        AnimOutputs::Translation(outputs.to_vec())
+    );
+    assert!(
+        outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("target node missing; channel skipped")),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn unreferenced_sampler_is_stored_with_inferred_output_type() {
+    // No channels at all: the VEC3 sampler is still stored, typed by
+    // the documented inference default (VEC3 -> Translation).
+    let outputs = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+    let animations = r#"[{"name":"Idle","channels":[],"samplers":[{"input":3,"output":4}]}]"#;
+    let glb = animated_triangle_glb(
+        &[0.0, 1.0],
+        "VEC3",
+        2,
+        &f32le(&flatten(&outputs)),
+        animations,
+    );
+    let outcome = import_glb(&glb).expect("channel-less animation must import");
+    let clip = &outcome.scene.animations[0];
+    assert_eq!(clip.name, "Idle");
+    assert_eq!(clip.channels, Vec::<AnimChannel>::new());
+    assert_eq!(clip.samplers.len(), 1);
+    assert_eq!(
+        clip.samplers[0].outputs,
+        AnimOutputs::Translation(outputs.to_vec())
+    );
+    assert!(
+        outcome.report.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
 }
