@@ -128,7 +128,9 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | GPU skinning (dabi_render skinned pipeline + editor Fox walk) | VERIFIED (headless GPU) | rest-pose delta 0 px, Walk t=0.35 differs 1750 px (agent-measured); golden still byte-exact; lead smoke Fox skin_nonclear=5201 |
 | Luau/mlua probe (Phase 4 scripting) | VERIFIED (research) | ADR-0010 ACCEPTED: mlua =0.12.3 [luau,vendored,send] no-JIT; CRITICAL: default FsRequirer reads sibling files — must replace require pre-sandbox; memory+interrupt probes PASS; piccolo rejected (not Luau) |
 
-Workspace gate: 489 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| `dabi_script` sandboxed Luau host (mlua =0.12.3) | VERIFIED (scoped) | 9 suites pass: VFS require (FsRequirer replaced, secret-file denial proven), 64MiB memory cap, 100ms interrupt (measured 100.05ms), dabi.* ECS bindings; world on worker thread (Send bounds documented) |
+
+Workspace gate: 498 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -137,7 +139,7 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-First `dabi_script` slice (mlua+Luau sandboxed host: VFS requirer replacing
-FsRequirer, memory/interrupt caps, dabi.* ECS bindings, denial suites).
-GPU ASTC upload remains blocked (no Android device). Windowed runtime still
-needs user-desktop confirmation.
+`dabi_input` crate (action maps/contexts/rebinding over abstract events) +
+`dabi inspect/new` CLI subcommands — parallel. GPU ASTC upload remains
+blocked (no Android device). Windowed runtime still needs user-desktop
+confirmation.

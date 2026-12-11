@@ -1,0 +1,13 @@
+[package]
+name = "dabi_input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine input: action maps, contexts, rebinding (Tier 1)"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
