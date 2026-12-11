@@ -139,7 +139,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | Editor save-scene (`.dabiscene` sibling save) | VERIFIED (logic) / click UNVERIFIED | Box+Fox roundtrips in tests (skins/anims preserved); button click needs GUI run |
 | `action_3d` headless sim sample | VERIFIED | lead re-run identical trajectory, grounded (-0.5001), bit-deterministic; script world separate (documented) |
 
-Workspace gate: 577 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Editor `.dabiscene` load-back (save/load loop closed) | VERIFIED (headless) | smoke on saved dabiscene identical (52549); strict clippy after doc fix |
+| Android aarch64 feasibility probe | VERIFIED (research) | leaf crates PASS plain; physics/import/script PASS with NDK CC/CXX/AR env; platform needs activity feature; scratch `.so` LINKED (ELF aarch64); device/ASTC/signing still BLOCKED |
+
+Workspace gate: 583 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -148,8 +151,8 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Editor `.dabiscene` load-back (Assets lists+saves round-trip in-editor) +
-Android target feasibility probe (SDK/NDK/JDK present; check
-`aarch64-linux-android` builds of leaf crates) — parallel. GPU ASTC upload
-remains blocked (no Android device). Windowed runtime still needs
-user-desktop confirmation.
+Extract sampler/pose/skin-matrix math from editor into Tier-3 `dabi_anim`
+(editor consumes it; runtime will too) + doctor Android-depth check
+(default SDK location + NDK presence) — parallel. GPU ASTC upload remains
+blocked (no Android device). Windowed runtime still needs user-desktop
+confirmation.

@@ -1,0 +1,15 @@
+[package]
+name = "dabi_anim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine animation sampling: pose + skin matrices (Tier 3)"
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_asset_types = { path = "../dabi_asset_types" }
+dabi_math = { path = "../dabi_math" }
+thiserror.workspace = true

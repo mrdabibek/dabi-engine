@@ -13,7 +13,8 @@
 //!   change).
 //!   The Assets tab starts in that model's parent directory
 //!   (`fixtures/glb` for the default), refreshed
-//!   once at startup; clicking an entry loads that `.glb` in place.
+//!   once at startup; clicking an entry loads that `.glb` or
+//!   `.dabiscene` in place (via `dabi_editor::load_scene_file`).
 //! - `--headless-smoke [--model <path>]`: one real egui frame on a
 //!   headless GPU device plus the offscreen viewport render proof
 //!   (see `dabi_editor::run_headless_smoke`); prints the summary line
@@ -59,7 +60,8 @@ const DEFAULT_MODEL: &str = "fixtures/glb/Box.glb";
 const VIEWPORT_WIDTH: u32 = 640;
 const VIEWPORT_HEIGHT: u32 = 480;
 
-const USAGE: &str = "usage: dabi_editor [--model <path.glb>] [--headless-smoke | --help]";
+const USAGE: &str =
+    "usage: dabi_editor [--model <path.glb|.dabiscene>] [--headless-smoke | --help]";
 
 /// Parsed command-line mode. Pure parsing (`parse_args`) is
 /// unit-tested; actually opening a window is not (see crate docs).
@@ -642,7 +644,7 @@ fn run_window(model_path: &Path) -> Result<(), String> {
     // initial load is not a *replacement*, so `model_generation`
     // stays 0; the first viewport render is still triggered because
     // `viewport_last_generation` starts as `None`.
-    match dabi_editor::load_scene(model_path) {
+    match dabi_editor::load_scene_file(model_path) {
         Ok(loaded) => initial.loaded = Some(loaded),
         Err(error) => initial.editor.load_error = Some(error),
     }
@@ -689,7 +691,7 @@ fn main() -> ExitCode {
         Ok(Mode::Help) => {
             println!("{USAGE}");
             println!(
-                "  --model <path.glb>  model to show (default {DEFAULT_MODEL}, relative to cwd)"
+                "  --model <path>      .glb or .dabiscene model to show (default {DEFAULT_MODEL}, relative to cwd)"
             );
             println!(
                 "  --headless-smoke    one headless egui frame + viewport render proof, then exit"

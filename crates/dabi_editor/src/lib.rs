@@ -25,15 +25,22 @@
 //!   to the sibling file derived by [`scene_save_path_for`] from the
 //!   loaded model's [`LoadedScene::source_path`] via
 //!   [`apply_save_action`]), and
-//!   **Assets** (a directory of `.glb` files from [`list_glb_assets`]:
-//!   editable directory text + Refresh, a selectable entry list, and
-//!   click-to-load via [`load_scene`] / [`try_replace_model`]). See
+//!   **Assets** (a directory of `.glb` and `.dabiscene` files from
+//!   [`list_asset_files`]: editable directory text + Refresh, a
+//!   selectable entry list, and click-to-load via
+//!   [`load_scene_file`] / [`try_replace_model`]). See
 //!   [`apply_orbit_drag`] / [`orbit_mvp`] / [`viewport_mvp`] for the
 //!   viewport orbit.
 //! - [`load_scene`]: GLB-only v1 scene loading (other formats arrive
 //!   worker-converted to GLB; see `dabi_import_worker`) returning the
 //!   full canonical scene, the first-mesh index the viewport draws,
 //!   and that mesh's material base color.
+//! - [`load_scene_file`]: extension-dispatching load used by the
+//!   Assets tab and the initial model load — `.glb` via
+//!   [`load_scene`], `.dabiscene` via `dabi_scene::load_scene`
+//!   (load-back of a saved scene, completing the editor save/load
+//!   loop), any other extension (including `.gltf` in this slice)
+//!   an `unsupported scene file extension` error.
 //! - [`run_headless_smoke`]: one real egui frame on a real headless GPU
 //!   device (`Renderer::new` → `run_pass` → tessellate → texture upload →
 //!   render into an offscreen texture → submitted-work completion).
@@ -57,17 +64,21 @@
 //!   pipeline via `dabi_render::draw_mesh` + egui texture registration —
 //!   see `main.rs`); orbiting is by drag or keyboard (WASD/arrows,
 //!   `R` resets — see [`apply_keyboard_orbit`]; no wheel zoom/pan).
-//! - **Asset browser (v1 limits)**: GLB files only, no thumbnails, no
-//!   delete/rename; the asset directory is manual text (hosts seed it
-//!   from the initial model path, then the user edits it in the tab).
+//! - **Asset browser (v1 limits)**: `.glb` and `.dabiscene` files
+//!   only (no `.gltf` browser/load dispatch in this slice), no
+//!   thumbnails, no delete/rename; the asset directory is manual
+//!   text (hosts seed it from the initial model path, then the user
+//!   edits it in the tab). There is no `.dabiproject` open in the
+//!   editor yet (project-less startup and `--model <file>` only).
 //! - **Save scene (v1 limits)**: the Inspector save always targets the
 //!   sibling `<stem>.dabiscene` of the loaded model (no Save-As
 //!   dialog), overwriting it atomically via `dabi_scene::save_scene`.
-//!   There is no dirty-state tracking or unsaved-changes prompt.
-//!   Saved `.dabiscene` files are **not** loadable back into the
-//!   editor viewport yet: the Assets tab lists `.glb` only and
-//!   [`load_scene`] imports GLB, so a `.dabiscene` can be read back
-//!   only programmatically (`dabi_scene::load_scene`).
+//!   When the loaded model came from a `.dabiscene`, that sibling
+//!   derivation yields the same path, so the save overwrites the
+//!   scene's own file in place; a GLB-loaded scene saves to its new
+//!   sibling `.dabiscene` as before. Saved scenes load back through
+//!   [`load_scene_file`] (Assets tab / `--model`). There is no
+//!   dirty-state tracking or unsaved-changes prompt.
 //! - **Hierarchy/Inspector editing limits (documented, wired data)**: the
 //!   Inspector edits the selected node's `translation` in the loaded
 //!   scene directly (real scene data, mutated in place), and the
@@ -159,7 +170,8 @@ pub enum EditorTab {
     /// Heading, adapter summary, clear-color sliders, frame counter,
     /// and the selected node's properties.
     Inspector,
-    /// Directory of `.glb` files; clicking an entry loads that scene.
+    /// Directory of `.glb` and `.dabiscene` files; clicking an entry
+    /// loads that scene.
     Assets,
 }
 
@@ -201,8 +213,8 @@ pub struct EditorState {
     /// [`DEFAULT_PITCH`]. Kept in `[-1.4, 1.4]` by [`apply_orbit_drag`].
     pub pitch: f32,
     /// Model-load failure text, shown in the UI when the host set it
-    /// (windowed host sets it when `load_scene` fails). `None` when
-    /// the model loaded (or in headless contexts without a model).
+    /// (windowed host sets it when [`load_scene_file`] fails). `None`
+    /// when the model loaded (or in headless contexts without a model).
     pub load_error: Option<String>,
     /// Path of the last successful Inspector save
     /// ([`apply_save_action`]; always the sibling `.dabiscene` file
@@ -234,11 +246,13 @@ pub struct EditorState {
     /// `TextEdit` and read by [`refresh_assets`]. Hosts seed it (the
     /// windowed host from the initial model's parent directory; see
     /// `main.rs`); [`EditorState::new`] leaves it empty, which the
-    /// Assets tab shows alongside "No .glb assets in this directory".
+    /// Assets tab shows alongside "No .glb or .dabiscene assets in
+    /// this directory".
     pub asset_dir_text: String,
-    /// `.glb` files found by the last [`refresh_assets`] call, in
-    /// [`list_glb_assets`] order (file name ascending). Empty until
-    /// the host (or the Assets tab's Refresh button) refreshes.
+    /// `.glb`/`.dabiscene` files found by the last [`refresh_assets`]
+    /// call, in [`list_asset_files`] order (file name ascending,
+    /// mixed across extensions). Empty until the host (or the Assets
+    /// tab's Refresh button) refreshes.
     pub asset_entries: Vec<AssetEntry>,
     /// Count of successful model-load replacements applied through
     /// [`try_replace_model`] (starts at 0, `+1` per success, wrapping
@@ -1184,16 +1198,18 @@ pub struct LoadedScene {
     /// The full imported scene (nodes, meshes, materials, …).
     pub scene: CanonicalScene,
     /// Index into `scene.meshes` of the mesh the viewport renders
-    /// (always `0` from [`load_scene`], which errors on mesh-less
-    /// scenes, so this is a valid index for values it returns).
+    /// (always `0` from [`load_scene`] / [`load_scene_file`], which
+    /// error on mesh-less scenes, so this is a valid index for
+    /// values they return).
     pub mesh_index: usize,
     /// Base color factor resolved from the viewport mesh's material
     /// (see [`load_scene`]).
     pub base_color: [f32; 4],
     /// Path the scene was loaded from (exactly the `path` passed to
-    /// [`load_scene`]). The Inspector's "Save scene" derives its
-    /// sibling `.dabiscene` target from it via
-    /// [`scene_save_path_for`]. Manual construction (tests) must set
+    /// [`load_scene`] / [`load_scene_file`]). The Inspector's "Save
+    /// scene" derives its sibling `.dabiscene` target from it via
+    /// [`scene_save_path_for`] (the same path when the source is
+    /// itself a `.dabiscene`). Manual construction (tests) must set
     /// a meaningful value when save behavior is under test; the
     /// save functions themselves never read the source file.
     pub source_path: PathBuf,
@@ -1202,7 +1218,7 @@ pub struct LoadedScene {
 impl LoadedScene {
     /// The mesh the viewport renders (`scene.meshes[mesh_index]`;
     /// the invariant that this index is in range is established by
-    /// [`load_scene`]'s `"no meshes"` error — manual construction
+    /// the loaders' `"no meshes"` error — manual construction
     /// must uphold it).
     #[must_use]
     pub fn viewport_mesh(&self) -> &MeshData {
@@ -1210,31 +1226,24 @@ impl LoadedScene {
     }
 }
 
-/// Load `path` as a GLB scene for the editor (v1: GLB only; other
-/// formats are expected to arrive as worker-converted GLB via
-/// `dabi_import_worker`).
+/// Build a [`LoadedScene`] from an already-imported canonical
+/// `scene` and its `source_path`: the rule shared by the GLB
+/// ([`load_scene`]) and `.dabiscene` ([`load_scene_file`]) paths so
+/// both derive identical viewport state.
 ///
-/// Reads the file, imports it with [`dabi_import::import_glb`], and
-/// keeps the whole canonical scene. `mesh_index` is 0 (the first
-/// mesh, which the viewport renders — behavior identical to the
-/// former first-mesh-only loader). The base color is resolved from
-/// that mesh's material binding: `mesh.material` indexes the scene's
-/// materials, and that material's `base_color_factor` is used; when
-/// the mesh has no material or the index is out of range, the
-/// documented fallback is opaque white `[1.0, 1.0, 1.0, 1.0]`.
+/// `mesh_index` is 0 (the first mesh, which the viewport renders —
+/// behavior identical to the former first-mesh-only loader). The
+/// base color is resolved from that mesh's material binding:
+/// `mesh.material` indexes the scene's materials, and that
+/// material's `base_color_factor` is used; when the mesh has no
+/// material or the index is out of range, the documented fallback
+/// is opaque white `[1.0, 1.0, 1.0, 1.0]`.
 ///
-/// The loaded value records `path` verbatim as
-/// [`LoadedScene::source_path`] (the Inspector save target is derived
-/// from it; see [`scene_save_path_for`]).
-///
-/// Errors are strings: `read <path>: …` for I/O failures,
-/// `import <path>: …` for import failures, and exactly `"no meshes"`
-/// when the import produced no mesh.
-pub fn load_scene(path: &Path) -> Result<LoadedScene, String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
-    let outcome = dabi_import::import_glb(&bytes)
-        .map_err(|error| format!("import {}: {error}", path.display()))?;
-    let scene = outcome.scene;
+/// Errors: exactly `"no meshes"` when the scene has no mesh.
+fn loaded_from_canonical(
+    scene: CanonicalScene,
+    source_path: PathBuf,
+) -> Result<LoadedScene, String> {
     let mesh = scene.meshes.first().ok_or_else(|| "no meshes".to_owned())?;
     let base_color = mesh
         .material
@@ -1244,8 +1253,74 @@ pub fn load_scene(path: &Path) -> Result<LoadedScene, String> {
         scene,
         mesh_index: 0,
         base_color,
-        source_path: path.to_path_buf(),
+        source_path,
     })
+}
+
+/// Load `path` as a GLB scene for the editor (v1: GLB only; other
+/// formats are expected to arrive as worker-converted GLB via
+/// `dabi_import_worker`). For extension-based dispatch (GLB +
+/// `.dabiscene`), use [`load_scene_file`].
+///
+/// Reads the file, imports it with [`dabi_import::import_glb`], and
+/// keeps the whole canonical scene; the viewport derivations
+/// (`mesh_index` 0, base color, `source_path`) come from the shared
+/// `loaded_from_canonical` rule (see its docs).
+///
+/// Errors are strings: `read <path>: …` for I/O failures,
+/// `import <path>: …` for import failures, and exactly `"no meshes"`
+/// when the import produced no mesh.
+pub fn load_scene(path: &Path) -> Result<LoadedScene, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let outcome = dabi_import::import_glb(&bytes)
+        .map_err(|error| format!("import {}: {error}", path.display()))?;
+    loaded_from_canonical(outcome.scene, path.to_path_buf())
+}
+
+/// Load a scene file for the editor by dispatching on its extension
+/// (case-insensitive), used by the Assets tab click-to-load and by
+/// the hosts' initial `--model` load:
+///
+/// - `glb` → [`load_scene`] (GLB import via `dabi_import`; behavior
+///   and error texts unchanged).
+/// - `dabiscene` → `dabi_scene::load_scene` (the canonical
+///   `.dabiscene` load-back of a previously saved scene), with
+///   errors reported as `load <path>: …`.
+/// - anything else → `Err("unsupported scene file extension: …")`.
+///   That includes a missing or non-UTF-8 extension. Text `.gltf`
+///   is deliberately **not** dispatched in this slice (the Assets
+///   browser lists `glb`/`dabiscene` only); it can be added later by
+///   routing through the `dabi_import` `.gltf` entry point.
+///
+/// Both supported paths funnel through the same
+/// `loaded_from_canonical` rule, so `mesh_index` is 0 (erroring
+/// `"no meshes"` on a mesh-less scene), the base color derives from
+/// the first mesh's material (opaque white fallback), and
+/// `source_path` is `path` verbatim — which is what makes an
+/// Inspector save of a `.dabiscene`-loaded scene target (and
+/// atomically overwrite) that same file, while a GLB-loaded scene
+/// saves to its sibling `.dabiscene`. Extension dispatch happens
+/// before any filesystem access, so an unsupported extension errors
+/// even for a missing file.
+pub fn load_scene_file(path: &Path) -> Result<LoadedScene, String> {
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if extension.eq_ignore_ascii_case("glb") {
+        load_scene(path)
+    } else if extension.eq_ignore_ascii_case("dabiscene") {
+        let scene = dabi_scene::load_scene(path)
+            .map_err(|error| format!("load {}: {error}", path.display()))?;
+        loaded_from_canonical(scene, path.to_path_buf())
+    } else {
+        let shown = if extension.is_empty() {
+            "<none>"
+        } else {
+            extension
+        };
+        Err(format!(
+            "unsupported scene file extension: {shown} for {}",
+            path.display()
+        ))
+    }
 }
 
 /// Sibling `.dabiscene` path for a model file: the same directory and
@@ -1298,7 +1373,11 @@ pub fn save_loaded_scene(loaded: &LoadedScene, path: &Path) -> Result<(), String
 /// Perform one Inspector "Save scene" action against `loaded`:
 /// derive the sibling target with [`scene_save_path_for`] from
 /// `loaded.source_path`, save with [`save_loaded_scene`], and record
-/// the outcome in `state`.
+/// the outcome in `state`. When `loaded.source_path` is itself a
+/// `.dabiscene` (loaded via [`load_scene_file`]), the derived
+/// target is that same path, so the save atomically overwrites the
+/// scene's own file in place; a GLB source saves to its new sibling
+/// `.dabiscene` (unchanged behavior).
 ///
 /// - On `Ok`: `state.last_saved_path` becomes the target,
 ///   `state.save_error` is cleared, and `Ok(target)` is returned.
@@ -1327,37 +1406,42 @@ pub fn apply_save_action(state: &mut EditorState, loaded: &LoadedScene) -> Resul
     }
 }
 
-/// One `.glb` file listed by the Assets tab (see [`list_glb_assets`]).
+/// One `.glb`/`.dabiscene` file listed by the Assets tab (see
+/// [`list_asset_files`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetEntry {
     /// Full path (`dir.join(file_name)` shape); the path
-    /// [`load_scene`] is called with when the entry is clicked.
+    /// [`load_scene_file`] is called with when the entry is clicked.
     pub path: PathBuf,
     /// Bare file name (e.g. `"Box.glb"`), used for sorting and labels.
     pub file_name: String,
     /// File size in bytes from metadata; `0` when metadata could not
-    /// be read for a listed file (see [`list_glb_assets`]).
+    /// be read for a listed file (see [`list_asset_files`]).
     pub size_bytes: u64,
 }
 
-/// List the `.glb` assets directly inside `dir` (non-recursive), for
-/// the Assets tab. Pure filesystem read: no GPU/UI access.
+/// List the loadable asset files directly inside `dir`
+/// (non-recursive), for the Assets tab: `.glb` and `.dabiscene`
+/// files. Pure filesystem read: no GPU/UI access.
 ///
 /// Rules:
 /// - Files only (`Path::is_file`, which follows symlinks): a
-///   directory named `x.glb` is ignored, as are other non-files.
-/// - Extension must be exactly `glb`, case-insensitive (`.GLB`
-///   counts); non-UTF-8 extensions are skipped.
-/// - Sorted by `file_name` ascending (plain `String` order).
+///   directory named `x.glb`/`x.dabiscene` is ignored, as are other
+///   non-files.
+/// - Extension must be `glb` or `dabiscene`, case-insensitive
+///   (`.GLB`/`.DABISCENE` count); non-UTF-8 extensions are skipped.
+/// - Sorted by `file_name` ascending (plain `String` order, mixed
+///   across extensions: e.g. `Box.dabiscene` sorts beside
+///   `Box.glb`, not in a separate group).
 /// - `size_bytes` comes from `std::fs::metadata`; if metadata fails
 ///   for a listed file (e.g. it vanished between `read_dir` and the
 ///   stat), the size falls back to `0` — documented, never panics.
 /// - An unreadable/missing `dir` yields an empty `Vec` (documented):
 ///   the Assets tab then shows the directory text plus its
-///   "No .glb assets in this directory" label. Individual unreadable
-///   directory entries are likewise skipped.
+///   "No .glb or .dabiscene assets in this directory" label.
+///   Individual unreadable directory entries are likewise skipped.
 #[must_use]
-pub fn list_glb_assets(dir: &Path) -> Vec<AssetEntry> {
+pub fn list_asset_files(dir: &Path) -> Vec<AssetEntry> {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -1370,11 +1454,13 @@ pub fn list_glb_assets(dir: &Path) -> Vec<AssetEntry> {
         if !path.is_file() {
             continue;
         }
-        let is_glb = path
+        let is_loadable = path
             .extension()
             .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("glb"));
-        if !is_glb {
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("glb") || extension.eq_ignore_ascii_case("dabiscene")
+            });
+        if !is_loadable {
             continue;
         }
         let size_bytes = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
@@ -1388,11 +1474,30 @@ pub fn list_glb_assets(dir: &Path) -> Vec<AssetEntry> {
     entries
 }
 
+/// List only the `.glb` assets directly inside `dir`
+/// (non-recursive). Preserved API: a filter of [`list_asset_files`]
+/// to the `glb` extension, with the same sorting/rules; the Assets
+/// tab UI itself uses [`list_asset_files`] so `.dabiscene` files
+/// saved beside their GLB sources appear (and load back) too.
+#[must_use]
+pub fn list_glb_assets(dir: &Path) -> Vec<AssetEntry> {
+    list_asset_files(dir)
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("glb"))
+        })
+        .collect()
+}
+
 /// Refresh `state.asset_entries` from `state.asset_dir_text`
-/// (see [`list_glb_assets`]): the Assets tab's Refresh button and the
+/// (see [`list_asset_files`]): the Assets tab's Refresh button and the
 /// windowed host at startup both call exactly this.
 pub fn refresh_assets(state: &mut EditorState) {
-    state.asset_entries = list_glb_assets(Path::new(&state.asset_dir_text));
+    state.asset_entries = list_asset_files(Path::new(&state.asset_dir_text));
 }
 
 /// Apply one Assets-tab load attempt to the single loaded slot.
@@ -1906,7 +2011,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
                 let Self { state, loaded, .. } = self;
                 ui.add(
                     egui::TextEdit::singleline(&mut state.asset_dir_text)
-                        .hint_text("directory with .glb files"),
+                        .hint_text("directory with .glb / .dabiscene files"),
                 );
                 if ui.button("Refresh").clicked() {
                     refresh_assets(state);
@@ -1916,7 +2021,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
                     ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
                 }
                 if state.asset_entries.is_empty() {
-                    ui.label("No .glb assets in this directory");
+                    ui.label("No .glb or .dabiscene assets in this directory");
                 } else {
                     let mut clicked_path: Option<PathBuf> = None;
                     for entry in &state.asset_entries {
@@ -1926,7 +2031,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
                         }
                     }
                     if let Some(path) = clicked_path {
-                        let result = load_scene(&path);
+                        let result = load_scene_file(&path);
                         try_replace_model(state, loaded, result);
                     }
                 }
@@ -2145,7 +2250,8 @@ fn skin_nonclear_count(
 /// at the default orbit (see below).
 ///
 /// Steps, all real GPU work: load the model at `model_path` via
-/// [`load_scene`]; request a headless device via `dabi_platform`;
+/// [`load_scene_file`] (so a saved `.dabiscene` loads back exactly
+/// like its GLB source); request a headless device via `dabi_platform`;
 /// render the model offscreen at 256x256 with
 /// `OffscreenRenderer::render_mesh` at [`viewport_mvp`] (the mesh
 /// node's world matrix applied, static pose) of the default
@@ -2171,7 +2277,7 @@ fn skin_nonclear_count(
 // once, inline, so the smoke proof reads top-to-bottom.
 #[allow(clippy::too_many_lines)]
 pub fn run_headless_smoke(model_path: &Path) -> Result<String, String> {
-    let loaded = load_scene(model_path).map_err(|error| format!("load model: {error}"))?;
+    let loaded = load_scene_file(model_path).map_err(|error| format!("load model: {error}"))?;
 
     let gpu = pollster::block_on(dabi_platform::request_headless_device())
         .map_err(|error| format!("adapter: {error}"))?;
@@ -3392,6 +3498,247 @@ mod tests {
         assert_eq!(state.load_error, None);
         // Nothing was written into the missing directory.
         assert!(!dir.path.join("__missing_dir__").exists());
+    }
+
+    #[test]
+    fn list_asset_files_mixed_includes_glb_and_dabiscene_sorted() {
+        // Mixed dir: .glb + .dabiscene (one uppercase each), a .txt
+        // decoy, and directories named with loadable extensions
+        // (must be ignored: not files). Sorted by file_name across
+        // extensions (plain String order).
+        let dir = TempDir::new("list_asset");
+        std::fs::write(dir.path.join("zeta.glb"), b"12345").expect("write zeta.glb");
+        std::fs::write(dir.path.join("Alpha.GLB"), b"abc").expect("write Alpha.GLB");
+        std::fs::write(dir.path.join("middle.dabiscene"), b"1234").expect("write middle.dabiscene");
+        std::fs::write(dir.path.join("Beta.DABISCENE"), b"ab").expect("write Beta.DABISCENE");
+        std::fs::write(dir.path.join("notes.txt"), b"not a model").expect("write notes.txt");
+        std::fs::create_dir(dir.path.join("folder.glb")).expect("create folder.glb dir");
+        std::fs::create_dir(dir.path.join("scenes.dabiscene"))
+            .expect("create scenes.dabiscene dir");
+
+        let entries = list_asset_files(&dir.path);
+        let names: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry.file_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Alpha.GLB",
+                "Beta.DABISCENE",
+                "middle.dabiscene",
+                "zeta.glb"
+            ]
+        );
+        let sizes: Vec<u64> = entries.iter().map(|entry| entry.size_bytes).collect();
+        assert_eq!(sizes, vec![3, 2, 4, 5]);
+        for entry in &entries {
+            assert_eq!(entry.path, dir.path.join(&entry.file_name));
+            assert!(
+                entry.path.is_file(),
+                "listed path must be a file: {:?}",
+                entry.path
+            );
+        }
+
+        // `list_glb_assets` is preserved as the glb-only filter.
+        let glb_entries = list_glb_assets(&dir.path);
+        let glb_names: Vec<&str> = glb_entries
+            .iter()
+            .map(|entry| entry.file_name.as_str())
+            .collect();
+        assert_eq!(glb_names, vec!["Alpha.GLB", "zeta.glb"]);
+
+        // Unreadable/missing directory: documented empty Vec.
+        assert_eq!(
+            list_asset_files(&dir.path.join("__missing_dir__")),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn load_scene_file_dispatches_glb_and_dabiscene() {
+        // GLB still works through the dispatch wrapper, with the
+        // same derivations as `load_scene`.
+        let glb_loaded = load_scene_file(&box_glb_path()).expect("Box.glb via dispatch must load");
+        assert_eq!(glb_loaded.source_path, box_glb_path());
+        assert_eq!(glb_loaded.mesh_index, 0);
+        assert_eq!(glb_loaded.scene.nodes.len(), 2);
+        let direct = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        assert_eq!(glb_loaded.base_color, direct.base_color);
+
+        // Save a mutated Box to a temp .dabiscene (E8 pattern:
+        // never into fixtures/) and load it back through dispatch.
+        let mut loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        loaded.scene.nodes[1].translation = [9.0, 9.0, 9.0];
+        let dir = TempDir::new("load_file_dabiscene");
+        let saved_path = dir.path.join("Box.dabiscene");
+        save_loaded_scene(&loaded, &saved_path).expect("save to temp must succeed");
+
+        let back = load_scene_file(&saved_path).expect("saved .dabiscene must load back");
+        assert_eq!(back.source_path, saved_path);
+        assert_eq!(back.mesh_index, 0);
+        assert_eq!(back.scene.nodes.len(), 2);
+        assert_eq!(back.scene.nodes[1].translation, [9.0, 9.0, 9.0]);
+        assert_eq!(
+            back.scene.nodes[0].translation,
+            loaded.scene.nodes[0].translation
+        );
+        assert_eq!(back.scene.meshes.len(), 1);
+        assert_eq!(back.viewport_mesh().name, "Mesh");
+        for (actual, want) in back.base_color.iter().zip(loaded.base_color) {
+            assert!(
+                (actual - want).abs() < 1e-6,
+                "base_color {:?} vs {want:?}",
+                back.base_color
+            );
+        }
+
+        // Extension dispatch is case-insensitive (.DABISCENE too).
+        let upper_path = dir.path.join("BoxUpper.DABISCENE");
+        save_loaded_scene(&loaded, &upper_path).expect("save to uppercase temp must succeed");
+        let back_upper =
+            load_scene_file(&upper_path).expect("uppercase .DABISCENE must load via dispatch");
+        assert_eq!(back_upper.source_path, upper_path);
+        assert_eq!(back_upper.scene.nodes[1].translation, [9.0, 9.0, 9.0]);
+    }
+
+    #[test]
+    fn load_scene_file_rejects_unknown_extensions() {
+        // Dispatch happens before any filesystem access: these
+        // paths need not exist. `.gltf` is documented unsupported
+        // in this slice (browser/dispatch are glb+dabiscene only).
+        for (path, shown) in [
+            (PathBuf::from("model.txt"), "txt"),
+            (PathBuf::from("model.gltf"), "gltf"),
+            (PathBuf::from("model"), "<none>"),
+        ] {
+            let error = load_scene_file(&path).expect_err("unsupported extension must be Err");
+            assert!(
+                error.starts_with("unsupported scene file extension:"),
+                "error must name the dispatch rejection: {error}"
+            );
+            assert!(error.contains(shown), "error must show {shown:?}: {error}");
+        }
+        // An existing .txt file is rejected the same way (the
+        // check is on the extension, not on readability).
+        let dir = TempDir::new("load_file_unknown");
+        let txt_path = dir.path.join("notes.txt");
+        std::fs::write(&txt_path, b"hello").expect("write notes.txt");
+        let error = load_scene_file(&txt_path).expect_err("existing .txt must be Err");
+        assert!(error.starts_with("unsupported scene file extension:"));
+    }
+
+    #[test]
+    fn apply_save_after_dabiscene_load_overwrites_same_file() {
+        // Load back a saved .dabiscene via dispatch, edit it, then
+        // Inspector-save: the sibling derivation yields the same
+        // .dabiscene path, so the save overwrites that file in
+        // place (atomically, via save_scene) and the new content
+        // loads back.
+        let dir = TempDir::new("apply_save_dabiscene");
+        let dabiscene_path = dir.path.join("Box.dabiscene");
+        let mut original = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        original.scene.nodes[1].translation = [9.0, 9.0, 9.0];
+        save_loaded_scene(&original, &dabiscene_path).expect("save to temp must succeed");
+
+        let mut loaded = load_scene_file(&dabiscene_path).expect(".dabiscene must load back");
+        assert_eq!(loaded.source_path, dabiscene_path);
+        assert_eq!(loaded.scene.nodes[1].translation, [9.0, 9.0, 9.0]);
+        loaded.scene.nodes[1].translation = [3.0, 4.0, 5.0];
+
+        let mut state = EditorState::new();
+        let target = apply_save_action(&mut state, &loaded).expect("temp-dir save must succeed");
+        assert_eq!(target, dabiscene_path);
+        assert_eq!(state.last_saved_path, Some(dabiscene_path.clone()));
+        assert_eq!(state.save_error, None);
+
+        let reloaded =
+            load_scene_file(&dabiscene_path).expect("overwritten .dabiscene must load back");
+        assert_eq!(reloaded.source_path, dabiscene_path);
+        assert_eq!(reloaded.scene.nodes.len(), 2);
+        assert_eq!(reloaded.scene.nodes[1].translation, [3.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn assets_tab_draws_mixed_glb_and_dabiscene_dir_without_panic() {
+        // Dummy contents are fine here: with no click input the tab
+        // only lists entries (click-to-load dispatch is covered by
+        // the load_scene_file tests above). Refresh must now list
+        // the .dabiscene beside the .glb.
+        let dir = TempDir::new("assets_mixed");
+        std::fs::write(dir.path.join("one.glb"), b"one").expect("write one.glb");
+        std::fs::write(dir.path.join("two.dabiscene"), b"two!").expect("write two.dabiscene");
+        std::fs::write(dir.path.join("notes.txt"), b"ignored").expect("write notes.txt");
+
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Assets]);
+        state.asset_dir_text = dir.path.to_string_lossy().into_owned();
+        refresh_assets(&mut state);
+        let names: Vec<&str> = state
+            .asset_entries
+            .iter()
+            .map(|entry| entry.file_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["one.glb", "two.dabiscene"]);
+
+        let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert_eq!(state.model_generation, 0);
+        assert_eq!(
+            loaded_slot
+                .as_ref()
+                .expect("slot untouched")
+                .scene
+                .nodes
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn dabiscene_loadback_smoke_model() {
+        // Load-back proof headlessly: save the real Box to a temp
+        // .dabiscene, load it back via dispatch, then run the
+        // headless smoke on the .dabiscene path — the viewport
+        // render must produce the same non-clear pixel count as
+        // the GLB source (Box.glb: 52549), proving the saved scene
+        // renders identically. Same GPU-skip semantics as
+        // `headless_smoke_reports_renderer_ok_or_no_adapter`: only
+        // a missing adapter/device may skip; a load/render failure
+        // panics.
+        let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let dir = TempDir::new("dabiscene_smoke");
+        let saved_path = dir.path.join("Box.dabiscene");
+        save_loaded_scene(&loaded, &saved_path).expect("save to temp must succeed");
+
+        let back = load_scene_file(&saved_path).expect("saved .dabiscene must load back");
+        assert_eq!(back.source_path, saved_path);
+        assert_eq!(back.scene.nodes.len(), 2);
+        assert_eq!(back.viewport_mesh().name, "Mesh");
+
+        match run_headless_smoke(&saved_path) {
+            Ok(summary) => {
+                assert!(summary.contains("renderer_ok=true"), "summary: {summary}");
+                assert!(
+                    summary.contains("viewport_nonclear=52549 "),
+                    "dabiscene Box smoke must match the GLB Box count: {summary}"
+                );
+            }
+            Err(error) => {
+                let lower = error.to_lowercase();
+                if lower.contains("adapter")
+                    || lower.contains("noadapter")
+                    || lower.contains("device")
+                {
+                    eprintln!("skipping dabiscene loadback smoke GPU assertions: {error}");
+                } else {
+                    panic!(
+                        "unexpected dabiscene smoke failure (expected only no-adapter on GPU-less hosts): {error}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -20,6 +20,7 @@ members = [
     "crates/dabi_script",
     "crates/dabi_input",
     "crates/dabi_jobs",
+    "crates/dabi_anim",
     "samples/asset_gallery",
     "samples/action_3d",
 ]
