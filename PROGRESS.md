@@ -60,12 +60,22 @@ Built by 4 parallel agents with disjoint ownership, integrated and re-verified b
 | Workspace gate (156 tests total) | VERIFIED | fmt/clippy -D warnings/test/check --locked all pass (lead run 2026-12-11) |
 
 Remaining Phase 1 gate: windowed runtime confirmation (user desktop run),
-shader-error fallback (magenta policy — design in
-`docs/research/shader-error-fallback-design.md`), resize runtime test,
-automated golden comparison test.
+resize runtime test, automated golden comparison test.
+DONE: shader-error fallback in `dabi_render` — checked compile (error scope +
+compilation-info), magenta pipeline on bad WGSL (injected-error GPU test:
+centre pixel exactly (255,0,255)), real shader unaffected (52549 px regression).
+
+## Phase 2 — Universal assets (started 2026-12-11)
+
+| Item | Status | Evidence |
+|---|---|---|
+| OBJ importer (+MTL Kd subset) in `dabi_import` | VERIFIED (scoped) | 33 new tests (27 integration + 6 unit), fixture `fixtures/obj/triangle.obj`; no UV storage/material binding yet (diagnostics) |
+| glTF external resources (.gltf + .bin files) | PLANNED | next slice |
+| FBX (ufbx) | PLANNED | feasibility probe next; FFI boundary + real fixture required |
+
+Workspace gate: 198 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 ## Next action
 
-Shader-error fallback implementation in `dabi_render` (error-scope +
-compilation-info validation, magenta fallback pipeline, tests with injected
-bad WGSL). Then Phase 2: OBJ/FBX importers.
+FBX/ufbx feasibility probe (research + compile probe) and glTF external-resource
+importer extension, in parallel.

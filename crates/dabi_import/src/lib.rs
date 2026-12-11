@@ -47,17 +47,32 @@
 //!   morph `targets`, when present, are reported as diagnostics and not
 //!   imported in Phase 1 (never silently dropped; spec §6.3).
 //!
+//! # OBJ import (Phase 2 slice)
+//!
+//! [`import_obj`] parses a Wavefront OBJ text (plus an optional, caller-
+//! supplied MTL text) into the same [`CanonicalScene`] / [`ImportReport`]
+//! shapes. The parser is std-only and never reads the filesystem: an OBJ
+//! `mtllib` line is reported as a diagnostic, and the caller passes the MTL
+//! content as `mtl_text`. See the [`import_obj`] documentation for the exact
+//! supported subset (fan triangulation, relative indices, groups, normals,
+//! MTL `Kd`) and its honest limitations (no canonical UV field, no
+//! mesh/material binding, no smoothing groups, external textures untouched).
+//!
 //! # Coordinate convention
 //!
 //! Output follows the Dabi convention (RH, Y-up, `-Z` forward, meters).
 //! glTF uses the same convention, so positions/transforms are copied without
-//! axis conversion in this slice.
+//! axis conversion in this slice. OBJ coordinates are likewise copied as-is.
 
 #![forbid(unsafe_code)]
 
 use dabi_asset_types::{CanonicalScene, MaterialData, MeshData, NodeData};
 use serde_json::{Map, Value};
 use thiserror::Error;
+
+mod obj;
+
+pub use obj::{OBJ_SCENE_NAME, import_obj};
 
 /// Scene name assigned to every GLB import in this Phase 1 slice.
 pub const IMPORTED_SCENE_NAME: &str = "glb_import";
@@ -138,6 +153,21 @@ pub enum ImportError {
     /// a static explanation.
     #[error("invalid accessor: {0}")]
     InvalidAccessor(&'static str),
+    /// An OBJ line is malformed (wrong token count, non-finite or
+    /// unparseable numbers, a `0` or out-of-range face index, mixed corner
+    /// forms within one face, …). `line` is the 1-based line number within
+    /// the OBJ text passed to [`import_obj`].
+    ///
+    /// MTL problems are never hard errors: a malformed MTL `Kd` falls back
+    /// to the default white factor with a diagnostic instead (mirroring the
+    /// GLB material policy), so this variant is only produced for OBJ text.
+    #[error("invalid OBJ line {line}: {message}")]
+    InvalidObjLine {
+        /// 1-based line number of the offending OBJ line.
+        line: usize,
+        /// Static explanation of why the line is invalid.
+        message: &'static str,
+    },
 }
 
 /// Summary of a successful import: final canonical counts plus diagnostics.
@@ -163,7 +193,8 @@ pub struct ImportReport {
 /// Successful import result: the canonical scene plus its report.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportOutcome {
-    /// The normalized canonical scene (scene name `"glb_import"`).
+    /// The normalized canonical scene (scene name `"glb_import"` for GLB
+    /// imports, [`OBJ_SCENE_NAME`] for OBJ imports).
     pub scene: CanonicalScene,
     /// Counts and diagnostics describing the import.
     pub report: ImportReport,

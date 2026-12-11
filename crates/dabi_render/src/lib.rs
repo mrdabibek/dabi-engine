@@ -8,10 +8,26 @@
 //! with one fixed pipeline whose only inputs are an `MVP` matrix and a
 //! base color, supplied through a single uniform buffer per draw.
 //! Both paths share the single embedded `WGSL` and uniform layout via
-//! `create_mesh_pipeline`. [`draw_mesh`] creates its pipeline and its
+//! `create_mesh_pipeline_from`. [`draw_mesh`] creates its pipeline and its
 //! vertex/index/uniform buffers on every call — a known Phase-1
 //! per-frame allocation limitation; a pipeline/buffer cache is later
 //! work.
+//!
+//! Shader validation / fallback (spec §7, Phase 1 gate slice): every
+//! pipeline is built from a shader module compiled through
+//! `compile_shader_checked`, which merges **both** wgpu diagnostic
+//! channels — a `Validation` error scope around creation and
+//! `ShaderModule::get_compilation_info`. `wgpu` documents that the
+//! error scope does *not* carry detailed shader-creation errors, so
+//! compilation info is authoritative for `WGSL` errors; the scope
+//! channel catches pipeline-descriptor validation instead. If the
+//! candidate source has errors, [`build_pipeline_with_fallback`]
+//! rebuilds the pipeline from `FALLBACK_WGSL` (opaque magenta) —
+//! magenta is used only when no valid variant exists for that
+//! pipeline creation. **Limitation:** this slice proves
+//! detection + magenta at pipeline-creation time only; "keep previous
+//! known-good shader on edit" (editor hot-reload) is still future work
+//! (see `docs/research/shader-error-fallback-design.md`).
 //!
 //! # Verified `wgpu` 31.0.1 APIs
 //!
@@ -43,12 +59,30 @@
 //!   target. That limitation surfaces as
 //!   [`RenderError::ReadbackFailed`], never as a hang in this code path:
 //!   the poll loop propagates the poll error instead of spinning.
+//! * `Device::push_error_scope(ErrorFilter::Validation)` +
+//!   `ErrorScopeGuard::pop()` and `ShaderModule::get_compilation_info()`
+//!   both return futures (`wgpu/src/api/device.rs`,
+//!   `wgpu/src/api/shader_module.rs`). Verified in the local
+//!   `wgpu_core` backend source (`wgpu/src/backend/wgpu_core.rs`):
+//!   `pop_error_scope` is `Box::pin(ready(pop_error_scope_checked(..)))`
+//!   and `get_compilation_info` is
+//!   `Box::pin(ready(compilation_info().clone()))` — already-ready
+//!   futures, so no executor/`pollster` dependency is needed in
+//!   library code. `poll_future_blocking` polls once and, only if
+//!   still pending, drives `Device::poll(PollType::wait_indefinitely())`
+//!   (the same loop as the readback path). On the WebGPU backend that
+//!   poll returns `PollError::CantWait`; the helper then returns
+//!   `None` instead of hanging and the caller records a diagnostic
+//!   error (which selects the magenta fallback) — the same backend
+//!   caveat as the readback path above.
 
 #![forbid(unsafe_code)]
 
+use std::future::Future;
 use std::num::NonZeroU64;
 use std::sync::mpsc;
 use std::sync::mpsc::TryRecvError;
+use std::task::{Context, Poll};
 
 use dabi_asset_types::MeshData;
 use dabi_platform::GpuDevice;
@@ -153,6 +187,56 @@ impl RenderedImage {
     }
 }
 
+/// Diagnostics collected while compiling a shader candidate.
+///
+/// Messages come from `ShaderModule::get_compilation_info` (formatted
+/// `line:col: message` when a source location is available; the
+/// column is `wgpu`'s 1-based byte column from `SourceLocation`,
+/// which editors must convert if they need character columns) plus
+/// any `wgpu::Error` captured by a `Validation` error scope (see
+/// `compile_shader_checked` for which channel catches what).
+/// `Info`-type compilation messages are surfaced in `warnings` so
+/// they are never silently hidden.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShaderDiagnostics {
+    /// Error-severity messages (compilation errors and captured
+    /// validation errors), formatted as documented above.
+    pub errors: Vec<String>,
+    /// Warning/info-severity compilation messages.
+    pub warnings: Vec<String>,
+}
+
+impl ShaderDiagnostics {
+    /// `true` when compilation/validation produced at least one error.
+    #[must_use]
+    pub fn has_errors(&self) -> bool {
+        !self.errors.is_empty()
+    }
+
+    /// Formats one `CompilationMessage` as
+    /// `line_number:line_position: message`, or just `message` when
+    /// the message carries no source location.
+    fn format_compilation_message(message: &wgpu::CompilationMessage) -> String {
+        match &message.location {
+            Some(location) => format!(
+                "{}:{}: {}",
+                location.line_number, location.line_position, message.message
+            ),
+            None => message.message.clone(),
+        }
+    }
+
+    fn record_compilation_message(&mut self, message: &wgpu::CompilationMessage) {
+        let formatted = Self::format_compilation_message(message);
+        match message.message_type {
+            wgpu::CompilationMessageType::Error => self.errors.push(formatted),
+            wgpu::CompilationMessageType::Warning | wgpu::CompilationMessageType::Info => {
+                self.warnings.push(formatted);
+            }
+        }
+    }
+}
+
 /// Interleaved position+normal vertex; matches `@location(0/1)` in the
 /// shader and [`VERTEX_LAYOUT`] below. `#[repr(C)]` + `Pod` gives the
 /// exact byte layout the pipeline declares (stride 24, normal at 12).
@@ -208,12 +292,11 @@ const UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(80) {
 /// Scope: one fixed directional term, no textures, no light objects, no
 /// `PBR`. A zero-length normal (importers substitute all-zero normals
 /// when a source omits them) falls back to `+Z` instead of normalizing a
-/// zero vector. `wgpu` validates this source when the pipeline is
-/// created by `create_mesh_pipeline` (shared by
-/// [`OffscreenRenderer::new`] and [`draw_mesh`]); invalid `WGSL` is reported by
-/// `wgpu` validation at that point (this crate's shader is a fixed,
-/// valid string, so that path is exercised by the pipeline creation
-/// itself succeeding/failing loudly in `wgpu` logs, not by user input).
+/// zero vector. The source is validated by `compile_shader_checked`
+/// when the pipeline is created (shared by [`OffscreenRenderer::new`]
+/// and [`draw_mesh`] via [`build_pipeline_with_fallback`]); on any
+/// error diagnostic the magenta [`FALLBACK_WGSL`] pipeline is used
+/// instead and the diagnostics are stored on the renderer.
 const SHADER_WGSL: &str = r"
 struct Uniforms {
     mvp: mat4x4<f32>,
@@ -247,6 +330,47 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let light_dir = normalize(vec3<f32>(0.3, 0.7, 0.6));
     let diffuse = max(dot(n, light_dir), 0.25);
     return vec4<f32>(diffuse * uniforms.base_color.rgb, uniforms.base_color.a);
+}
+";
+
+/// Magenta fallback `WGSL`, same vertex/fragment I/O and uniform
+/// layout as [`SHADER_WGSL`] (position+normal in, `@group(0)
+/// @binding(0)` uniforms). The vertex stage applies the same `MVP`,
+/// so a fallback mesh is transformed like the real one; the fragment
+/// stage ignores lighting/base color and outputs opaque magenta
+/// `vec4(1.0, 0.0, 1.0, 1.0)`. Used only when the candidate shader
+/// failed validation and no valid variant exists for that pipeline
+/// creation (spec §7; magenta must never hide diagnostics — the
+/// candidate's diagnostics are stored by the caller).
+const FALLBACK_WGSL: &str = r"
+struct Uniforms {
+    mvp: mat4x4<f32>,
+    base_color: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+};
+
+@vertex
+fn vs_main(input: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    out.position = uniforms.mvp * vec4<f32>(input.position, 1.0);
+    out.normal = input.normal;
+    return out;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 1.0, 1.0);
 }
 ";
 
@@ -336,17 +460,109 @@ struct DrawData {
 /// builds one of these for [`TARGET_FORMAT`] at construction, while
 /// [`draw_mesh`] builds one per call for the caller's target `format`
 /// (offscreen `Rgba8UnormSrgb` or a surface format). Both use the one
-/// embedded [`SHADER_WGSL`] and the one [`Uniforms`] layout.
+/// embedded [`SHADER_WGSL`] (or [`FALLBACK_WGSL`] on validation
+/// failure) and the one [`Uniforms`] layout.
 struct MeshPipeline {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
 }
 
-fn create_mesh_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> MeshPipeline {
+/// Drives one `wgpu` future to completion in synchronous code without
+/// an executor dependency: polls it, and while it is pending drives
+/// `device.poll(PollType::wait_indefinitely())` (the same wait loop
+/// the readback path uses).
+///
+/// Verified in wgpu 31.0.1's `wgpu_core` backend: the error-scope
+/// `pop()` and `get_compilation_info()` futures are `ready(..)`
+/// futures, so the first poll already succeeds there and
+/// `device.poll` is never reached. Returns `None` only when the
+/// future is still pending *and* `device.poll` fails (e.g. WebGPU's
+/// `PollError::CantWait`, where this synchronous API cannot wait) —
+/// callers turn that into a diagnostic error instead of hanging.
+fn poll_future_blocking<F>(device: &wgpu::Device, future: F) -> Option<F::Output>
+where
+    F: Future,
+{
+    let mut future = std::pin::pin!(future);
+    let waker = std::task::Waker::noop();
+    let mut context = Context::from_waker(waker);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return Some(output),
+            Poll::Pending => {
+                if device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Compiles `wgsl` and merges both wgpu diagnostic channels into
+/// [`ShaderDiagnostics`].
+///
+/// Channel 1 — `Validation` error scope around
+/// `create_shader_module`: per wgpu 31 docs, *detailed shader
+/// creation errors are not returned via this channel*; it captures
+/// validation-class errors raised by the creation call itself.
+/// Channel 2 — `ShaderModule::get_compilation_info`: authoritative
+/// for `WGSL` errors (parse/type errors), each message mapped by
+/// severity and formatted `line:col: message` where a location is
+/// available. Neither channel alone is sufficient (design note,
+/// Risks), so both are always checked. A channel whose future
+/// cannot be driven to completion on this backend (see
+/// `poll_future_blocking`) records an error rather than silently
+/// accepting the shader.
+///
+/// The scope guard is `!Send`/`!Sync` and scopes are thread-local
+/// with `std`; this helper pushes, creates and pops on the calling
+/// thread and never holds a scope across calls.
+fn compile_shader_checked(
+    device: &wgpu::Device,
+    wgsl: &str,
+) -> (wgpu::ShaderModule, ShaderDiagnostics) {
+    let mut diagnostics = ShaderDiagnostics::default();
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("dabi lambert-lite shader"),
-        source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
+        label: Some("dabi checked shader"),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
     });
+    match poll_future_blocking(device, scope.pop()) {
+        Some(Some(error)) => {
+            diagnostics
+                .errors
+                .push(format!("validation error: {error}"));
+        }
+        Some(None) => {}
+        None => diagnostics
+            .errors
+            .push("validation error scope could not be resolved on this backend".to_owned()),
+    }
+    match poll_future_blocking(device, shader.get_compilation_info()) {
+        Some(info) => {
+            for message in &info.messages {
+                diagnostics.record_compilation_message(message);
+            }
+        }
+        None => diagnostics
+            .errors
+            .push("shader compilation info could not be resolved on this backend".to_owned()),
+    }
+    (shader, diagnostics)
+}
+
+/// Builds the mesh pipeline for `format` from `wgsl`, without any
+/// fallback substitution: the returned diagnostics are exactly what
+/// `compile_shader_checked` found for the shader plus any validation
+/// error captured by a scope around `create_render_pipeline`
+/// (pipeline-descriptor errors, e.g. a missing entry point, are not
+/// visible to compilation info).
+pub(crate) fn create_mesh_pipeline_from(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    wgsl: &str,
+) -> (MeshPipeline, ShaderDiagnostics) {
+    let (shader, mut diagnostics) = compile_shader_checked(device, wgsl);
 
     let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("dabi uniforms layout"),
@@ -368,6 +584,7 @@ fn create_mesh_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> M
         immediate_size: 0,
     });
 
+    let pipeline_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("dabi lambert-lite pipeline"),
         layout: Some(&pipeline_layout),
@@ -400,11 +617,56 @@ fn create_mesh_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> M
         multiview_mask: None,
         cache: None,
     });
-
-    MeshPipeline {
-        pipeline,
-        bind_group_layout,
+    match poll_future_blocking(device, pipeline_scope.pop()) {
+        Some(Some(error)) => {
+            diagnostics
+                .errors
+                .push(format!("pipeline validation error: {error}"));
+        }
+        Some(None) => {}
+        None => diagnostics.errors.push(
+            "pipeline validation error scope could not be resolved on this backend".to_owned(),
+        ),
     }
+
+    (
+        MeshPipeline {
+            pipeline,
+            bind_group_layout,
+        },
+        diagnostics,
+    )
+}
+
+/// Builds the mesh pipeline for `wgsl`, substituting the magenta
+/// [`FALLBACK_WGSL`] pipeline when the candidate fails validation.
+///
+/// Returns `(pipeline, diagnostics, used_fallback)`. `diagnostics`
+/// are the candidate's (with any fallback-pipeline errors appended
+/// if the fallback itself also failed — an engine defect that must
+/// stay visible, never hidden behind magenta). `used_fallback` is
+/// `true` exactly when the returned pipeline came from
+/// `FALLBACK_WGSL` because the candidate had errors.
+///
+/// This is per-pipeline-creation only: there is no retained
+/// known-good variant across edits yet, so magenta appears whenever
+/// a creation is handed invalid `WGSL` (spec §7's "keep previous
+/// known-good on edit" is future editor hot-reload work).
+pub(crate) fn build_pipeline_with_fallback(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    wgsl: &str,
+) -> (MeshPipeline, ShaderDiagnostics, bool) {
+    let (pipeline, diagnostics) = create_mesh_pipeline_from(device, format, wgsl);
+    if !diagnostics.has_errors() {
+        return (pipeline, diagnostics, false);
+    }
+    let (fallback_pipeline, fallback_diagnostics) =
+        create_mesh_pipeline_from(device, format, FALLBACK_WGSL);
+    let mut diagnostics = diagnostics;
+    diagnostics.errors.extend(fallback_diagnostics.errors);
+    diagnostics.warnings.extend(fallback_diagnostics.warnings);
+    (fallback_pipeline, diagnostics, true)
 }
 
 fn upload_buffer(
@@ -494,28 +756,50 @@ pub struct OffscreenRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     mesh_pipeline: MeshPipeline,
+    used_fallback_shader: bool,
+    shader_diagnostics: ShaderDiagnostics,
 }
 
 impl OffscreenRenderer {
     /// Creates the renderer and its pipeline on `gpu`'s device.
     ///
-    /// The pipeline comes from the shared `create_mesh_pipeline` (the
-    /// same `WGSL`/uniform layout [`draw_mesh`] uses), specialised to
-    /// the offscreen [`TARGET_FORMAT`]. The fixed embedded `WGSL` is
-    /// validated by `wgpu` during pipeline creation. In `wgpu` 31
-    /// `create_render_pipeline` returns a handle directly (no
-    /// `Result`), so shader/validation errors surface via `wgpu`'s
-    /// error reporting rather than a returned error here.
+    /// The pipeline comes from the shared
+    /// `build_pipeline_with_fallback` (the same `WGSL`/uniform layout
+    /// [`draw_mesh`] uses), specialised to the offscreen
+    /// [`TARGET_FORMAT`]. The embedded `WGSL` is compiled checked
+    /// (error scope + compilation info); if it ever failed validation
+    /// the magenta fallback pipeline would be used and observable via
+    /// [`shader_fallback_active`](Self::shader_fallback_active) /
+    /// [`shader_diagnostics`](Self::shader_diagnostics) — with the
+    /// current fixed valid source neither trips.
     #[must_use]
     pub fn new(gpu: &GpuDevice) -> Self {
         let device = gpu.device().clone();
         let queue = gpu.queue().clone();
-        let mesh_pipeline = create_mesh_pipeline(&device, TARGET_FORMAT);
+        let (mesh_pipeline, shader_diagnostics, used_fallback_shader) =
+            build_pipeline_with_fallback(&device, TARGET_FORMAT, SHADER_WGSL);
         Self {
             device,
             queue,
             mesh_pipeline,
+            used_fallback_shader,
+            shader_diagnostics,
         }
+    }
+
+    /// `true` when this renderer's pipeline is the magenta fallback
+    /// because the real shader failed validation at creation time.
+    #[must_use]
+    pub fn shader_fallback_active(&self) -> bool {
+        self.used_fallback_shader
+    }
+
+    /// Diagnostics from compiling this renderer's shader. Never
+    /// hidden by fallback: when magenta is active these carry the
+    /// candidate's errors/warnings.
+    #[must_use]
+    pub fn shader_diagnostics(&self) -> &ShaderDiagnostics {
+        &self.shader_diagnostics
     }
 
     fn validate_size(&self, width: u32, height: u32) -> Result<(), RenderError> {
@@ -787,9 +1071,13 @@ impl OffscreenRenderer {
 ///
 /// This is the surface/offscreen-target counterpart of
 /// [`OffscreenRenderer::render_mesh`]: it uses the same shared
-/// `create_mesh_pipeline` pipeline (single embedded `WGSL`, single
-/// [`Uniforms`] layout) and the same [`validate_mesh`] validation, but
+/// `build_pipeline_with_fallback` pipeline (single embedded `WGSL`,
+/// single [`Uniforms`] layout, checked compilation with magenta
+/// fallback) and the same [`validate_mesh`] validation, but
 /// it does not create a target texture, submit, or read back.
+/// Diagnostics/fallback state are not returned by this free
+/// function (the pipeline is already the fallback when needed);
+/// [`OffscreenRenderer`] is the path that stores them.
 ///
 /// Contract and Phase-1 limitations:
 ///
@@ -819,7 +1107,8 @@ pub fn draw_mesh(
     base_color: [f32; 4],
 ) -> Result<(), RenderError> {
     let vertices = build_vertices(mesh)?;
-    let mesh_pipeline = create_mesh_pipeline(device, format);
+    let (mesh_pipeline, _diagnostics, _used_fallback) =
+        build_pipeline_with_fallback(device, format, SHADER_WGSL);
     let draw = if vertices.is_empty() || mesh.indices.is_empty() {
         None
     } else {
@@ -974,6 +1263,256 @@ mod tests {
         assert_eq!(image.non_clear_pixel_count([0, 0, 0, 255]), 2);
         let expected: Vec<u8> = b"P6\n2 1\n255\n\x0a\x14\x1e\x0a\x14\x1e".to_vec();
         assert_eq!(image.to_ppm_bytes(), expected);
+    }
+
+    #[test]
+    fn diagnostics_default_has_no_errors() {
+        let diagnostics = ShaderDiagnostics::default();
+        assert!(!diagnostics.has_errors());
+        assert_eq!(diagnostics.errors, Vec::<String>::new());
+        assert_eq!(diagnostics.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn diagnostics_warnings_alone_are_not_errors() {
+        let diagnostics = ShaderDiagnostics {
+            errors: Vec::new(),
+            warnings: vec!["3:5: careful".to_owned()],
+        };
+        assert!(!diagnostics.has_errors());
+        let with_error = ShaderDiagnostics {
+            errors: vec!["1:1: broken".to_owned()],
+            warnings: Vec::new(),
+        };
+        assert!(with_error.has_errors());
+    }
+
+    #[test]
+    fn compilation_message_formats_line_and_column() {
+        let message = wgpu::CompilationMessage {
+            message: "broken syntax".to_owned(),
+            message_type: wgpu::CompilationMessageType::Error,
+            location: Some(wgpu::SourceLocation {
+                line_number: 3,
+                line_position: 5,
+                offset: 10,
+                length: 2,
+            }),
+        };
+        assert_eq!(
+            ShaderDiagnostics::format_compilation_message(&message),
+            "3:5: broken syntax"
+        );
+        let without_location = wgpu::CompilationMessage {
+            message: "no location".to_owned(),
+            message_type: wgpu::CompilationMessageType::Warning,
+            location: None,
+        };
+        assert_eq!(
+            ShaderDiagnostics::format_compilation_message(&without_location),
+            "no location"
+        );
+    }
+
+    #[test]
+    fn compilation_messages_map_by_severity() {
+        let mut diagnostics = ShaderDiagnostics::default();
+        for (message_type, text) in [
+            (wgpu::CompilationMessageType::Error, "err"),
+            (wgpu::CompilationMessageType::Warning, "warn"),
+            (wgpu::CompilationMessageType::Info, "info"),
+        ] {
+            diagnostics.record_compilation_message(&wgpu::CompilationMessage {
+                message: text.to_owned(),
+                message_type,
+                location: None,
+            });
+        }
+        assert_eq!(diagnostics.errors, ["err"]);
+        assert_eq!(diagnostics.warnings, ["warn", "info"]);
+        assert!(diagnostics.has_errors());
+    }
+
+    #[test]
+    fn fallback_wgsl_has_same_entry_points_and_magenta() {
+        assert!(FALLBACK_WGSL.contains("fn vs_main"));
+        assert!(FALLBACK_WGSL.contains("fn fs_main"));
+        assert!(FALLBACK_WGSL.contains("@location(0) position: vec3<f32>"));
+        assert!(FALLBACK_WGSL.contains("@location(1) normal: vec3<f32>"));
+        assert!(FALLBACK_WGSL.contains("vec4<f32>(1.0, 0.0, 1.0, 1.0)"));
+    }
+
+    /// `None` means "no adapter on this machine; skip the GPU tests"
+    /// (same gate as the integration tests).
+    fn request_test_gpu() -> Option<GpuDevice> {
+        match pollster::block_on(dabi_platform::request_headless_device()) {
+            Ok(gpu) => Some(gpu),
+            Err(dabi_platform::PlatformError::NoAdapter) => {
+                eprintln!("skipping GPU shader-fallback test: no adapter available");
+                None
+            }
+            Err(error) => panic!("headless device request failed unexpectedly: {error}"),
+        }
+    }
+
+    /// Deliberately invalid `WGSL`, injected through the `wgsl`
+    /// parameter (the production `SHADER_WGSL` const is never mutated).
+    const BAD_WGSL: &str = "@fragment fn main() -> @location(0) vec4<f32> { return broken; }";
+
+    #[test]
+    fn good_wgsl_builds_without_fallback() {
+        let Some(gpu) = request_test_gpu() else {
+            return;
+        };
+        let (_pipeline, diagnostics, used_fallback) =
+            build_pipeline_with_fallback(gpu.device(), TARGET_FORMAT, SHADER_WGSL);
+        eprintln!("good WGSL diagnostics: {diagnostics:?}");
+        assert!(!used_fallback, "valid WGSL must not use the fallback");
+        assert!(
+            !diagnostics.has_errors(),
+            "valid WGSL reported errors: {:?}",
+            diagnostics.errors
+        );
+    }
+
+    #[test]
+    fn bad_wgsl_builds_with_magenta_fallback() {
+        let Some(gpu) = request_test_gpu() else {
+            return;
+        };
+        let (_pipeline, diagnostics, used_fallback) =
+            build_pipeline_with_fallback(gpu.device(), TARGET_FORMAT, BAD_WGSL);
+        // Evidence for which channel caught the injected error: the
+        // `validation error:` / `pipeline validation error:` prefixes
+        // come from the error scopes, `line:col:` entries (or bare
+        // messages) come from `get_compilation_info`.
+        eprintln!(
+            "injected bad WGSL diagnostics — errors={:?} warnings={:?}",
+            diagnostics.errors, diagnostics.warnings
+        );
+        assert!(used_fallback, "invalid WGSL must use the fallback");
+        assert!(
+            diagnostics.has_errors(),
+            "invalid WGSL must produce error diagnostics"
+        );
+        assert_ne!(diagnostics.errors, Vec::<String>::new());
+    }
+
+    /// Renders `mesh` once with an explicitly supplied pipeline and
+    /// reads back a 64x64 image (test-only helper for the fallback
+    /// pipeline, which `OffscreenRenderer` never builds itself).
+    fn render_once_with_pipeline(
+        gpu: &GpuDevice,
+        pipeline: &MeshPipeline,
+        mesh: &MeshData,
+    ) -> RenderedImage {
+        let device = gpu.device().clone();
+        let queue = gpu.queue().clone();
+        let vertices = build_vertices(mesh).expect("valid test mesh");
+        let draw = prepare_draw(
+            &device,
+            &queue,
+            &pipeline.bind_group_layout,
+            &vertices,
+            &mesh.indices,
+            Mat4::IDENTITY,
+            [1.0, 1.0, 1.0, 1.0],
+        )
+        .expect("draw preparation");
+        let output = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dabi fallback test target"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TARGET_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = output.create_view(&wgpu::TextureViewDescriptor::default());
+        let bytes_per_row = aligned_bytes_per_row(64).expect("aligned row size fits");
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dabi fallback test readback"),
+            size: u64::from(bytes_per_row) * 64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("dabi fallback test encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dabi fallback test pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline.pipeline);
+            pass.set_bind_group(0, &draw.bind_group, &[]);
+            pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
+            pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..draw.index_count, 0, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &output,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(64),
+                },
+            },
+            wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+        let renderer = OffscreenRenderer::new(gpu);
+        let rgba = renderer.readback(&readback, 64, 64).expect("readback");
+        RenderedImage {
+            width: 64,
+            height: 64,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn fallback_pipeline_renders_opaque_magenta() {
+        let Some(gpu) = request_test_gpu() else {
+            return;
+        };
+        let (pipeline, _diagnostics, used_fallback) =
+            build_pipeline_with_fallback(gpu.device(), TARGET_FORMAT, BAD_WGSL);
+        assert!(used_fallback);
+        let image = render_once_with_pipeline(&gpu, &pipeline, &triangle_mesh());
+        assert_eq!(
+            image.pixel(32, 32),
+            Some([255, 0, 255, 255]),
+            "fallback centre pixel must be opaque magenta"
+        );
     }
 
     #[test]

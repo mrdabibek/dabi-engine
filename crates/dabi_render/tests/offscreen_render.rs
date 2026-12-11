@@ -120,6 +120,40 @@ fn mismatched_normals_length_is_rejected() {
 }
 
 #[test]
+fn real_shader_does_not_use_magenta_fallback() {
+    let Some(renderer) = request_renderer() else {
+        return;
+    };
+    assert!(
+        !renderer.shader_fallback_active(),
+        "real WGSL must not fall back to magenta"
+    );
+    assert!(
+        !renderer.shader_diagnostics().has_errors(),
+        "real WGSL must have no error diagnostics: {:?}",
+        renderer.shader_diagnostics()
+    );
+    // render_mesh still works with the real (non-fallback) pipeline.
+    let clear = clear_pixel(&renderer, 64, 64);
+    let image = renderer
+        .render_mesh(
+            &synthetic_triangle(),
+            Mat4::IDENTITY,
+            [1.0, 1.0, 1.0, 1.0],
+            64,
+            64,
+        )
+        .expect("triangle render after fallback checks");
+    let center = image.pixel(32, 32).expect("center pixel");
+    assert_ne!(center, clear, "center pixel must be drawn, not clear");
+    assert_ne!(
+        center,
+        [255, 0, 255, 255],
+        "center pixel must not be fallback magenta"
+    );
+}
+
+#[test]
 fn zero_width_is_rejected() {
     let Some(renderer) = request_renderer() else {
         return;

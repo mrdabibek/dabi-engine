@@ -1,0 +1,9 @@
+# Minimal hand-written OBJ triangle fixture for dabi_import tests.
+# One face in v//vn form: positions (0,0,0), (1,0,0), (0,1,0), all normals +Z.
+v 0 0 0
+v 1 0 0
+v 0 1 0
+vn 0 0 1
+vn 0 0 1
+vn 0 0 1
+f 1//1 2//2 3//3
