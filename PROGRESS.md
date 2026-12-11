@@ -211,8 +211,8 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-OpenAI-compatible provider client in `dabi_ai_protocol` (feature-gated ureq,
-local stub-server tests) + `dabi_script` input bindings (host-fed input
-snapshot) — parallel. GPU ASTC upload remains blocked (no ARM device;
-emulator translation only). Windowed runtime still needs user-desktop
-confirmation.
+Multi-turn AI runner loop in `dabi_ai_protocol` (provider ↔ executor with
+policy/budget gates) and canonical scene physics bodies + runtime stepping
+(schema v1 additive, dynamic bodies synced into pose) — parallel. GPU ASTC
+upload remains blocked (no ARM device; emulator translation only). Windowed
+runtime still needs user-desktop confirmation.
