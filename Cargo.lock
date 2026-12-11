@@ -993,6 +993,7 @@ dependencies = [
 name = "dabi_editor"
 version = "0.1.0"
 dependencies = [
+ "dabi_ai_protocol",
  "dabi_anim",
  "dabi_asset_types",
  "dabi_commands",

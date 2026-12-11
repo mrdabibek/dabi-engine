@@ -22,7 +22,13 @@
 //!   toggle runs an isolated PIE physics session in an ECS+physics
 //!   clone owned here (`EditorInner::pie`): Play builds it from the
 //!   loaded scene, Stop drops it discarding all PIE edits (the
-//!   canonical scene is never touched — spec §5). Frame order:
+//!   canonical scene is never touched — spec §5). The AI tab's Ask
+//!   similarly only sets a spawn flag in the UI pass; at frame
+//!   start `handle_ai_spawn_request` consumes it (provider build +
+//!   scene-snapshot executor + worker thread over an `mpsc`
+//!   channel in `EditorInner::ai_rx`) and `poll_ai_completions`
+//!   folds worker events/outcome back into the panel state.
+//!   Frame order:
 //!   `handle_pie_requests` (applies the previous frame UI pass's
 //!   Play/Stop flags) → `handle_script_run_request` (same 1-frame
 //!   pattern for the Assets Script panel's Run flag; runs on the
@@ -59,8 +65,8 @@
 //! screenshot is the spec §9 proof step, pending authorization.
 //!
 //! V1 limitations (documented in the lib crate docs): docking is
-//! real but in-memory only (four tabs — Viewport/Hierarchy/Inspector/
-//! Assets — in one `egui_dock` area; a closed tab cannot be reopened until restart),
+//! real but in-memory only (five tabs — Viewport/Hierarchy/Inspector/
+//! Assets/AI — in one `egui_dock` area; a closed tab cannot be reopened until restart),
 //! busy repaint (the draw callback re-requests a redraw after every
 //! presented frame, on top of egui's per-frame `request_repaint`),
 //! Esc-to-exit owned by the platform after event forwarding, and only
@@ -333,6 +339,17 @@ struct EditorInner {
     /// on the first run request (never at startup, so a host-setup
     /// failure cannot block the shell) and reused across runs.
     script_host: Option<dabi_script::ScriptHost>,
+    /// Receiving end of the ASK worker thread's `mpsc` channel
+    /// ([`dabi_editor::AiWorkerMsg`]): set when an Ask spawns (see
+    /// `handle_ai_spawn_request`), drained each frame by
+    /// `poll_ai_completions` into the panel state. `None` while no
+    /// run is in flight (and after its `Done` is folded in).
+    ai_rx: Option<std::sync::mpsc::Receiver<dabi_editor::AiWorkerMsg>>,
+    /// Host-side clone of the in-flight run's cancellation token
+    /// (the panel state holds the same token for its Cancel
+    /// button): kept here so the host owns the run's channel/token
+    /// pair for its lifetime and clears both together on `Done`.
+    ai_cancel: Option<dabi_editor::CancellationToken>,
 }
 
 /// Snapshot of what the viewport draw depends on besides orbit and
@@ -407,6 +424,8 @@ impl EditorInner {
             viewport_last_draws_signature: None,
             viewport_gizmo: None,
             script_host: None,
+            ai_rx: None,
+            ai_cancel: None,
         }
     }
 
@@ -771,6 +790,145 @@ fn encode_clear_and_egui(
     ));
 }
 
+/// Consume the AI tab's pending Ask (`EditorState::ai.spawn_request`,
+/// set by the previous frame's UI pass — the same 1-frame pattern as
+/// the PIE/script flags below) and spawn the ASK worker thread:
+///
+/// 1. Build the provider from the real environment
+///    (`dabi_editor::ai_env_config` over `std::env::var` +
+///    `dabi_editor::build_provider` with `DABI_AI_API_KEY`). On
+///    failure (e.g. an `openai.com` endpoint with no key) there is
+///    no thread: the panel goes back to `running = false` with a
+///    `failed: …` status, set directly here.
+/// 2. Snapshot the executor inputs — a clone of the loaded scene
+///    (`SceneReadExecutor::from_loaded`, or an empty default scene
+///    when nothing is loaded) plus the current script log lines.
+///    The snapshot is frozen for the run; later scene edits do not
+///    leak into it (and the run can never mutate the live scene).
+/// 3. Spawn `dabi-ai-ask`: an `AiRunner` over the default catalog
+///    drives provider ⇄ executor under the ASK policy
+///    (read-only auto-approved, stage+ rejected) with a fresh
+///    cancellation token (cloned into the panel state for its
+///    Cancel button and kept in `inner.ai_cancel`). Every runner
+///    event (an owned `AiEvent` value) is moved into the channel
+///    as [`dabi_editor::AiWorkerMsg::Event`]; the terminal outcome
+///    follows as `Done` (`Err` stringified at the send site). The
+///    blocking HTTP exchange happens on this worker thread (the
+///    provider's 30 s timeout applies), never on the UI thread.
+///    A thread-spawn failure folds back into the panel status
+///    instead of panicking the frame loop.
+fn handle_ai_spawn_request(inner: &mut EditorInner) {
+    let Some(request) = inner.editor.ai.spawn_request.take() else {
+        return;
+    };
+    let cfg = dabi_editor::ai_env_config(|name| std::env::var(name).ok());
+    let api_key = std::env::var("DABI_AI_API_KEY").ok();
+    let provider = match dabi_editor::build_provider(&cfg, api_key) {
+        Ok(provider) => provider,
+        Err(error) => {
+            inner.editor.ai.running = false;
+            inner.editor.ai.status = Some(format!("failed: {error}"));
+            return;
+        }
+    };
+    let script_logs = inner.editor.script_log_lines.clone();
+    let executor = match &inner.document.loaded {
+        Some(loaded) => dabi_editor::SceneReadExecutor::from_loaded(loaded, script_logs),
+        None => dabi_editor::SceneReadExecutor {
+            scene: dabi_asset_types::CanonicalScene::default(),
+            source_file_name: String::new(),
+            script_logs,
+        },
+    };
+    let cancel = dabi_editor::CancellationToken::new();
+    inner.editor.ai.cancel_token = Some(cancel.clone());
+    inner.ai_cancel = Some(cancel.clone());
+    let (tx, rx) = std::sync::mpsc::channel::<dabi_editor::AiWorkerMsg>();
+    inner.ai_rx = Some(rx);
+    let req = dabi_editor::build_ai_run_request(&cfg, &request.prompt);
+    let events_tx = tx.clone();
+    let spawn_result = std::thread::Builder::new()
+        .name("dabi-ai-ask".to_owned())
+        .spawn(move || {
+            let mut provider = provider;
+            let mut executor = executor;
+            let mut runner = dabi_editor::AiRunner::new(dabi_editor::default_catalog());
+            let policy = dabi_editor::ApprovalPolicy {
+                auto_approve_read_only: true,
+                auto_approve_stage: false,
+            };
+            let limits = dabi_editor::RunnerLimits::default();
+            let events_tx = events_tx;
+            let mut events = |event: dabi_editor::AiEvent| {
+                let _sent = events_tx.send(dabi_editor::AiWorkerMsg::Event(event));
+            };
+            let outcome = runner.run(
+                &mut *provider,
+                &mut executor,
+                req,
+                &policy,
+                &limits,
+                &cancel,
+                &mut events,
+            );
+            let msg = dabi_editor::AiWorkerMsg::Done(match outcome {
+                Ok(outcome) => Ok(outcome),
+                Err(error) => Err(error.to_string()),
+            });
+            let _sent = tx.send(msg);
+        });
+    if let Err(error) = spawn_result {
+        inner.ai_rx = None;
+        inner.ai_cancel = None;
+        inner.editor.ai.cancel_token = None;
+        inner.editor.ai.running = false;
+        inner.editor.ai.status = Some(format!("failed: could not spawn AI worker: {error}"));
+    }
+}
+
+/// Drain every pending ASK worker message each frame and fold it
+/// into the panel state via [`dabi_editor::handle_ai_completion`]
+/// (events append transcript lines; the terminal `Done` ends the
+/// run). Messages are collected first so the reducer's `&mut`
+/// panel borrow never overlaps the channel borrow. On `Done` (or
+/// a worker disconnect without one — e.g. a panicked thread, which
+/// must not leave the panel `running` forever) the host drops the
+/// channel/token pair; a disconnect while running also marks the
+/// panel failed. No worker: a no-op.
+fn poll_ai_completions(inner: &mut EditorInner) {
+    let mut messages: Vec<dabi_editor::AiWorkerMsg> = Vec::new();
+    let mut disconnected = false;
+    if let Some(rx) = inner.ai_rx.as_ref() {
+        loop {
+            match rx.try_recv() {
+                Ok(msg) => messages.push(msg),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+    }
+    let mut done = false;
+    for msg in messages {
+        done |= matches!(msg, dabi_editor::AiWorkerMsg::Done(_));
+        dabi_editor::handle_ai_completion(&mut inner.editor.ai, msg);
+    }
+    if done {
+        inner.ai_rx = None;
+        inner.ai_cancel = None;
+    } else if disconnected {
+        inner.ai_rx = None;
+        inner.ai_cancel = None;
+        if inner.editor.ai.running {
+            inner.editor.ai.running = false;
+            inner.editor.ai.cancel_token = None;
+            inner.editor.ai.status = Some("failed: AI worker disconnected".to_owned());
+        }
+    }
+}
+
 /// One presented frame: egui pass → clear pass → egui render → submit.
 /// Returns `Err` only on internal invariant failure (state/renderer
 /// missing right after lazy init), which the platform turns into a
@@ -788,6 +946,13 @@ fn draw_frame(
     inner.ensure_egui_state(ctx.window);
     inner.ensure_renderer(ctx.device, ctx.format);
     inner.ensure_mesh_renderer(ctx.device, ctx.queue);
+    // 0) AI ASK: consume the previous frame UI pass's Ask flag
+    // (`handle_ai_spawn_request` spawns the worker thread with a
+    // scene snapshot), then drain every pending worker message
+    // into the panel state so this frame's AI tab shows the new
+    // events/status (busy repaint makes the lag one frame).
+    handle_ai_spawn_request(&mut inner);
+    poll_ai_completions(&mut inner);
     // 1) Apply the previous frame UI pass's PIE Play/Stop flags
     // (the Viewport buttons only set flags on `editor`; the
     // PieWorld lives in `inner.pie`, host-side). A start builds

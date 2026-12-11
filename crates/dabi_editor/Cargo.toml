@@ -37,6 +37,11 @@ dabi_physics = { path = "../dabi_physics" }
 # `.luau` files through a lazily-created sandboxed `ScriptHost`
 # owned by the windowed host (`main.rs`), never by `EditorState`.
 dabi_script = { path = "../dabi_script" }
+# Tier 6 -> Tier 2 (`dabi_ai_protocol`): AI tab ASK-mode runner +
+# OpenAI-compatible provider (Phase 7 first visible AI). The
+# `provider-ureq` feature pulls the HTTP stack into this binary only;
+# tests construct providers but never make network calls.
+dabi_ai_protocol = { path = "../dabi_ai_protocol", features = ["provider-ureq"] }
 dabi_input = { path = "../dabi_input", features = ["winit"] }
 serde.workspace = true
 serde_json.workspace = true

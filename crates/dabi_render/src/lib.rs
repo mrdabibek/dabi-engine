@@ -74,6 +74,18 @@
 //! `Alpha` variant (ADR-0012 Decision 5 prerequisite for `dabi_ui`
 //! glyph atlases) alpha-blends, back-compatibly.
 //!
+//! Metallic-roughness PBR slice (additive, non-skinned v1): a
+//! Cook-Torrance direct-lighting pipeline ([`PBR_WGSL`] /
+//! [`PbrRenderer`] / [`PbrMeshDraw`]) coexisting with the lambert
+//! path above, which is unchanged (so the golden renders are
+//! unaffected). Two fixed directional lights and a hemisphere
+//! ambient are constants in the shader (see [`PBR_WGSL`]); there
+//! is no IBL, tonemapping, normal mapping, shadow, or skinning
+//! in this slice, and material metallic/roughness are per-draw
+//! parameters ([`PbrMaterial`]), not scene/material data yet.
+//! Finite metallic/roughness outside `0..=1` are clamped at
+//! upload; non-finite values are rejected.
+//!
 //! Shader validation / fallback (spec §7, Phase 1 gate slice): every
 //! pipeline is built from a shader module compiled through
 //! `compile_shader_checked`, which merges **both** wgpu diagnostic
@@ -711,6 +723,304 @@ fn fs_main(_input: VertexOutput) -> @location(0) vec4<f32> {
 }
 ";
 
+/// Interleaved position+normal+uv vertex for the PBR pipeline;
+/// matches `@location(0/1/2)` in [`PBR_WGSL`] and
+/// [`PBR_VERTEX_LAYOUT`] below (stride 32, normal at 12, uv at 24).
+/// Meshes without UVs feed `[0.0, 0.0]` UVs (see
+/// `build_pbr_vertices`): the attribute always exists, so the
+/// pipeline layout never changes per mesh, but such a draw never
+/// *uses* the UVs (see [`PbrMaterial::texture`]).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct PbrVertex {
+    position: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+}
+
+const _: () = assert!(core::mem::size_of::<PbrVertex>() == 32);
+
+const PBR_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 3] = [
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 0,
+        shader_location: 0,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: core::mem::offset_of!(PbrVertex, normal) as wgpu::BufferAddress,
+        shader_location: 1,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x2,
+        offset: core::mem::offset_of!(PbrVertex, uv) as wgpu::BufferAddress,
+        shader_location: 2,
+    },
+];
+
+const PBR_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: core::mem::size_of::<PbrVertex>() as wgpu::BufferAddress,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &PBR_VERTEX_ATTRIBUTES,
+};
+
+/// The PBR uniform block, in WGSL field order: `mvp`, `model` and
+/// `normal_matrix` (three `mat4x4<f32>`, 64 bytes each, column-major
+/// as `Mat4::to_cols_array` produces; the shader uses the upper 3x3
+/// of `normal_matrix`), then `cam_pos` (`xyz` = world-space camera
+/// position, `w` unused), `base_color_factor`, and `params`
+/// (`x` = metallic, `y` = roughness, `z` = use-texture flag
+/// `0.0`/`1.0`, `w` = pad). Every field is 16-byte aligned in both
+/// the Rust `#[repr(C)]` layout and WGSL's uniform layout, so the
+/// block is 240 bytes total (asserted below).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct PbrUniforms {
+    mvp: [f32; 16],
+    model: [f32; 16],
+    normal_matrix: [f32; 16],
+    cam_pos: [f32; 4],
+    base_color_factor: [f32; 4],
+    params: [f32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<PbrUniforms>() == 240);
+
+/// `min_binding_size` for the PBR uniform entry (240 bytes,
+/// asserted above).
+const PBR_UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(240) {
+    Some(size) => size,
+    None => NonZeroU64::MIN,
+};
+
+/// Embedded `WGSL` for the metallic-roughness PBR pipeline (v1,
+/// non-skinned; skinned PBR is deferred — skinned draws keep using
+/// the lambert-lite skinned pipeline).
+///
+/// Vertex stage: `position`/`normal`/`uv` at `@location(0/1/2)`;
+/// world normal = upper 3x3 of `normal_matrix` (the caller supplies
+/// the inverse-transpose), world position via `model`, clip
+/// position via `mvp`. Bindings: `@group(0) @binding(0)` uniforms
+/// ([`PbrUniforms`]), `@binding(1)` sampled texture, `@binding(2)`
+/// filtering sampler. The texture is sampled (and multiplied into
+/// `base_color_factor`) only when `params.z > 0.5`, which the CPU
+/// sets only when the material has a texture *and* the mesh has UVs
+/// (see [`PbrMaterial::texture`]); a sampled `Rgba8UnormSrgb`
+/// texture decodes to linear automatically (same convention as the
+/// sprite path).
+///
+/// Fragment stage (Cook-Torrance direct lighting, structure after
+/// the `LearnOpenGL` PBR tutorial, written fresh; `π` = PI): with
+/// `N` the normalized world normal (zero-length falls back to
+/// `+Z`, as in the lambert shader), `V = normalize(cam_pos -
+/// world_pos)`, `albedo` = base color (times texel when textured),
+/// `metallic`/`roughness` clamped to `0..=1` (roughness also
+/// floored at `0.045` in-shader for GGX stability):
+/// `F0 = mix(0.04, albedo, metallic)`; per light with to-light
+/// direction `L` and `H = normalize(V + L)`, `D` = GGX distribution
+/// (`alpha = roughness²`), `G` = Smith-Schlick-GGX
+/// (`k = roughness² / 2`, `G = G1(NdotV) * G1(NdotL)`), `F` =
+/// Fresnel-Schlick (`F0 + (1 - F0) * (1 - HdotV)^5`):
+/// `specular = D * G * F / (4 * NdotV * NdotL)`,
+/// `diffuse = ((1 - F) * (1 - metallic)) * albedo / π`, and the
+/// light contributes `(diffuse + specular) * radiance * NdotL`
+/// (zero when `NdotL <= 0`). Ambient is a hemisphere irradiance
+/// `mix(0.08, 0.25, N.y * 0.5 + 0.5)` (ground/sky greys) times
+/// `albedo / π * (1 - metallic)` — diffuse only: ambient specular
+/// (IBL) is skipped in v1, so metals are lit only by direct
+/// specular highlights. Lights are fixed constants, not scene
+/// objects: the key light travels along `(-0.45, -1.0, -0.35)`
+/// (so `L = -normalize(...)`, i.e. from up/right/front) with
+/// radiance `vec3(1) * 3.0`; the fill travels along
+/// `(0.6, -0.4, 0.5)` with radiance `vec3(0.4, 0.45, 0.55) * 0.8`.
+/// No tonemapping in v1 (next slice): the fragment outputs linear
+/// radiance and the `Rgba8UnormSrgb` target sRGB-encodes and clamps
+/// values above 1.0 — the same output convention as the lambert
+/// path. Validated by `compile_shader_checked` via
+/// `create_pbr_pipeline_from`; on error the magenta
+/// [`PBR_FALLBACK_WGSL`] pipeline is used instead.
+pub const PBR_WGSL: &str = r"
+struct Uniforms {
+    mvp: mat4x4<f32>,
+    model: mat4x4<f32>,
+    normal_matrix: mat4x4<f32>,
+    cam_pos: vec4<f32>,
+    base_color_factor: vec4<f32>,
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world_normal: vec3<f32>,
+    @location(1) world_pos: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(input: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    out.position = uniforms.mvp * vec4<f32>(input.position, 1.0);
+    out.world_normal = (uniforms.normal_matrix * vec4<f32>(input.normal, 0.0)).xyz;
+    out.world_pos = (uniforms.model * vec4<f32>(input.position, 1.0)).xyz;
+    out.uv = input.uv;
+    return out;
+}
+
+const PI: f32 = 3.141592653589793;
+
+// GGX distribution: D = a^2 / (PI * (NdotH^2 * (a^2 - 1) + 1)^2)
+// with a = roughness^2.
+fn distribution_ggx(ndh: f32, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / (PI * denom * denom);
+}
+
+// Schlick-GGX geometry term for one direction:
+// G1(x) = x / (x * (1 - k) + k) with k = roughness^2 / 2.
+fn geometry_schlick_ggx(ndx: f32, roughness: f32) -> f32 {
+    let k = roughness * roughness * 0.5;
+    return ndx / (ndx * (1.0 - k) + k);
+}
+
+// Fresnel-Schlick: F = F0 + (1 - F0) * (1 - cosTheta)^5.
+fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    let m = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let m5 = m * m * m * m * m;
+    return f0 + (vec3<f32>(1.0) - f0) * m5;
+}
+
+// One directional light: (diffuse + specular) * radiance * NdotL
+// with diffuse = (1 - F) * (1 - metallic) * albedo / PI and
+// specular = D * G * F / max(4 * NdotV * NdotL, eps).
+fn direct_light(
+    l_dir: vec3<f32>,
+    radiance: vec3<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    albedo: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    f0: vec3<f32>,
+) -> vec3<f32> {
+    let ndl = max(dot(n, l_dir), 0.0);
+    if (ndl <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let h = normalize(v + l_dir);
+    let ndh = max(dot(n, h), 0.0);
+    let ndv = max(dot(n, v), 0.0);
+    let d = distribution_ggx(ndh, roughness);
+    let g = geometry_schlick_ggx(ndv, roughness) * geometry_schlick_ggx(ndl, roughness);
+    let f = fresnel_schlick(max(dot(h, v), 0.0), f0);
+    let specular = (d * g * f) / max(4.0 * ndv * ndl, 0.001);
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+    let diffuse = kd * albedo / PI;
+    return (diffuse + specular) * radiance * ndl;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let n_len = length(input.world_normal);
+    var n = select(vec3<f32>(0.0, 0.0, 1.0), input.world_normal / n_len, n_len > 0.0);
+    n = normalize(n);
+    let metallic = clamp(uniforms.params.x, 0.0, 1.0);
+    let roughness = clamp(max(uniforms.params.y, 0.045), 0.0, 1.0);
+    var albedo = uniforms.base_color_factor.rgb;
+    var alpha = uniforms.base_color_factor.a;
+    if (uniforms.params.z > 0.5) {
+        let sampled = textureSample(tex, samp, input.uv);
+        albedo = sampled.rgb * uniforms.base_color_factor.rgb;
+        alpha = sampled.a * uniforms.base_color_factor.a;
+    }
+    let to_cam = uniforms.cam_pos.xyz - input.world_pos;
+    let v_len = length(to_cam);
+    var v = select(vec3<f32>(0.0, 0.0, 1.0), to_cam / v_len, v_len > 0.0);
+    v = normalize(v);
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    // Fixed v1 lights: the constants below are travel directions
+    // (the way the light propagates); L = -normalize(travel).
+    let key_l = -normalize(vec3<f32>(-0.45, -1.0, -0.35));
+    let key_radiance = vec3<f32>(1.0, 1.0, 1.0) * 3.0;
+    let fill_l = -normalize(vec3<f32>(0.6, -0.4, 0.5));
+    let fill_radiance = vec3<f32>(0.4, 0.45, 0.55) * 0.8;
+    var lo = direct_light(key_l, key_radiance, n, v, albedo, metallic, roughness, f0);
+    lo += direct_light(fill_l, fill_radiance, n, v, albedo, metallic, roughness, f0);
+    // Hemisphere ambient, diffuse only (ambient specular skipped).
+    let hemi = mix(vec3<f32>(0.08), vec3<f32>(0.25), clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
+    lo += (hemi * albedo / PI) * (1.0 - metallic);
+    return vec4<f32>(lo, alpha);
+}
+";
+
+/// Magenta fallback for the PBR pipeline: same vertex inputs
+/// (position+normal+uv), same `@group(0)` bindings (uniforms,
+/// texture, sampler) and the same uniform layout as [`PBR_WGSL`],
+/// so it can be fed the PBR vertex buffers and bind groups without
+/// a layout mismatch. The texture is sampled and multiplied by
+/// `0.0` purely to keep the texture/sampler bindings alive in the
+/// compiled shader (unused bindings would be optimized out and
+/// the fallback pipeline's layout would then reject the full PBR
+/// bind groups); the fragment output is opaque magenta
+/// `vec4(1.0, 0.0, 1.0, 1.0)`, exact because the sampled term is
+/// multiplied by zero. Used only when the PBR candidate failed
+/// validation (see `build_pbr_pipeline_with_fallback`).
+pub const PBR_FALLBACK_WGSL: &str = r"
+struct Uniforms {
+    mvp: mat4x4<f32>,
+    model: mat4x4<f32>,
+    normal_matrix: mat4x4<f32>,
+    cam_pos: vec4<f32>,
+    base_color_factor: vec4<f32>,
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world_normal: vec3<f32>,
+    @location(1) world_pos: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(input: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    out.position = uniforms.mvp * vec4<f32>(input.position, 1.0);
+    out.world_normal = (uniforms.normal_matrix * vec4<f32>(input.normal, 0.0)).xyz;
+    out.world_pos = (uniforms.model * vec4<f32>(input.position, 1.0)).xyz;
+    out.uv = input.uv;
+    return out;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let sampled = textureSample(tex, samp, input.uv);
+    let magenta = vec4<f32>(1.0, 0.0, 1.0, 1.0);
+    return magenta * (1.0 + sampled.r * 0.0);
+}
+";
+
 /// Aligns `width * 4` up to a multiple of
 /// `COPY_BYTES_PER_ROW_ALIGNMENT` (256 bytes), the required
 /// `bytes_per_row` granularity for texture-to-buffer copies.
@@ -875,6 +1185,115 @@ fn build_skinned_vertices(mesh: &MeshData) -> Result<Vec<SkinnedVertex>, RenderE
         })
         .collect();
     Ok(vertices)
+}
+
+/// Validates the UV data of `mesh` for a PBR draw: empty `uvs`
+/// (no UVs) is fine, otherwise `uvs` must parallel `positions`
+/// (the `MeshData` importer invariant) with only finite components.
+fn validate_pbr_uvs(mesh: &MeshData) -> Result<(), RenderError> {
+    if !mesh.uvs.is_empty() && mesh.uvs.len() != mesh.positions.len() {
+        return Err(RenderError::InvalidMesh(
+            "uvs length must equal positions length or be empty",
+        ));
+    }
+    if mesh.uvs.iter().any(|uv| uv.iter().any(|c| !c.is_finite())) {
+        return Err(RenderError::InvalidMesh("uvs must be finite"));
+    }
+    Ok(())
+}
+
+/// Validates a [`PbrMaterial`] and returns its `(metallic,
+/// roughness)` clamped to `0..=1` for upload. Decision (documented
+/// in [`PbrMaterial`]): finite out-of-range values are clamped —
+/// future material fields may arrive unvalidated, and clamping is
+/// the glTF-style tolerant behaviour — while non-finite
+/// metallic/roughness, or a non-finite `base_color_factor`
+/// component, are rejected with [`RenderError::InvalidMesh`].
+fn validate_pbr_material(material: &PbrMaterial<'_>) -> Result<(f32, f32), RenderError> {
+    if !material.metallic.is_finite() || !material.roughness.is_finite() {
+        return Err(RenderError::InvalidMesh(
+            "metallic and roughness must be finite",
+        ));
+    }
+    if material.base_color_factor.iter().any(|c| !c.is_finite()) {
+        return Err(RenderError::InvalidMesh("base_color_factor must be finite"));
+    }
+    Ok((
+        material.metallic.clamp(0.0, 1.0),
+        material.roughness.clamp(0.0, 1.0),
+    ))
+}
+
+/// Validates one [`PbrMeshDraw`] before anything is recorded:
+/// [`validate_mesh`], [`validate_pbr_uvs`], the material
+/// ([`validate_pbr_material`]), and finiteness of the three
+/// matrices and the camera position (mirroring the skinned path's
+/// finite-joint-matrix rejection).
+fn validate_pbr_draw(draw: &PbrMeshDraw<'_>) -> Result<(), RenderError> {
+    validate_mesh(draw.mesh)?;
+    validate_pbr_uvs(draw.mesh)?;
+    validate_pbr_material(draw.material)?;
+    let matrices_finite = [draw.mvp, draw.model, draw.normal_matrix]
+        .iter()
+        .all(|m| m.to_cols_array().iter().all(|c| c.is_finite()));
+    if !matrices_finite || draw.camera_position.iter().any(|c| !c.is_finite()) {
+        return Err(RenderError::InvalidMesh(
+            "pbr draw matrices and camera position must be finite",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates `mesh` (via [`validate_mesh`] + [`validate_pbr_uvs`])
+/// and interleaves position+normal+uv for the PBR pipeline upload.
+/// Normal fallback matches [`build_vertices`] (empty `normals` →
+/// `+Z` per vertex). A mesh without UVs feeds `[0.0, 0.0]` UVs:
+/// the `@location(2)` attribute always exists (so one pipeline
+/// layout serves every mesh), but the draw then never samples
+/// them — texture use requires `mesh.has_uvs()` (see
+/// [`PbrMaterial::texture`]).
+fn build_pbr_vertices(mesh: &MeshData) -> Result<Vec<PbrVertex>, RenderError> {
+    validate_mesh(mesh)?;
+    validate_pbr_uvs(mesh)?;
+    let normal_at =
+        |i: usize| -> [f32; 3] { mesh.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]) };
+    let uv_at = |i: usize| -> [f32; 2] { mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]) };
+    let vertices = mesh
+        .positions
+        .iter()
+        .enumerate()
+        .map(|(i, position)| PbrVertex {
+            position: *position,
+            normal: normal_at(i),
+            uv: uv_at(i),
+        })
+        .collect();
+    Ok(vertices)
+}
+
+/// Builds the [`PbrUniforms`] block for a validated `draw` from its
+/// clamped `(metallic, roughness)`. The use-texture flag is `1.0`
+/// only when the material carries a texture *and* the mesh has UVs
+/// (see [`PbrMaterial::texture`]).
+fn build_pbr_uniforms(draw: &PbrMeshDraw<'_>, metallic: f32, roughness: f32) -> PbrUniforms {
+    let use_texture = if draw.material.texture.is_some() && draw.mesh.has_uvs() {
+        1.0
+    } else {
+        0.0
+    };
+    PbrUniforms {
+        mvp: draw.mvp.to_cols_array(),
+        model: draw.model.to_cols_array(),
+        normal_matrix: draw.normal_matrix.to_cols_array(),
+        cam_pos: [
+            draw.camera_position[0],
+            draw.camera_position[1],
+            draw.camera_position[2],
+            0.0,
+        ],
+        base_color_factor: draw.material.base_color_factor,
+        params: [metallic, roughness, use_texture, 0.0],
+    }
 }
 
 /// GPU resources for one draw call inside `render_mesh`.
@@ -1325,6 +1744,152 @@ pub(crate) fn build_sprite_pipeline_with_fallback(
     (fallback_pipeline, diagnostics, true)
 }
 
+/// The shared PBR pipeline plus its three-entry bind-group layout
+/// (mirrors [`SpritePipeline`]): built once by [`PbrRenderer`] and
+/// reused by every PBR draw (only the vertex/index/uniform buffers
+/// and bind group are per-draw in v1).
+struct PbrPipeline {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+}
+
+/// Builds the PBR pipeline for `format` from `wgsl`, without any
+/// fallback substitution (PBR counterpart of
+/// [`create_mesh_pipeline_from`]): same checked-compilation
+/// contract (shader compilation info + validation scope around
+/// module and pipeline creation), a three-entry bind-group layout
+/// (`@binding(0)` uniforms vertex+fragment at
+/// [`PBR_UNIFORM_BUFFER_SIZE`] bytes, `@binding(1)` sampled float
+/// texture filterable, `@binding(2)` filtering sampler, texture and
+/// sampler fragment-only), and the 32-byte [`PBR_VERTEX_LAYOUT`].
+/// Blending is `REPLACE`, like the mesh pipelines (PBR v1 draws are
+/// opaque; alpha is written from the material/texture as-is).
+pub(crate) fn create_pbr_pipeline_from(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    wgsl: &str,
+) -> (PbrPipeline, ShaderDiagnostics) {
+    let (shader, mut diagnostics) = compile_shader_checked(device, wgsl);
+
+    let entries = [
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: Some(PBR_UNIFORM_BUFFER_SIZE),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+    ];
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("dabi pbr layout"),
+        entries: &entries,
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("dabi pbr layout"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+
+    let pipeline_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("dabi pbr pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(PBR_VERTEX_LAYOUT)],
+        },
+        // Triangle list; cull_mode None like the mesh pipelines so
+        // winding order cannot make a mesh vanish. No depth
+        // attachment/stencil in this slice.
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    match poll_future_blocking(device, pipeline_scope.pop()) {
+        Some(Some(error)) => {
+            diagnostics
+                .errors
+                .push(format!("pipeline validation error: {error}"));
+        }
+        Some(None) => {}
+        None => diagnostics.errors.push(
+            "pipeline validation error scope could not be resolved on this backend".to_owned(),
+        ),
+    }
+
+    (
+        PbrPipeline {
+            pipeline,
+            bind_group_layout,
+        },
+        diagnostics,
+    )
+}
+
+/// Builds the PBR pipeline for `wgsl`, substituting the magenta
+/// [`PBR_FALLBACK_WGSL`] pipeline when the candidate fails
+/// validation. Same contract as [`build_pipeline_with_fallback`],
+/// except the fallback declares the same position+normal+uv vertex
+/// inputs and the same texture/sampler bindings (kept alive by a
+/// `* 0.0`-weighted sample), so it can be fed the PBR vertex
+/// buffers and bind groups without a layout mismatch.
+/// `pub(crate)` so the fallback path stays testable with injected
+/// bad `WGSL` (the mesh/sprite builders' pattern).
+pub(crate) fn build_pbr_pipeline_with_fallback(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    wgsl: &str,
+) -> (PbrPipeline, ShaderDiagnostics, bool) {
+    let (pipeline, diagnostics) = create_pbr_pipeline_from(device, format, wgsl);
+    if !diagnostics.has_errors() {
+        return (pipeline, diagnostics, false);
+    }
+    let (fallback_pipeline, fallback_diagnostics) =
+        create_pbr_pipeline_from(device, format, PBR_FALLBACK_WGSL);
+    let mut diagnostics = diagnostics;
+    diagnostics.errors.extend(fallback_diagnostics.errors);
+    diagnostics.warnings.extend(fallback_diagnostics.warnings);
+    (fallback_pipeline, diagnostics, true)
+}
+
 fn upload_buffer(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1478,6 +2043,75 @@ fn prepare_skinned_draw(
                     offset: 0,
                     size: None,
                 }),
+            },
+        ],
+    });
+    Ok(DrawData {
+        vertex_buffer,
+        index_buffer,
+        bind_group,
+        index_count,
+    })
+}
+
+/// Uploads PBR vertex/index/uniform buffers and builds the
+/// three-binding bind group for one draw. `vertices` must already
+/// have passed [`validate_pbr_uvs`] (via `build_pbr_vertices`) and
+/// `uniforms` must come from `build_pbr_uniforms` on a validated
+/// draw; `texture` is the material's texture or the renderer's
+/// 1x1 white fallback (always bound, so the bind group is valid
+/// whether or not the shader samples this draw).
+fn prepare_pbr_draw(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bind_group_layout: &wgpu::BindGroupLayout,
+    vertices: &[PbrVertex],
+    indices: &[u32],
+    uniforms: &PbrUniforms,
+    texture: &SpriteTexture,
+) -> Result<DrawData, RenderError> {
+    let index_count = u32::try_from(indices.len())
+        .map_err(|_| RenderError::InvalidMesh("index count exceeds u32 range"))?;
+    let vertex_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi pbr vertices",
+        bytemuck::cast_slice(vertices),
+        wgpu::BufferUsages::VERTEX,
+    );
+    let index_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi pbr indices",
+        bytemuck::cast_slice(indices),
+        wgpu::BufferUsages::INDEX,
+    );
+    let uniform_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi pbr uniforms",
+        bytemuck::bytes_of(uniforms),
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("dabi pbr bind group"),
+        layout: bind_group_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform_buffer,
+                    offset: 0,
+                    size: Some(PBR_UNIFORM_BUFFER_SIZE),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(texture.view()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(texture.sampler()),
             },
         ],
     });
@@ -2784,6 +3418,326 @@ impl SpriteRenderer {
                 label: Some("dabi sprite batch offscreen encoder"),
             });
         self.draw_sprites(&mut encoder, &view, draws)?;
+
+        readback_texture(&self.device, &self.queue, encoder, &output, width, height)
+    }
+}
+
+/// Per-draw PBR material parameters for [`PbrMeshDraw`] (a
+/// function parameter in this slice, not scene material data:
+/// `dabi_asset_types::MaterialData` has no metallic/roughness
+/// fields yet, so callers supply them directly).
+///
+/// Validation at draw time (see `validate_pbr_material`): finite
+/// `metallic`/`roughness` outside `0..=1` are **clamped** into
+/// range at upload (documented decision — importers already
+/// validate `base_color_factor` to `0..=1`, but future
+/// metallic/roughness fields arrive unvalidated, and clamping is
+/// the tolerant glTF-style behaviour); non-finite
+/// metallic/roughness (or a non-finite `base_color_factor`
+/// component) reject the whole draw batch with
+/// [`RenderError::InvalidMesh`]. The shader additionally floors
+/// roughness at `0.045` for GGX stability.
+#[derive(Debug, Clone, Copy)]
+pub struct PbrMaterial<'a> {
+    /// Linear RGBA base-color factor: multiplies the sampled
+    /// texel when a texture is used (see `texture`), and supplies
+    /// the alpha otherwise (written as-is; blending is REPLACE).
+    pub base_color_factor: [f32; 4],
+    /// Metallic factor `0.0` (dielectric) ..= `1.0` (metal),
+    /// clamped at upload when finite and out of range.
+    pub metallic: f32,
+    /// Roughness factor `0.0` (mirror-smooth) ..= `1.0` (fully
+    /// rough), clamped at upload when finite and out of range
+    /// (and floored at `0.045` in the shader).
+    pub roughness: f32,
+    /// Optional base-color texture (must have been created on the
+    /// same device as the renderer). Sampled — multiplied into
+    /// `base_color_factor`, sRGB-decoded on sample — only when
+    /// `Some` **and** the drawn mesh `has_uvs()`; with no mesh UVs
+    /// the factor alone shades the mesh (the zero-padded UV
+    /// attribute exists but is not sampled), so a textured draw of
+    /// a UV-less mesh renders exactly like the untextured one.
+    pub texture: Option<&'a SpriteTexture>,
+}
+
+/// One non-skinned mesh in a PBR batch ([`PbrRenderer::draw_meshes_pbr`]
+/// / [`PbrRenderer::render_meshes_pbr_offscreen`]): the mesh and
+/// every per-draw input the PBR shader needs. Skinned PBR is
+/// deferred (documented limitation): there is deliberately no
+/// skin field — skinned meshes keep using the lambert-lite
+/// skinned pipeline.
+#[derive(Debug, Clone, Copy)]
+pub struct PbrMeshDraw<'a> {
+    /// Mesh to draw (validated by `validate_pbr_draw`).
+    pub mesh: &'a MeshData,
+    /// Model-view-projection for this mesh (clip space).
+    pub mvp: Mat4,
+    /// Model/world matrix: transforms positions to world space for
+    /// the view-direction computation (`model * position`).
+    pub model: Mat4,
+    /// Normal matrix: only the upper 3x3 is used in the shader, so
+    /// supply the inverse-transpose of `model`'s rotation/scale
+    /// (for a rigid `model` that is its rotation part, as a
+    /// `mat4x4`); a zero-length transformed normal falls back to
+    /// world `+Z` in the shader.
+    pub normal_matrix: Mat4,
+    /// World-space camera position (`xyz`); the shader computes
+    /// `V = normalize(camera_position - world_pos)` per fragment.
+    pub camera_position: [f32; 3],
+    /// Per-draw material parameters.
+    pub material: &'a PbrMaterial<'a>,
+}
+
+/// Metallic-roughness PBR renderer holding one PBR pipeline
+/// (non-skinned v1; see [`PBR_WGSL`] for the lighting model and
+/// its limitations: fixed lights, no IBL/tonemapping/normal
+/// maps/shadows).
+///
+/// The `wgpu` device/queue handles are cloned at construction
+/// (like [`SpriteRenderer`]), so the originating handles may be
+/// dropped afterwards; the pipeline is built once with checked
+/// compilation + magenta fallback, while per draw the
+/// vertex/index/uniform buffers and bind group are uploaded
+/// fresh (the same v1 per-draw allocation pattern as the mesh
+/// paths). An owned 1x1 white [`SpriteTexture`] is bound whenever
+/// a draw has no material texture, so every bind group is valid
+/// whether or not the shader samples a texture for that draw.
+pub struct PbrRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    format: wgpu::TextureFormat,
+    pipeline: PbrPipeline,
+    used_fallback_shader: bool,
+    shader_diagnostics: ShaderDiagnostics,
+    white_texture: SpriteTexture,
+}
+
+impl PbrRenderer {
+    /// Creates the renderer for the offscreen [`TARGET_FORMAT`]
+    /// (`Rgba8UnormSrgb`) from raw `wgpu` handles (cloned). Use
+    /// [`Self::new_for_format`] for a window surface format.
+    #[must_use]
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        Self::new_for_format(device, queue, TARGET_FORMAT)
+    }
+
+    /// Creates the renderer and its PBR pipeline for target
+    /// `format` (must match the views passed to
+    /// [`Self::draw_meshes_pbr`]; a mismatch is a `wgpu` validation
+    /// error at submit time, not a returned error). The pipeline
+    /// comes from `build_pbr_pipeline_with_fallback` over the
+    /// embedded [`PBR_WGSL`]; if it ever failed validation the
+    /// magenta [`PBR_FALLBACK_WGSL`] pipeline would be used and
+    /// observable via [`Self::fallback_active`] /
+    /// [`Self::diagnostics`]. Also creates the owned 1x1 white
+    /// fallback texture bound for texture-less draws.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if creating the constant 1x1 white fallback
+    /// texture fails its own validation, which constant valid
+    /// inputs (`1x1`, exactly 4 RGBA bytes) make unreachable.
+    #[must_use]
+    pub fn new_for_format(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        let device = device.clone();
+        let queue = queue.clone();
+        let (pipeline, shader_diagnostics, used_fallback_shader) =
+            build_pbr_pipeline_with_fallback(&device, format, PBR_WGSL);
+        // Constant 1x1 white inputs: `from_rgba8` cannot reject
+        // these (non-zero dims, exact RGBA length), so this expect
+        // is unreachable barring a bug in that validation itself.
+        let white_texture = SpriteTexture::from_rgba8(&device, &queue, 1, 1, &[255, 255, 255, 255])
+            .expect("constant 1x1 white texture inputs are valid");
+        Self {
+            device,
+            queue,
+            format,
+            pipeline,
+            used_fallback_shader,
+            shader_diagnostics,
+            white_texture,
+        }
+    }
+
+    /// `true` when this renderer's pipeline is the magenta
+    /// fallback because the real PBR shader failed validation at
+    /// creation time.
+    #[must_use]
+    pub fn fallback_active(&self) -> bool {
+        self.used_fallback_shader
+    }
+
+    /// Alias of [`Self::fallback_active`] (the mesh renderers'
+    /// accessor name).
+    #[must_use]
+    pub fn shader_fallback_active(&self) -> bool {
+        self.fallback_active()
+    }
+
+    /// Diagnostics from compiling this renderer's PBR shader.
+    /// Never hidden by fallback: when magenta is active these
+    /// carry the candidate's errors/warnings.
+    #[must_use]
+    pub fn diagnostics(&self) -> &ShaderDiagnostics {
+        &self.shader_diagnostics
+    }
+
+    /// Alias of [`Self::diagnostics`] (the mesh renderers'
+    /// accessor name).
+    #[must_use]
+    pub fn shader_diagnostics(&self) -> &ShaderDiagnostics {
+        self.diagnostics()
+    }
+
+    /// The render-target format this renderer's pipeline was
+    /// built for.
+    #[must_use]
+    pub fn target_format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    /// Uploads the buffers/bind group for one already-validated
+    /// draw (shared tail of the batch recording loop).
+    fn prepare_one(
+        &self,
+        draw: &PbrMeshDraw<'_>,
+        vertices: &[PbrVertex],
+    ) -> Result<DrawData, RenderError> {
+        // `draw` passed `validate_pbr_draw` before recording, so
+        // the material re-validation here (pure, cheap) stages the
+        // clamped factors for upload and cannot fail in practice;
+        // its error is still propagated rather than unwrapped.
+        let (metallic, roughness) = validate_pbr_material(draw.material)?;
+        let uniforms = build_pbr_uniforms(draw, metallic, roughness);
+        let texture = draw.material.texture.unwrap_or(&self.white_texture);
+        prepare_pbr_draw(
+            &self.device,
+            &self.queue,
+            &self.pipeline.bind_group_layout,
+            vertices,
+            &draw.mesh.indices,
+            &uniforms,
+            texture,
+        )
+    }
+
+    /// Records a batch of [`PbrMeshDraw`]s into the caller-supplied
+    /// `encoder` for the target `view` in **one** render pass (does
+    /// not submit).
+    ///
+    /// The single pass begins with `LoadOp::Clear(CLEAR_COLOR)` /
+    /// `StoreOp::Store`; each draw then uploads its
+    /// vertex/index/uniform buffers + bind group and draws indexed,
+    /// in slice order (no depth buffer, so later draws win where
+    /// they overlap — painter's order, as in the mesh/sprite
+    /// batches). An **empty** `draws` slice (or a draw whose mesh
+    /// has no indices) still records the clear pass / skips only
+    /// that draw. Every draw is validated on the CPU before
+    /// anything is recorded ([`validate_pbr_draw`]: mesh, UVs,
+    /// material — finite metallic/roughness clamped to `0..=1`,
+    /// non-finite rejected — and finite matrices/camera), so an
+    /// invalid draw anywhere in the batch returns `Err` with the
+    /// encoder untouched.
+    ///
+    /// * `view`'s format must equal [`Self::target_format`], and
+    ///   every material texture must have been created on the same
+    ///   device as this renderer.
+    /// * Cost: pipeline reused; buffers/bind group per draw (v1).
+    pub fn draw_meshes_pbr(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        draws: &[PbrMeshDraw<'_>],
+    ) -> Result<(), RenderError> {
+        for draw in draws {
+            validate_pbr_draw(draw)?;
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dabi pbr batch pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            for draw in draws {
+                if draw.mesh.positions.is_empty() || draw.mesh.indices.is_empty() {
+                    // Clear-only / skipped draw (as in `render_mesh`).
+                    continue;
+                }
+                // Validated above, so this rebuild cannot fail on
+                // mesh/UV grounds; the error is propagated, not
+                // unwrapped, regardless.
+                let vertices = build_pbr_vertices(draw.mesh)?;
+                let data = self.prepare_one(draw, &vertices)?;
+                pass.set_pipeline(&self.pipeline.pipeline);
+                pass.set_bind_group(0, &data.bind_group, &[]);
+                pass.set_vertex_buffer(0, data.vertex_buffer.slice(..));
+                pass.set_index_buffer(data.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..data.index_count, 0, 0..1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Renders a batch of [`PbrMeshDraw`]s offscreen in one pass
+    /// and reads the result back on the CPU (synchronous
+    /// convenience over [`Self::draw_meshes_pbr`] plus the shared
+    /// [`readback_texture`] tail — the same tail `render_mesh` and
+    /// the sprite paths use).
+    ///
+    /// `width`/`height` are target pixels (validated as in
+    /// `render_mesh`: non-zero and within device limits, else
+    /// [`RenderError::InvalidSize`]). The offscreen target uses
+    /// this renderer's [`Self::target_format`]; readback assumes a
+    /// 4-byte-per-pixel format like the default `Rgba8UnormSrgb`.
+    /// An empty `draws` slice yields a pure [`CLEAR_COLOR`] image
+    /// (the clear-only pass still records). Per-draw validation is
+    /// [`Self::draw_meshes_pbr`]'s, applied before any recording.
+    pub fn render_meshes_pbr_offscreen(
+        &self,
+        draws: &[PbrMeshDraw<'_>],
+        width: u32,
+        height: u32,
+    ) -> Result<RenderedImage, RenderError> {
+        validate_image_size(&self.device, width, height)?;
+
+        let output = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dabi pbr offscreen target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = output.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("dabi pbr offscreen encoder"),
+            });
+        self.draw_meshes_pbr(&mut encoder, &view, draws)?;
 
         readback_texture(&self.device, &self.queue, encoder, &output, width, height)
     }
@@ -4111,6 +5065,213 @@ mod tests {
             Some([255, 0, 255, 255]),
             "sprite fallback centre pixel must be opaque magenta"
         );
+    }
+
+    #[test]
+    fn pbr_wgsl_declares_mesh_bindings_and_fallback_keeps_them_alive() {
+        for wgsl in [PBR_WGSL, PBR_FALLBACK_WGSL] {
+            assert!(
+                wgsl.contains("@group(0) @binding(0) var<uniform> uniforms: Uniforms;"),
+                "{wgsl}"
+            );
+            assert!(wgsl.contains("var tex: texture_2d<f32>"), "{wgsl}");
+            assert!(wgsl.contains("var samp: sampler"), "{wgsl}");
+            assert!(wgsl.contains("@location(0) position: vec3<f32>"), "{wgsl}");
+            assert!(wgsl.contains("@location(1) normal: vec3<f32>"), "{wgsl}");
+            assert!(wgsl.contains("@location(2) uv: vec2<f32>"), "{wgsl}");
+        }
+        // The real shader carries the Cook-Torrance terms and both
+        // fixed light travel directions.
+        for needle in [
+            "distribution_ggx",
+            "geometry_schlick_ggx",
+            "fresnel_schlick",
+            "vec3<f32>(-0.45, -1.0, -0.35)",
+            "vec3<f32>(0.6, -0.4, 0.5)",
+            "textureSample(tex, samp, input.uv)",
+        ] {
+            assert!(PBR_WGSL.contains(needle), "PBR WGSL must contain {needle}");
+        }
+        // The fallback output is exact magenta and samples the
+        // texture weighted by 0.0 so the bindings stay alive.
+        assert!(PBR_FALLBACK_WGSL.contains("vec4<f32>(1.0, 0.0, 1.0, 1.0)"));
+        assert!(PBR_FALLBACK_WGSL.contains("sampled.r * 0.0"));
+        // Byte layouts the pipeline declares (also compile-time
+        // asserted at the definitions).
+        assert_eq!(core::mem::size_of::<PbrVertex>(), 32);
+        assert_eq!(core::mem::size_of::<PbrUniforms>(), 240);
+    }
+
+    #[test]
+    fn build_pbr_vertices_pads_uv_and_uses_present_uv() {
+        // No UVs: zero-padded (the attribute must always exist).
+        let vertices = build_pbr_vertices(&triangle_mesh()).expect("valid mesh without uvs");
+        assert_eq!(vertices.len(), 3);
+        assert_eq!(vertices[0].position, [-0.8, -0.8, 0.0]);
+        assert_eq!(vertices[0].normal, [0.0, 0.0, 1.0]);
+        assert_eq!(vertices[0].uv, [0.0, 0.0]);
+        // Present UVs are interleaved per vertex.
+        let mut mesh = triangle_mesh();
+        mesh.uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
+        let vertices = build_pbr_vertices(&mesh).expect("valid mesh with uvs");
+        assert_eq!(vertices[0].uv, [0.0, 0.0]);
+        assert_eq!(vertices[1].uv, [1.0, 0.0]);
+        assert_eq!(vertices[2].uv, [0.5, 1.0]);
+    }
+
+    #[test]
+    fn build_pbr_vertices_rejects_bad_uvs() {
+        // Non-empty but not parallel to positions.
+        let mut short = triangle_mesh();
+        short.uvs = vec![[0.0, 0.0]];
+        assert!(matches!(
+            build_pbr_vertices(&short),
+            Err(RenderError::InvalidMesh(_))
+        ));
+        // Non-finite UV component.
+        let mut nan = triangle_mesh();
+        nan.uvs = vec![[0.0, 0.0], [f32::NAN, 0.0], [0.0, 1.0]];
+        assert!(matches!(
+            build_pbr_vertices(&nan),
+            Err(RenderError::InvalidMesh(_))
+        ));
+    }
+
+    #[test]
+    fn validate_pbr_material_clamps_finite_and_rejects_non_finite() {
+        let material = |metallic: f32, roughness: f32| PbrMaterial {
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            metallic,
+            roughness,
+            texture: None,
+        };
+        // In range: exact pass-through.
+        assert_eq!(
+            validate_pbr_material(&material(0.25, 0.75)).expect("in-range material"),
+            (0.25, 0.75)
+        );
+        // Finite out of range: clamped (documented decision).
+        assert_eq!(
+            validate_pbr_material(&material(2.0, -1.0)).expect("finite material clamps"),
+            (1.0, 0.0)
+        );
+        assert_eq!(
+            validate_pbr_material(&material(-0.5, 7.0)).expect("finite material clamps"),
+            (0.0, 1.0)
+        );
+        // Non-finite metallic/roughness: rejected.
+        for (metallic, roughness) in [
+            (f32::NAN, 0.5),
+            (0.5, f32::NAN),
+            (f32::INFINITY, 0.5),
+            (0.5, f32::NEG_INFINITY),
+        ] {
+            assert!(
+                matches!(
+                    validate_pbr_material(&material(metallic, roughness)),
+                    Err(RenderError::InvalidMesh(_))
+                ),
+                "metallic={metallic} roughness={roughness} must be rejected"
+            );
+        }
+        // Non-finite base-color factor component: rejected.
+        let mut bad_factor = material(0.0, 0.5);
+        bad_factor.base_color_factor[1] = f32::NAN;
+        assert!(matches!(
+            validate_pbr_material(&bad_factor),
+            Err(RenderError::InvalidMesh(_))
+        ));
+    }
+
+    #[test]
+    fn pbr_good_wgsl_builds_without_fallback() {
+        let Some(gpu) = request_test_gpu() else {
+            return;
+        };
+        let (_pipeline, diagnostics, used_fallback) =
+            build_pbr_pipeline_with_fallback(gpu.device(), TARGET_FORMAT, PBR_WGSL);
+        eprintln!("good PBR WGSL diagnostics: {diagnostics:?}");
+        assert!(!used_fallback, "valid PBR WGSL must not use the fallback");
+        assert!(
+            !diagnostics.has_errors(),
+            "valid PBR WGSL reported errors: {:?}",
+            diagnostics.errors
+        );
+    }
+
+    #[test]
+    fn pbr_bad_wgsl_builds_fallback_and_renders_magenta() {
+        let Some(gpu) = request_test_gpu() else {
+            return;
+        };
+        let (pipeline, diagnostics, used_fallback) =
+            build_pbr_pipeline_with_fallback(gpu.device(), TARGET_FORMAT, BAD_WGSL);
+        eprintln!(
+            "injected bad PBR WGSL diagnostics — errors={:?} warnings={:?}",
+            diagnostics.errors, diagnostics.warnings
+        );
+        assert!(used_fallback, "invalid PBR WGSL must use the fallback");
+        assert!(
+            diagnostics.has_errors(),
+            "invalid PBR WGSL must produce error diagnostics"
+        );
+        // Render through the fallback pipeline (constructed
+        // directly: same-module test can set the private fields)
+        // to prove the full PBR bind group (uniform + white
+        // fallback texture/sampler) is accepted by it and the
+        // mesh renders magenta.
+        let white_texture =
+            SpriteTexture::from_rgba8(gpu.device(), gpu.queue(), 1, 1, &[255, 255, 255, 255])
+                .expect("white fallback texture");
+        let renderer = PbrRenderer {
+            device: gpu.device().clone(),
+            queue: gpu.queue().clone(),
+            format: TARGET_FORMAT,
+            pipeline,
+            used_fallback_shader: used_fallback,
+            shader_diagnostics: diagnostics,
+            white_texture,
+        };
+        assert!(renderer.fallback_active() && renderer.shader_fallback_active());
+        assert!(renderer.diagnostics().has_errors());
+        let mesh = triangle_mesh();
+        let material = PbrMaterial {
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            metallic: 0.0,
+            roughness: 0.9,
+            texture: None,
+        };
+        let draw = PbrMeshDraw {
+            mesh: &mesh,
+            mvp: Mat4::IDENTITY,
+            model: Mat4::IDENTITY,
+            normal_matrix: Mat4::IDENTITY,
+            camera_position: [0.0, 0.0, 5.0],
+            material: &material,
+        };
+        let image = renderer
+            .render_meshes_pbr_offscreen(&[draw], 64, 64)
+            .expect("fallback PBR render");
+        assert_eq!(
+            image.pixel(32, 32),
+            Some([255, 0, 255, 255]),
+            "PBR fallback centre pixel must be opaque magenta"
+        );
+    }
+
+    #[test]
+    fn pbr_renderer_real_shader_has_no_fallback() {
+        let Some(gpu) = request_test_gpu() else {
+            return;
+        };
+        let renderer = PbrRenderer::new(gpu.device(), gpu.queue());
+        assert!(!renderer.fallback_active() && !renderer.shader_fallback_active());
+        assert!(
+            !renderer.diagnostics().has_errors(),
+            "real PBR WGSL must have no error diagnostics: {:?}",
+            renderer.diagnostics()
+        );
+        assert_eq!(renderer.target_format(), TARGET_FORMAT);
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //!   Viewport-size/orbit limitation below), and an optional model-load
 //!   error shown in the UI.
 //! - [`draw_editor_ui`]: one `egui_dock` dock area (see
-//!   [`initial_dock_state`]) with four real tabs — **Viewport** (the
+//!   [`initial_dock_state`]) with five real tabs — **Viewport** (the
 //!   rendered mesh image with drag-to-orbit when the host supplies a
 //!   viewport texture id (Alt+drag instead translates the mesh node
 //!   in the camera plane, feeding the undo journal — see
@@ -62,7 +62,21 @@
 //!   never touches the canonical scene. There is **no hot reload**
 //!   in the editor panel v1 (re-clicking Run re-reads and re-runs
 //!   the file on the same host; `register_module` is not used).
-//!   See
+//!   **AI** (Phase 7 first visible AI, ASK mode v1): a prompt field +
+//!   Ask over an OpenAI-compatible endpoint configured from the
+//!   environment ([`ai_env_config`]: `DABI_AI_ENDPOINT` /
+//!   `DABI_AI_MODEL` / `DABI_AI_API_KEY`, documented defaults below).
+//!   Ask only *sets* [`AiPanelState::spawn_request`]; the windowed
+//!   host consumes it after the UI pass, clones a scene snapshot into
+//!   a read-only [`SceneReadExecutor`], and runs
+//!   [`dabi_ai_protocol::AiRunner`] on a worker thread under a
+//!   read-only auto-approve policy (stage+ tools are rejected by the
+//!   runner and unavailable in the executor). Events flow back over
+//!   an `mpsc` channel and are folded by [`handle_ai_completion`].
+//!   The HTTP call blocks the worker thread (30 s provider timeout),
+//!   not the UI; the executor's scene snapshot is frozen at Ask time
+//!   (like the PIE/script isolated worlds, it never mutates the
+//!   canonical scene). See
 //!   [`apply_orbit_drag`] / [`orbit_mvp`] / [`viewport_mvp`] for the
 //!   viewport orbit.
 //! - [`load_scene`]: GLB-only v1 scene loading (other formats arrive
@@ -266,8 +280,8 @@
 //!   revision bumps on every commit (execute/undo/redo), the
 //!   generation only on a whole-scene replacement/apply.
 //! - **Docking (real, in-memory only)**: [`EditorState::dock_state`]
-//!   starts as [`initial_dock_state`] — Viewport, Hierarchy, Inspector
-//!   and Assets as tabs of one leaf (Viewport active first); users can drag/split/undock
+//!   starts as [`initial_dock_state`] — Viewport, Hierarchy, Inspector,
+//!   Assets and AI as tabs of one leaf (Viewport active first); users can drag/split/undock
 //!   tabs via `egui_dock` 0.23 (its MIT-only license is recorded in
 //!   ADR-0008). The layout is **not persisted**: a restart returns to
 //!   the initial state. Closing a tab removes it from the dock state
@@ -324,6 +338,16 @@
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
+/// AI protocol types the host (`main.rs`) drives the ASK panel with,
+/// re-exported so the binary needs no second direct naming path for
+/// the runner/provider contract it spawns threads from. The editor
+/// lib itself uses the same names internally.
+pub use dabi_ai_protocol::{
+    AiEvent, AiProvider, AiRunId, AiRunRequest, AiRunner, ApprovalPolicy, CancellationToken,
+    ChatMessage, ChatRole, ModelConfig, OpenAiCompatibleProvider, ProtocolError, RunnerLimits,
+    RunnerOutcome, ToolCall, ToolCatalog, ToolExecutor, ToolResult, ToolSpec, UsageReport,
+    default_catalog,
+};
 use dabi_asset_types::{AnimClip, CanonicalScene, MeshData, NodeData, SkinData};
 use dabi_commands::{
     CommandContext, CommandJournal, DynCommand, Permission, Transaction, TransactionReceipt,
@@ -378,10 +402,13 @@ pub enum EditorTab {
     /// Directory of `.glb` and `.dabiscene` files; clicking an entry
     /// loads that scene.
     Assets,
+    /// ASK-mode AI assistant over the loaded scene (read-only tools;
+    /// see [`SceneReadExecutor`]).
+    Ai,
 }
 
-/// Fresh dock layout: all four tabs in the main surface's root leaf,
-/// in the order `[Viewport, Hierarchy, Inspector, Assets]`.
+/// Fresh dock layout: all five tabs in the main surface's root leaf,
+/// in the order `[Viewport, Hierarchy, Inspector, Assets, Ai]`.
 /// `egui_dock`'s `Tree::new` makes tab index 0 active, so the Viewport
 /// content shows first and Hierarchy/Inspector/Assets are one tab
 /// click (or drag/split) away. In-memory only: nothing persists this
@@ -393,6 +420,7 @@ pub fn initial_dock_state() -> egui_dock::DockState<EditorTab> {
         EditorTab::Hierarchy,
         EditorTab::Inspector,
         EditorTab::Assets,
+        EditorTab::Ai,
     ])
 }
 
@@ -493,7 +521,7 @@ pub struct EditorState {
     /// Dock layout (tabs/splits/windows), mutated by `egui_dock` while
     /// [`draw_editor_ui`] runs. Starts as [`initial_dock_state`]; a
     /// tab the user closes is removed here and cannot be reopened in
-    /// v1 (no reopen UI; restart restores all four tabs).
+    /// v1 (no reopen UI; restart restores all five tabs).
     pub dock_state: egui_dock::DockState<EditorTab>,
     /// Animation transport state (clip selection + play/pause + time
     /// in seconds); advanced per frame by [`advance_playback`] from
@@ -605,6 +633,13 @@ pub struct EditorState {
     /// host (`main.rs`), not here — it is not `Clone` (Lua state +
     /// worker thread).
     pub script_run_request: Option<PathBuf>,
+    /// AI tab panel state (Phase 7 ASK mode): prompt draft, status,
+    /// capped output lines, running flag, cancellation token, and
+    /// the pending spawn request the windowed host consumes after
+    /// the UI pass (see [`AiPanelState`] / [`SceneReadExecutor`]).
+    /// Pure UI-boundary state like the rest of this struct: the
+    /// worker thread + channel live in the host (`main.rs`).
+    pub ai: AiPanelState,
 }
 
 /// Animation playback transport state. Pure data (seconds + indices);
@@ -674,6 +709,7 @@ impl EditorState {
             script_status: None,
             selected_script: None,
             script_run_request: None,
+            ai: AiPanelState::new(),
         }
     }
 
@@ -4381,6 +4417,544 @@ pub fn handle_script_run_request(
     true
 }
 
+/// Default AI endpoint when `DABI_AI_ENDPOINT` is unset: a local
+/// Ollama OpenAI-compatible server (no API key needed).
+pub const AI_DEFAULT_ENDPOINT: &str = "http://127.0.0.1:11434/v1";
+/// Default model for a local/non-OpenAI endpoint when
+/// `DABI_AI_MODEL` is unset.
+pub const AI_DEFAULT_LOCAL_MODEL: &str = "llama3.1";
+/// Default model for an `openai.com` endpoint when `DABI_AI_MODEL`
+/// is unset (a remote endpoint additionally requires
+/// `DABI_AI_API_KEY`, see [`build_provider`]).
+pub const AI_DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
+
+/// Maximum retained AI panel output lines (drop-oldest).
+pub const AI_OUTPUT_LINE_CAP: usize = 100;
+/// Default `logs.query` limit when the call carries none.
+pub const AI_LOGS_DEFAULT_LIMIT: usize = 20;
+
+/// Environment-derived AI endpoint configuration for the AI tab.
+/// The API key itself is deliberately **not** stored here — only
+/// whether one is present ([`Self::api_key_present`]) — so this
+/// struct is safe to display/log; [`build_provider`] takes the key
+/// separately at construction time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiEnvConfig {
+    /// Endpoint base URL (`DABI_AI_ENDPOINT`, else
+    /// [`AI_DEFAULT_ENDPOINT`]).
+    pub endpoint: String,
+    /// Model name (`DABI_AI_MODEL`, else [`AI_DEFAULT_OPENAI_MODEL`]
+    /// for an `openai.com` endpoint, else
+    /// [`AI_DEFAULT_LOCAL_MODEL`]).
+    pub model: String,
+    /// Whether `DABI_AI_API_KEY` was set to a non-empty value.
+    pub api_key_present: bool,
+    /// Whether the endpoint host is loopback (string heuristic, see
+    /// [`ai_env_config`]).
+    pub local_only: bool,
+}
+
+/// Whether `endpoint`'s host is loopback, by a documented string
+/// heuristic (not full URL parsing): strip an optional
+/// `scheme://`, drop any `userinfo@`, take the authority up to the
+/// first `/`, strip brackets for `[::1]`-style literals, then the
+/// host is the part before the first `:` — loopback iff it is
+/// `127.0.0.1`, `localhost`, or `::1`.
+fn endpoint_is_loopback(endpoint: &str) -> bool {
+    let lower = endpoint.to_ascii_lowercase();
+    let after_scheme = lower.split("://").nth(1).unwrap_or(lower.as_str());
+    let authority = after_scheme.split('/').next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = if let Some(stripped) = host_port.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Build an [`AiEnvConfig`] from an injected environment getter
+/// (`std::env::var`-shaped; tests inject a map, the UI/host pass
+/// the real environment):
+///
+/// - `endpoint`: `DABI_AI_ENDPOINT` (non-empty), else
+///   [`AI_DEFAULT_ENDPOINT`].
+/// - `model`: `DABI_AI_MODEL` (non-empty), else
+///   [`AI_DEFAULT_OPENAI_MODEL`] when `endpoint` contains
+///   `openai.com`, else [`AI_DEFAULT_LOCAL_MODEL`].
+/// - `api_key_present`: `DABI_AI_API_KEY` set and non-empty after
+///   trimming (the key value itself is never retained).
+/// - `local_only`: [`endpoint_is_loopback`] on the resolved
+///   endpoint.
+#[must_use]
+pub fn ai_env_config(getenv: impl Fn(&str) -> Option<String>) -> AiEnvConfig {
+    let endpoint = getenv("DABI_AI_ENDPOINT")
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| AI_DEFAULT_ENDPOINT.to_owned());
+    let model = getenv("DABI_AI_MODEL")
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            if endpoint.contains("openai.com") {
+                AI_DEFAULT_OPENAI_MODEL.to_owned()
+            } else {
+                AI_DEFAULT_LOCAL_MODEL.to_owned()
+            }
+        });
+    let api_key_present = getenv("DABI_AI_API_KEY").is_some_and(|key| !key.trim().is_empty());
+    let local_only = endpoint_is_loopback(&endpoint);
+    AiEnvConfig {
+        endpoint,
+        model,
+        api_key_present,
+        local_only,
+    }
+}
+
+/// One-line display summary of an [`AiEnvConfig`]:
+/// `endpoint <e> · model <m> · key <set|none> · local|remote`.
+/// Never contains the API key value.
+#[must_use]
+pub fn ai_env_summary(cfg: &AiEnvConfig) -> String {
+    format!(
+        "endpoint {} · model {} · key {} · {}",
+        cfg.endpoint,
+        cfg.model,
+        if cfg.api_key_present { "set" } else { "none" },
+        if cfg.local_only { "local" } else { "remote" }
+    )
+}
+
+/// Build the boxed OpenAI-compatible provider for `cfg` from an
+/// optional API key. An `openai.com` endpoint with no (or an
+/// empty/whitespace) key is an `Err` — a remote endpoint must never
+/// silently run keyless; any other endpoint accepts `None` (local
+/// servers such as Ollama need no key). Construction is pure: no
+/// network call happens here.
+pub fn build_provider(
+    cfg: &AiEnvConfig,
+    api_key: Option<String>,
+) -> Result<Box<dyn AiProvider>, String> {
+    let api_key = api_key.filter(|key| !key.trim().is_empty());
+    if cfg.endpoint.contains("openai.com") && api_key.is_none() {
+        return Err("API key required for remote endpoint (set DABI_AI_API_KEY)".to_owned());
+    }
+    Ok(Box::new(OpenAiCompatibleProvider::new(api_key)))
+}
+
+/// Build the [`AiRunRequest`] for one ASK-mode prompt against
+/// `cfg`: run id `AiRunId(1)` (v1 runs one Ask at a time; the
+/// runner's proposal bookkeeping is internal), the catalog's tool
+/// specs cloned as the initial tool list (the runner overwrites
+/// `tools` from its own catalog every round), and a single user
+/// message carrying `prompt`.
+#[must_use]
+pub fn build_ai_run_request(cfg: &AiEnvConfig, prompt: &str) -> AiRunRequest {
+    AiRunRequest {
+        run_id: AiRunId(1),
+        model: ModelConfig {
+            provider_id: dabi_ai_protocol::provider::PROVIDER_ID.to_owned(),
+            model: cfg.model.clone(),
+            endpoint: cfg.endpoint.clone(),
+            local_only: cfg.local_only,
+        },
+        messages: vec![ChatMessage {
+            role: ChatRole::User,
+            content: prompt.to_owned(),
+        }],
+        tools: default_catalog().list().into_iter().cloned().collect(),
+    }
+}
+
+/// The static `MeshData` field list `schema.describe` returns for
+/// `"mesh"` (the canonical mesh struct's fields, in declaration
+/// order).
+pub const AI_MESH_SCHEMA_FIELDS: [&str; 10] = [
+    "name",
+    "positions",
+    "normals",
+    "indices",
+    "bounds_min",
+    "bounds_max",
+    "uvs",
+    "material",
+    "joint_indices",
+    "joint_weights",
+];
+
+/// Read-only [`ToolExecutor`] over a frozen snapshot of the loaded
+/// scene (Phase 7 ASK mode v1). The snapshot is cloned at Ask time
+/// by the host, so a run never observes (or mutates) the live
+/// canonical scene, and `script_logs` are the editor's captured
+/// `dabi.log` lines at Ask time (the script world's own ECS state
+/// is separate — only its log lines cross over).
+///
+/// Tools (every outcome is an in-band `Ok(ToolResult)`; `ok: false`
+/// results carry the error in both `output.error` and `error`):
+///
+/// - `scene.inspect` → scene counts object (see
+///   `scene_counts_json`).
+/// - `project.describe` → `{scene_name, source_file, mesh_count}`.
+/// - `asset.inspect {index}` (a numeric-string `index`/`asset_id`
+///   also parses) → one mesh's `{name, vertices, triangles,
+///   bounds_min, bounds_max, material}`, or `ok: false` with
+///   `"mesh index out of range"`.
+/// - `schema.describe {type}` (`schema` accepted as an alias) →
+///   `"scene"` the counts object, `"mesh"` the static
+///   [`AI_MESH_SCHEMA_FIELDS`] array, anything else `ok: false`.
+/// - `logs.query {limit?}` → the last `limit` script log lines as
+///   a JSON string array (default [`AI_LOGS_DEFAULT_LIMIT`],
+///   clamped `1..=100`).
+/// - any other tool → `ok: false`,
+///   `"tool not available in ASK mode: <name>"` (stage/execution
+///   tools never reach execution under the ASK policy anyway; this
+///   is the executor-side backstop).
+pub struct SceneReadExecutor {
+    /// Frozen scene snapshot taken at Ask time.
+    pub scene: CanonicalScene,
+    /// Display name of the file the snapshot was loaded from
+    /// (the source path's file name; see [`Self::from_loaded`]).
+    pub source_file_name: String,
+    /// Script log lines captured at Ask time, oldest first.
+    pub script_logs: Vec<String>,
+}
+
+impl SceneReadExecutor {
+    /// Snapshot executor from a loaded scene: clones
+    /// `loaded.scene`, derives `source_file_name` from
+    /// `loaded.source_path`'s file name (falling back to the full
+    /// lossy path), and takes the given script logs.
+    #[must_use]
+    pub fn from_loaded(loaded: &LoadedScene, script_logs: Vec<String>) -> Self {
+        let source_file_name = loaded
+            .source_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map_or_else(
+                || loaded.source_path.to_string_lossy().into_owned(),
+                str::to_owned,
+            );
+        Self {
+            scene: loaded.scene.clone(),
+            source_file_name,
+            script_logs,
+        }
+    }
+}
+
+/// Scene counts object shared by `scene.inspect` and
+/// `schema.describe` (`"scene"`): name plus per-collection counts
+/// and the total triangle count (saturating sum).
+fn scene_counts_json(scene: &CanonicalScene) -> serde_json::Value {
+    let triangles = scene.meshes.iter().fold(0_usize, |acc, mesh| {
+        acc.saturating_add(mesh.triangle_count())
+    });
+    serde_json::json!({
+        "name": scene.name,
+        "meshes": scene.meshes.len(),
+        "nodes": scene.nodes.len(),
+        "triangles": triangles,
+        "materials": scene.materials.len(),
+        "textures": scene.textures.len(),
+        "animations": scene.animations.len(),
+        "skins": scene.skins.len(),
+        "audios": scene.audios.len(),
+        "bodies": scene.bodies.len(),
+    })
+}
+
+/// Successful in-band tool result (`error: None`).
+fn ai_tool_ok(call: &ToolCall, output: serde_json::Value) -> ToolResult {
+    ToolResult {
+        call_id: call.id.clone(),
+        ok: true,
+        output,
+        error: None,
+    }
+}
+
+/// Failed in-band tool result: the message appears both as
+/// `output.error` and as the result's `error` field (the runner
+/// feeds the whole result JSON back to the model).
+fn ai_tool_error(call: &ToolCall, message: String) -> ToolResult {
+    ToolResult {
+        call_id: call.id.clone(),
+        ok: false,
+        output: serde_json::json!({ "error": message.clone() }),
+        error: Some(message),
+    }
+}
+
+/// Mesh index from `asset.inspect` arguments: a non-negative
+/// integer (or a numeric string) under `index`, else under
+/// `asset_id` (the catalog schema's name). `None` when neither
+/// parses.
+fn ai_mesh_index_arg(arguments: &serde_json::Value) -> Option<usize> {
+    for key in ["index", "asset_id"] {
+        let Some(value) = arguments.get(key) else {
+            continue;
+        };
+        if let Some(index) = value.as_u64() {
+            return usize::try_from(index).ok();
+        }
+        if let Some(index) = value.as_i64()
+            && index >= 0
+        {
+            return usize::try_from(index).ok();
+        }
+        if let Some(text) = value.as_str()
+            && let Ok(index) = text.trim().parse::<usize>()
+        {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// Effective `logs.query` limit: the `limit` argument (integer;
+/// an unsigned value above `i64::MAX` saturates) or
+/// [`AI_LOGS_DEFAULT_LIMIT`], clamped into `1..=100`.
+fn ai_logs_limit(arguments: &serde_json::Value) -> usize {
+    let value = arguments.get("limit");
+    let raw = value
+        .and_then(serde_json::Value::as_i64)
+        .or_else(|| {
+            value
+                .and_then(serde_json::Value::as_u64)
+                .map(|n| i64::try_from(n).unwrap_or(i64::MAX))
+        })
+        .unwrap_or(i64::try_from(AI_LOGS_DEFAULT_LIMIT).unwrap_or(20));
+    usize::try_from(raw.clamp(1, 100)).unwrap_or(100)
+}
+
+impl ToolExecutor for SceneReadExecutor {
+    /// Dispatch by tool name (see the type docs). The `spec`
+    /// parameter is unused: ASK-mode availability is decided by
+    /// name here, and the runner has already applied the approval
+    /// policy before any call reaches the executor.
+    fn execute(&mut self, call: &ToolCall, _spec: &ToolSpec) -> Result<ToolResult, ProtocolError> {
+        Ok(match call.tool.as_str() {
+            "scene.inspect" => ai_tool_ok(call, scene_counts_json(&self.scene)),
+            "project.describe" => ai_tool_ok(
+                call,
+                serde_json::json!({
+                    "scene_name": self.scene.name,
+                    "source_file": self.source_file_name,
+                    "mesh_count": self.scene.meshes.len(),
+                }),
+            ),
+            "asset.inspect" => {
+                let mesh = ai_mesh_index_arg(&call.arguments)
+                    .and_then(|index| self.scene.meshes.get(index));
+                match mesh {
+                    Some(mesh) => ai_tool_ok(
+                        call,
+                        serde_json::json!({
+                            "name": mesh.name,
+                            "vertices": mesh.vertex_count(),
+                            "triangles": mesh.triangle_count(),
+                            "bounds_min": mesh.bounds_min,
+                            "bounds_max": mesh.bounds_max,
+                            "material": mesh.material,
+                        }),
+                    ),
+                    None => ai_tool_error(call, "mesh index out of range".to_owned()),
+                }
+            }
+            "schema.describe" => {
+                let kind = call
+                    .arguments
+                    .get("type")
+                    .or_else(|| call.arguments.get("schema"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match kind {
+                    "scene" => ai_tool_ok(call, scene_counts_json(&self.scene)),
+                    "mesh" => ai_tool_ok(call, serde_json::json!(AI_MESH_SCHEMA_FIELDS)),
+                    "" => ai_tool_error(call, "missing schema type".to_owned()),
+                    other => ai_tool_error(call, format!("unknown schema type: {other}")),
+                }
+            }
+            "logs.query" => {
+                let limit = ai_logs_limit(&call.arguments);
+                let start = self.script_logs.len().saturating_sub(limit);
+                ai_tool_ok(call, serde_json::json!(&self.script_logs[start..]))
+            }
+            other => ai_tool_error(call, format!("tool not available in ASK mode: {other}")),
+        })
+    }
+}
+
+/// One pending ASK-mode run requested by the AI tab's Ask button
+/// during a UI pass. The windowed host consumes it (see
+/// [`EditorState::ai`]) and spawns the worker thread; lib-side
+/// drawing never spawns threads itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiSpawnRequest {
+    /// The prompt text exactly as submitted (trimmed by the UI).
+    pub prompt: String,
+}
+
+/// AI tab panel state (Phase 7 ASK mode v1). Pure UI-boundary
+/// state: the worker thread and its `mpsc` channel live in the
+/// host (`main.rs`), which folds [`AiWorkerMsg`]s back in through
+/// [`handle_ai_completion`].
+#[derive(Debug, Clone)]
+pub struct AiPanelState {
+    /// Prompt text being edited in the AI tab's single-line field.
+    pub prompt_draft: String,
+    /// Latest status text (running/done/cancelled/failed…), shown
+    /// under the prompt row. `None` before the first Ask.
+    pub status: Option<String>,
+    /// Transcript lines (the user's prompts plus one formatted
+    /// line per run event), capped at [`AI_OUTPUT_LINE_CAP`]
+    /// (drop-oldest); the tab shows the last 12.
+    pub output_lines: Vec<String>,
+    /// Whether a run is currently in flight (set by the Ask
+    /// button, cleared by [`handle_ai_completion`] on `Done`).
+    pub running: bool,
+    /// Cancellation token for the in-flight run (a clone is also
+    /// held by the host's worker thread); the Cancel button
+    /// cancels through this clone. Cleared on `Done`.
+    pub cancel_token: Option<CancellationToken>,
+    /// Pending spawn request set by the Ask button during the
+    /// current UI pass; the windowed host takes it after the pass
+    /// (1-frame transition, like the PIE/script flags) and spawns
+    /// the runner thread with it. `None` when no Ask is pending.
+    pub spawn_request: Option<AiSpawnRequest>,
+}
+
+impl Default for AiPanelState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AiPanelState {
+    /// Fresh panel state: empty draft/transcript, not running.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            prompt_draft: String::new(),
+            status: None,
+            output_lines: Vec::new(),
+            running: false,
+            cancel_token: None,
+            spawn_request: None,
+        }
+    }
+
+    /// Whether the Ask button is enabled (see [`can_ask`]).
+    #[must_use]
+    pub fn can_ask(&self) -> bool {
+        can_ask(self)
+    }
+}
+
+/// Whether an Ask may start from `panel`: not already running and
+/// the prompt draft is non-empty after trimming. Pure gate shared
+/// by the Ask button's enabled state and tests.
+#[must_use]
+pub fn can_ask(panel: &AiPanelState) -> bool {
+    !panel.running && !panel.prompt_draft.trim().is_empty()
+}
+
+/// One message from the ASK worker thread back to the UI thread:
+/// a forwarded run [`AiEvent`], or the run's terminal outcome
+/// (`Err` carries the stringified [`ProtocolError`] / provider
+/// construction failure — the worker maps at the send site so the
+/// channel payload stays a plain `String`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AiWorkerMsg {
+    /// A run event, forwarded verbatim from the runner's event
+    /// sink (owned value moved into the channel; no clone of the
+    /// event is needed worker-side beyond the channel send).
+    Event(AiEvent),
+    /// The run finished: `Ok` carries the [`RunnerOutcome`]
+    /// (which is `Debug`, so it crosses the channel as-is);
+    /// `Err` carries a human-readable failure string.
+    Done(Result<RunnerOutcome, String>),
+}
+
+/// Append one transcript line to `panel`, dropping oldest past
+/// [`AI_OUTPUT_LINE_CAP`].
+fn push_ai_output_line(panel: &mut AiPanelState, line: String) {
+    panel.output_lines.push(line);
+    let excess = panel.output_lines.len().saturating_sub(AI_OUTPUT_LINE_CAP);
+    if excess > 0 {
+        panel.output_lines.drain(..excess);
+    }
+}
+
+/// One-line transcript rendering of a run event (pinned strings):
+///
+/// - `ToolProposed` → `proposed: <tool>(<arguments JSON>)`
+/// - `ToolStaged` → `staged: <call_id>`
+/// - `ToolApproved` → `approved: <call_id>`
+/// - `ToolRejected` → `rejected: <call_id>`
+/// - `ToolExecuted` → `executed: <call_id> ok=<true|false>`
+/// - `RunStarted` → `run started`
+/// - `RunFinished` → `run finished (see status)`
+#[must_use]
+pub fn format_ai_event_line(event: &AiEvent) -> String {
+    match event {
+        AiEvent::RunStarted { .. } => "run started".to_owned(),
+        AiEvent::ToolProposed { call } => {
+            format!("proposed: {}({})", call.tool, call.arguments)
+        }
+        AiEvent::ToolStaged { call_id } => format!("staged: {call_id}"),
+        AiEvent::ToolApproved { call_id } => format!("approved: {call_id}"),
+        AiEvent::ToolRejected { call_id } => format!("rejected: {call_id}"),
+        AiEvent::ToolExecuted { result } => {
+            format!("executed: {} ok={}", result.call_id, result.ok)
+        }
+        AiEvent::RunFinished { .. } => "run finished (see status)".to_owned(),
+    }
+}
+
+/// Status-line rendering of a finished run's [`RunnerOutcome`]:
+/// `done: <prompt> prompt / <completion> completion tokens`,
+/// `cancelled`, or `budget exhausted: <reason>`. The windowed
+/// host/worker may stringify outcomes with exactly this fn so the
+/// status text has one definition.
+#[must_use]
+pub fn format_runner_outcome(outcome: &RunnerOutcome) -> String {
+    match outcome {
+        RunnerOutcome::Completed { usage } => format!(
+            "done: {} prompt / {} completion tokens",
+            usage.prompt_tokens, usage.completion_tokens
+        ),
+        RunnerOutcome::BudgetExhausted { reason } => {
+            format!("budget exhausted: {reason}")
+        }
+        RunnerOutcome::Cancelled => "cancelled".to_owned(),
+    }
+}
+
+/// Pure reducer folding one worker message into the panel state:
+/// `Event` appends its [`format_ai_event_line`] (capped);
+/// `Done(Ok(outcome))` ends the run (`running = false`, token
+/// cleared, status from [`format_runner_outcome`]);
+/// `Done(Err(e))` ends it with status `failed: <e>`. The host's
+/// per-frame channel poll calls exactly this (see `main.rs`).
+pub fn handle_ai_completion(panel: &mut AiPanelState, msg: AiWorkerMsg) {
+    match msg {
+        AiWorkerMsg::Event(event) => {
+            let line = format_ai_event_line(&event);
+            push_ai_output_line(panel, line);
+        }
+        AiWorkerMsg::Done(Ok(outcome)) => {
+            panel.running = false;
+            panel.cancel_token = None;
+            panel.status = Some(format_runner_outcome(&outcome));
+        }
+        AiWorkerMsg::Done(Err(error)) => {
+            panel.running = false;
+            panel.cancel_token = None;
+            panel.status = Some(format!("failed: {error}"));
+        }
+    }
+}
+
 /// Apply one Assets-tab load attempt to the document's loaded
 /// slot.
 ///
@@ -5574,6 +6148,59 @@ impl EditorViewer<'_> {
             }
         }
     }
+
+    /// Draw the AI tab (Phase 7 ASK mode v1): the environment
+    /// summary line, the single-line prompt field, the Ask/Cancel
+    /// row, the status label, and the last 12 transcript lines.
+    ///
+    /// Ask only *records intent* — `running`/`status` flip here and
+    /// [`AiPanelState::spawn_request`] is set; spawning the worker
+    /// thread (which needs a scene clone + provider construction)
+    /// is the windowed host's job after this UI pass (see
+    /// `main.rs`). The environment is re-read once per draw via
+    /// `std::env::var` (v1: a handful of getenv calls per frame is
+    /// acceptable, and edits to the environment apply without a
+    /// restart showing the new summary; the pure
+    /// [`ai_env_config`] logic is unit-tested with an injected
+    /// getter separately).
+    fn draw_ai_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("AI assistant — ASK mode");
+        let cfg = ai_env_config(|name| std::env::var(name).ok());
+        ui.label(ai_env_summary(&cfg));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.state.ai.prompt_draft)
+                .hint_text("Ask about the loaded scene…"),
+        );
+        ui.horizontal(|ui| {
+            let ask_enabled = can_ask(&self.state.ai);
+            if ui
+                .add_enabled(ask_enabled, egui::Button::new("Ask"))
+                .clicked()
+            {
+                let prompt = self.state.ai.prompt_draft.trim().to_owned();
+                self.state.ai.running = true;
+                self.state.ai.status = Some("running…".to_owned());
+                push_ai_output_line(&mut self.state.ai, format!("you: {prompt}"));
+                self.state.ai.spawn_request = Some(AiSpawnRequest { prompt });
+            }
+            if self.state.ai.running && ui.button("Cancel").clicked() {
+                if let Some(token) = &self.state.ai.cancel_token {
+                    token.cancel();
+                }
+                self.state.ai.status = Some("cancelling…".to_owned());
+            }
+        });
+        if let Some(status) = &self.state.ai.status {
+            ui.label(status.as_str());
+        }
+        // Last 12 transcript lines, oldest first, monospace (the
+        // panel retains up to `AI_OUTPUT_LINE_CAP`).
+        let start = self.state.ai.output_lines.len().saturating_sub(12);
+        for line in &self.state.ai.output_lines[start..] {
+            ui.label(egui::RichText::new(line.clone()).monospace().size(11.0));
+        }
+        ui.label("ASK mode: read-only tools auto-approved; other tools are rejected");
+    }
 }
 
 impl egui_dock::TabViewer for EditorViewer<'_> {
@@ -5592,6 +6219,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
             EditorTab::Hierarchy => "Hierarchy".into(),
             EditorTab::Inspector => "Inspector".into(),
             EditorTab::Assets => "Assets".into(),
+            EditorTab::Ai => "AI".into(),
         }
     }
 
@@ -5706,6 +6334,9 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
                     ui.label(egui::RichText::new(line.clone()).monospace().size(11.0));
                 }
             }
+            EditorTab::Ai => {
+                self.draw_ai_tab(ui);
+            }
         }
     }
 
@@ -5724,7 +6355,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
 }
 
 /// Draw the Phase-3 shell UI for one frame as a `egui_dock` dock area
-/// with the four [`EditorTab`] tabs (see [`EditorViewer`] for tab
+/// with the five [`EditorTab`] tabs (see [`EditorViewer`] for tab
 /// content). `document` is the host-owned scene document
 /// (`document.loaded` is `None` when no model loaded or in contexts without one):
 /// Hierarchy reads its scene's node tree, Inspector edits the
@@ -6208,7 +6839,8 @@ mod tests {
                 EditorTab::Viewport,
                 EditorTab::Hierarchy,
                 EditorTab::Inspector,
-                EditorTab::Assets
+                EditorTab::Assets,
+                EditorTab::Ai
             ]
         );
     }
@@ -6227,7 +6859,8 @@ mod tests {
                     EditorTab::Viewport,
                     EditorTab::Hierarchy,
                     EditorTab::Inspector,
-                    EditorTab::Assets
+                    EditorTab::Assets,
+                    EditorTab::Ai
                 ]
             );
         }
@@ -12285,6 +12918,674 @@ mod tests {
             state.model_generation, 0,
             "luau selection never loads a scene"
         );
+    }
+
+    /// Execute one tool call against an executor in AI tests,
+    /// resolving the spec from the real default catalog when the
+    /// tool exists there (a fabricated spec only for names the
+    /// catalog does not know, which the executor must still reject
+    /// in-band).
+    fn execute_ai_tool(
+        executor: &mut SceneReadExecutor,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> ToolResult {
+        use dabi_ai_protocol::{PermissionRequirement, ToolRisk};
+        let call = ToolCall {
+            id: "call-1".to_owned(),
+            tool: tool.to_owned(),
+            arguments,
+        };
+        let spec = default_catalog()
+            .get(tool)
+            .cloned()
+            .unwrap_or_else(|| ToolSpec {
+                name: tool.to_owned(),
+                description: "fabricated test spec".to_owned(),
+                input_schema: serde_json::json!({}),
+                output_schema: serde_json::json!({}),
+                risk: ToolRisk::ReadOnly,
+                required_permission: PermissionRequirement::ReadOnlyScope,
+            });
+        executor
+            .execute(&call, &spec)
+            .expect("ASK executor always returns an in-band result")
+    }
+
+    fn box_scene_executor(script_logs: Vec<String>) -> (LoadedScene, SceneReadExecutor) {
+        let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let executor = SceneReadExecutor::from_loaded(&loaded, script_logs);
+        (loaded, executor)
+    }
+
+    #[test]
+    fn scene_read_executor_counts_on_box() {
+        let (loaded, mut executor) = box_scene_executor(vec!["log a".to_owned()]);
+        assert_eq!(executor.source_file_name, "Box.glb");
+
+        let inspected = execute_ai_tool(&mut executor, "scene.inspect", serde_json::json!({}));
+        assert!(inspected.ok);
+        assert_eq!(inspected.error, None);
+        assert_eq!(inspected.call_id, "call-1");
+        // Measured Box.glb facts (see load_scene_reads_real_box_glb).
+        assert_eq!(inspected.output["meshes"], 1);
+        assert_eq!(inspected.output["nodes"], 2);
+        assert_eq!(inspected.output["triangles"], 12);
+        assert_eq!(inspected.output["materials"], loaded.scene.materials.len());
+        assert_eq!(inspected.output["textures"], loaded.scene.textures.len());
+        assert_eq!(inspected.output["animations"], 0);
+        assert_eq!(inspected.output["skins"], 0);
+        assert_eq!(inspected.output["audios"], 0);
+        assert_eq!(inspected.output["bodies"], 0);
+        assert_eq!(inspected.output["name"], loaded.scene.name.as_str());
+
+        let described = execute_ai_tool(&mut executor, "project.describe", serde_json::json!({}));
+        assert!(described.ok);
+        assert_eq!(described.output["scene_name"], loaded.scene.name.as_str());
+        assert_eq!(described.output["source_file"], "Box.glb");
+        assert_eq!(described.output["mesh_count"], 1);
+    }
+
+    #[test]
+    fn scene_read_executor_asset_inspect_bounds_and_out_of_range() {
+        let (_loaded, mut executor) = box_scene_executor(Vec::new());
+
+        let first = execute_ai_tool(
+            &mut executor,
+            "asset.inspect",
+            serde_json::json!({ "index": 0 }),
+        );
+        assert!(first.ok, "index 0 must succeed: {:?}", first.error);
+        assert_eq!(first.output["name"], "Mesh");
+        assert_eq!(first.output["vertices"], 24);
+        assert_eq!(first.output["triangles"], 12);
+        assert_eq!(
+            first.output["bounds_min"],
+            serde_json::json!([-0.5, -0.5, -0.5])
+        );
+        assert_eq!(
+            first.output["bounds_max"],
+            serde_json::json!([0.5, 0.5, 0.5])
+        );
+        assert_eq!(first.output["material"], 0);
+
+        // Numeric-string index (the catalog schema's asset_id shape)
+        // resolves the same mesh.
+        let by_string = execute_ai_tool(
+            &mut executor,
+            "asset.inspect",
+            serde_json::json!({ "asset_id": "0" }),
+        );
+        assert!(by_string.ok);
+        assert_eq!(by_string.output["name"], "Mesh");
+
+        for arguments in [
+            serde_json::json!({ "index": 999 }),
+            serde_json::json!({ "index": -1 }),
+            serde_json::json!({}),
+        ] {
+            let out = execute_ai_tool(&mut executor, "asset.inspect", arguments);
+            assert!(!out.ok, "out-of-range index must be ok:false");
+            assert_eq!(out.error.as_deref(), Some("mesh index out of range"));
+            assert_eq!(out.output["error"], "mesh index out of range");
+        }
+    }
+
+    #[test]
+    fn scene_read_executor_schema_describe_variants() {
+        let (_loaded, mut executor) = box_scene_executor(Vec::new());
+
+        let scene = execute_ai_tool(
+            &mut executor,
+            "schema.describe",
+            serde_json::json!({ "type": "scene" }),
+        );
+        assert!(scene.ok);
+        let inspected = execute_ai_tool(&mut executor, "scene.inspect", serde_json::json!({}));
+        assert_eq!(
+            scene.output, inspected.output,
+            "scene schema = counts object"
+        );
+
+        // The catalog schema's argument name works as an alias.
+        let aliased = execute_ai_tool(
+            &mut executor,
+            "schema.describe",
+            serde_json::json!({ "schema": "scene" }),
+        );
+        assert!(aliased.ok);
+        assert_eq!(aliased.output, scene.output);
+
+        let mesh = execute_ai_tool(
+            &mut executor,
+            "schema.describe",
+            serde_json::json!({ "type": "mesh" }),
+        );
+        assert!(mesh.ok);
+        assert_eq!(mesh.output, serde_json::json!(AI_MESH_SCHEMA_FIELDS));
+        assert!(
+            mesh.output
+                .as_array()
+                .is_some_and(|fields| { fields.iter().any(|f| f == "positions") })
+        );
+
+        let unknown = execute_ai_tool(
+            &mut executor,
+            "schema.describe",
+            serde_json::json!({ "type": "bogus" }),
+        );
+        assert!(!unknown.ok);
+        assert_eq!(unknown.error.as_deref(), Some("unknown schema type: bogus"));
+        assert_eq!(unknown.output["error"], "unknown schema type: bogus");
+
+        let missing = execute_ai_tool(&mut executor, "schema.describe", serde_json::json!({}));
+        assert!(!missing.ok);
+        assert_eq!(missing.error.as_deref(), Some("missing schema type"));
+    }
+
+    #[test]
+    fn scene_read_executor_logs_query_limit_clamping() {
+        let logs: Vec<String> = (0..30).map(|n| format!("line{n}")).collect();
+        let (_loaded, mut executor) = box_scene_executor(logs);
+
+        let default = execute_ai_tool(&mut executor, "logs.query", serde_json::json!({}));
+        assert!(default.ok);
+        let entries = default.output.as_array().expect("logs are an array");
+        assert_eq!(entries.len(), AI_LOGS_DEFAULT_LIMIT);
+        assert_eq!(entries[0], "line10");
+        assert_eq!(entries[19], "line29");
+
+        let zero = execute_ai_tool(
+            &mut executor,
+            "logs.query",
+            serde_json::json!({ "limit": 0 }),
+        );
+        assert_eq!(
+            zero.output,
+            serde_json::json!(["line29"]),
+            "limit 0 clamps to 1"
+        );
+
+        let negative = execute_ai_tool(
+            &mut executor,
+            "logs.query",
+            serde_json::json!({ "limit": -5 }),
+        );
+        assert_eq!(
+            negative.output,
+            serde_json::json!(["line29"]),
+            "negative limit clamps to 1"
+        );
+
+        let huge = execute_ai_tool(
+            &mut executor,
+            "logs.query",
+            serde_json::json!({ "limit": 999 }),
+        );
+        let all = huge.output.as_array().expect("logs are an array");
+        assert_eq!(all.len(), 30, "limit clamps at 100, only 30 lines exist");
+        assert_eq!(all[0], "line0");
+
+        let three = execute_ai_tool(
+            &mut executor,
+            "logs.query",
+            serde_json::json!({ "limit": 3 }),
+        );
+        assert_eq!(
+            three.output,
+            serde_json::json!(["line27", "line28", "line29"])
+        );
+    }
+
+    #[test]
+    fn scene_read_executor_unavailable_tool_is_inband_error() {
+        let (_loaded, mut executor) = box_scene_executor(Vec::new());
+        for tool in ["test.run", "scene.plan", "nope.nope"] {
+            let result = execute_ai_tool(&mut executor, tool, serde_json::json!({}));
+            assert!(!result.ok, "{tool} must be ok:false in ASK mode");
+            let expected = format!("tool not available in ASK mode: {tool}");
+            assert_eq!(result.error.as_deref(), Some(expected.as_str()));
+            assert_eq!(result.output["error"], expected.as_str());
+            assert_eq!(result.call_id, "call-1");
+        }
+    }
+
+    #[test]
+    fn ai_env_config_defaults_are_local() {
+        let cfg = ai_env_config(|_| None);
+        assert_eq!(cfg.endpoint, AI_DEFAULT_ENDPOINT);
+        assert_eq!(cfg.endpoint, "http://127.0.0.1:11434/v1");
+        assert_eq!(cfg.model, "llama3.1");
+        assert!(!cfg.api_key_present);
+        assert!(cfg.local_only);
+        assert_eq!(
+            ai_env_summary(&cfg),
+            "endpoint http://127.0.0.1:11434/v1 · model llama3.1 · key none · local"
+        );
+
+        // Empty/whitespace values count as unset.
+        let blank = ai_env_config(|name| {
+            Some(if name == "DABI_AI_API_KEY" {
+                "   ".to_owned()
+            } else {
+                String::new()
+            })
+        });
+        assert_eq!(blank.endpoint, AI_DEFAULT_ENDPOINT);
+        assert_eq!(blank.model, AI_DEFAULT_LOCAL_MODEL);
+        assert!(!blank.api_key_present);
+    }
+
+    #[test]
+    fn ai_env_config_openai_defaults_and_key_presence() {
+        let cfg = ai_env_config(|name| match name {
+            "DABI_AI_ENDPOINT" => Some("https://api.openai.com/v1".to_owned()),
+            "DABI_AI_API_KEY" => Some("sk-secret-value".to_owned()),
+            _ => None,
+        });
+        assert_eq!(cfg.model, "gpt-4o-mini");
+        assert!(cfg.api_key_present);
+        assert!(!cfg.local_only);
+        let summary = ai_env_summary(&cfg);
+        assert_eq!(
+            summary,
+            "endpoint https://api.openai.com/v1 · model gpt-4o-mini · key set · remote"
+        );
+        assert!(
+            !summary.contains("sk-secret"),
+            "the key value must never appear in the summary/config display"
+        );
+
+        // An explicit model always wins over the endpoint default.
+        let custom = ai_env_config(|name| match name {
+            "DABI_AI_ENDPOINT" => Some("https://api.openai.com/v1".to_owned()),
+            "DABI_AI_MODEL" => Some("my-model".to_owned()),
+            _ => None,
+        });
+        assert_eq!(custom.model, "my-model");
+        assert!(!custom.api_key_present);
+    }
+
+    #[test]
+    fn ai_env_config_loopback_heuristic_table() {
+        for (endpoint, expected) in [
+            ("http://127.0.0.1:11434/v1", true),
+            ("http://localhost:11434/v1", true),
+            ("http://[::1]:11434/v1", true),
+            ("http://user@localhost:8080/v1", true),
+            ("127.0.0.1:11434/v1", true),
+            ("https://api.openai.com/v1", false),
+            ("https://example.com/v1", false),
+            ("http://127.0.0.1.evil.com/v1", false),
+            ("http://192.168.1.20:11434/v1", false),
+        ] {
+            let cfg =
+                ai_env_config(|name| (name == "DABI_AI_ENDPOINT").then(|| endpoint.to_owned()));
+            assert_eq!(cfg.local_only, expected, "endpoint {endpoint}");
+            assert_eq!(cfg.endpoint, endpoint);
+        }
+    }
+
+    #[test]
+    fn build_provider_requires_key_for_openai_only() {
+        let openai = ai_env_config(|name| {
+            (name == "DABI_AI_ENDPOINT").then(|| "https://api.openai.com/v1".to_owned())
+        });
+        let missing = build_provider(&openai, None)
+            .err()
+            .expect("openai endpoint without a key must fail");
+        assert_eq!(
+            missing,
+            "API key required for remote endpoint (set DABI_AI_API_KEY)"
+        );
+        // An empty key is no key.
+        assert!(
+            build_provider(&openai, Some(String::new())).is_err(),
+            "empty key must still fail for openai.com"
+        );
+        let with_key = build_provider(&openai, Some("sk-test".to_owned()))
+            .expect("openai endpoint with a key builds (no network call)");
+        assert_eq!(with_key.id(), "openai-compatible");
+        assert!(with_key.capabilities().tool_calling);
+
+        let local = ai_env_config(|_| None);
+        let keyless = build_provider(&local, None)
+            .expect("local endpoint builds without a key (no network call)");
+        assert_eq!(keyless.id(), "openai-compatible");
+    }
+
+    #[test]
+    fn build_ai_run_request_shape() {
+        let cfg = ai_env_config(|_| None);
+        let req = build_ai_run_request(&cfg, "what meshes are loaded?");
+        assert_eq!(req.run_id, AiRunId(1));
+        assert_eq!(req.model.provider_id, "openai-compatible");
+        assert_eq!(req.model.model, "llama3.1");
+        assert_eq!(req.model.endpoint, "http://127.0.0.1:11434/v1");
+        assert!(req.model.local_only);
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.messages[0].role, ChatRole::User);
+        assert_eq!(req.messages[0].content, "what meshes are loaded?");
+        assert_eq!(req.tools.len(), default_catalog().len());
+        assert!(
+            req.tools.iter().any(|spec| spec.name == "scene.inspect"),
+            "catalog specs are offered initially (runner refreshes per round)"
+        );
+    }
+
+    #[test]
+    fn format_ai_event_line_table() {
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            tool: "scene.inspect".to_owned(),
+            arguments: serde_json::json!({ "entity_id": "x" }),
+        };
+        assert_eq!(
+            format_ai_event_line(&AiEvent::RunStarted { run: AiRunId(1) }),
+            "run started"
+        );
+        assert_eq!(
+            format_ai_event_line(&AiEvent::ToolProposed { call: call.clone() }),
+            "proposed: scene.inspect({\"entity_id\":\"x\"})"
+        );
+        assert_eq!(
+            format_ai_event_line(&AiEvent::ToolStaged {
+                call_id: "c1".to_owned()
+            }),
+            "staged: c1"
+        );
+        assert_eq!(
+            format_ai_event_line(&AiEvent::ToolApproved {
+                call_id: "c1".to_owned()
+            }),
+            "approved: c1"
+        );
+        assert_eq!(
+            format_ai_event_line(&AiEvent::ToolRejected {
+                call_id: "c1".to_owned()
+            }),
+            "rejected: c1"
+        );
+        assert_eq!(
+            format_ai_event_line(&AiEvent::ToolExecuted {
+                result: ToolResult {
+                    call_id: "c1".to_owned(),
+                    ok: true,
+                    output: serde_json::json!({}),
+                    error: None,
+                },
+            }),
+            "executed: c1 ok=true"
+        );
+        assert_eq!(
+            format_ai_event_line(&AiEvent::ToolExecuted {
+                result: ToolResult {
+                    call_id: "c2".to_owned(),
+                    ok: false,
+                    output: serde_json::json!({ "error": "boom" }),
+                    error: Some("boom".to_owned()),
+                },
+            }),
+            "executed: c2 ok=false"
+        );
+        assert_eq!(
+            format_ai_event_line(&AiEvent::RunFinished {
+                run: AiRunId(1),
+                usage: UsageReport::default(),
+            }),
+            "run finished (see status)"
+        );
+    }
+
+    #[test]
+    fn format_runner_outcome_table() {
+        assert_eq!(
+            format_runner_outcome(&RunnerOutcome::Completed {
+                usage: UsageReport {
+                    prompt_tokens: 12,
+                    completion_tokens: 34,
+                    tool_calls: 1,
+                    estimated_cost_usd: None,
+                },
+            }),
+            "done: 12 prompt / 34 completion tokens"
+        );
+        assert_eq!(
+            format_runner_outcome(&RunnerOutcome::Cancelled),
+            "cancelled"
+        );
+        assert_eq!(
+            format_runner_outcome(&RunnerOutcome::BudgetExhausted {
+                reason: "iterations".to_owned(),
+            }),
+            "budget exhausted: iterations"
+        );
+    }
+
+    #[test]
+    fn handle_ai_completion_transitions_and_cap() {
+        let mut panel = AiPanelState::new();
+        panel.running = true;
+        panel.cancel_token = Some(CancellationToken::new());
+        handle_ai_completion(
+            &mut panel,
+            AiWorkerMsg::Event(AiEvent::ToolStaged {
+                call_id: "c1".to_owned(),
+            }),
+        );
+        assert_eq!(panel.output_lines, vec!["staged: c1"]);
+        assert!(panel.running, "events alone do not end the run");
+        assert_eq!(panel.status, None);
+
+        handle_ai_completion(
+            &mut panel,
+            AiWorkerMsg::Done(Ok(RunnerOutcome::Completed {
+                usage: UsageReport {
+                    prompt_tokens: 3,
+                    completion_tokens: 4,
+                    tool_calls: 0,
+                    estimated_cost_usd: None,
+                },
+            })),
+        );
+        assert!(!panel.running);
+        assert!(panel.cancel_token.is_none());
+        assert_eq!(
+            panel.status.as_deref(),
+            Some("done: 3 prompt / 4 completion tokens")
+        );
+
+        panel.running = true;
+        handle_ai_completion(&mut panel, AiWorkerMsg::Done(Ok(RunnerOutcome::Cancelled)));
+        assert!(!panel.running);
+        assert_eq!(panel.status.as_deref(), Some("cancelled"));
+
+        handle_ai_completion(
+            &mut panel,
+            AiWorkerMsg::Done(Ok(RunnerOutcome::BudgetExhausted {
+                reason: "tool_calls".to_owned(),
+            })),
+        );
+        assert_eq!(
+            panel.status.as_deref(),
+            Some("budget exhausted: tool_calls")
+        );
+
+        handle_ai_completion(&mut panel, AiWorkerMsg::Done(Err("boom".to_owned())));
+        assert!(!panel.running);
+        assert_eq!(panel.status.as_deref(), Some("failed: boom"));
+
+        // Transcript cap: drop-oldest at AI_OUTPUT_LINE_CAP.
+        let mut capped = AiPanelState::new();
+        for n in 0..150 {
+            handle_ai_completion(
+                &mut capped,
+                AiWorkerMsg::Event(AiEvent::ToolStaged {
+                    call_id: format!("c{n}"),
+                }),
+            );
+        }
+        assert_eq!(capped.output_lines.len(), AI_OUTPUT_LINE_CAP);
+        assert_eq!(capped.output_lines[0], "staged: c50");
+        assert_eq!(capped.output_lines[99], "staged: c149");
+    }
+
+    #[test]
+    fn can_ask_gating() {
+        let mut panel = AiPanelState::new();
+        assert_eq!(panel.prompt_draft, "");
+        assert!(!panel.running);
+        assert_eq!(panel.spawn_request, None);
+        assert!(!can_ask(&panel));
+        assert!(!panel.can_ask());
+        panel.prompt_draft = "   ".to_owned();
+        assert!(!can_ask(&panel), "whitespace-only draft cannot ask");
+        panel.prompt_draft = "describe the scene".to_owned();
+        assert!(can_ask(&panel));
+        assert!(panel.can_ask());
+        panel.running = true;
+        assert!(!can_ask(&panel), "a running panel cannot ask again");
+    }
+
+    /// Explicitly-labeled stub provider for ASK wiring tests only:
+    /// proposes one fixed tool call on its first round and nothing
+    /// afterwards. No network is involved.
+    struct StubAskProvider {
+        tool: &'static str,
+        rounds: u32,
+    }
+
+    impl AiProvider for StubAskProvider {
+        fn id(&self) -> &'static str {
+            "stub-for-test"
+        }
+
+        fn capabilities(&self) -> dabi_ai_protocol::ProviderCapabilities {
+            dabi_ai_protocol::ProviderCapabilities::default()
+        }
+
+        fn run(
+            &mut self,
+            _req: &AiRunRequest,
+            _cancel: &CancellationToken,
+            events: &mut dyn FnMut(AiEvent),
+        ) -> Result<UsageReport, ProtocolError> {
+            self.rounds += 1;
+            if self.rounds == 1 {
+                events(AiEvent::ToolProposed {
+                    call: ToolCall {
+                        id: "stub-call".to_owned(),
+                        tool: self.tool.to_owned(),
+                        arguments: serde_json::json!({}),
+                    },
+                });
+                Ok(UsageReport {
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
+                    tool_calls: 1,
+                    estimated_cost_usd: None,
+                })
+            } else {
+                Ok(UsageReport {
+                    prompt_tokens: 3,
+                    completion_tokens: 2,
+                    tool_calls: 0,
+                    estimated_cost_usd: None,
+                })
+            }
+        }
+    }
+
+    #[test]
+    fn ask_runner_executes_read_only_and_rejects_stage() {
+        // Read-only tool: auto-approved, executed by the snapshot
+        // executor, run completes with summed usage. Stub provider
+        // only — no network.
+        let (_loaded, mut executor) = box_scene_executor(Vec::new());
+        let mut provider = StubAskProvider {
+            tool: "scene.inspect",
+            rounds: 0,
+        };
+        let mut runner = AiRunner::new(default_catalog());
+        let cfg = ai_env_config(|_| None);
+        let req = build_ai_run_request(&cfg, "inspect the scene");
+        let policy = ApprovalPolicy {
+            auto_approve_read_only: true,
+            auto_approve_stage: false,
+        };
+        let mut collected: Vec<AiEvent> = Vec::new();
+        let outcome = runner
+            .run(
+                &mut provider,
+                &mut executor,
+                req,
+                &policy,
+                &RunnerLimits::default(),
+                &CancellationToken::new(),
+                &mut |event| collected.push(event),
+            )
+            .expect("stub run must not error");
+        match &outcome {
+            RunnerOutcome::Completed { usage } => {
+                assert_eq!(usage.prompt_tokens, 13);
+                assert_eq!(usage.completion_tokens, 7);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        let executed_ok = collected.iter().any(|event| {
+            matches!(event, AiEvent::ToolExecuted { result } if result.call_id == "stub-call" && result.ok && result.output["meshes"] == 1)
+        });
+        assert!(executed_ok, "read-only tool must execute: {collected:?}");
+
+        // Stage tool under the ASK policy: rejected by the runner,
+        // executor never runs it, run still completes.
+        let (_loaded2, mut executor2) = box_scene_executor(Vec::new());
+        let mut provider2 = StubAskProvider {
+            tool: "scene.plan",
+            rounds: 0,
+        };
+        let mut runner2 = AiRunner::new(default_catalog());
+        let req2 = build_ai_run_request(&cfg, "plan something");
+        let mut collected2: Vec<AiEvent> = Vec::new();
+        let outcome2 = runner2
+            .run(
+                &mut provider2,
+                &mut executor2,
+                req2,
+                &policy,
+                &RunnerLimits::default(),
+                &CancellationToken::new(),
+                &mut |event| collected2.push(event),
+            )
+            .expect("stub run must not error");
+        assert!(matches!(outcome2, RunnerOutcome::Completed { .. }));
+        assert!(
+            collected2.iter().any(
+                |event| matches!(event, AiEvent::ToolRejected { call_id } if call_id == "stub-call")
+            ),
+            "stage tool must be rejected in ASK mode: {collected2:?}"
+        );
+        assert!(
+            !collected2
+                .iter()
+                .any(|event| matches!(event, AiEvent::ToolExecuted { .. })),
+            "rejected tool must never execute: {collected2:?}"
+        );
+    }
+
+    #[test]
+    fn draw_ai_tab_executes_without_gpu_and_sets_no_spawn_without_click() {
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Ai]);
+        state.ai.prompt_draft = "describe the loaded meshes".to_owned();
+        let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        draw_one_frame(&mut state, &mut loaded_slot);
+        // No click was injected: the host-consumed spawn flag stays
+        // clear (main.rs consumes it after a real Ask click), and
+        // the pure gate reports the draft askable.
+        assert_eq!(state.ai.spawn_request, None);
+        assert!(can_ask(&state.ai));
+        assert!(!state.ai.running);
     }
 
     #[test]
