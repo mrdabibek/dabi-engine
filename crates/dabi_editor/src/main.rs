@@ -265,7 +265,9 @@ impl EditorInner {
     ///
     /// On change: free the old egui texture id
     /// (`Renderer::free_texture`), render a fresh 640x480 texture via
-    /// `render_mesh_texture` at `dabi_editor::viewport_mvp_posed`
+    /// `render_mesh_texture` (or `render_skinned_texture` with
+    /// `dabi_editor::viewport_skin_matrices` joint matrices when the
+    /// mesh is skinned and the scene has skins) at `dabi_editor::viewport_mvp_posed`
     /// (mesh node's posed world matrix from the active clip/time
     /// snapshot taken here at frame start — pre-UI advance, so the
     /// texture lags the UI transport by one frame), and register it
@@ -337,13 +339,38 @@ impl EditorInner {
                 self.editor.pitch,
                 VIEWPORT_WIDTH as f32 / VIEWPORT_HEIGHT as f32,
             );
-            mesh_renderer.render_mesh_texture(
-                mesh,
-                mvp,
-                loaded.base_color,
-                VIEWPORT_WIDTH,
-                VIEWPORT_HEIGHT,
-            )
+            // Skinned meshes take the GPU-skinning path: joint
+            // matrices from the same pose locals/clip/time as the
+            // MVP above (mesh-node-space relative), uploaded per
+            // refresh — the playback snapshot in the refresh
+            // condition above already re-renders when the pose
+            // changes. Non-skinned meshes keep the plain path.
+            match dabi_editor::viewport_active_skin(&loaded.scene, mesh) {
+                Some(skin) => {
+                    let joint_matrices = dabi_editor::viewport_skin_matrices(
+                        &loaded.scene,
+                        loaded,
+                        skin,
+                        clip,
+                        self.editor.playback.time,
+                    );
+                    mesh_renderer.render_skinned_texture(
+                        mesh,
+                        &joint_matrices,
+                        mvp,
+                        loaded.base_color,
+                        VIEWPORT_WIDTH,
+                        VIEWPORT_HEIGHT,
+                    )
+                }
+                None => mesh_renderer.render_mesh_texture(
+                    mesh,
+                    mvp,
+                    loaded.base_color,
+                    VIEWPORT_WIDTH,
+                    VIEWPORT_HEIGHT,
+                ),
+            }
         };
         match rendered {
             Ok(texture) => {

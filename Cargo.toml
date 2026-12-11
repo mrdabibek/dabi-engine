@@ -17,6 +17,7 @@ members = [
     "crates/dabi_editor",
     "crates/dabi_cli",
     "crates/dabi_physics",
+    "crates/dabi_script",
     "samples/asset_gallery",
 ]
 
@@ -66,6 +67,8 @@ egui_dock = "0.23.0"
 ctt-astcenc = "=0.6.1"
 # Exact pin per Rapier probe (ADR-0009): enhanced-determinism only; simd8 incompatible with it.
 rapier3d = { version = "=0.36.1", features = ["enhanced-determinism"] }
+# Exact pin per Luau probe (ADR-0010): vendored Luau 0.748, no JIT/vector4 by default.
+mlua = { version = "=0.12.3", default-features = false, features = ["luau", "vendored", "send"] }
 criterion = "0.8.2"
 
 [profile.dev]

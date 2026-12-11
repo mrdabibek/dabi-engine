@@ -1,0 +1,16 @@
+[package]
+name = "dabi_script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine scripting facade: sandboxed Luau host (Tier 3)"
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_ecs = { path = "../dabi_ecs" }
+dabi_math = { path = "../dabi_math" }
+thiserror.workspace = true
+mlua.workspace = true

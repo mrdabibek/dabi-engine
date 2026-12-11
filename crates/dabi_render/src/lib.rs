@@ -13,6 +13,26 @@
 //! per-frame allocation limitation; a pipeline/buffer cache is later
 //! work.
 //!
+//! GPU skinning slice: a second, coexisting pipeline
+//! ([`SKINNED_WGSL`] / [`create_skinned_pipeline_from`]) whose vertex
+//! stage blends up to four joint matrices per vertex
+//! (`Σ wᵢ · skin_matrices[jᵢ]`, weights used verbatim) from a
+//! read-only storage buffer bound at `@group(0) @binding(1)` — a
+//! runtime-sized `array<mat4x4<f32>>`, so the buffer is sized by the
+//! caller's joint-matrix slice, capped at [`MAX_JOINTS`] (256) with
+//! CPU validation of every joint index/weight before upload. The
+//! original lambert-lite pipeline, its `WGSL`, and its 24-byte
+//! position+normal vertex layout are unchanged (non-skinned renders
+//! are byte-identical); skinned draws go through [`draw_mesh_skinned`]
+//! / [`OffscreenRenderer::render_mesh_skinned`] /
+//! [`OffscreenRenderer::render_skinned_texture`], with their own
+//! magenta fallback ([`SKINNED_FALLBACK_WGSL`]) whose vertex inputs
+//! match the skinned buffers. Verified against the local `wgpu`
+//! 30.0.2 registry sources: `BufferBindingType::Storage { read_only }`
+//! (`wgpu-types/src/binding.rs`), runtime-sized storage arrays
+//! (`array<vec4<f32>>` example in the same file), and
+//! `VertexFormat::Uint32x4` (used in `wgpu/src/backend/webgpu.rs`).
+//!
 //! Shader validation / fallback (spec §7, Phase 1 gate slice): every
 //! pipeline is built from a shader module compiled through
 //! `compile_shader_checked`, which merges **both** wgpu diagnostic
@@ -268,6 +288,57 @@ const VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayou
     attributes: &VERTEX_ATTRIBUTES,
 };
 
+/// Maximum number of joint matrices accepted by the skinned path
+/// ([`MAX_JOINTS`]): the storage buffer is uploaded per draw sized to
+/// the caller's slice, but joint counts above this cap are rejected
+/// on the CPU before any upload (v1 bound; Fox uses 24).
+pub const MAX_JOINTS: usize = 256;
+
+/// Interleaved position+normal+joints+weights vertex for the skinned
+/// pipeline; matches `@location(0..3)` in [`SKINNED_WGSL`] and
+/// [`SKINNED_VERTEX_LAYOUT`] below (stride 56, joints at 24, weights
+/// at 40). `joints` are validated indices into the caller's
+/// joint-matrix slice; `weights` are used verbatim (not renormalized).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct SkinnedVertex {
+    position: [f32; 3],
+    normal: [f32; 3],
+    joints: [u32; 4],
+    weights: [f32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<SkinnedVertex>() == 56);
+
+const SKINNED_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 0,
+        shader_location: 0,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: core::mem::offset_of!(SkinnedVertex, normal) as wgpu::BufferAddress,
+        shader_location: 1,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Uint32x4,
+        offset: core::mem::offset_of!(SkinnedVertex, joints) as wgpu::BufferAddress,
+        shader_location: 2,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: core::mem::offset_of!(SkinnedVertex, weights) as wgpu::BufferAddress,
+        shader_location: 3,
+    },
+];
+
+const SKINNED_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: core::mem::size_of::<SkinnedVertex>() as wgpu::BufferAddress,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &SKINNED_VERTEX_ATTRIBUTES,
+};
+
 /// The single uniform block: `mvp` (column-major, as `WGSL`
 /// `mat4x4<f32>` expects and as `Mat4::to_cols_array` produces) followed
 /// by `base_color`. 80 bytes total.
@@ -374,6 +445,100 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 }
 ";
 
+/// Embedded `WGSL` for the GPU-skinning pipeline: the same
+/// lambert-lite fragment stage as [`SHADER_WGSL`], but the vertex
+/// stage blends the position/normal by up to four joint matrices
+/// (`skin = Σ wᵢ · skin_matrices[jᵢ]`, weights verbatim) read from a
+/// read-only storage buffer (`@group(0) @binding(1)`, runtime-sized
+/// `array<mat4x4<f32>>` — sized by the uploaded buffer, whose length
+/// the CPU capped at [`MAX_JOINTS`]). `SHADER_WGSL` above is left
+/// untouched so the non-skinned path stays byte-identical.
+const SKINNED_WGSL: &str = r"
+struct Uniforms {
+    mvp: mat4x4<f32>,
+    base_color: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@group(0) @binding(1) var<storage, read> skin_matrices: array<mat4x4<f32>>;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) joints: vec4<u32>,
+    @location(3) weights: vec4<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+};
+
+@vertex
+fn vs_main(input: VertexInput) -> VertexOutput {
+    var skin = input.weights.x * skin_matrices[input.joints.x];
+    skin += input.weights.y * skin_matrices[input.joints.y];
+    skin += input.weights.z * skin_matrices[input.joints.z];
+    skin += input.weights.w * skin_matrices[input.joints.w];
+    var out: VertexOutput;
+    let skinned_position = skin * vec4<f32>(input.position, 1.0);
+    out.position = uniforms.mvp * skinned_position;
+    out.normal = (skin * vec4<f32>(input.normal, 0.0)).xyz;
+    return out;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let n_len = length(input.normal);
+    let n = select(vec3<f32>(0.0, 0.0, 1.0), input.normal / n_len, n_len > 0.0);
+    let light_dir = normalize(vec3<f32>(0.3, 0.7, 0.6));
+    let diffuse = max(dot(n, light_dir), 0.25);
+    return vec4<f32>(diffuse * uniforms.base_color.rgb, uniforms.base_color.a);
+}
+";
+
+/// Magenta fallback for the skinned pipeline: same vertex inputs as
+/// [`SKINNED_WGSL`] (position+normal+joints+weights, so it can be fed
+/// the skinned vertex buffers) and the same `@group(0)` bindings
+/// (the storage buffer is declared but ignored — the `MVP` applies
+/// to the unskinned position); the fragment stage outputs opaque
+/// magenta. Used only when the skinned candidate failed validation
+/// (see [`build_skinned_pipeline_with_fallback`]).
+const SKINNED_FALLBACK_WGSL: &str = r"
+struct Uniforms {
+    mvp: mat4x4<f32>,
+    base_color: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@group(0) @binding(1) var<storage, read> skin_matrices: array<mat4x4<f32>>;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) joints: vec4<u32>,
+    @location(3) weights: vec4<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+};
+
+@vertex
+fn vs_main(input: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    out.position = uniforms.mvp * vec4<f32>(input.position, 1.0);
+    out.normal = input.normal;
+    return out;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 1.0, 1.0);
+}
+";
+
 /// Aligns `width * 4` up to a multiple of
 /// `COPY_BYTES_PER_ROW_ALIGNMENT` (256 bytes), the required
 /// `bytes_per_row` granularity for texture-to-buffer copies.
@@ -441,6 +606,100 @@ fn build_vertices(mesh: &MeshData) -> Result<Vec<Vertex>, RenderError> {
         .map(|(i, position)| Vertex {
             position: *position,
             normal: normal_at(i),
+        })
+        .collect();
+    Ok(vertices)
+}
+
+/// Validates the mesh-side skinning data of `mesh` (shared by
+/// [`validate_skinned_mesh`] and [`build_skinned_vertices`]): the
+/// mesh must pass [`validate_mesh`], carry skinning data
+/// (`joint_indices` non-empty, i.e. `mesh.has_skinning()`), have
+/// `joint_indices`/`joint_weights` parallel to `positions`, and have
+/// only finite weight components.
+fn validate_skinned_mesh_data(mesh: &MeshData) -> Result<(), RenderError> {
+    validate_mesh(mesh)?;
+    if !mesh.has_skinning() {
+        return Err(RenderError::InvalidMesh(
+            "mesh has no skinning data (joint_indices is empty)",
+        ));
+    }
+    if mesh.joint_indices.len() != mesh.positions.len() {
+        return Err(RenderError::InvalidMesh(
+            "joint_indices length must equal positions length",
+        ));
+    }
+    if mesh.joint_weights.len() != mesh.joint_indices.len() {
+        return Err(RenderError::InvalidMesh(
+            "joint_weights length must equal joint_indices length",
+        ));
+    }
+    if mesh
+        .joint_weights
+        .iter()
+        .any(|w| w.iter().any(|c| !c.is_finite()))
+    {
+        return Err(RenderError::InvalidMesh("joint weights must be finite"));
+    }
+    Ok(())
+}
+
+/// Validates `mesh` + `joint_matrices` for a skinned draw: mesh-side
+/// checks (see [`validate_skinned_mesh_data`]) plus the matrix slice
+/// must be non-empty, at most [`MAX_JOINTS`] entries, all finite, and
+/// every joint index referenced by the mesh must address an entry.
+fn validate_skinned_mesh(mesh: &MeshData, joint_matrices: &[Mat4]) -> Result<(), RenderError> {
+    validate_skinned_mesh_data(mesh)?;
+    if joint_matrices.is_empty() {
+        return Err(RenderError::InvalidMesh(
+            "joint_matrices must be non-empty for a skinned mesh",
+        ));
+    }
+    if joint_matrices.len() > MAX_JOINTS {
+        return Err(RenderError::InvalidMesh(
+            "joint_matrices length exceeds MAX_JOINTS (256)",
+        ));
+    }
+    if joint_matrices
+        .iter()
+        .any(|m| m.to_cols_array().iter().any(|c| !c.is_finite()))
+    {
+        return Err(RenderError::InvalidMesh("joint matrices must be finite"));
+    }
+    if mesh.joint_indices.iter().any(|joints| {
+        joints
+            .iter()
+            .any(|&index| usize::from(index) >= joint_matrices.len())
+    }) {
+        return Err(RenderError::InvalidMesh(
+            "joint index out of bounds for joint_matrices",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates `mesh` (via [`validate_skinned_mesh_data`]) and
+/// interleaves position+normal+joints+weights for the skinned
+/// pipeline upload. Normal fallback matches [`build_vertices`]
+/// (empty `normals` → `+Z` per vertex).
+fn build_skinned_vertices(mesh: &MeshData) -> Result<Vec<SkinnedVertex>, RenderError> {
+    validate_skinned_mesh_data(mesh)?;
+    let normal_at =
+        |i: usize| -> [f32; 3] { mesh.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]) };
+    let vertices = mesh
+        .positions
+        .iter()
+        .enumerate()
+        .map(|(i, position)| SkinnedVertex {
+            position: *position,
+            normal: normal_at(i),
+            // Lengths were validated parallel to `positions` above;
+            // `get`+fallback keeps this panic-free regardless.
+            joints: mesh
+                .joint_indices
+                .get(i)
+                .map_or([0_u32; 4], |joints| joints.map(u32::from)),
+            weights: mesh.joint_weights.get(i).copied().unwrap_or_default(),
         })
         .collect();
     Ok(vertices)
@@ -562,37 +821,92 @@ pub(crate) fn create_mesh_pipeline_from(
     format: wgpu::TextureFormat,
     wgsl: &str,
 ) -> (MeshPipeline, ShaderDiagnostics) {
+    create_pipeline_from_inner(device, format, wgsl, false)
+}
+
+/// Builds the skinned mesh pipeline for `format` from `wgsl` (see
+/// [`create_mesh_pipeline_from`] for the diagnostics contract):
+/// `@group(0) @binding(0)` uniforms as in the plain pipeline, plus
+/// `@binding(1)` read-only storage (vertex stage only) for the joint
+/// matrices, and the 56-byte [`SKINNED_VERTEX_LAYOUT`].
+pub(crate) fn create_skinned_pipeline_from(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    wgsl: &str,
+) -> (MeshPipeline, ShaderDiagnostics) {
+    create_pipeline_from_inner(device, format, wgsl, true)
+}
+
+fn create_pipeline_from_inner(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    wgsl: &str,
+    skinned: bool,
+) -> (MeshPipeline, ShaderDiagnostics) {
     let (shader, mut diagnostics) = compile_shader_checked(device, wgsl);
 
-    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("dabi uniforms layout"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+    let mut entries = vec![wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: Some(UNIFORM_BUFFER_SIZE),
+        },
+        count: None,
+    }];
+    if skinned {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::VERTEX,
             ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
                 has_dynamic_offset: false,
-                min_binding_size: Some(UNIFORM_BUFFER_SIZE),
+                // Runtime-sized WGSL array: no fixed minimum; the
+                // uploaded buffer length (≤ MAX_JOINTS matrices,
+                // CPU-validated) is the bound.
+                min_binding_size: None,
             },
             count: None,
-        }],
+        });
+    }
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(if skinned {
+            "dabi skinned uniforms layout"
+        } else {
+            "dabi uniforms layout"
+        }),
+        entries: &entries,
     });
 
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("dabi lambert-lite layout"),
+        label: Some(if skinned {
+            "dabi skinned lambert-lite layout"
+        } else {
+            "dabi lambert-lite layout"
+        }),
         bind_group_layouts: &[Some(&bind_group_layout)],
         immediate_size: 0,
     });
 
+    let vertex_layout = if skinned {
+        SKINNED_VERTEX_LAYOUT
+    } else {
+        VERTEX_LAYOUT
+    };
     let pipeline_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("dabi lambert-lite pipeline"),
+        label: Some(if skinned {
+            "dabi skinned lambert-lite pipeline"
+        } else {
+            "dabi lambert-lite pipeline"
+        }),
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(VERTEX_LAYOUT)],
+            buffers: &[Some(vertex_layout)],
         },
         // Triangle list; cull_mode None (double-sided) for Phase 1 so
         // winding order of imported/synthetic meshes cannot make a
@@ -663,6 +977,29 @@ pub(crate) fn build_pipeline_with_fallback(
     }
     let (fallback_pipeline, fallback_diagnostics) =
         create_mesh_pipeline_from(device, format, FALLBACK_WGSL);
+    let mut diagnostics = diagnostics;
+    diagnostics.errors.extend(fallback_diagnostics.errors);
+    diagnostics.warnings.extend(fallback_diagnostics.warnings);
+    (fallback_pipeline, diagnostics, true)
+}
+
+/// Builds the skinned pipeline for `wgsl`, substituting the magenta
+/// [`SKINNED_FALLBACK_WGSL`] pipeline when the candidate fails
+/// validation. Same contract as [`build_pipeline_with_fallback`],
+/// except the fallback declares the same skinned vertex inputs and
+/// storage binding (ignored by its vertex stage), so it can be fed
+/// the skinned buffers/bind groups without a layout mismatch.
+pub(crate) fn build_skinned_pipeline_with_fallback(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    wgsl: &str,
+) -> (MeshPipeline, ShaderDiagnostics, bool) {
+    let (pipeline, diagnostics) = create_skinned_pipeline_from(device, format, wgsl);
+    if !diagnostics.has_errors() {
+        return (pipeline, diagnostics, false);
+    }
+    let (fallback_pipeline, fallback_diagnostics) =
+        create_skinned_pipeline_from(device, format, SKINNED_FALLBACK_WGSL);
     let mut diagnostics = diagnostics;
     diagnostics.errors.extend(fallback_diagnostics.errors);
     diagnostics.warnings.extend(fallback_diagnostics.warnings);
@@ -748,6 +1085,91 @@ fn prepare_draw(
     })
 }
 
+/// Uploads skinned vertex/index/uniform buffers plus the joint-matrix
+/// storage buffer and builds the two-binding bind group for one
+/// skinned draw. `vertices`/`joint_matrices` must already have passed
+/// [`validate_skinned_mesh`] (via the callers).
+#[allow(clippy::too_many_arguments)]
+fn prepare_skinned_draw(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bind_group_layout: &wgpu::BindGroupLayout,
+    vertices: &[SkinnedVertex],
+    indices: &[u32],
+    mvp: Mat4,
+    base_color: [f32; 4],
+    joint_matrices: &[Mat4],
+) -> Result<DrawData, RenderError> {
+    let index_count = u32::try_from(indices.len())
+        .map_err(|_| RenderError::InvalidMesh("index count exceeds u32 range"))?;
+    let vertex_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi skinned vertices",
+        bytemuck::cast_slice(vertices),
+        wgpu::BufferUsages::VERTEX,
+    );
+    let index_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi indices",
+        bytemuck::cast_slice(indices),
+        wgpu::BufferUsages::INDEX,
+    );
+    let uniforms = Uniforms {
+        mvp: mvp.to_cols_array(),
+        base_color,
+    };
+    let uniform_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi uniforms",
+        bytemuck::bytes_of(&uniforms),
+        wgpu::BufferUsages::UNIFORM,
+    );
+    // Column-major f32s, exactly as WGSL `mat4x4<f32>` expects and as
+    // the shader's runtime-sized array consumes them.
+    let mut skin_data = Vec::with_capacity(joint_matrices.len() * 16);
+    for matrix in joint_matrices {
+        skin_data.extend_from_slice(&matrix.to_cols_array());
+    }
+    let skin_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi skin matrices",
+        bytemuck::cast_slice(&skin_data),
+        wgpu::BufferUsages::STORAGE,
+    );
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("dabi skinned uniforms"),
+        layout: bind_group_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform_buffer,
+                    offset: 0,
+                    size: Some(UNIFORM_BUFFER_SIZE),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &skin_buffer,
+                    offset: 0,
+                    size: None,
+                }),
+            },
+        ],
+    });
+    Ok(DrawData {
+        vertex_buffer,
+        index_buffer,
+        bind_group,
+        index_count,
+    })
+}
+
 /// Offscreen renderer holding one lambert-lite pipeline.
 ///
 /// Created from a [`GpuDevice`]; the `wgpu` device/queue handles are
@@ -758,6 +1180,12 @@ pub struct OffscreenRenderer {
     mesh_pipeline: MeshPipeline,
     used_fallback_shader: bool,
     shader_diagnostics: ShaderDiagnostics,
+    /// Coexisting GPU-skinning pipeline (same target format); built
+    /// alongside the plain pipeline so both draw paths share one
+    /// renderer/device.
+    skinned_pipeline: MeshPipeline,
+    skinned_used_fallback_shader: bool,
+    skinned_shader_diagnostics: ShaderDiagnostics,
 }
 
 impl OffscreenRenderer {
@@ -791,12 +1219,17 @@ impl OffscreenRenderer {
         let queue = queue.clone();
         let (mesh_pipeline, shader_diagnostics, used_fallback_shader) =
             build_pipeline_with_fallback(&device, TARGET_FORMAT, SHADER_WGSL);
+        let (skinned_pipeline, skinned_shader_diagnostics, skinned_used_fallback_shader) =
+            build_skinned_pipeline_with_fallback(&device, TARGET_FORMAT, SKINNED_WGSL);
         Self {
             device,
             queue,
             mesh_pipeline,
             used_fallback_shader,
             shader_diagnostics,
+            skinned_pipeline,
+            skinned_used_fallback_shader,
+            skinned_shader_diagnostics,
         }
     }
 
@@ -813,6 +1246,21 @@ impl OffscreenRenderer {
     #[must_use]
     pub fn shader_diagnostics(&self) -> &ShaderDiagnostics {
         &self.shader_diagnostics
+    }
+
+    /// `true` when this renderer's skinned pipeline is the magenta
+    /// fallback because the skinned shader failed validation at
+    /// creation time (the plain pipeline is unaffected).
+    #[must_use]
+    pub fn skinned_shader_fallback_active(&self) -> bool {
+        self.skinned_used_fallback_shader
+    }
+
+    /// Diagnostics from compiling this renderer's skinned shader.
+    /// Never hidden by fallback (see [`Self::shader_diagnostics`]).
+    #[must_use]
+    pub fn skinned_shader_diagnostics(&self) -> &ShaderDiagnostics {
+        &self.skinned_shader_diagnostics
     }
 
     fn validate_size(&self, width: u32, height: u32) -> Result<(), RenderError> {
@@ -852,8 +1300,30 @@ impl OffscreenRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn prepare_skinned_draw(
+        &self,
+        vertices: &[SkinnedVertex],
+        indices: &[u32],
+        mvp: Mat4,
+        base_color: [f32; 4],
+        joint_matrices: &[Mat4],
+    ) -> Result<DrawData, RenderError> {
+        prepare_skinned_draw(
+            &self.device,
+            &self.queue,
+            &self.skinned_pipeline.bind_group_layout,
+            vertices,
+            indices,
+            mvp,
+            base_color,
+            joint_matrices,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn encode_and_submit(
         &self,
+        pipeline: &wgpu::RenderPipeline,
         view: &wgpu::TextureView,
         draw: Option<&DrawData>,
         output: &wgpu::Texture,
@@ -885,7 +1355,7 @@ impl OffscreenRenderer {
                 multiview_mask: None,
             });
             if let Some(draw) = draw {
-                pass.set_pipeline(&self.mesh_pipeline.pipeline);
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &draw.bind_group, &[]);
                 pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
                 pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -1003,27 +1473,18 @@ impl OffscreenRenderer {
         Ok(rgba)
     }
 
-    /// Renders `mesh` offscreen and reads the result back on the CPU.
-    ///
-    /// Synchronous: submits the work, then blocks in
-    /// `Device::poll(PollType::wait_indefinitely())` (the `wgpu` 31
-    /// replacement for the removed `Maintain::Wait`) until the mapping
-    /// callback fires. See the crate docs for the backend limitation.
-    ///
-    /// An empty mesh (or a mesh with no indices) produces a pure
-    /// [`CLEAR_COLOR`] image. `width`/`height` are in pixels and must be
-    /// non-zero (and within the device texture limit).
-    pub fn render_mesh(
+    /// Shared offscreen tail of [`Self::render_mesh`] and
+    /// [`Self::render_mesh_skinned`]: renders `draw` (or a clear-only
+    /// pass when `None`) with `pipeline` into a fresh target, copies
+    /// it back, and returns the tight-packed image. Callers validate
+    /// size (and mesh) before calling.
+    fn render_draw_to_image(
         &self,
-        mesh: &MeshData,
-        mvp: Mat4,
-        base_color: [f32; 4],
+        pipeline: &wgpu::RenderPipeline,
+        draw: Option<&DrawData>,
         width: u32,
         height: u32,
     ) -> Result<RenderedImage, RenderError> {
-        self.validate_size(width, height)?;
-        let vertices = build_vertices(mesh)?;
-
         let bytes_per_row =
             aligned_bytes_per_row(width).ok_or(RenderError::InvalidSize { width, height })?;
         let padded_size = u64::from(bytes_per_row)
@@ -1053,15 +1514,10 @@ impl OffscreenRenderer {
             mapped_at_creation: false,
         });
 
-        let draw = if vertices.is_empty() || mesh.indices.is_empty() {
-            None
-        } else {
-            Some(self.prepare_draw(&vertices, &mesh.indices, mvp, base_color)?)
-        };
-
         self.encode_and_submit(
+            pipeline,
             &view,
-            draw.as_ref(),
+            draw,
             &output,
             &readback,
             bytes_per_row,
@@ -1075,6 +1531,84 @@ impl OffscreenRenderer {
             height,
             rgba,
         })
+    }
+
+    /// Renders `mesh` offscreen and reads the result back on the CPU.
+    ///
+    /// Synchronous: submits the work, then blocks in
+    /// `Device::poll(PollType::wait_indefinitely())` (the `wgpu` 31
+    /// replacement for the removed `Maintain::Wait`) until the mapping
+    /// callback fires. See the crate docs for the backend limitation.
+    ///
+    /// An empty mesh (or a mesh with no indices) produces a pure
+    /// [`CLEAR_COLOR`] image. `width`/`height` are in pixels and must be
+    /// non-zero (and within the device texture limit).
+    pub fn render_mesh(
+        &self,
+        mesh: &MeshData,
+        mvp: Mat4,
+        base_color: [f32; 4],
+        width: u32,
+        height: u32,
+    ) -> Result<RenderedImage, RenderError> {
+        self.validate_size(width, height)?;
+        let vertices = build_vertices(mesh)?;
+
+        let draw = if vertices.is_empty() || mesh.indices.is_empty() {
+            None
+        } else {
+            Some(self.prepare_draw(&vertices, &mesh.indices, mvp, base_color)?)
+        };
+
+        self.render_draw_to_image(&self.mesh_pipeline.pipeline, draw.as_ref(), width, height)
+    }
+
+    /// Renders the skinned `mesh` offscreen and reads the result back
+    /// on the CPU (skinned counterpart of [`Self::render_mesh`],
+    /// sharing its readback tail).
+    ///
+    /// `joint_matrices` are applied in the vertex shader as
+    /// `Σ wᵢ · joint_matrices[jᵢ]` (weights verbatim), uploaded to a
+    /// storage buffer every call. Validation (all before any GPU
+    /// work): size as in [`Self::render_mesh`], then
+    /// [`validate_skinned_mesh`] — the mesh must carry skinning data,
+    /// `joint_matrices` must be non-empty, at most [`MAX_JOINTS`]
+    /// entries, all finite, and every referenced joint index must be
+    /// `< joint_matrices.len()`.
+    ///
+    /// A skinned mesh with no indices produces a pure
+    /// [`CLEAR_COLOR`] image (clear-only pass, as in `render_mesh`).
+    pub fn render_mesh_skinned(
+        &self,
+        mesh: &MeshData,
+        joint_matrices: &[Mat4],
+        mvp: Mat4,
+        base_color: [f32; 4],
+        width: u32,
+        height: u32,
+    ) -> Result<RenderedImage, RenderError> {
+        self.validate_size(width, height)?;
+        validate_skinned_mesh(mesh, joint_matrices)?;
+        let vertices = build_skinned_vertices(mesh)?;
+
+        let draw = if vertices.is_empty() || mesh.indices.is_empty() {
+            None
+        } else {
+            Some(self.prepare_skinned_draw(
+                &vertices,
+                &mesh.indices,
+                mvp,
+                base_color,
+                joint_matrices,
+            )?)
+        };
+
+        self.render_draw_to_image(
+            &self.skinned_pipeline.pipeline,
+            draw.as_ref(),
+            width,
+            height,
+        )
     }
 
     /// Renders `mesh` into a freshly created GPU texture and returns
@@ -1146,6 +1680,62 @@ impl OffscreenRenderer {
             mesh,
             mvp,
             base_color,
+        )?;
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        Ok(texture)
+    }
+
+    /// Skinned counterpart of [`Self::render_mesh_texture`]: renders
+    /// `mesh` with `joint_matrices` (see [`Self::render_mesh_skinned`]
+    /// for the validation contract) into a freshly created GPU
+    /// texture via [`draw_mesh_skinned`] and returns that texture
+    /// (no CPU readback). Same ownership/device contract and
+    /// per-call pipeline/buffer recreation cost as
+    /// `render_mesh_texture`, plus a per-call joint-matrix storage
+    /// buffer upload.
+    pub fn render_skinned_texture(
+        &self,
+        mesh: &MeshData,
+        joint_matrices: &[Mat4],
+        mvp: Mat4,
+        base_color: [f32; 4],
+        width: u32,
+        height: u32,
+    ) -> Result<wgpu::Texture, RenderError> {
+        self.validate_size(width, height)?;
+
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dabi skinned viewport texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TARGET_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("dabi skinned viewport encoder"),
+            });
+        draw_mesh_skinned(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &view,
+            TARGET_FORMAT,
+            mesh,
+            mvp,
+            base_color,
+            joint_matrices,
         )?;
         self.queue.submit(std::iter::once(encoder.finish()));
 
@@ -1228,6 +1818,74 @@ pub fn draw_mesh(
         });
         if let Some(draw) = draw.as_ref() {
             pass.set_pipeline(&mesh_pipeline.pipeline);
+            pass.set_bind_group(0, &draw.bind_group, &[]);
+            pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
+            pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..draw.index_count, 0, 0..1);
+        }
+    }
+    Ok(())
+}
+
+/// Records a GPU-skinned draw of `mesh` into the caller-supplied
+/// `encoder` for the target `view` (skinned counterpart of
+/// [`draw_mesh`]; does not submit).
+///
+/// Uses the coexisting skinned pipeline (see crate docs) built per
+/// call with checked compilation + magenta fallback, and the same
+/// validation as [`OffscreenRenderer::render_mesh_skinned`]
+/// ([`validate_skinned_mesh`]) before recording. The render pass
+/// begins with `LoadOp::Clear(CLEAR_COLOR)`; an index-less skinned
+/// mesh records only that clear.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mesh_skinned(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    mesh: &MeshData,
+    mvp: Mat4,
+    base_color: [f32; 4],
+    joint_matrices: &[Mat4],
+) -> Result<(), RenderError> {
+    validate_skinned_mesh(mesh, joint_matrices)?;
+    let vertices = build_skinned_vertices(mesh)?;
+    let (skinned_pipeline, _diagnostics, _used_fallback) =
+        build_skinned_pipeline_with_fallback(device, format, SKINNED_WGSL);
+    let draw = if vertices.is_empty() || mesh.indices.is_empty() {
+        None
+    } else {
+        Some(prepare_skinned_draw(
+            device,
+            queue,
+            &skinned_pipeline.bind_group_layout,
+            &vertices,
+            &mesh.indices,
+            mvp,
+            base_color,
+            joint_matrices,
+        )?)
+    };
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("dabi skinned mesh pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if let Some(draw) = draw.as_ref() {
+            pass.set_pipeline(&skinned_pipeline.pipeline);
             pass.set_bind_group(0, &draw.bind_group, &[]);
             pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
             pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -1603,6 +2261,391 @@ mod tests {
             Some([255, 0, 255, 255]),
             "fallback centre pixel must be opaque magenta"
         );
+    }
+
+    fn skinned_triangle_mesh() -> MeshData {
+        let mut mesh = triangle_mesh();
+        mesh.name = "skinned test triangle".to_owned();
+        mesh.joint_indices = vec![[0, 0, 0, 0]; 3];
+        mesh.joint_weights = vec![[1.0, 0.0, 0.0, 0.0]; 3];
+        mesh
+    }
+
+    #[test]
+    fn skinned_wgsl_declares_joints_weights_and_storage() {
+        for wgsl in [SKINNED_WGSL, SKINNED_FALLBACK_WGSL] {
+            assert!(wgsl.contains("@location(2) joints: vec4<u32>"), "{wgsl}");
+            assert!(wgsl.contains("@location(3) weights: vec4<f32>"), "{wgsl}");
+        }
+        assert!(
+            SKINNED_WGSL.contains("var<storage, read> skin_matrices: array<mat4x4<f32>>"),
+            "skinned WGSL must read joint matrices from storage"
+        );
+        assert!(SKINNED_FALLBACK_WGSL.contains("vec4<f32>(1.0, 0.0, 1.0, 1.0)"));
+        // The plain pipeline stays untouched by the skinned slice.
+        assert!(!SHADER_WGSL.contains("skin_matrices"));
+        assert!(!SHADER_WGSL.contains("@location(2)"));
+    }
+
+    #[test]
+    fn build_skinned_vertices_interleaves_skin_fields() {
+        let mut mesh = skinned_triangle_mesh();
+        mesh.joint_indices[0] = [2, 0, 0, 0];
+        mesh.joint_weights[0] = [0.25, 0.75, 0.0, 0.0];
+        let vertices = build_skinned_vertices(&mesh).expect("valid skinned mesh");
+        assert_eq!(vertices.len(), 3);
+        assert_eq!(vertices[0].position, [-0.8, -0.8, 0.0]);
+        assert_eq!(vertices[0].normal, [0.0, 0.0, 1.0]);
+        assert_eq!(vertices[0].joints, [2, 0, 0, 0]);
+        assert_eq!(vertices[0].weights, [0.25, 0.75, 0.0, 0.0]);
+        assert_eq!(vertices[1].joints, [0, 0, 0, 0]);
+        assert_eq!(vertices[1].weights, [1.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn validate_skinned_mesh_rejects_bad_inputs() {
+        let identity = [Mat4::IDENTITY];
+        // No skinning data on the mesh.
+        assert!(matches!(
+            validate_skinned_mesh(&triangle_mesh(), &identity),
+            Err(RenderError::InvalidMesh(_))
+        ));
+        assert!(matches!(
+            build_skinned_vertices(&triangle_mesh()),
+            Err(RenderError::InvalidMesh(_))
+        ));
+        let mesh = skinned_triangle_mesh();
+        // Empty matrix slice.
+        assert!(matches!(
+            validate_skinned_mesh(&mesh, &[]),
+            Err(RenderError::InvalidMesh(_))
+        ));
+        // Above the MAX_JOINTS cap.
+        let too_many = vec![Mat4::IDENTITY; MAX_JOINTS + 1];
+        assert!(matches!(
+            validate_skinned_mesh(&mesh, &too_many),
+            Err(RenderError::InvalidMesh(_))
+        ));
+        // Non-finite matrix.
+        let mut nan_cols = Mat4::IDENTITY.to_cols_array();
+        nan_cols[5] = f32::NAN;
+        assert!(matches!(
+            validate_skinned_mesh(&mesh, &[Mat4::from_cols_array(&nan_cols)]),
+            Err(RenderError::InvalidMesh(_))
+        ));
+        // Joint index beyond the matrix slice.
+        let mut bad_index = skinned_triangle_mesh();
+        bad_index.joint_indices = vec![[1, 0, 0, 0]; 3];
+        assert!(matches!(
+            validate_skinned_mesh(&bad_index, &identity),
+            Err(RenderError::InvalidMesh(_))
+        ));
+        // Weights length / finiteness.
+        let mut short_weights = skinned_triangle_mesh();
+        short_weights.joint_weights = vec![[1.0, 0.0, 0.0, 0.0]];
+        assert!(matches!(
+            validate_skinned_mesh(&short_weights, &identity),
+            Err(RenderError::InvalidMesh(_))
+        ));
+        let mut nan_weights = skinned_triangle_mesh();
+        nan_weights.joint_weights = vec![[f32::NAN, 0.0, 0.0, 0.0]; 3];
+        assert!(matches!(
+            validate_skinned_mesh(&nan_weights, &identity),
+            Err(RenderError::InvalidMesh(_))
+        ));
+        // Happy path.
+        assert!(validate_skinned_mesh(&mesh, &identity).is_ok());
+        assert_eq!(MAX_JOINTS, 256);
+    }
+
+    #[test]
+    fn skinned_good_wgsl_builds_without_fallback() {
+        let Some(gpu) = request_test_gpu() else {
+            return;
+        };
+        let (_pipeline, diagnostics, used_fallback) =
+            build_skinned_pipeline_with_fallback(gpu.device(), TARGET_FORMAT, SKINNED_WGSL);
+        eprintln!("good skinned WGSL diagnostics: {diagnostics:?}");
+        assert!(
+            !used_fallback,
+            "valid skinned WGSL must not use the fallback"
+        );
+        assert!(
+            !diagnostics.has_errors(),
+            "valid skinned WGSL reported errors: {:?}",
+            diagnostics.errors
+        );
+    }
+
+    /// Renders `mesh` once with an explicitly supplied skinned
+    /// pipeline (test-only helper for the skinned fallback, which
+    /// `OffscreenRenderer` never builds itself).
+    fn render_once_with_skinned_pipeline(
+        gpu: &GpuDevice,
+        pipeline: &MeshPipeline,
+        mesh: &MeshData,
+    ) -> RenderedImage {
+        let device = gpu.device().clone();
+        let queue = gpu.queue().clone();
+        let vertices = build_skinned_vertices(mesh).expect("valid test mesh");
+        let draw = prepare_skinned_draw(
+            &device,
+            &queue,
+            &pipeline.bind_group_layout,
+            &vertices,
+            &mesh.indices,
+            Mat4::IDENTITY,
+            [1.0, 1.0, 1.0, 1.0],
+            &[Mat4::IDENTITY],
+        )
+        .expect("skinned draw preparation");
+        let output = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dabi skinned fallback test target"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TARGET_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = output.create_view(&wgpu::TextureViewDescriptor::default());
+        let bytes_per_row = aligned_bytes_per_row(64).expect("aligned row size fits");
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dabi skinned fallback test readback"),
+            size: u64::from(bytes_per_row) * 64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("dabi skinned fallback test encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dabi skinned fallback test pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline.pipeline);
+            pass.set_bind_group(0, &draw.bind_group, &[]);
+            pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
+            pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..draw.index_count, 0, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &output,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(64),
+                },
+            },
+            wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+        let renderer = OffscreenRenderer::new(gpu);
+        let rgba = renderer.readback(&readback, 64, 64).expect("readback");
+        RenderedImage {
+            width: 64,
+            height: 64,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn skinned_bad_wgsl_builds_fallback_and_renders_magenta() {
+        let Some(gpu) = request_test_gpu() else {
+            return;
+        };
+        let (pipeline, diagnostics, used_fallback) =
+            build_skinned_pipeline_with_fallback(gpu.device(), TARGET_FORMAT, BAD_WGSL);
+        eprintln!(
+            "injected bad skinned WGSL diagnostics — errors={:?} warnings={:?}",
+            diagnostics.errors, diagnostics.warnings
+        );
+        assert!(used_fallback, "invalid skinned WGSL must use the fallback");
+        assert!(
+            diagnostics.has_errors(),
+            "invalid skinned WGSL must produce error diagnostics"
+        );
+        let image = render_once_with_skinned_pipeline(&gpu, &pipeline, &skinned_triangle_mesh());
+        assert_eq!(
+            image.pixel(32, 32),
+            Some([255, 0, 255, 255]),
+            "skinned fallback centre pixel must be opaque magenta"
+        );
+    }
+
+    #[test]
+    fn identity_skin_matches_unskinned_render_bytes() {
+        let Some(gpu) = request_test_gpu() else {
+            return;
+        };
+        let renderer = OffscreenRenderer::new(&gpu);
+        assert!(
+            !renderer.skinned_shader_fallback_active(),
+            "real skinned WGSL must not fall back: {:?}",
+            renderer.skinned_shader_diagnostics()
+        );
+        assert!(
+            !renderer.skinned_shader_diagnostics().has_errors(),
+            "skinned WGSL must have no error diagnostics: {:?}",
+            renderer.skinned_shader_diagnostics()
+        );
+        let mesh = skinned_triangle_mesh();
+        let unskinned = renderer
+            .render_mesh(&mesh, Mat4::IDENTITY, [1.0, 1.0, 1.0, 1.0], 64, 64)
+            .expect("unskinned render");
+        let skinned = renderer
+            .render_mesh_skinned(
+                &mesh,
+                &[Mat4::IDENTITY],
+                Mat4::IDENTITY,
+                [1.0, 1.0, 1.0, 1.0],
+                64,
+                64,
+            )
+            .expect("identity-skinned render");
+        assert_eq!(
+            skinned.rgba, unskinned.rgba,
+            "identity skinning must reproduce the unskinned render byte-for-byte"
+        );
+
+        // A +0.5x joint translation must visibly move the triangle.
+        let translated = renderer
+            .render_mesh_skinned(
+                &mesh,
+                &[Mat4::from_translation(dabi_math::Vec3::new(0.5, 0.0, 0.0))],
+                Mat4::IDENTITY,
+                [1.0, 1.0, 1.0, 1.0],
+                64,
+                64,
+            )
+            .expect("translated-skinned render");
+        let differing = unskinned
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(translated.rgba.as_chunks::<4>().0)
+            .filter(|(a, b)| a != b)
+            .count();
+        let clear = unskinned.pixel(0, 0).expect("corner pixel");
+        let count_plain = unskinned.non_clear_pixel_count(clear);
+        let count_shifted = translated.non_clear_pixel_count(clear);
+        eprintln!(
+            "skinned translation evidence: differing_pixels={differing}, nonclear plain={count_plain}, shifted={count_shifted}"
+        );
+        assert!(count_plain > 0, "unskinned triangle must cover pixels");
+        assert!(count_shifted > 0, "translated triangle must cover pixels");
+        assert!(
+            differing > 0,
+            "translated skinning must change pixels (nonclear {count_plain} vs {count_shifted})"
+        );
+
+        // Public-API validation errors.
+        let mut bad_index = skinned_triangle_mesh();
+        bad_index.joint_indices = vec![[7, 0, 0, 0]; 3];
+        let result = renderer.render_mesh_skinned(
+            &bad_index,
+            &[Mat4::IDENTITY],
+            Mat4::IDENTITY,
+            [1.0, 1.0, 1.0, 1.0],
+            64,
+            64,
+        );
+        assert!(
+            matches!(result, Err(RenderError::InvalidMesh(_))),
+            "joint index >= matrices len must be InvalidMesh, got {result:?}"
+        );
+        let result = renderer.render_mesh_skinned(
+            &triangle_mesh(),
+            &[Mat4::IDENTITY],
+            Mat4::IDENTITY,
+            [1.0, 1.0, 1.0, 1.0],
+            64,
+            64,
+        );
+        assert!(
+            matches!(result, Err(RenderError::InvalidMesh(_))),
+            "non-skinned mesh via skinned path must be InvalidMesh, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn render_skinned_texture_validates_and_creates_texture() {
+        let Some(gpu) = request_test_gpu() else {
+            return;
+        };
+        let renderer = OffscreenRenderer::new_from_handles(gpu.device(), gpu.queue());
+        let mesh = skinned_triangle_mesh();
+        for (width, height) in [(0, 64), (64, 0)] {
+            let result = renderer.render_skinned_texture(
+                &mesh,
+                &[Mat4::IDENTITY],
+                Mat4::IDENTITY,
+                [1.0, 0.0, 0.0, 1.0],
+                width,
+                height,
+            );
+            assert!(
+                matches!(result, Err(RenderError::InvalidSize { .. })),
+                "size {width}x{height} must be InvalidSize, got {result:?}",
+            );
+        }
+        let mut bad = skinned_triangle_mesh();
+        bad.joint_indices = vec![[3, 0, 0, 0]; 3];
+        let result = renderer.render_skinned_texture(
+            &bad,
+            &[Mat4::IDENTITY],
+            Mat4::IDENTITY,
+            [1.0, 0.0, 0.0, 1.0],
+            64,
+            64,
+        );
+        assert!(
+            matches!(result, Err(RenderError::InvalidMesh(_))),
+            "out-of-range joint index must be InvalidMesh, got {result:?}"
+        );
+        let texture = renderer
+            .render_skinned_texture(
+                &mesh,
+                &[Mat4::IDENTITY],
+                Mat4::IDENTITY,
+                [0.8, 0.0, 0.0, 1.0],
+                64,
+                48,
+            )
+            .expect("valid skinned mesh must render into a texture");
+        assert_eq!(texture.width(), 64);
+        assert_eq!(texture.height(), 48);
+        assert_eq!(texture.format(), TARGET_FORMAT);
     }
 
     #[test]

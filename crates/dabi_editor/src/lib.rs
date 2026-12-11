@@ -63,9 +63,15 @@
 //!   translation edits on the mesh node or an ancestor are visible in
 //!   the viewport. The viewport applies the active clip's sampled
 //!   mesh-node TRS pose ([`posed_local_matrices`] /
-//!   [`viewport_mvp_posed`], driven by the transport); skinning and
-//!   morph-weight evaluation are **not** applied (skinned meshes
-//!   render in bind pose, weights channels are skipped). Rotation and scale are
+//!   [`viewport_mvp_posed`], driven by the transport); when the
+//!   viewport mesh carries skinning data and the scene has skins,
+//!   the same pose locals feed [`skin_matrices`] and the mesh is
+//!   drawn through the GPU-skinning path
+//!   (`dabi_render::OffscreenRenderer::render_skinned_texture` in
+//!   the windowed host, `render_mesh_skinned` in the smoke test) —
+//!   v1 uses `skins[0]` (see [`viewport_active_skin`]: `NodeData`
+//!   carries no skin reference yet). Morph-weight evaluation is
+//!   still **not** applied (weights channels are skipped). Rotation and scale are
 //!   shown read-only (quaternion editing UI is deferred). Hierarchy rows
 //!   expand/collapse via `egui` collapsing headers (parent-row click
 //!   toggles **and** selects; leaf rows are `selectable_label`s);
@@ -106,7 +112,8 @@
 use std::path::{Path, PathBuf};
 
 use dabi_asset_types::{
-    AnimClip, AnimOutputs, AnimPath, AnimSampler, CanonicalScene, Interpolation, MeshData, NodeData,
+    AnimClip, AnimOutputs, AnimPath, AnimSampler, CanonicalScene, Interpolation, MeshData,
+    NodeData, SkinData,
 };
 use dabi_math::{EulerRot, Mat4, Quat, Transform3, Vec3};
 
@@ -821,9 +828,10 @@ pub fn clip_duration(clip: &AnimClip) -> f32 {
 /// out-of-range node or sampler are skipped, as are `Weights`
 /// channels (morph evaluation deferred) and channels whose sampler
 /// samples to `None` (wrong outputs variant/count — the base
-/// component is kept). Skinning is **not** evaluated: joint nodes
-/// pose as plain hierarchy nodes, so skinned meshes (e.g. Fox)
-/// render in bind pose.
+/// component is kept). This function itself does not evaluate
+/// skinning: joint nodes pose as plain hierarchy nodes, and
+/// [`skin_matrices`] turns the resulting locals into the GPU joint
+/// matrices a skinned mesh (e.g. Fox) is drawn with.
 #[must_use]
 pub fn posed_local_matrices(scene: &CanonicalScene, clip: &AnimClip, time: f32) -> Vec<Mat4> {
     let mut translations: Vec<[f32; 3]> = scene.nodes.iter().map(|node| node.translation).collect();
@@ -878,8 +886,8 @@ pub fn posed_local_matrices(scene: &CanonicalScene, clip: &AnimClip, time: f32) 
 /// [`posed_local_matrices`] at `time` (static local matrices are
 /// the per-node base pose of that same computation). The fit still
 /// uses the posed world bounds, so an animated node stays framed.
-/// Skinning/morph evaluation is deferred (see
-/// [`posed_local_matrices`]).
+/// Morph evaluation is deferred; GPU skinning consumes the same
+/// locals via [`skin_matrices`] (see [`viewport_skin_matrices`]).
 ///
 /// `aspect` is width/height and must be positive/finite (as in
 /// [`orbit_mvp`]).
@@ -902,6 +910,98 @@ pub fn viewport_mvp_posed(
     });
     let (world_min, world_max) = world_bounds(loaded.viewport_mesh(), world);
     orbit_mvp_bounds(world_min, world_max, yaw, pitch, aspect) * world
+}
+
+/// Per-joint skin matrices for `skin` under the pose `pose_locals`
+/// (per-node local matrices parallel to `scene.nodes`, as produced
+/// by [`posed_local_matrices`] or the static [`node_local_matrix`]
+/// chain), in the standard glTF mesh-node space:
+///
+/// `skin_matrix[j] = mesh_node_world⁻¹ · world_from_locals(joint_j) · IBM[j]`
+///
+/// where `IBM[j]` is `skin.inverse_bind_matrices[j]` interpreted
+/// column-major via [`Mat4::from_cols_array`] (the importer stores
+/// glTF MAT4 accessors verbatim column-major), and `world_from_locals`
+/// composes the root-first ancestor chain. At the bind pose
+/// (`pose_locals` = static locals and `mesh_node_world` = the mesh
+/// node's bind world) every factor cancels to the identity for a
+/// well-formed skin, so skinned-at-rest reproduces the unskinned
+/// bind-pose vertices (verified on Fox in the tests below).
+///
+/// Defensive rules (malformed input never panics): a missing/short
+/// `inverse_bind_matrices` entry contributes the identity IBM; an
+/// out-of-range joint node contributes the identity world matrix
+/// (the `world_from_locals` fallback); a singular
+/// `mesh_node_world` (no inverse) falls back to the identity inverse
+/// — callers pass `Mat4::IDENTITY` as `mesh_node_world` when no mesh
+/// node is found, which likewise yields the identity inverse.
+#[must_use]
+pub fn skin_matrices(
+    scene: &CanonicalScene,
+    skin: &SkinData,
+    pose_locals: &[Mat4],
+    mesh_node_world: Mat4,
+) -> Vec<Mat4> {
+    let mesh_inverse = mesh_node_world.try_inverse().unwrap_or(Mat4::IDENTITY);
+    skin.joints
+        .iter()
+        .enumerate()
+        .map(|(joint_index, &joint_node)| {
+            let inverse_bind = skin
+                .inverse_bind_matrices
+                .get(joint_index)
+                .map_or(Mat4::IDENTITY, Mat4::from_cols_array);
+            let joint_world = world_from_locals(scene, pose_locals, joint_node);
+            mesh_inverse * joint_world * inverse_bind
+        })
+        .collect()
+}
+
+/// The skin the viewport draws `mesh` with, when skinning applies:
+/// `scene.skins[0]` provided the mesh carries skinning data
+/// (`mesh.has_skinning()`), else `None`.
+///
+/// **v1 limitation (documented):** `NodeData` has no skin reference
+/// field, so the editor cannot yet resolve the skin a mesh node
+/// actually references; it always uses the first skin. That is
+/// exact for single-skin models (Fox has exactly one skin).
+#[must_use]
+pub fn viewport_active_skin<'a>(
+    scene: &'a CanonicalScene,
+    mesh: &MeshData,
+) -> Option<&'a SkinData> {
+    if mesh.has_skinning() {
+        scene.skins.first()
+    } else {
+        None
+    }
+}
+
+/// Skin matrices for the viewport mesh of `loaded`: pose locals from
+/// `clip` sampled at `time` ([`posed_local_matrices`]) when a clip is
+/// given, else the scene's static locals; the mesh node's world
+/// matrix from those same locals ([`find_mesh_node`] →
+/// `world_from_locals`, identity when no node references the mesh);
+/// then [`skin_matrices`] for `skin`. Pair with a
+/// [`viewport_mvp_posed`] MVP computed from the same clip/time (it
+/// re-applies the mesh node's world, as the skin matrices are
+/// relative to mesh-node space).
+#[must_use]
+pub fn viewport_skin_matrices(
+    scene: &CanonicalScene,
+    loaded: &LoadedScene,
+    skin: &SkinData,
+    clip: Option<&AnimClip>,
+    time: f32,
+) -> Vec<Mat4> {
+    let locals: Vec<Mat4> = match clip {
+        Some(clip) => posed_local_matrices(scene, clip, time),
+        None => scene.nodes.iter().map(node_local_matrix).collect(),
+    };
+    let mesh_world = find_mesh_node(scene, loaded.mesh_index).map_or(Mat4::IDENTITY, |node| {
+        world_from_locals(scene, &locals, node)
+    });
+    skin_matrices(scene, skin, &locals, mesh_world)
 }
 
 /// The currently selected clip of `scene` per `state`:
@@ -1350,7 +1450,8 @@ fn draw_selected_node_inspector(ui: &mut egui::Ui, scene: &mut CanonicalScene, i
     ui.label(
         "rotation/scale editing deferred (quaternion UI); \
          translation edits apply in the viewport via the mesh node's \
-         world matrix (mesh-node animation applies; skinning not evaluated)",
+         world matrix (mesh-node animation applies; skinned meshes \
+         use GPU skinning in the viewport)",
     );
 }
 
@@ -1426,7 +1527,24 @@ impl EditorViewer<'_> {
             } else {
                 draw_transport(ui, &loaded.scene, &mut state.playback);
             }
-            ui.label("Skinning not evaluated; mesh-node animation only");
+            // Skinning status line: the GPU-skinning note only when
+            // the viewport mesh will actually take the skinned path
+            // (skinning data + a scene skin; see
+            // `viewport_active_skin`); the historical limitation
+            // note otherwise, and only when clips exist at all.
+            // Mesh lookup goes through `.get` (never `viewport_mesh`)
+            // so a hand-built scene with no meshes cannot panic the
+            // tab.
+            let mesh_is_skinned = loaded
+                .scene
+                .meshes
+                .get(loaded.mesh_index)
+                .is_some_and(MeshData::has_skinning);
+            if mesh_is_skinned && !loaded.scene.skins.is_empty() {
+                ui.label("Skinned mesh: GPU skinning active (clip pose)");
+            } else if !loaded.scene.animations.is_empty() {
+                ui.label("Skinning not evaluated; mesh-node animation only");
+            }
         }
         match *viewport_texture {
             Some(id) => {
@@ -1704,9 +1822,47 @@ fn viewport_nonclear_count(
         .map_err(|error| format!("viewport render: {error}"))
 }
 
+/// Posed-skinned counterpart of [`viewport_nonclear_count`]: when
+/// the viewport mesh is skinned, the scene has a skin
+/// ([`viewport_active_skin`]) and at least one clip, render it at
+/// `t = clip_duration(clip0) * 0.5` with [`viewport_skin_matrices`]
+/// via `render_mesh_skinned` and count non-clear pixels exactly as
+/// [`viewport_nonclear_count`] does. Models without skinned
+/// geometry/skins/clips report `0` (no render attempted) — the
+/// summary field is always printed for format stability.
+fn skin_nonclear_count(
+    loaded: &LoadedScene,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> Result<usize, String> {
+    let mesh = loaded.viewport_mesh();
+    let Some(skin) = viewport_active_skin(&loaded.scene, mesh) else {
+        return Ok(0);
+    };
+    let Some(clip) = loaded.scene.animations.first() else {
+        return Ok(0);
+    };
+    let time = clip_duration(clip) * 0.5;
+    let mesh_renderer = dabi_render::OffscreenRenderer::new_from_handles(device, queue);
+    let joint_matrices = viewport_skin_matrices(&loaded.scene, loaded, skin, Some(clip), time);
+    let mvp = viewport_mvp_posed(
+        &loaded.scene,
+        loaded,
+        Some(clip),
+        time,
+        DEFAULT_YAW,
+        DEFAULT_PITCH,
+        1.0,
+    );
+    mesh_renderer
+        .render_mesh_skinned(mesh, &joint_matrices, mvp, loaded.base_color, 256, 256)
+        .map(|image| image.non_clear_pixel_count([63, 97, 153, 255]))
+        .map_err(|error| format!("skin render: {error}"))
+}
+
 /// Run one real egui frame headlessly on a real GPU device and return a
 /// one-line summary of the form:
-/// `frames=1 shapes=N paint_jobs=M textures_updated=K renderer_ok=true viewport_nonclear=N anim_clips=N adapter=<summary>`
+/// `frames=1 shapes=N paint_jobs=M textures_updated=K renderer_ok=true viewport_nonclear=N skin_nonclear=N anim_clips=N adapter=<summary>`
 /// where `shapes` is the clipped-shape count before tessellation,
 /// `paint_jobs` the tessellated primitive count,
 /// `textures_updated` the number of `ImageDelta`s applied via
@@ -1721,7 +1877,10 @@ fn viewport_nonclear_count(
 /// node's world matrix applied, static pose) of the default
 /// yaw/pitch and count pixels differing from the clear bytes
 /// `[63, 97, 153, 255]` (the sRGB encoding of `dabi_render`'s clear
-/// color, as used by `asset_gallery`); build `egui_wgpu::Renderer::new(device,
+/// color, as used by `asset_gallery`); when the model is skinned and
+/// has skins+clips, additionally render it posed-skinned at half of
+/// clip 0's duration (`skin_nonclear`, see [`skin_nonclear_count`],
+/// `0` otherwise); build `egui_wgpu::Renderer::new(device,
 /// Rgba8UnormSrgb, RendererOptions::default())` (egui-wgpu 0.38 API,
 /// `renderer.rs:278`), run one [`draw_editor_ui`] frame (with no
 /// viewport texture) through `Context::run_pass` with an 800x600
@@ -1748,6 +1907,9 @@ pub fn run_headless_smoke(model_path: &Path) -> Result<String, String> {
 
     // Viewport proof: real offscreen mesh render at the default orbit.
     let viewport_nonclear = viewport_nonclear_count(&loaded, device, queue)?;
+    // Skinned proof: posed GPU-skinning render when applicable
+    // (0 for models without skinned geometry/skins/clips).
+    let skin_nonclear = skin_nonclear_count(&loaded, device, queue)?;
 
     let mut renderer = egui_wgpu::Renderer::new(
         device,
@@ -1853,12 +2015,13 @@ pub fn run_headless_smoke(model_path: &Path) -> Result<String, String> {
     drop(textures_delta);
 
     Ok(format!(
-        "frames={} shapes={} paint_jobs={} textures_updated={} renderer_ok=true viewport_nonclear={} anim_clips={} adapter={}",
+        "frames={} shapes={} paint_jobs={} textures_updated={} renderer_ok=true viewport_nonclear={} skin_nonclear={} anim_clips={} adapter={}",
         state.frame_count,
         shape_count,
         paint_job_count,
         textures_updated,
         viewport_nonclear,
+        skin_nonclear,
         anim_clips,
         adapter_summary
     ))
@@ -3737,6 +3900,304 @@ mod tests {
         assert!(
             differing > 0,
             "posed renders at t=0 vs t=1.875 must differ (nonclear {count0} vs {count1875})"
+        );
+    }
+
+    fn assert_mat_near(actual: Mat4, expected: Mat4, eps: f32, what: &str) {
+        for (idx, (a, e)) in actual
+            .to_cols_array()
+            .iter()
+            .zip(expected.to_cols_array())
+            .enumerate()
+        {
+            assert!(
+                (a - e).abs() <= eps,
+                "{what} element {idx}: {a} vs {e} (actual {actual:?} expected {expected:?})"
+            );
+        }
+    }
+
+    /// Root T(2,0,0) -> joint T(0,3,0) with the exact inverse-bind
+    /// T(-2,-3,0): at the bind pose world*IBM cancels to identity.
+    fn skin_test_scene() -> (CanonicalScene, SkinData) {
+        let scene = CanonicalScene {
+            nodes: vec![
+                trs_node(
+                    "root",
+                    [2.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    None,
+                    vec![1],
+                ),
+                trs_node(
+                    "joint",
+                    [0.0, 3.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    None,
+                    Vec::new(),
+                ),
+            ],
+            ..CanonicalScene::default()
+        };
+        let skin = SkinData {
+            name: "test skin".to_owned(),
+            joints: vec![1],
+            inverse_bind_matrices: vec![
+                Mat4::from_translation(Vec3::new(-2.0, -3.0, 0.0)).to_cols_array(),
+            ],
+            skeleton: Some(0),
+        };
+        (scene, skin)
+    }
+
+    #[test]
+    fn skin_matrices_identity_at_bind_and_track_joint_motion() {
+        let (scene, skin) = skin_test_scene();
+        let locals: Vec<Mat4> = scene.nodes.iter().map(node_local_matrix).collect();
+
+        // Bind pose + identity mesh world: world * IBM == I.
+        let mats = skin_matrices(&scene, &skin, &locals, Mat4::IDENTITY);
+        assert_eq!(mats.len(), 1);
+        assert_mat_near(mats[0], Mat4::IDENTITY, 1e-6, "bind-pose skin matrix");
+
+        // Joint local moves +1y (3 -> 4): skin becomes T(0,1,0).
+        let mut moved = locals.clone();
+        moved[1] = Mat4::from_translation(Vec3::new(0.0, 4.0, 0.0));
+        let mats = skin_matrices(&scene, &skin, &moved, Mat4::IDENTITY);
+        assert_mat_near(
+            mats[0],
+            Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+            1e-6,
+            "joint moved +1y skin matrix",
+        );
+        assert_vec3_near(
+            mats[0].transform_point3(Vec3::ZERO),
+            [0.0, 1.0, 0.0],
+            1e-6,
+            "joint moved +1y origin",
+        );
+
+        // Mesh-node world factor: bind pose with mesh_world
+        // T(10,0,0) leaves only its inverse, T(-10,0,0).
+        let mats = skin_matrices(
+            &scene,
+            &skin,
+            &locals,
+            Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+        );
+        assert_mat_near(
+            mats[0],
+            Mat4::from_translation(Vec3::new(-10.0, 0.0, 0.0)),
+            1e-6,
+            "mesh-world inverse factor",
+        );
+    }
+
+    #[test]
+    fn skin_matrices_fallbacks_for_missing_ibm_oob_joint_and_singular_world() {
+        let (scene, _skin) = skin_test_scene();
+        // No IBM entries at all + out-of-range and in-range joints,
+        // empty pose locals: identity world * identity IBM == I.
+        let skin = SkinData {
+            name: String::new(),
+            joints: vec![99, 0],
+            inverse_bind_matrices: Vec::new(),
+            skeleton: None,
+        };
+        let mats = skin_matrices(&scene, &skin, &[], Mat4::IDENTITY);
+        assert_eq!(mats.len(), 2);
+        assert_mat_near(mats[0], Mat4::IDENTITY, 1e-6, "oob joint fallback");
+        assert_mat_near(mats[1], Mat4::IDENTITY, 1e-6, "missing IBM fallback");
+
+        // Singular mesh world: documented identity-inverse fallback,
+        // so the bind pose still cancels to identity.
+        let (scene2, skin2) = skin_test_scene();
+        let locals: Vec<Mat4> = scene2.nodes.iter().map(node_local_matrix).collect();
+        let mats = skin_matrices(&scene2, &skin2, &locals, Mat4::ZERO);
+        assert_mat_near(
+            mats[0],
+            Mat4::IDENTITY,
+            1e-6,
+            "singular mesh world fallback",
+        );
+    }
+
+    fn fox_skin(scene: &CanonicalScene) -> &SkinData {
+        assert_eq!(scene.skins.len(), 1, "Fox has exactly one skin");
+        &scene.skins[0]
+    }
+
+    #[test]
+    fn fox_rest_skin_matrices_cancel_to_identity() {
+        // CPU-side math evidence for the glTF convention used by
+        // `skin_matrices`: Fox's actual IBMs (column-major verbatim)
+        // composed with the static joint worlds and the mesh node's
+        // world inverse must cancel to identity at the bind pose.
+        let loaded = load_scene(&fox_glb_path()).expect("real Fox.glb must load");
+        let scene = &loaded.scene;
+        let skin = fox_skin(scene);
+        assert_eq!(skin.joints.len(), 24);
+        assert_eq!(loaded.viewport_mesh().positions.len(), 1728);
+        assert!(loaded.viewport_mesh().has_skinning());
+
+        let locals: Vec<Mat4> = scene.nodes.iter().map(node_local_matrix).collect();
+        let mesh_node = find_mesh_node(scene, loaded.mesh_index).expect("Fox mesh node");
+        let mesh_world = world_from_locals(scene, &locals, mesh_node);
+        let mesh_world_dev = mesh_world
+            .to_cols_array()
+            .iter()
+            .zip(Mat4::IDENTITY.to_cols_array())
+            .map(|(a, e)| (a - e).abs())
+            .fold(0.0_f32, f32::max);
+        let mats = skin_matrices(scene, skin, &locals, mesh_world);
+        assert_eq!(mats.len(), 24);
+        let mut max_dev = 0.0_f32;
+        for matrix in &mats {
+            for (actual, expected) in matrix
+                .to_cols_array()
+                .iter()
+                .zip(Mat4::IDENTITY.to_cols_array())
+            {
+                max_dev = max_dev.max((actual - expected).abs());
+            }
+        }
+        eprintln!(
+            "fox rest evidence: mesh_node={mesh_node} mesh_world_max_dev_from_identity={mesh_world_dev} skin_matrix_max_dev_from_identity={max_dev}"
+        );
+        assert!(
+            max_dev < 1e-3,
+            "bind-pose skin matrices must cancel to identity (mesh world dev {mesh_world_dev}), max dev {max_dev}"
+        );
+
+        // The viewport helper with no clip reproduces the direct call.
+        let helper_mats = viewport_skin_matrices(scene, &loaded, skin, None, 0.0);
+        assert_eq!(helper_mats, mats);
+        // And `viewport_active_skin` resolves skins[0] for Fox, None
+        // for the unskinned Box mesh shape (empty joint data).
+        assert!(std::ptr::eq(
+            viewport_active_skin(scene, loaded.viewport_mesh()).expect("Fox skin"),
+            skin
+        ));
+        let box_loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        assert!(viewport_active_skin(&box_loaded.scene, box_loaded.viewport_mesh()).is_none());
+        assert_eq!(
+            viewport_skin_matrices(
+                scene,
+                &loaded,
+                skin,
+                scene.animations.first(),
+                clip_duration(scene.animations.first().expect("Fox clip 0")) * 0.5,
+            )
+            .len(),
+            24
+        );
+    }
+
+    /// GPU skinning proof on the real Fox fixture: at the bind pose
+    /// the skinned render must reproduce the unskinned render's
+    /// non-clear count closely (identity convention check — a wrong
+    /// matrix order/convention would deviate wildly), and the
+    /// "Walk" clip at t=0.35s must visibly change the render vs
+    /// rest. Measured values are printed; `NoAdapter` skips like
+    /// the other GPU tests.
+    #[test]
+    fn headless_fox_skinned_rest_close_and_walk_differs() {
+        let loaded = load_scene(&fox_glb_path()).expect("real Fox.glb must load");
+        let gpu = match pollster::block_on(dabi_platform::request_headless_device()) {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                eprintln!("skipping Fox skinning GPU test (no GPU): {error}");
+                return;
+            }
+        };
+        let device = gpu.device();
+        let queue = gpu.queue();
+        let renderer = dabi_render::OffscreenRenderer::new_from_handles(device, queue);
+        assert!(
+            !renderer.skinned_shader_fallback_active(),
+            "skinned shader must not be on magenta fallback: {:?}",
+            renderer.skinned_shader_diagnostics()
+        );
+        let scene = &loaded.scene;
+        let skin = fox_skin(scene);
+        let mesh = loaded.viewport_mesh();
+        let clear = [63_u8, 97, 153, 255];
+
+        let rest_mats = viewport_skin_matrices(scene, &loaded, skin, None, 0.0);
+        let static_mvp = viewport_mvp(scene, &loaded, DEFAULT_YAW, DEFAULT_PITCH, 1.0);
+        let unskinned = renderer
+            .render_mesh(mesh, static_mvp, loaded.base_color, 256, 256)
+            .expect("Fox unskinned render");
+        let rest_skinned = renderer
+            .render_mesh_skinned(mesh, &rest_mats, static_mvp, loaded.base_color, 256, 256)
+            .expect("Fox rest skinned render");
+        let count_unskinned = unskinned.non_clear_pixel_count(clear);
+        let count_rest = rest_skinned.non_clear_pixel_count(clear);
+        let differing_rest = unskinned
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rest_skinned.rgba.as_chunks::<4>().0)
+            .filter(|(a, b)| a != b)
+            .count();
+        let rest_delta = count_unskinned.abs_diff(count_rest);
+        eprintln!(
+            "fox skinning rest evidence: unskinned_nonclear={count_unskinned} rest_skinned_nonclear={count_rest} delta={rest_delta} differing_pixels={differing_rest}"
+        );
+        assert!(count_unskinned > 0, "Fox must render unskinned");
+        assert!(count_rest > 0, "Fox must render skinned at rest");
+        // Measured on the reference host: delta 0 (identical counts,
+        // 0 differing pixels). The 1% bound leaves cross-adapter
+        // rasterization slack while still catching any wild
+        // convention error (which would shift most of the silhouette).
+        assert!(
+            rest_delta <= (count_unskinned / 100).max(10),
+            "skinned-at-rest must closely match unskinned (delta {rest_delta} vs {count_unskinned})"
+        );
+
+        let walk = scene
+            .animations
+            .iter()
+            .find(|clip| clip.name == "Walk")
+            .expect("Fox Walk clip by name");
+        let t = 0.35;
+        let posed_mats = viewport_skin_matrices(scene, &loaded, skin, Some(walk), t);
+        let posed_mvp = viewport_mvp_posed(
+            scene,
+            &loaded,
+            Some(walk),
+            t,
+            DEFAULT_YAW,
+            DEFAULT_PITCH,
+            1.0,
+        );
+        let posed = renderer
+            .render_mesh_skinned(mesh, &posed_mats, posed_mvp, loaded.base_color, 256, 256)
+            .expect("Fox Walk posed skinned render");
+        let count_walk = posed.non_clear_pixel_count(clear);
+        let differing_walk = rest_skinned
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(posed.rgba.as_chunks::<4>().0)
+            .filter(|(a, b)| a != b)
+            .count();
+        eprintln!(
+            "fox skinning Walk evidence: walk_nonclear={count_walk} rest_skinned_nonclear={count_rest} differing_pixels={differing_walk} walk_duration={}",
+            clip_duration(walk)
+        );
+        assert!(count_walk > 0, "Fox Walk pose must render");
+        assert!(
+            differing_walk > 0,
+            "Walk t=0.35 pose must change pixels vs rest"
+        );
+        assert_ne!(
+            count_walk, count_rest,
+            "Walk t=0.35 non-clear count must differ from rest ({count_rest})"
         );
     }
 
