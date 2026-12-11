@@ -15,7 +15,7 @@ dabi_asset_types = { path = "../dabi_asset_types" }
 dabi_math = { path = "../dabi_math" }
 thiserror.workspace = true
 wgpu.workspace = true
-bytemuck.workspace = true
+bytemuck = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
 pollster.workspace = true

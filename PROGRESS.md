@@ -50,13 +50,19 @@ Built by 4 parallel agents with disjoint ownership, integrated and re-verified b
 | `dabi_import` GLB parser (bounds-checked, required-ext reject) | VERIFIED (scoped) | 24 tests (4 unit + 20 integration, synthetic real-GLB); no textures/skins/animation yet (diagnostics) |
 | `dabi_render_graph` CPU seed (topo-order + hazard validation) | VERIFIED (seed) | 29 tests; no GPU execution yet by design |
 | ADR-0003 + wgpu capability research | VERIFIED (delivered) | runtime claims marked pending probe at writing; probe now landed above |
-| Workspace gate (120 tests total) | VERIFIED | fmt/clippy -D warnings/test/check --locked all pass (lead run) |
+| `dabi_render` offscreen renderer (WGSL lambert-lite + readback) | VERIFIED | lead re-run: 14 tests on GPU pass; probe PPM parsed independently (256×256 P6, 2 colours, 20808 px, center 206,206,206) on RTX 3070/Vulkan |
+| Golden baseline #1 | VERIFIED (evidence file) | `fixtures/golden/triangle_identity_256.ppm` + MANIFEST; automated comparison test PLANNED |
+| `dabi_scene_types`/`dabi_scene` atomic save/load (.dabiscene v1 JSON) | VERIFIED | 15 tests; deterministic bytes, atomic replace, version hard-error |
+| Real Khronos Box.glb fixture (CC-BY-4.0) | VERIFIED | sha256 `ed52f719…` matches; import test (1 mesh/24 verts/12 tris); license verbatim in `fixtures/glb/` |
+| ADR-0004, golden protocol, adapter-matrix v1 | VERIFIED (delivered) | adapter-matrix updated with render evidence at integration |
+| Workspace gate (150 tests total) | VERIFIED | fmt/clippy -D warnings/test/check --locked all pass (lead run 2026-12-11) |
 
-Remaining Phase 1 gate: rendered imported mesh in viewport (Tier 3 `dabi_render`
-consuming platform+asset_types+render_graph), headless offscreen render +
-golden image, minimal scene save/load, shader-error fallback, resize runtime test.
+Remaining Phase 1 gate: rendered IMPORTED mesh (end-to-end GLB→render via a
+Tier-6 samples binary — synthetic-mesh render is verified, GLB→pixels is next),
+windowed viewport drawing a mesh, shader-error fallback (magenta policy), resize
+runtime test, automated golden comparison.
 
 ## Next action
 
-Phase 1 render slice: offscreen triangle → imported GLB mesh render with readback
-(headless golden test on RTX 3070/Vulkan), then windowed viewport drawing the mesh.
+Samples binary (`asset_gallery`): Box.glb → import → bounds-fit MVP → offscreen
+render → PPM evidence. Then windowed mesh viewport in the samples app.
