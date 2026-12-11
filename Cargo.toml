@@ -58,7 +58,7 @@ bcdec_rs = "=0.2.1"
 egui = "0.38.0"
 egui-wgpu = "0.38.0"
 egui-winit = "0.38.0"
-# egui_dock 0.23.0 verified exists (probe) but unpinned until the docking slice uses it.
+egui_dock = "0.23.0"
 # Exact pin per ASTC probe (docs/research/texture-astc-stage3-probe.md): vendored
 # astcenc C++ via cc (no cmake), safe encode API, better quality than basis route.
 ctt-astcenc = "=0.6.1"
