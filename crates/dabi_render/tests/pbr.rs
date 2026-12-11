@@ -187,18 +187,21 @@ fn white_ceramic_differs_from_lambert_and_clear() {
          (pbr {pbr_center:?} vs lambert {lambert_center:?})"
     );
     // Measured on NVIDIA GeForce RTX 3070 Laptop GPU (Vulkan),
-    // 2026-12-11 (ACES tonemapping slice): PBR ceramic centre
-    // [184, 184, 184, 255] (pre-tonemapping it was 157: ACES lifts
-    // this ~0.34-linear mid-tone to ~0.48 display-linear, sRGB
-    // ~184), lambert centre [206, 206, 206, 255] (unchanged path).
-    // Ranges leave driver-rounding room; the PBR-vs-lambert gap
-    // shrank from 49 to 22 with tonemapping, so ranges now overlap
-    // slightly and the exact-pixel `assert_ne` above carries the
-    // separation.
+    // 2026-12-11 (gradient-environment IBL slice): PBR ceramic
+    // centre [206, 206, 208, 255] — diffuse IBL adds the horizon
+    // sky (0.935, 0.968, 1.045) * albedo / (2π) ≈ 0.16 linear on
+    // top of the direct+hemisphere ~0.34, and ACES+sRGB lands at
+    // 206 (pre-IBL with ACES it was 184). Lambert centre is
+    // unchanged at [206, 206, 206, 255]. The two paths now
+    // coincide in the red/green channels and differ only in the
+    // blue channel (208 vs 206 — the sky's blue tint surviving
+    // the ACES matrices), so the ranges overlap almost completely
+    // and the exact-pixel `assert_ne` above carries the
+    // separation; it is kept honest by the measured blue delta.
     for channel in 0..3 {
         assert!(
-            (164..=204).contains(&pbr_center[channel]),
-            "PBR ceramic channel {channel} must be in the measured range around 184, got {pbr_center:?}"
+            (186..=226).contains(&pbr_center[channel]),
+            "PBR ceramic channel {channel} must be in the measured range around 206, got {pbr_center:?}"
         );
         assert!(
             (185..=225).contains(&lambert_center[channel]),
@@ -243,28 +246,44 @@ fn metallic_mirror_differs_from_dielectric_same_setup() {
         "metallic and dielectric max channels must differ"
     );
     // Measured on NVIDIA GeForce RTX 3070 Laptop GPU (Vulkan),
-    // 2026-12-11 (ACES tonemapping slice): metallic (roughness
-    // 0.15) centre [1, 1, 1, 255] (pre-tonemapping 3 — tonemapping
-    // a near-zero value stays near-zero, ACES slope at 0 is even
-    // smaller) — the narrow GGX lobe misses the half-vector at
-    // this camera and there is no IBL/env specular in v1, so
-    // diffuse-less metal is near-black — vs dielectric centre
-    // [183, 183, 183, 255] (pre-tonemapping 156, lifted like the
-    // ceramic above). Ranges absorb driver rounding but keep the
-    // separation huge.
+    // 2026-12-11 (gradient-environment IBL slice): metallic
+    // (roughness 0.15) centre [227, 228, 230, 255] — pre-IBL this
+    // was [1, 1, 1] (the narrow GGX lobe misses the half-vector
+    // at this camera and diffuse-less metal had no ambient term).
+    // Now the reflection vector at the centre is +Z (the
+    // horizon), so specular IBL samples the horizon sky
+    // (0.935, 0.968, 1.045) with F0 = 1 (white metal), Fresnel
+    // ≈ 1 at NdotV ≈ 1, and the roughness factor
+    // (1 - 0.7*0.15) = 0.895: lo ≈ (0.84, 0.87, 0.94) linear,
+    // ACES+sRGB → 227..230. Dielectric centre [207, 208, 209,
+    // 255]: direct+hemisphere plus diffuse IBL
+    // (horizon * albedo / (2π) ≈ 0.16) and a small specular IBL
+    // (F0 = 0.04). Ranges are the measured values ±20.
     assert!(
-        max_rgb(metallic_center) < 20,
-        "metallic centre max channel must be near-black (measured 1), got {metallic_center:?}"
+        max_rgb(metallic_center) > 40,
+        "metallic centre must be clearly visible with env IBL (measured max 230, pre-IBL 1), got {metallic_center:?}"
     );
-    for channel in 0..3 {
+    for (channel, (lo, hi)) in [(207, 247), (208, 248), (210, 250)].iter().enumerate() {
         assert!(
-            (163..=203).contains(&dielectric_center[channel]),
-            "dielectric channel {channel} must be in the measured range around 183, got {dielectric_center:?}"
+            (*lo..=*hi).contains(&metallic_center[channel]),
+            "metallic channel {channel} must be in the measured range around {}±20, got {metallic_center:?}",
+            (lo + hi) / 2
         );
     }
+    for (channel, (lo, hi)) in [(187, 227), (188, 228), (189, 229)].iter().enumerate() {
+        assert!(
+            (*lo..=*hi).contains(&dielectric_center[channel]),
+            "dielectric channel {channel} must be in the measured range around {}±20, got {dielectric_center:?}",
+            (lo + hi) / 2
+        );
+    }
+    // With IBL the metal (pure env reflection, lo ≈ 0.9 linear)
+    // now renders *brighter* than the same-roughness dielectric
+    // (lo ≈ 0.5 linear): the ordering flipped from the pre-IBL
+    // gap (dielectric 183 vs metal 1).
     assert!(
-        i32::from(max_rgb(dielectric_center)) - i32::from(max_rgb(metallic_center)) >= 100,
-        "dielectric-metallic max-channel gap must be >= 100 (measured 182), got dielectric {dielectric_center:?} metallic {metallic_center:?}"
+        max_rgb(metallic_center) > max_rgb(dielectric_center),
+        "metallic centre must exceed dielectric centre with env IBL (measured 230 vs 209), got metallic {metallic_center:?} dielectric {dielectric_center:?}"
     );
 }
 
@@ -299,46 +318,49 @@ fn checker_texture_quadrants_tint_by_lighting() {
          BL(blue)={bottom_left:?} BR(white)={bottom_right:?}"
     );
     // Measured on NVIDIA GeForce RTX 3070 Laptop GPU (Vulkan),
-    // 2026-12-11 (ACES tonemapping slice): TL [182, 0, 21],
-    // TR [53, 184, 39], BL [0, 10, 179], BR [184, 184, 184]
-    // (alpha 255; pre-tonemapping dominants were ≈157 and
-    // off-channels ≈25). Dominants now sit at the tonemapped
-    // ceramic level above; off-channels differ per quadrant
-    // because the ACES input/output matrices mix channels (the
-    // white specular-only off-channels are partly cancelled by
-    // the output matrix's negative coefficients — TL green and
-    // BL red land at exactly 0 — while TR red leaks to 53).
-    // Off-channel bound widened to the measured maximum (53).
+    // 2026-12-11 (gradient-environment IBL slice): TL
+    // [214, 40, 46], TR [107, 207, 77], BL [31, 36, 205], BR
+    // [206, 206, 208] (alpha 255; pre-IBL dominants were ≈184
+    // and TL green / BL red landed at exactly 0). Diffuse IBL
+    // adds the horizon sky tinted by each quadrant's albedo
+    // (≈ +0.16 linear on the dominant channel) and specular IBL
+    // adds `env * 0.04 * (1 - 0.7*0.9)` ≈ 0.014 linear to every
+    // channel, lifting dominants to the ceramic level above and
+    // the off-channels with it; the ACES matrices still mix
+    // channels (TR red leaks highest, to 107, from the strong
+    // green). Bounds below are the measured values with
+    // driver-rounding room; the > 60 dominance margins are
+    // unchanged and still hold with a wide gap.
     assert!(
-        (155..=205).contains(&top_left[0])
+        (194..=234).contains(&top_left[0])
             && top_left[1] < 75
             && top_left[2] < 75
             && top_left[0] > top_left[1] + 60
             && top_left[0] > top_left[2] + 60,
-        "top-left quadrant must be red-dominant (measured [182, 0, 21]), got {top_left:?}"
+        "top-left quadrant must be red-dominant (measured [214, 40, 46]), got {top_left:?}"
     );
     assert!(
-        (155..=205).contains(&top_right[1])
-            && top_right[0] < 75
-            && top_right[2] < 75
+        (187..=227).contains(&top_right[1])
+            && top_right[0] < 140
+            && top_right[2] < 100
             && top_right[1] > top_right[0] + 60
             && top_right[1] > top_right[2] + 60,
-        "top-right quadrant must be green-dominant (measured [53, 184, 39]), got {top_right:?}"
+        "top-right quadrant must be green-dominant (measured [107, 207, 77]), got {top_right:?}"
     );
     assert!(
-        (155..=205).contains(&bottom_left[2])
+        (185..=225).contains(&bottom_left[2])
             && bottom_left[0] < 75
             && bottom_left[1] < 75
             && bottom_left[2] > bottom_left[0] + 60
             && bottom_left[2] > bottom_left[1] + 60,
-        "bottom-left quadrant must be blue-dominant (measured [0, 10, 179]), got {bottom_left:?}"
+        "bottom-left quadrant must be blue-dominant (measured [31, 36, 205]), got {bottom_left:?}"
     );
     assert!(
-        (155..=205).contains(&bottom_right[0])
-            && (155..=205).contains(&bottom_right[1])
-            && (155..=205).contains(&bottom_right[2])
+        (186..=226).contains(&bottom_right[0])
+            && (186..=226).contains(&bottom_right[1])
+            && (186..=228).contains(&bottom_right[2])
             && max_rgb(bottom_right) < min_rgb(bottom_right) + 25,
-        "bottom-right (white) quadrant must be bright and near-neutral (measured [184, 184, 184]), got {bottom_right:?}"
+        "bottom-right (white) quadrant must be bright and near-neutral (measured [206, 206, 208]), got {bottom_right:?}"
     );
 }
 
@@ -466,8 +488,11 @@ fn exposure_orders_and_compresses_highlights() {
     // saturation, and exposure 0 must be exactly black
     // (ACES(0) = 0 through both matrices).
     // Measured on NVIDIA GeForce RTX 3070 Laptop GPU (Vulkan),
-    // 2026-12-11: centres 0.0=[0,0,0], 0.25=[88,88,88],
-    // 1.0=[184,184,184], 2.0=[219,219,219], 8.0=[249,249,249].
+    // 2026-12-11 (gradient-environment IBL slice; IBL is part of
+    // the linear sum, so exposure scaling/tonemapping semantics
+    // are unchanged — the whole ladder just sits ~22 higher):
+    // centres 0.0=[0,0,0], 0.25=[115,116,117], 1.0=[206,206,208],
+    // 2.0=[232,232,233], 8.0=[252,252,252].
     let centre_at = |exposure: f32| {
         let material = white_material_with_exposure(0.0, 0.9, None, exposure);
         let image = renderer
@@ -498,8 +523,8 @@ fn exposure_orders_and_compresses_highlights() {
             "exposure 2.0 channel {channel} must be darker than 8.0: {at_2:?} vs {at_8:?}"
         );
         // ACES shoulder: at exposure 8 the white ceramic
-        // (~0.34 linear * 8 ≈ 2.7 linear in) maps to ~0.95
-        // display-linear, so its sRGB byte stays below 255
+        // (~0.50 linear incl. IBL * 8 ≈ 4.0 linear in) maps to
+        // ~0.97 display-linear, so its sRGB byte stays below 255
         // instead of clipping like the pre-tonemapping path.
         assert!(
             at_8[channel] <= 254,
@@ -510,5 +535,83 @@ fn exposure_orders_and_compresses_highlights() {
         at_0,
         [0, 0, 0, 255],
         "exposure 0.0 must render an exactly black centre (ACES(0) = 0)"
+    );
+}
+
+#[test]
+fn env_intensity_scales_metal_and_zero_restores_pre_ibl_black() {
+    let Some(gpu) = request_gpu() else {
+        return;
+    };
+    let mut renderer = PbrRenderer::new(gpu.device(), gpu.queue());
+    assert_eq!(
+        renderer.env_intensity(),
+        1.0,
+        "default env intensity must be 1.0"
+    );
+    let mesh = triangle_mesh();
+    let metallic = white_material(1.0, 0.15, None);
+    let centre = |renderer: &PbrRenderer| {
+        renderer
+            .render_meshes_pbr_offscreen(&[pbr_draw(&mesh, &metallic)], 64, 64)
+            .expect("metal render")
+            .pixel(32, 32)
+            .expect("metal centre pixel")
+    };
+    let channel_sum =
+        |pixel: [u8; 4]| u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2]);
+
+    // Default intensity 1.0: bright horizon reflection (measured
+    // [227, 228, 230] on the RTX 3070 Laptop GPU, 2026-12-11).
+    let at_one = centre(&renderer);
+
+    // Intensity 0.0: IBL contributes exactly nothing, restoring
+    // the pre-IBL direct-only look — the narrow GGX lobe misses
+    // at this camera, so the metal centre is near-black again
+    // (measured [1, 1, 1], the same byte values as before IBL).
+    renderer.set_env_intensity(0.0);
+    assert_eq!(renderer.env_intensity(), 0.0);
+    let at_zero = centre(&renderer);
+    eprintln!("measured metal centres: env1={at_one:?} env0={at_zero:?}");
+    assert!(
+        max_rgb(at_zero) <= 5,
+        "metal centre at env_intensity 0 must be near-black (measured 1), got {at_zero:?}"
+    );
+
+    // Intensity 2.0 strictly brightens every channel sum vs 1.0.
+    renderer.set_env_intensity(2.0);
+    let at_two = centre(&renderer);
+    eprintln!("measured metal centre at env2: {at_two:?}");
+    assert!(
+        channel_sum(at_two) > channel_sum(at_one),
+        "metal centre at env_intensity 2.0 must be brighter than at 1.0: {at_two:?} vs {at_one:?}"
+    );
+    assert!(
+        max_rgb(at_one) > 40,
+        "metal centre at env_intensity 1.0 must be clearly visible (measured 230), got {at_one:?}"
+    );
+
+    // Invalid values (negative / non-finite) are ignored: the
+    // stored intensity and therefore the render are unchanged.
+    for bad in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        renderer.set_env_intensity(bad);
+        assert_eq!(
+            renderer.env_intensity(),
+            2.0,
+            "set_env_intensity({bad}) must be ignored"
+        );
+    }
+    assert_eq!(
+        centre(&renderer),
+        at_two,
+        "ignored set_env_intensity calls must not change the render"
+    );
+
+    // Restoring 1.0 reproduces the default render byte-for-byte.
+    renderer.set_env_intensity(1.0);
+    assert_eq!(
+        centre(&renderer),
+        at_one,
+        "env_intensity 1.0 must reproduce the default render exactly"
     );
 }

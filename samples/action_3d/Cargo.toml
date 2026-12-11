@@ -11,8 +11,13 @@ publish = false
 workspace = true
 
 [dependencies]
+wgpu.workspace = true
+winit.workspace = true
 dabi_ecs = { path = "../../crates/dabi_ecs" }
 dabi_physics = { path = "../../crates/dabi_physics" }
-dabi_input = { path = "../../crates/dabi_input" }
+dabi_input = { path = "../../crates/dabi_input", features = ["winit"] }
 dabi_script = { path = "../../crates/dabi_script" }
 dabi_math = { path = "../../crates/dabi_math" }
+dabi_platform = { path = "../../crates/dabi_platform" }
+dabi_render = { path = "../../crates/dabi_render" }
+dabi_asset_types = { path = "../../crates/dabi_asset_types" }

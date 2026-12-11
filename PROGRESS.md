@@ -217,7 +217,14 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | AI mutation execution (approved apply/undo on main thread) | VERIFIED (headless) | threaded bridge test: apply mutates live doc + undo restores; stale-node revalidation proven |
 | PBR ACES tonemapping + exposure | VERIFIED (scoped) | ceramic 157→184 measured; exposure 8.0 → 249 (shoulder, no clip); fallback magenta exact |
 
-Workspace gate: 1015 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| PBR IBL gradient env (metals lit) | VERIFIED (scoped) | metal centre [1,1,1]→[227,228,230]; env=0 restores pre-IBL bytes |
+| Networking probe (Phase 8) | VERIFIED (research) | ADR-0014 PROPOSED: custom UDP primary, QUIC seam; PacketSim bands measured |
+| Gizmo rotation (Shift+drag axis) | VERIFIED (headless logic) | KNOWN BUG (E16): gizmo placement double-applies node world — fix next |
+| action_3d windowed character view | VERIFIED (headless) | controller-unified sim (final y=-0.1903 measured); window IMPLEMENTED-UNVERIFIED |
+| UI caret movement (Home/End/Delete/click-position) | VERIFIED (headless) | unicode char-index cursor; click-position via prefix shaping |
+| CLI `run` + release strip | VERIFIED | release runtime 12MB vs 289MB debug (lead-verified sizes) |
+
+Workspace gate: 1043 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -226,7 +233,7 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-PBR image-based lighting (gradient env reflection for metals) and networking
-feasibility probe (transport + packet-simulation design) — parallel. GPU
-ASTC upload remains blocked (no ARM device; emulator translation only).
-Windowed runtime still needs user-desktop confirmation.
+Gizmo placement fix (fit-only MVP for projection) and first `dabi_net`
+slice (custom UDP transport + PacketSim + snapshot codec per ADR-0014) —
+parallel. GPU ASTC upload remains blocked (no ARM device; emulator
+translation only). Windowed runtime still needs user-desktop confirmation.

@@ -1,22 +1,24 @@
 //! `dabi` CLI entry point (Tier 6).
 //!
-//! Implements the `doctor`, `inspect`, `new`, and `export` commands
-//! (spec section 11): environment prerequisite checks, asset summary,
-//! project scaffolding, and cooked-bundle export. All parsing and
-//! logic lives in the `dabi_cli` library; this file only wires
-//! argv/stdout/exit codes.
+//! Implements the `doctor`, `inspect`, `new`, `export`, and `run`
+//! commands (spec section 11): environment prerequisite checks, asset
+//! summary, project scaffolding, cooked-bundle export, and launching
+//! the runtime player on a scene. All parsing and logic lives in the
+//! `dabi_cli` library; this file only wires argv/stdout/exit codes.
 //!
 //! Exit codes: `0` success (doctor: all checks ok, or only warns
 //! without `--strict`); `1` runtime failure (doctor: any `fail`, or
 //! any `warn` with `--strict`; inspect/new/export: the operation
 //! failed, reported as `dabi: ...` on stderr); `2` usage error
-//! (usage on stderr).
+//! (usage on stderr). For `run`, the exit code is the runtime
+//! child's code when it is `>= 0`; a child killed by a signal has
+//! none (`run_scene` returns `-1`) and maps to `1` here.
 
 use std::process::ExitCode;
 
 use dabi_cli::{
     CliCommand, USAGE, collect_args, parse_args, project_name_for_dir, render_export_human,
-    render_inspect_human, run_doctor, run_export, run_inspect, run_new,
+    render_inspect_human, run_doctor, run_export, run_inspect, run_new, run_scene,
 };
 
 fn main() -> ExitCode {
@@ -82,6 +84,21 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Ok(CliCommand::Run { scene, runtime_bin }) => {
+            match run_scene(&scene, runtime_bin.as_deref(), None) {
+                // Nothing extra is printed: the child inherits stdout/stderr.
+                Ok(code) if code >= 0 => match u8::try_from(code) {
+                    Ok(byte) => ExitCode::from(byte),
+                    Err(_) => ExitCode::from(1),
+                },
+                // Signal death: no exit code (run_scene returns -1) -> 1.
+                Ok(_) => ExitCode::from(1),
+                Err(error) => {
+                    eprintln!("dabi: {error}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Ok(CliCommand::New { dir }) => match run_new(&dir) {
             Ok(created) => {
                 println!(

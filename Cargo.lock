@@ -31,11 +31,16 @@ dependencies = [
 name = "action_3d"
 version = "0.1.0"
 dependencies = [
+ "dabi_asset_types",
  "dabi_ecs",
  "dabi_input",
  "dabi_math",
  "dabi_physics",
+ "dabi_platform",
+ "dabi_render",
  "dabi_script",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]

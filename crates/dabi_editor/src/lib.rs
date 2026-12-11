@@ -18,7 +18,10 @@
 //!   an "unavailable" label, world-axis gizmo-lite drag handles
 //!   overlaid at the mesh-node origin when the host supplies a
 //!   [`GizmoContext`] (see [`project_to_screen`] for the documented
-//!   orientation assumption), any
+//!   orientation assumption; a plain axis drag translates along
+//!   that world axis, while **Shift+drag** on an axis rotates the
+//!   mesh node about that world axis — see [`ViewportDragSession`] /
+//!   [`SessionKind::Rotate`] and [`rotation_delta_for_pointer`]), any
 //!   model-load error, and — above the image — the animation
 //!   transport: clip selector, Play/Pause, time slider, and time
 //!   label, plus the isolated PIE-physics Play/Stop toggle — see
@@ -128,7 +131,10 @@
 //!   [`finish_viewport_drag`]), `editor.set_rotation` (Inspector
 //!   Euler-degree drags — one transaction per drag session,
 //!   captured by [`update_rotation_edit_session`] /
-//!   [`finish_rotation_edit`]; transaction label `"edit rotation"`),
+//!   [`finish_rotation_edit`]; transaction label `"edit rotation"` —
+//!   and viewport gizmo Shift+drag rotations, one per finished
+//!   drag via [`finish_viewport_drag`]; transaction label
+//!   `"rotate node"`),
 //!   `editor.set_scale` (Inspector scale drags — one per drag
 //!   session via [`update_scale_edit_session`] /
 //!   [`finish_scale_edit`]; label `"edit scale"`),
@@ -181,8 +187,13 @@
 //!   handles (world X/Y/Z arrows at the mesh-node origin, drawn when
 //!   the host passes a [`GizmoContext`] and PIE is inactive) translate
 //!   **only along the dragged world axis** and take precedence over
-//!   Alt+drag and orbit (see [`viewport_drag_mode`]); there are no
-//!   rotation/scale handles and no local-axis gizmo in v1. The fit centre is **persistent**
+//!   Alt+drag and orbit (see [`viewport_drag_mode`]); Shift+drag
+//!   on a gizmo axis instead **rotates** the mesh node about that
+//!   world axis (the pointer's angle around the node origin on
+//!   screen drives the rotation — see
+//!   [`rotation_delta_for_pointer`] for the documented sign
+//!   convention and its near-origin singularity); there are no
+//!   scale handles and no local-axis gizmo in v1. The fit centre is **persistent**
 //!   ([`EditorState::camera_target`]): while it is `None` the viewport
 //!   auto-fits the current world-bounds midpoint every frame (the old
 //!   behaviour, which also re-centred a pure mesh-node translation
@@ -249,12 +260,14 @@
 //!   component, via [`quat_to_euler_degrees`] /
 //!   [`euler_degrees_to_quat`]; the ±180° seam jump and the 90° pitch
 //!   (gimbal) equivalent-representation jump are known Euler v1
-//!   limitations) and scale is editable in `0.01..=5.0` per component
+//!   limitations; viewport gizmo rotation is Shift+drag about a
+//!   **world** axis only — see the Viewport bullet above) and scale is editable in `0.01..=5.0` per component
 //!   ([`SCALE_EDIT_MIN`]..=[`SCALE_EDIT_MAX`]; edits clamp to that
 //!   range, while an imported out-of-range value — zero, negative
 //!   mirroring, or above 5 — is preserved until the user edits that
 //!   component, via egui `SliderClamping::Edits`). There are still
-//!   no viewport gizmo rotation/scale handles in v1. When the
+//!   no viewport gizmo scale handles in v1 and no local-axis
+//!   handles (rotation is world-axis only). When the
 //!   selected node's mesh carries a material, the Inspector also
 //!   shows the material name, editable `base_color_factor` RGBA
 //!   sliders (0.0..=1.0 per component, journaled like translation;
@@ -634,18 +647,22 @@ pub struct EditorState {
     /// `None` between edits. Discard rules mirror
     /// [`Self::rotation_edit_session`].
     pub scale_edit_session: Option<ScaleEditSession>,
-    /// In-progress viewport Alt+drag / gizmo-axis translation
-    /// session (see [`ViewportDragSession`] /
-    /// [`apply_viewport_drag`]): the mesh node, its pre-drag
-    /// translation, and the accumulated delta in **world units**
-    /// (Alt+drag accumulates camera-plane deltas from
-    /// [`drag_translation_delta`]; gizmo drags accumulate deltas
-    /// along one world axis). `None` between drags. Cleared
-    /// (without recording) on scene replacement, on undo/redo, and
-    /// when PIE becomes active (PIE alt-drag/gizmo are ignored); a
-    /// finished drag with a net change executes one
-    /// `editor.set_translation` transaction (see
-    /// [`finish_viewport_drag`]).
+    /// In-progress viewport Alt+drag / gizmo-axis session (see
+    /// [`ViewportDragSession`] / [`apply_viewport_drag`]): the mesh
+    /// node, its pre-drag translation, and — by
+    /// [`SessionKind`] — either the accumulated translation delta
+    /// in **world units** (Alt+drag accumulates camera-plane
+    /// deltas from [`drag_translation_delta`]; gizmo drags
+    /// accumulate deltas along one world axis) or, for a
+    /// Shift+drag gizmo rotation, the pre-drag quaternion and the
+    /// accumulated angle about one world axis. `None` between
+    /// drags. Cleared (without recording) on scene replacement,
+    /// on undo/redo, and when PIE becomes active (PIE
+    /// alt-drag/gizmo are ignored — the `Option` is cleared
+    /// wholesale, rotate sessions included); a finished drag
+    /// with a net change executes one `editor.set_translation`
+    /// (translate sessions) or `editor.set_rotation` (rotate
+    /// sessions) transaction (see [`finish_viewport_drag`]).
     pub viewport_drag: Option<ViewportDragSession>,
     /// Captured `dabi.log` lines from script runs, oldest first,
     /// capped at [`SCRIPT_LOG_CAP`] (drop-oldest; see
@@ -995,13 +1012,94 @@ fn static_mesh_fit_centre(scene: &CanonicalScene, loaded: &LoadedScene) -> Optio
     Some(effective_fit_centre(min, max, None))
 }
 
-/// One in-progress viewport Alt+drag / gizmo-axis translation
-/// session: the mesh node being dragged, its translation when the
-/// drag started, and the world-space translation delta accumulated
-/// since then. Stored in [`EditorState::viewport_drag`] between
-/// frames; see [`apply_viewport_drag`] for the lifecycle (one
-/// `editor.set_translation` transaction per finished drag,
-/// executed by [`finish_viewport_drag`]).
+/// The three world axes, indexed `0 = +X`, `1 = +Y`, `2 = +Z`
+/// (the gizmo draws world axes only in v1; local-axis handles
+/// would need the node's rotation and are deferred).
+pub const GIZMO_AXIS_WORLD: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// What one in-progress viewport drag session does. The kind is
+/// latched at session creation — by the modifiers on the first
+/// gizmo-drag frame (Shift held ⇒ [`SessionKind::Rotate`],
+/// otherwise [`SessionKind::Translate`]): releasing Shift
+/// mid-rotate keeps rotating, and pressing Shift mid-translate
+/// keeps translating, until the drag finishes or the session is
+/// discarded (see [`EditorState::viewport_drag`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SessionKind {
+    /// Translate the mesh node (Alt+drag, or a gizmo-axis drag
+    /// without Shift). `from_gizmo` is set at creation by the
+    /// gizmo path via `apply_translation_delta_core`'s
+    /// `from_gizmo` parameter (Alt+drag sessions carry `false`);
+    /// while a gizmo translation session is active it takes
+    /// precedence over Alt+drag and orbit (see
+    /// [`viewport_drag_mode`]) and suppresses the
+    /// finish-on-release check until the axis drag itself ends.
+    Translate {
+        /// Whether a gizmo-axis drag started this session.
+        from_gizmo: bool,
+    },
+    /// Rotate the mesh node about one **world** axis (Shift+drag
+    /// on a gizmo axis; see [`rotation_delta_for_pointer`] for
+    /// the sign convention). The node's rotation is recomputed
+    /// from `before_quat` and the accumulated angle every frame
+    /// (`quat(axis, acc_angle) * before_quat`, normalized) — no
+    /// per-frame composition drift.
+    Rotate {
+        /// Index into [`GIZMO_AXIS_WORLD`] (`0 = +X`, `1 = +Y`,
+        /// `2 = +Z`).
+        axis: usize,
+        /// The node's normalized quaternion at session start
+        /// (the journal entry's `before` when the session
+        /// finishes with a net change).
+        before_quat: [f32; 4],
+        /// egui-coords pointer angle (`atan2(dy, dx)` around the
+        /// node origin on screen) at the last applied frame.
+        /// Stored because [`rotation_delta_for_pointer`] works
+        /// on pointer positions: the apply core reconstructs
+        /// the previous pointer position from this angle at the
+        /// current pointer radius. Updated every applied frame
+        /// whose pointer is off the origin, including frames the
+        /// delta itself is skipped (radius below
+        /// [`ROTATION_POINTER_MIN_RADIUS`]), so leaving the
+        /// singularity does not produce a jump.
+        last_pointer_angle: f32,
+        /// Accumulated signed rotation (radians, right-hand
+        /// about the world axis) since session start.
+        acc_angle: f32,
+    },
+}
+
+/// Normalize a quaternion stored `[x, y, z, w]`: any non-finite
+/// component, or a zero quaternion, yields the identity
+/// `[0, 0, 0, 1]` (mirroring [`quat_to_euler_degrees`]'s
+/// defensive rule). Other inputs are rescaled by their largest
+/// component first so huge-but-finite components cannot overflow.
+fn normalized_quat(q: [f32; 4]) -> [f32; 4] {
+    if !q.iter().all(|component| component.is_finite()) {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let max_abs = q.iter().fold(0.0_f32, |acc, c| acc.max(c.abs()));
+    if max_abs == 0.0 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let scaled = Quat::from_xyzw(
+        q[0] / max_abs,
+        q[1] / max_abs,
+        q[2] / max_abs,
+        q[3] / max_abs,
+    )
+    .normalize();
+    [scaled.x, scaled.y, scaled.z, scaled.w]
+}
+
+/// One in-progress viewport Alt+drag / gizmo-axis session: the
+/// mesh node being dragged, its translation when the drag
+/// started, and — by [`SessionKind`] — the accumulated
+/// translation delta (translate sessions) or rotation state
+/// (rotate sessions). Stored in [`EditorState::viewport_drag`]
+/// between frames; see [`apply_viewport_drag`] for the lifecycle
+/// (one journal transaction per finished drag, executed by
+/// [`finish_viewport_drag`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewportDragSession {
     /// Index into the loaded scene's `nodes` being dragged (the
@@ -1009,23 +1107,23 @@ pub struct ViewportDragSession {
     /// [`find_mesh_node`]).
     pub node: usize,
     /// The node's translation at session start (the journal
-    /// entry's `before` when the session finishes with a net
-    /// change).
+    /// entry's `before` when a **translate** session finishes
+    /// with a net change; rotate sessions capture it too so the
+    /// discard/fresh-start rules stay uniform, but never write
+    /// it — rotation leaves translation bit-identical).
     pub before: [f32; 3],
     /// Accumulated world-space translation delta since session
-    /// start (world units per component). Alt+drag adds one
-    /// [`drag_translation_delta`] per frame; a gizmo-axis drag adds
-    /// deltas along a single world axis only. `node.translation`
-    /// is always `before + acc_delta` while the session lives.
+    /// start (world units per component; translate sessions
+    /// only — rotate sessions keep it at the value captured at
+    /// creation, normally `[0.0; 3]`). Alt+drag adds one
+    /// [`drag_translation_delta`] per frame; a gizmo-axis
+    /// translate drag adds deltas along a single world axis
+    /// only. `node.translation` is always
+    /// `before + acc_delta` while a translate session lives.
     pub acc_delta: [f32; 3],
-    /// Whether this session was started by a gizmo-axis drag
-    /// (set at creation by the gizmo path via
-    /// `apply_translation_delta_core`'s `from_gizmo` parameter;
-    /// Alt+drag sessions carry `false`). While a gizmo session is
-    /// active it takes precedence over Alt+drag and orbit (see
-    /// [`viewport_drag_mode`]) and suppresses the finish-on-release
-    /// check until the axis drag itself ends.
-    pub from_gizmo: bool,
+    /// Whether this session translates or rotates (latched at
+    /// creation; see [`SessionKind`]).
+    pub kind: SessionKind,
 }
 
 /// Shared session-apply core for viewport Alt+drag and gizmo-axis
@@ -1049,7 +1147,12 @@ pub struct ViewportDragSession {
 /// [`drag_translation_delta`] and calls this core with
 /// `from_gizmo = false`; the gizmo path passes an axis-locked
 /// world delta with `from_gizmo = true` (consulted only when a
-/// session is first created — an existing session keeps its flag).
+/// session is first created — an existing translate session
+/// keeps its [`SessionKind::Translate`] flag). An existing
+/// **rotate** session for the same node locks the mode: this
+/// core then returns `false` leaving the session untouched
+/// (the Viewport tab never calls it in that state; the lock is
+/// defence for direct callers).
 ///
 /// Freeze rule: creating a session freezes
 /// [`EditorState::camera_target`] to `pre_drag_fit_centre` — but
@@ -1079,7 +1182,12 @@ fn apply_translation_delta_core(
         return false;
     }
     let mut session = match state.viewport_drag {
-        Some(active) if mesh_node == Some(active.node) => active,
+        Some(active) if mesh_node == Some(active.node) => match active.kind {
+            SessionKind::Translate { .. } => active,
+            // Mode latched at creation: a rotate session owns
+            // this drag until it finishes/discards (see above).
+            SessionKind::Rotate { .. } => return false,
+        },
         _ => {
             let Some(node) = mesh_node else {
                 state.viewport_drag = None;
@@ -1102,7 +1210,7 @@ fn apply_translation_delta_core(
                 node,
                 before: current.translation,
                 acc_delta: [0.0, 0.0, 0.0],
-                from_gizmo,
+                kind: SessionKind::Translate { from_gizmo },
             }
         }
     };
@@ -1155,6 +1263,209 @@ fn apply_viewport_drag_scaled(
         delta_world,
         false,
     )
+}
+
+/// Signed one-frame rotation delta for a gizmo rotate apply:
+/// [`rotation_delta_for_pointer`] for in-plane-dominant axes
+/// (whose flip already equals [`axis_facing_sign`]), and the
+/// same pure fn with a zero axis direction (its documented
+/// `+1` fallback) times [`axis_facing_sign`] for
+/// view-dominant axes, whose projected segment direction is a
+/// perspective artefact. Either way the result equals the y-up
+/// pointer sweep times `axis_facing_sign(axis_world, yaw,
+/// pitch)`. Pure; exercised through the core tests.
+#[allow(clippy::too_many_arguments)]
+fn rotate_signed_delta(
+    axis_world: [f32; 3],
+    origin_screen: egui::Pos2,
+    prev_pointer: egui::Pos2,
+    curr_pointer: egui::Pos2,
+    axis_screen_dir: egui::Vec2,
+    yaw: f32,
+    pitch: f32,
+) -> f32 {
+    let orbit_q = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+    let axis_cam = orbit_q * Vec3::from(axis_world);
+    let view_dominant =
+        axis_cam.z.abs() >= axis_cam.x.abs() && axis_cam.z.abs() >= axis_cam.y.abs();
+    let base_delta = rotation_delta_for_pointer(
+        origin_screen,
+        prev_pointer,
+        curr_pointer,
+        if view_dominant {
+            egui::Vec2::ZERO
+        } else {
+            axis_screen_dir
+        },
+    );
+    if view_dominant {
+        base_delta * axis_facing_sign(axis_world, yaw, pitch)
+    } else {
+        base_delta
+    }
+}
+
+/// Shared session-apply core for gizmo Shift+drag rotation
+/// (mirror of [`apply_translation_delta_core`]): accumulate this
+/// frame's signed pointer-angle delta — from
+/// [`rotation_delta_for_pointer`], sign-corrected for
+/// view-dominant axes (below) — into the session's `acc_angle`
+/// (creating a [`SessionKind::Rotate`] session from the mesh
+/// node's current quaternion on first call) and write
+/// `normalize(quat(axis_world, acc_angle) * before_quat)` into
+/// `scene.nodes[node].rotation_xyzw`. Translation is never
+/// written. The rotation is recomputed from the session-start
+/// quaternion every frame, so there is no composition drift.
+///
+/// Signed-delta rule: `rotation_delta_for_pointer` already
+/// carries the in-plane flip for the axis's screen direction,
+/// which **is** [`axis_facing_sign`] whenever the axis's
+/// dominant camera-space component lies in the screen plane.
+/// When the dominant component is the toward-viewer axis the
+/// projected segment is degenerate (its screen direction is a
+/// perspective artefact of the node's offset from the fit
+/// centre), so this core instead passes a zero axis direction
+/// (the pure fn's documented `+1` fallback) and multiplies by
+/// [`axis_facing_sign`] — the dominant-component (here:
+/// toward/away) sign. Either way the applied delta equals
+/// `delta_yup * axis_facing_sign(axis_world, yaw, pitch)`.
+///
+/// `last_pointer_angle` handling: a fresh session captures the
+/// current pointer's angle, so its first frame contributes a
+/// zero delta (no jump on press). Later frames reconstruct the
+/// previous pointer position from the stored angle at the
+/// current pointer radius, call the pure fn, accumulate, and
+/// store the current angle — including frames inside
+/// [`ROTATION_POINTER_MIN_RADIUS`], whose delta is skipped by
+/// the pure fn (see its docs) but whose angle is still recorded
+/// so leaving the singularity does not jump.
+///
+/// Freeze/mismatch/PIE rules mirror the translation core:
+/// creating a session freezes [`EditorState::camera_target`]
+/// (geometry moves when rotating) when still `None`; a session
+/// whose node no longer matches `mesh_node` is discarded and a
+/// fresh one starts; an existing **translate** session for the
+/// same node, or a rotate session for a different axis, locks
+/// the mode and this core returns `false` leaving it untouched;
+/// `pie_active`, a missing mesh node, an out-of-range axis, or
+/// an out-of-range session node return `false` (the last clears
+/// the session; PIE/no-node mirror the translation core).
+#[allow(clippy::too_many_arguments)]
+fn apply_rotation_delta_core(
+    state: &mut EditorState,
+    scene: &mut CanonicalScene,
+    mesh_node: Option<usize>,
+    pre_drag_fit_centre: Option<[f32; 3]>,
+    pie_active: bool,
+    axis: usize,
+    origin_screen: egui::Pos2,
+    curr_pointer: egui::Pos2,
+    axis_screen_dir: egui::Vec2,
+    yaw: f32,
+    pitch: f32,
+) -> bool {
+    if pie_active {
+        return false;
+    }
+    let Some(axis_world) = GIZMO_AXIS_WORLD.get(axis).copied() else {
+        return false;
+    };
+    let curr_vec = curr_pointer - origin_screen;
+    let curr_radius = curr_vec.length();
+    let curr_angle = if curr_radius > 0.0 && curr_vec.x.is_finite() && curr_vec.y.is_finite() {
+        curr_vec.y.atan2(curr_vec.x)
+    } else {
+        0.0
+    };
+    // (axis, before_quat, last_pointer_angle, acc_angle, before,
+    // acc_delta) of the session being advanced.
+    let (before_quat, mut last_pointer_angle, mut acc_angle, before, acc_delta, node) =
+        match state.viewport_drag {
+            Some(active) if mesh_node == Some(active.node) => match active.kind {
+                SessionKind::Rotate {
+                    axis: active_axis,
+                    before_quat,
+                    last_pointer_angle,
+                    acc_angle,
+                } if active_axis == axis => (
+                    before_quat,
+                    last_pointer_angle,
+                    acc_angle,
+                    active.before,
+                    active.acc_delta,
+                    active.node,
+                ),
+                // Mode/axis latched at creation (see above).
+                _ => return false,
+            },
+            _ => {
+                let Some(node) = mesh_node else {
+                    state.viewport_drag = None;
+                    return false;
+                };
+                let Some(current) = scene.nodes.get(node) else {
+                    state.viewport_drag = None;
+                    return false;
+                };
+                if state.camera_target.is_none()
+                    && let Some(centre) = pre_drag_fit_centre
+                {
+                    state.camera_target = Some(centre);
+                }
+                (
+                    normalized_quat(current.rotation_xyzw),
+                    curr_angle,
+                    0.0,
+                    current.translation,
+                    [0.0, 0.0, 0.0],
+                    node,
+                )
+            }
+        };
+    // Previous pointer position reconstructed from the stored
+    // angle at the current radius (see above); a fresh session
+    // stored the current angle, so this frame's delta is zero.
+    let prev_pointer = egui::pos2(
+        origin_screen.x + last_pointer_angle.cos() * curr_radius,
+        origin_screen.y + last_pointer_angle.sin() * curr_radius,
+    );
+    let signed_delta = rotate_signed_delta(
+        axis_world,
+        origin_screen,
+        prev_pointer,
+        curr_pointer,
+        axis_screen_dir,
+        yaw,
+        pitch,
+    );
+    acc_angle += signed_delta;
+    if curr_radius > 0.0 && curr_vec.x.is_finite() && curr_vec.y.is_finite() {
+        last_pointer_angle = curr_angle;
+    }
+    let before_q = Quat::from_xyzw(
+        before_quat[0],
+        before_quat[1],
+        before_quat[2],
+        before_quat[3],
+    );
+    let rotated = Quat::from_axis_angle(Vec3::from(axis_world), acc_angle) * before_q;
+    let Some(node_data) = scene.nodes.get_mut(node) else {
+        state.viewport_drag = None;
+        return false;
+    };
+    node_data.rotation_xyzw = normalized_quat([rotated.x, rotated.y, rotated.z, rotated.w]);
+    state.viewport_drag = Some(ViewportDragSession {
+        node,
+        before,
+        acc_delta,
+        kind: SessionKind::Rotate {
+            axis,
+            before_quat,
+            last_pointer_angle,
+            acc_angle,
+        },
+    });
+    true
 }
 
 /// Advance the viewport Alt+drag by one frame's drag delta
@@ -1217,55 +1528,96 @@ pub fn apply_viewport_drag(
     )
 }
 
-/// Finish the in-progress viewport Alt+drag: takes the session
-/// from `state` and, iff the mesh node's current translation in
-/// `doc` differs from the session's `before` by exact bit
-/// pattern, executes one `editor.set_translation` transaction
-/// (`before` = session start, `after` = current) on
-/// `state.journal` — the same command the Inspector sliders
-/// record (see [`update_translation_edit_session`]), so undo/redo
-/// treats both drag kinds identically. The drag already wrote
-/// `after` into the scene; the command's `apply` rewrites the
-/// same value against the document. Returns `true` iff a
-/// transaction was executed. No session, a missing/out-of-range
-/// node, or a net-zero drag records nothing and returns `false`
-/// (a present session is always taken/cleared). An execute
-/// failure (only reachable with a broken journal for the
-/// tolerant command) is recorded in
-/// [`EditorState::load_error`] and returns `false`. The frozen
-/// fit centre ([`EditorState::camera_target`]) is deliberately
-/// kept: the mesh must stay visibly offset after the drag ends
-/// (only the reset/replace/scene-replaced/PIE-stop rules clear
-/// it).
+/// Finish the in-progress viewport drag: takes the session from
+/// `state` and, by [`SessionKind`]:
+///
+/// - **Translate**: iff the mesh node's current translation in
+///   `doc` differs from the session's `before` by exact bit
+///   pattern, executes one `editor.set_translation` transaction
+///   (`before` = session start, `after` = current) on
+///   `state.journal` — the same command the Inspector sliders
+///   record (see [`update_translation_edit_session`]), so
+///   undo/redo treats both drag kinds identically.
+/// - **Rotate**: iff the node's current quaternion differs from
+///   the session's `before_quat` (`|dot| < 1 - 1e-6` on the
+///   normalized pair — the absolute value because `q` and `-q`
+///   are the same rotation, so a full turn records nothing),
+///   executes one `editor.set_rotation` transaction (label
+///   `"rotate node"`, built via [`execute_editor_transaction`]
+///   with the same [`SetNodeRotationCommand`] the Inspector
+///   rotation sliders record through `execute_set_rotation`, so
+///   undo/redo treats both rotation sources identically).
+///
+/// Either way the drag already wrote `after` into the scene;
+/// the command's `apply` rewrites the same value against the
+/// document. Returns `true` iff a transaction was executed. No
+/// session, a missing/out-of-range node, or a net-zero drag
+/// records nothing and returns `false` (a present session is
+/// always taken/cleared). An execute failure (only reachable
+/// with a broken journal for the tolerant commands) is recorded
+/// in [`EditorState::load_error`] and returns `false`. The
+/// frozen fit centre ([`EditorState::camera_target`]) is
+/// deliberately kept: the mesh must stay visibly offset after
+/// the drag ends (only the reset/replace/scene-replaced/PIE-stop
+/// rules clear it).
 pub fn finish_viewport_drag(state: &mut EditorState, doc: &mut SceneDocument) -> bool {
     let Some(session) = state.viewport_drag.take() else {
         return false;
     };
-    let Some(current) = doc
+    let Some((current_translation, current_rotation)) = doc
         .loaded
         .as_ref()
         .and_then(|loaded| loaded.scene.nodes.get(session.node))
-        .map(|node_data| node_data.translation)
+        .map(|node_data| (node_data.translation, node_data.rotation_xyzw))
     else {
         return false;
     };
-    // Exact-bit equality: the net-zero check is "the drag wrote
-    // back the precise value it started from" (same rule as the
-    // Inspector session in `update_translation_edit_session`).
-    if session.before.map(f32::to_bits) == current.map(f32::to_bits) {
-        return false;
-    }
-    match execute_set_translation(
-        &mut state.journal,
-        doc,
-        session.node,
-        session.before,
-        current,
-    ) {
-        Ok(_) => true,
-        Err(error) => {
-            state.load_error = Some(format!("edit translation failed: {error}"));
-            false
+    match session.kind {
+        SessionKind::Rotate { before_quat, .. } => {
+            let before = normalized_quat(before_quat);
+            let after = normalized_quat(current_rotation);
+            let dot: f32 = before.iter().zip(after.iter()).map(|(b, a)| b * a).sum();
+            if !dot.is_finite() || dot.abs() >= 1.0 - 1e-6 {
+                return false;
+            }
+            match execute_editor_transaction(
+                &mut state.journal,
+                doc,
+                "rotate node",
+                Box::new(SetNodeRotationCommand {
+                    node: session.node,
+                    before: before_quat,
+                    after: current_rotation,
+                }),
+            ) {
+                Ok(_) => true,
+                Err(error) => {
+                    state.load_error = Some(format!("rotate node failed: {error}"));
+                    false
+                }
+            }
+        }
+        SessionKind::Translate { .. } => {
+            // Exact-bit equality: the net-zero check is "the drag
+            // wrote back the precise value it started from"
+            // (same rule as the Inspector session in
+            // `update_translation_edit_session`).
+            if session.before.map(f32::to_bits) == current_translation.map(f32::to_bits) {
+                return false;
+            }
+            match execute_set_translation(
+                &mut state.journal,
+                doc,
+                session.node,
+                session.before,
+                current_translation,
+            ) {
+                Ok(_) => true,
+                Err(error) => {
+                    state.load_error = Some(format!("edit translation failed: {error}"));
+                    false
+                }
+            }
         }
     }
 }
@@ -1424,6 +1776,138 @@ pub fn axis_screen_dir(origin: egui::Pos2, tip: egui::Pos2) -> Option<egui::Vec2
     }
 }
 
+/// Minimum pointer radius (egui points from the node origin on
+/// screen) for a rotation-delta frame to count: inside it the
+/// pointer angle is meaningless (the method's singularity), so
+/// [`rotation_delta_for_pointer`] returns `0.0`. See its docs.
+pub const ROTATION_POINTER_MIN_RADIUS: f32 = 4.0;
+
+/// Wrap an angle in radians to `[-π, π)`.
+fn wrap_to_pi(angle: f32) -> f32 {
+    (angle + core::f32::consts::PI).rem_euclid(core::f32::consts::TAU) - core::f32::consts::PI
+}
+
+/// `+1.0` for `v >= 0.0` (and for `NaN`, whose comparisons are
+/// false), else `-1.0` — the documented zero/non-finite fallback
+/// of the two sign helpers below.
+fn sign_or_positive(v: f32) -> f32 {
+    if v < 0.0 { -1.0 } else { 1.0 }
+}
+
+/// Signed rotation (radians, right-hand about the dragged world
+/// axis) for one frame of gizmo Shift+drag pointer motion.
+///
+/// **Documented sign convention.** Let `ang(p)` be the
+/// egui-coords angle `atan2(p.y - origin.y, p.x - origin.x)`
+/// around the node origin on screen (egui `y` grows **down**),
+/// and `delta = wrap_to_pi(ang(curr) - ang(prev))` in `[-π, π)`.
+/// The result is `-delta * m`, i.e. the **y-up** (visually
+/// counter-clockwise) pointer sweep is positive before the axis
+/// flip, where `m` is the axis's in-plane flip (below).
+/// Concretely, at yaw/pitch 0 with the `+X` axis pointing screen
+/// right (`axis_screen_dir = (+1, 0)`): a pointer at the right
+/// of the origin moving up-screen to angle `+90°` CCW in y-up
+/// terms — egui `(1, 0) → (0, -1)`, `delta = -π/2` — yields
+/// `+π/2`, a positive rotation about `+X` (right-hand: `+Y`
+/// toward the viewer). This is a *convention* for the
+/// pointer-angle method (the pointer is not a material point
+/// constrained to the plane perpendicular to the axis, which
+/// projects edge-on for in-plane axes); what matters is that it
+/// is consistent and flips with the axis: with the axis
+/// pointing screen **left** (`axis_screen_dir = (-1, 0)`, e.g.
+/// world `+X` at yaw `180°`), the same clockwise pointer sweep
+/// yields the opposite signed rotation about world `+X`.
+///
+/// `m` is the sign of the **dominant in-plane component** of
+/// `axis_screen_dir` in y-up screen coordinates (`x` right,
+/// `y` up = `-`egui`_y`): `sign(dir.x)` when `|dir.x|` dominates,
+/// else `sign(-dir.y)`; a zero or non-finite direction yields
+/// `+1` (a view-aligned axis projects to a point — the caller
+/// then applies [`axis_facing_sign`] instead; see
+/// `apply_rotation_delta_core`). Reversing the axis direction
+/// reverses `m`, exactly the self-consistency a flip requires.
+///
+/// Singularity: if either pointer position is within
+/// [`ROTATION_POINTER_MIN_RADIUS`] (4 egui points) of the origin
+/// or non-finite, the angle is unstable and the result is `0.0`
+/// (the gizmo apply core still records the new angle, so
+/// leaving the singularity does not jump — see
+/// [`SessionKind::Rotate::last_pointer_angle`]). Pure;
+/// unit-tested.
+#[must_use]
+pub fn rotation_delta_for_pointer(
+    origin_screen: egui::Pos2,
+    prev_pointer: egui::Pos2,
+    curr_pointer: egui::Pos2,
+    axis_screen_dir: egui::Vec2,
+) -> f32 {
+    let prev_vec = prev_pointer - origin_screen;
+    let curr_vec = curr_pointer - origin_screen;
+    if !prev_vec.x.is_finite()
+        || !prev_vec.y.is_finite()
+        || !curr_vec.x.is_finite()
+        || !curr_vec.y.is_finite()
+        || prev_vec.length() < ROTATION_POINTER_MIN_RADIUS
+        || curr_vec.length() < ROTATION_POINTER_MIN_RADIUS
+    {
+        return 0.0;
+    }
+    let delta = wrap_to_pi(curr_vec.y.atan2(curr_vec.x) - prev_vec.y.atan2(prev_vec.x));
+    let dir_up_y = -axis_screen_dir.y;
+    let flip = if axis_screen_dir.x.is_finite() && axis_screen_dir.y.is_finite() {
+        if axis_screen_dir.x.abs() >= dir_up_y.abs() {
+            sign_or_positive(axis_screen_dir.x)
+        } else {
+            sign_or_positive(dir_up_y)
+        }
+    } else {
+        1.0
+    };
+    -delta * flip
+}
+
+/// Hemisphere sign (`+1`/`-1`) of a world axis for the
+/// pointer-angle rotation convention (see
+/// [`rotation_delta_for_pointer`]).
+///
+/// Derived from [`orbit_mvp`]'s composition — `proj * view *
+/// model` with `view` a pure translation and the model rotation
+/// `q = Quat::from_euler(YXZ, yaw, pitch, 0)` — so the axis in
+/// **camera space** is `a_cam = q * axis_world`, whose
+/// components are (screen-right, screen-up, toward-viewer):
+/// the camera sits at `+Z` in view space looking down `-Z`
+/// (`perspective_rh`), hence a `+Z` camera component points
+/// toward the viewer. The result is the **sign of the dominant
+/// absolute camera component** of `a_cam`, ties broken
+/// toward-viewer (`z`), then right (`x`), then up (`y`); a zero
+/// or non-finite axis (or orbit angle) yields `+1`. So a pure
+/// toward-viewer axis (`a_cam = +Z`, i.e. `dot(axis,
+/// cam_forward) < 0` for `cam_forward = q⁻¹*(0,0,-1)`) is `+1`
+/// and a pure away axis is `-1` — the toward-viewer test — and
+/// the same single rule extends it to in-plane axes: screen
+/// right/up are `+1`, screen left/down are `-1` (notably world
+/// `+X` flips sign at yaw `180°`, where it points screen-left).
+/// Negating the axis negates the result (modulo the documented
+/// `+1` fallback for a zero axis). Pure; table-tested.
+#[must_use]
+pub fn axis_facing_sign(axis_world: [f32; 3], yaw: f32, pitch: f32) -> f32 {
+    if !axis_world.iter().all(|c| c.is_finite()) || !yaw.is_finite() || !pitch.is_finite() {
+        return 1.0;
+    }
+    let orbit_q = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+    let axis_cam = orbit_q * Vec3::from(axis_world);
+    if axis_cam.x == 0.0 && axis_cam.y == 0.0 && axis_cam.z == 0.0 {
+        return 1.0;
+    }
+    if axis_cam.z.abs() >= axis_cam.x.abs() && axis_cam.z.abs() >= axis_cam.y.abs() {
+        sign_or_positive(axis_cam.z)
+    } else if axis_cam.x.abs() >= axis_cam.y.abs() {
+        sign_or_positive(axis_cam.x)
+    } else {
+        sign_or_positive(axis_cam.y)
+    }
+}
+
 /// Which viewport drag owns this frame (pure precedence decision,
 /// see [`viewport_drag_mode`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1432,22 +1916,39 @@ pub enum ViewportDragMode {
     Orbit,
     /// Alt+drag translates in the camera plane.
     Translate,
-    /// A gizmo axis drag (or an active gizmo session) translates
-    /// along one world axis.
+    /// A gizmo axis drag (or an active gizmo translate session)
+    /// translates along one world axis.
     Gizmo,
+    /// A gizmo axis drag with Shift held at drag start (or an
+    /// active latched rotate session) rotates about one world
+    /// axis.
+    Rotate,
 }
 
 /// Viewport drag precedence: **gizmo > Alt+drag translate >
-/// orbit**. `gizmo_active` is "a gizmo axis was dragged this
-/// frame OR a gizmo session is active" (the latter keeps the
-/// session owning frames after the pointer moves off the axis
-/// hit-rect, until release finishes it); `alt` is the frame's Alt
-/// modifier (callers pass `alt && !pie_active`, so during PIE an
-/// Alt+drag still orbits exactly as before PIE existed — the
-/// translation/gizmo paths are inert there). Pure; table-tested.
+/// orbit**, with a gizmo drag split by `shift`:
+/// `gizmo_active && shift` ⇒ [`ViewportDragMode::Rotate`],
+/// `gizmo_active` alone ⇒ [`ViewportDragMode::Gizmo`]
+/// (translate), `alt` alone ⇒ [`ViewportDragMode::Translate`],
+/// else [`ViewportDragMode::Orbit`]. `gizmo_active` is "a gizmo
+/// axis was dragged this frame OR a gizmo session (translate or
+/// rotate) is active" (the latter keeps the session owning
+/// frames after the pointer moves off the axis hit-rect, until
+/// release finishes it); `shift` is the **effective** Shift for
+/// this frame — callers latch it at session creation (frame
+/// Shift for a new gizmo drag, `true` for an active rotate
+/// session even after Shift is released, `false` for an active
+/// translate session even if Shift is then pressed); `alt` is
+/// the frame's Alt modifier (callers pass `alt && !pie_active`
+/// with `gizmo_active = false` during PIE — the gizmo is not
+/// drawn and any session is discarded in PIE — so during PIE
+/// every combination orbits exactly as before gizmo/rotate
+/// existed). Pure; table-tested.
 #[must_use]
-pub fn viewport_drag_mode(alt: bool, gizmo_active: bool) -> ViewportDragMode {
-    if gizmo_active {
+pub fn viewport_drag_mode(alt: bool, shift: bool, gizmo_active: bool) -> ViewportDragMode {
+    if gizmo_active && shift {
+        ViewportDragMode::Rotate
+    } else if gizmo_active {
         ViewportDragMode::Gizmo
     } else if alt {
         ViewportDragMode::Translate
@@ -6556,8 +7057,9 @@ fn draw_selected_node_inspector(
     );
     ui.label(
         "rotation uses YXZ Euler degrees (-180..=180; jumps at the \
-         ±180 seam and at 90° pitch are known Euler limitations, no \
-         gizmo rotation handles in v1); scale edits clamp to \
+         ±180 seam and at 90° pitch are known Euler limitations; \
+         viewport gizmo rotation is Shift+drag about a world \
+         axis); scale edits clamp to \
          0.01..=5.0 (out-of-range imported values are preserved \
          until edited); TRS edits apply in the viewport via the \
          mesh node's world matrix (mesh-node animation applies; \
@@ -6636,7 +7138,16 @@ fn finish_active_viewport_drag(state: &mut EditorState, doc: &mut SceneDocument)
 /// `axis * (mag_px * viewport_world_per_pixel)` to
 /// [`apply_translation_delta_core`] with `from_gizmo = true` —
 /// translation **only along that world axis** (the grab scale is
-/// the same documented approximation as Alt+drag).
+/// the same documented approximation as Alt+drag) — **unless**
+/// the drag is a rotation: an active [`SessionKind::Rotate`]
+/// session, or no session yet with `shift` held this frame,
+/// latches rotate mode for the drag (releasing Shift mid-drag
+/// keeps rotating; pressing Shift mid-translate keeps
+/// translating), and each dragged axis feeds its interact
+/// pointer position (`Response::interact_pointer_pos`, egui
+/// 0.38) plus its screen direction to
+/// [`apply_rotation_delta_core`], which accumulates via
+/// [`rotation_delta_for_pointer`] about that **world** axis.
 ///
 /// Returns `true` iff any axis reported `dragged()` this frame
 /// (egui keeps the drag source for the whole press, so it stays
@@ -6646,14 +7157,15 @@ fn finish_active_viewport_drag(state: &mut EditorState, doc: &mut SceneDocument)
 /// caller suppresses orbit/Alt handling and the
 /// finish-on-release check while this (or an active gizmo
 /// session) owns the drag — see [`viewport_drag_mode`].
+#[allow(clippy::too_many_lines)]
 fn draw_gizmo_and_apply_drag(
     ui: &mut egui::Ui,
     state: &mut EditorState,
     document: &mut SceneDocument,
     gizmo: &GizmoContext,
     image_rect: egui::Rect,
+    shift: bool,
 ) -> bool {
-    const AXIS_WORLD: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     const AXIS_COLORS: [egui::Color32; 3] = [
         egui::Color32::from_rgb(255, 90, 90),
         egui::Color32::from_rgb(120, 255, 120),
@@ -6670,7 +7182,7 @@ fn draw_gizmo_and_apply_drag(
     };
     let mut tips: [Option<egui::Pos2>; 3] = [None, None, None];
     for (axis, tip) in tips.iter_mut().enumerate() {
-        let world = AXIS_WORLD[axis];
+        let world = GIZMO_AXIS_WORLD[axis];
         let tip_world = [
             gizmo.origin_world[0] + world[0] * gizmo.axis_length,
             gizmo.origin_world[1] + world[1] * gizmo.axis_length,
@@ -6686,9 +7198,17 @@ fn draw_gizmo_and_apply_drag(
         _ => None,
     };
 
+    // Rotate mode is latched by the session kind when one is
+    // active; with no session, this frame's Shift decides (and
+    // the session created below latches it for the whole drag).
+    let rotate_mode = match state.viewport_drag {
+        Some(session) => matches!(session.kind, SessionKind::Rotate { .. }),
+        None => shift,
+    };
     let painter = ui.painter();
     let mut any_dragged = false;
-    let mut pending: Vec<(usize, f32)> = Vec::new();
+    let mut pending_translate: Vec<(usize, f32)> = Vec::new();
+    let mut pending_rotate: Vec<(usize, egui::Pos2, egui::Vec2)> = Vec::new();
     for axis in 0..3 {
         let Some(tip) = tips[axis] else {
             continue;
@@ -6713,13 +7233,23 @@ fn draw_gizmo_and_apply_drag(
         );
         if axis_response.dragged() {
             any_dragged = true;
-            if let Some(dir) = axis_screen_dir(origin, tip) {
+            if rotate_mode {
+                // `interact_pointer_pos` (egui 0.38): the pointer
+                // position while this widget is being dragged
+                // (`None` off-interaction — a non-source axis
+                // never reports `dragged()`, so this is the
+                // drag-source axis's live pointer).
+                if let Some(curr) = axis_response.interact_pointer_pos() {
+                    let dir = axis_screen_dir(origin, tip).unwrap_or(egui::Vec2::ZERO);
+                    pending_rotate.push((axis, curr, dir));
+                }
+            } else if let Some(dir) = axis_screen_dir(origin, tip) {
                 let mag_px = axis_response.drag_delta().dot(dir);
-                pending.push((axis, mag_px));
+                pending_translate.push((axis, mag_px));
             }
         }
     }
-    if !pending.is_empty() {
+    if !pending_translate.is_empty() || !pending_rotate.is_empty() {
         // Resolved immutably before the mutable borrow (same
         // pattern as the Alt+drag path; see `draw_viewport_image`).
         let drag_inputs = document.loaded.as_ref().map(|loaded_scene| {
@@ -6729,12 +7259,13 @@ fn draw_gizmo_and_apply_drag(
                 static_mesh_fit_centre(&loaded_scene.scene, loaded_scene),
             )
         });
+        let (yaw, pitch) = (state.yaw, state.pitch);
         if let (Some(loaded_scene), Some((mesh_node, world_per_pixel, pre_drag_fit_centre))) =
             (document.loaded.as_mut(), drag_inputs)
         {
-            for (axis, mag_px) in pending {
+            for (axis, mag_px) in pending_translate {
                 let scale = mag_px * world_per_pixel;
-                let world = AXIS_WORLD[axis];
+                let world = GIZMO_AXIS_WORLD[axis];
                 let delta_world = [world[0] * scale, world[1] * scale, world[2] * scale];
                 // PIE is excluded by the caller (no gizmo drawn or
                 // interacted while PIE runs), hence `false` here.
@@ -6748,18 +7279,37 @@ fn draw_gizmo_and_apply_drag(
                     true,
                 );
             }
+            for (axis, curr_pointer, axis_dir) in pending_rotate {
+                // PIE excluded by the caller, hence `false` here
+                // (the core's own PIE guard mirrors translate's).
+                let _applied = apply_rotation_delta_core(
+                    state,
+                    &mut loaded_scene.scene,
+                    mesh_node,
+                    pre_drag_fit_centre,
+                    false,
+                    axis,
+                    origin,
+                    curr_pointer,
+                    axis_dir,
+                    yaw,
+                    pitch,
+                );
+            }
         }
     }
     any_dragged
 }
 
 /// Draw the viewport image (or the unavailable label) and handle
-/// its drag: gizmo-axis drags first, then Alt+drag translates the
+/// its drag: gizmo-axis drags first (translate, or rotate when
+/// Shift latched rotate mode at drag start — see
+/// [`draw_gizmo_and_apply_drag`]), then Alt+drag translates the
 /// mesh node in the camera plane (see [`apply_viewport_drag`]),
 /// a plain drag orbits (see [`apply_orbit_drag`]) — the pure
 /// precedence is [`viewport_drag_mode`]. Extracted from
 /// `EditorViewer::draw_viewport_tab` (which captures `alt` /
-/// `pie_active` at tab start) to keep that fn readable.
+/// `shift` / `pie_active` at tab start) to keep that fn readable.
 ///
 /// Rules per frame, with the image `Response`:
 /// - Gizmo (`gizmo.is_some() && !pie_active`): world-axis arrows
@@ -6776,23 +7326,26 @@ fn draw_gizmo_and_apply_drag(
 ///   mutably and immutably at once — see `apply_viewport_drag`'s
 ///   borrow note).
 /// - Orbit otherwise when `dragged`, delta non-zero, and there is
-///   **no active translation session**: releasing Alt mid-drag
-///   must not suddenly orbit with the remaining movement — the
-///   session simply pauses (translation resumes if Alt is
-///   re-pressed before release). `alt && !pie_active` is passed
+///   **no active drag session** (translate or rotate):
+///   releasing Alt (or Shift) mid-drag must not suddenly orbit
+///   with the remaining movement — the session simply pauses
+///   (translation resumes if Alt is re-pressed before release).
+///   `alt && !pie_active` is passed
 ///   to [`viewport_drag_mode`] as its `alt`, so while PIE runs an
 ///   Alt+drag falls through to this orbit path (translation is
 ///   inert there), exactly as before.
 /// - `!dragged && !gizmo_axis_dragged` with an active session
 ///   finishes it (pointer released): one journal entry iff the
-///   mesh node moved. With no texture at all, any stale session
-///   finishes the same way.
+///   mesh node moved (translation) or rotated. With no texture
+///   at all, any stale session finishes the same way.
+#[allow(clippy::too_many_arguments)]
 fn draw_viewport_image(
     ui: &mut egui::Ui,
     state: &mut EditorState,
     document: &mut SceneDocument,
     viewport_texture: Option<egui::TextureId>,
     alt: bool,
+    shift: bool,
     pie_active: bool,
     gizmo: Option<&GizmoContext>,
 ) {
@@ -6805,15 +7358,32 @@ fn draw_viewport_image(
         // tab start already discarded any gizmo session).
         let gizmo_axis_dragged = match gizmo {
             Some(gizmo_ctx) if !pie_active => {
-                draw_gizmo_and_apply_drag(ui, state, document, gizmo_ctx, response.rect)
+                draw_gizmo_and_apply_drag(ui, state, document, gizmo_ctx, response.rect, shift)
             }
             _ => false,
         };
-        let gizmo_session_active =
-            matches!(state.viewport_drag, Some(session) if session.from_gizmo);
-        let gizmo_active = gizmo_axis_dragged || gizmo_session_active;
-        match viewport_drag_mode(alt && !pie_active, gizmo_active) {
-            ViewportDragMode::Gizmo => {
+        // Effective Shift for the precedence fn: latched by the
+        // session kind while a drag is active (rotate stays
+        // rotate after Shift is released; translate stays
+        // translate if Shift is then pressed), else this
+        // frame's Shift.
+        let (session_is_rotate, session_is_gizmo) = match state.viewport_drag {
+            Some(session) => match session.kind {
+                SessionKind::Rotate { .. } => (true, true),
+                SessionKind::Translate { from_gizmo } => (false, from_gizmo),
+            },
+            None => (false, false),
+        };
+        let shift_effective = if session_is_rotate {
+            true
+        } else if state.viewport_drag.is_some() {
+            false
+        } else {
+            shift
+        };
+        let gizmo_active = gizmo_axis_dragged || session_is_gizmo;
+        match viewport_drag_mode(alt && !pie_active, shift_effective, gizmo_active) {
+            ViewportDragMode::Gizmo | ViewportDragMode::Rotate => {
                 // Already applied above; consumes the drag.
             }
             ViewportDragMode::Translate => {
@@ -6880,19 +7450,25 @@ impl EditorViewer<'_> {
             gizmo,
             ..
         } = self;
-        // Alt snapshot for this frame, captured before the image
-        // draws (egui 0.38 `InputState::modifiers`, `Modifiers::alt`
-        // — the same `ctx.input(|i| i.modifiers.…)` pattern the
-        // undo shortcuts use in `draw_editor_ui`): the whole
-        // pointer drag below keys off this one frame's value.
+        // Alt/Shift snapshots for this frame, captured before the
+        // image draws (egui 0.38 `InputState::modifiers`,
+        // `Modifiers::alt` / `Modifiers::shift` — the same
+        // `ctx.input(|i| i.modifiers.…)` pattern the undo
+        // shortcuts use in `draw_editor_ui`): the whole pointer
+        // drag below keys off these one-frame values (Shift is
+        // latched by the session kind once a gizmo drag starts —
+        // see `draw_gizmo_and_apply_drag`).
         let alt = ui.ctx().input(|i| i.modifiers.alt);
+        let shift = ui.ctx().input(|i| i.modifiers.shift);
         let pie_active = state.pie_active;
         if pie_active {
             // PIE runs an isolated clone (see `build_pie`): any
-            // in-progress viewport Alt+drag session is discarded
-            // without recording (journal untouched, mirroring the
-            // Inspector's PIE session discard); alt-drag is ignored
-            // while PIE runs and the drag orbits instead (below).
+            // in-progress viewport drag session (Alt+drag, gizmo
+            // translate, or gizmo rotate — cleared wholesale
+            // here) is discarded without recording (journal
+            // untouched, mirroring the Inspector's PIE session
+            // discard); alt-drag is ignored while PIE runs and
+            // the drag orbits instead (below).
             state.viewport_drag = None;
             state.color_edit_session = None;
             state.rotation_edit_session = None;
@@ -6957,6 +7533,7 @@ impl EditorViewer<'_> {
             document,
             *viewport_texture,
             alt,
+            shift,
             pie_active,
             gizmo.as_ref(),
         );
@@ -12153,7 +12730,7 @@ mod tests {
                 // yaw/pitch 0 with the extent-1 synthetic mesh
                 // (wpp = 1/300), computed exactly as the core did.
                 acc_delta: drag_translation_delta(0.0, 0.0, 30.0, 0.0, 1.0 / 300.0),
-                from_gizmo: false,
+                kind: SessionKind::Translate { from_gizmo: false },
             })
         );
         let t = scene.nodes[0].translation;
@@ -12333,7 +12910,7 @@ mod tests {
             node: 99,
             before: [0.0; 3],
             acc_delta: [0.0; 3],
-            from_gizmo: false,
+            kind: SessionKind::Translate { from_gizmo: false },
         });
         assert!(!apply_viewport_drag_scaled(
             &mut state,
@@ -12466,18 +13043,446 @@ mod tests {
 
     #[test]
     fn viewport_drag_mode_precedence_table() {
-        // Gizmo beats everything; Alt beats orbit; plain = orbit.
-        assert_eq!(viewport_drag_mode(false, false), ViewportDragMode::Orbit);
-        assert_eq!(viewport_drag_mode(true, false), ViewportDragMode::Translate);
-        assert_eq!(viewport_drag_mode(false, true), ViewportDragMode::Gizmo);
-        assert_eq!(viewport_drag_mode(true, true), ViewportDragMode::Gizmo);
+        // Gizmo beats everything; Shift splits gizmo into
+        // Rotate; Alt beats orbit; plain/Shift-alone = orbit.
+        // (PIE reaches only Orbit: callers pass gizmo_active =
+        // false and alt && !pie_active there — see the fn docs.)
+        assert_eq!(
+            viewport_drag_mode(false, false, false),
+            ViewportDragMode::Orbit
+        );
+        assert_eq!(
+            viewport_drag_mode(false, true, false),
+            ViewportDragMode::Orbit,
+            "Shift alone (no gizmo) must not rotate"
+        );
+        assert_eq!(
+            viewport_drag_mode(true, false, false),
+            ViewportDragMode::Translate
+        );
+        assert_eq!(
+            viewport_drag_mode(true, true, false),
+            ViewportDragMode::Translate,
+            "Alt+drag stays translate without a gizmo axis"
+        );
+        assert_eq!(
+            viewport_drag_mode(false, false, true),
+            ViewportDragMode::Gizmo
+        );
+        assert_eq!(
+            viewport_drag_mode(true, false, true),
+            ViewportDragMode::Gizmo,
+            "gizmo translate beats Alt+drag"
+        );
+        assert_eq!(
+            viewport_drag_mode(false, true, true),
+            ViewportDragMode::Rotate
+        );
+        assert_eq!(
+            viewport_drag_mode(true, true, true),
+            ViewportDragMode::Rotate,
+            "gizmo+shift beats Alt+drag"
+        );
+    }
+
+    #[test]
+    fn rotation_delta_for_pointer_signs_singularity_and_wrap() {
+        // Pins the documented convention (see the fn docs): the
+        // y-up CCW pointer sweep is positive before the axis
+        // flip `m` (dominant in-plane component of the axis
+        // screen direction, y-up). Origin at (100, 100); radius
+        // 40pt in every case (well outside the 4pt singularity).
+        let origin = egui::pos2(100.0, 100.0);
+        let east = egui::pos2(140.0, 100.0);
+        let north = egui::pos2(100.0, 60.0); // egui -y = screen up
+        let south = egui::pos2(100.0, 140.0); // egui +y = screen down
+        let west = egui::pos2(60.0, 100.0);
+        let half_pi = core::f32::consts::FRAC_PI_2;
+        let right = egui::vec2(1.0, 0.0);
+        let left = egui::vec2(-1.0, 0.0);
+        let up_egui = egui::vec2(0.0, -1.0);
+        let down_egui = egui::vec2(0.0, 1.0);
+
+        // Axis screen-right (+X at yaw/pitch 0): CCW (east ->
+        // north) is POSITIVE about +X; CW (east -> south) is
+        // negative.
+        let ccw = rotation_delta_for_pointer(origin, east, north, right);
+        assert!((ccw - half_pi).abs() < 1e-6, "CCW about +X: {ccw}");
+        let cw = rotation_delta_for_pointer(origin, east, south, right);
+        assert!((cw + half_pi).abs() < 1e-6, "CW about +X: {cw}");
+
+        // Axis screen-left (world +X at yaw 180°): the SAME
+        // pointer sweeps give the opposite signed rotation
+        // about world +X (self-consistency under axis flip).
+        let north_left_axis = rotation_delta_for_pointer(origin, east, north, left);
+        assert!(
+            (north_left_axis + half_pi).abs() < 1e-6,
+            "CCW about left-pointing +X: {north_left_axis}"
+        );
+        let south_left_axis = rotation_delta_for_pointer(origin, east, south, left);
+        assert!(
+            (south_left_axis - half_pi).abs() < 1e-6,
+            "CW about left-pointing +X: {south_left_axis}"
+        );
+        assert!(
+            (south_left_axis.abs() - cw.abs()).abs() < 1e-6
+                && south_left_axis.signum() != cw.signum(),
+            "flip must invert, not just change magnitude"
+        );
+
+        // Axis screen-up (+Y at yaw/pitch 0; egui dir (0, -1)):
+        // north -> east is CW in y-up terms (delta_egui = +π/2),
+        // so it is negative about +Y; the down-pointing axis
+        // inverts it.
+        let cw_up = rotation_delta_for_pointer(origin, north, east, up_egui);
+        assert!((cw_up + half_pi).abs() < 1e-6, "CW about +Y: {cw_up}");
+        let cw_down = rotation_delta_for_pointer(origin, north, east, down_egui);
+        assert!(
+            (cw_down - half_pi).abs() < 1e-6,
+            "CW about down-pointing +Y: {cw_down}"
+        );
+
+        // Continuing CCW west-ward accumulates the same sign.
+        let ccw2 = rotation_delta_for_pointer(origin, north, west, right);
+        assert!((ccw2 - half_pi).abs() < 1e-6, "north->west CCW: {ccw2}");
+
+        // Zero direction: documented +1 fallback (view-aligned
+        // axis; the apply core's facing correction decides).
+        let zero_dir = rotation_delta_for_pointer(origin, east, north, egui::Vec2::ZERO);
+        assert!(
+            (zero_dir - half_pi).abs() < 1e-6,
+            "zero dir fallback: {zero_dir}"
+        );
+
+        // Singularity: either endpoint inside 4pt of the origin
+        // (or exactly on it) yields exactly 0.0.
+        let near = egui::pos2(102.0, 100.0);
+        assert_eq!(rotation_delta_for_pointer(origin, east, near, right), 0.0);
+        assert_eq!(rotation_delta_for_pointer(origin, near, north, right), 0.0);
+        assert_eq!(rotation_delta_for_pointer(origin, east, origin, right), 0.0);
+        // Non-finite positions yield 0.0, never NaN.
+        let nan_pos = egui::pos2(f32::NAN, 100.0);
+        assert_eq!(
+            rotation_delta_for_pointer(origin, east, nan_pos, right),
+            0.0
+        );
+
+        // Seam wrap: crossing the ±π egui-angle seam (west,
+        // slightly below -> slightly above) is a small step,
+        // not a ~2π jump. prev angle ≈ π - 0.1, curr ≈ -π + 0.1
+        // in egui coords, so delta_egui ≈ +0.2 (wrapped) and the
+        // result is ≈ -0.2 for a right-pointing axis.
+        let seam_prev = egui::pos2(60.0, 104.0);
+        let seam_curr = egui::pos2(60.0, 96.0);
+        let seam = rotation_delta_for_pointer(origin, seam_prev, seam_curr, right);
+        assert!(
+            seam < 0.0 && seam > -0.3,
+            "seam step must be small and negative here: {seam}"
+        );
+    }
+
+    #[test]
+    fn axis_facing_sign_table() {
+        // Pins the dominant-camera-component rule (see the fn
+        // docs): a_cam = q * axis with q = YXZ(yaw, pitch, 0);
+        // components are (right, up, toward-viewer).
+        let pi = core::f32::consts::PI;
+        let half_pi = core::f32::consts::FRAC_PI_2;
+        // Identity orbit: +X/+Y/+Z (toward) are +, negatives -.
+        assert_eq!(axis_facing_sign([1.0, 0.0, 0.0], 0.0, 0.0), 1.0);
+        assert_eq!(axis_facing_sign([0.0, 1.0, 0.0], 0.0, 0.0), 1.0);
+        assert_eq!(axis_facing_sign([0.0, 0.0, 1.0], 0.0, 0.0), 1.0);
+        assert_eq!(axis_facing_sign([-1.0, 0.0, 0.0], 0.0, 0.0), -1.0);
+        assert_eq!(axis_facing_sign([0.0, -1.0, 0.0], 0.0, 0.0), -1.0);
+        assert_eq!(axis_facing_sign([0.0, 0.0, -1.0], 0.0, 0.0), -1.0);
+        // Yaw 180°: world +X points screen-left (-), world +Z
+        // points away from the viewer (-), +Y still up (+).
+        assert_eq!(axis_facing_sign([1.0, 0.0, 0.0], pi, 0.0), -1.0);
+        assert_eq!(axis_facing_sign([0.0, 0.0, 1.0], pi, 0.0), -1.0);
+        assert_eq!(axis_facing_sign([0.0, 1.0, 0.0], pi, 0.0), 1.0);
+        // Yaw +90°: q*(+X) = -Z cam (away, dominant) => -;
+        // q*(+Z) = +X cam (right, dominant) => +.
+        assert_eq!(axis_facing_sign([1.0, 0.0, 0.0], half_pi, 0.0), -1.0);
+        assert_eq!(axis_facing_sign([0.0, 0.0, 1.0], half_pi, 0.0), 1.0);
+        // Pitch +90°: q*(+Y) = +Z cam (toward) => +;
+        // q*(+Z) = -Y cam (down, dominant) => -.
+        assert_eq!(axis_facing_sign([0.0, 1.0, 0.0], 0.0, half_pi), 1.0);
+        assert_eq!(axis_facing_sign([0.0, 0.0, 1.0], 0.0, half_pi), -1.0);
+        // Negating the axis negates the sign (identity + yaw90).
+        assert_eq!(
+            axis_facing_sign([-1.0, 0.0, 0.0], half_pi, 0.0),
+            -axis_facing_sign([1.0, 0.0, 0.0], half_pi, 0.0)
+        );
+        // Degenerate inputs: documented +1 fallback, never NaN.
+        assert_eq!(axis_facing_sign([0.0; 3], 0.0, 0.0), 1.0);
+        assert_eq!(axis_facing_sign([f32::NAN, 0.0, 0.0], 0.0, 0.0), 1.0);
+        assert_eq!(axis_facing_sign([1.0, 0.0, 0.0], f32::NAN, 0.0), 1.0);
+    }
+
+    #[test]
+    fn gizmo_rotate_core_apply_and_finish_records_once_roundtrip() {
+        // Shift+drag core at yaw/pitch 0 on the +X axis: press
+        // east of the origin (session creation, zero delta),
+        // sweep CCW to north (+90° about +X by the documented
+        // convention), then to west (+180° total). Rotation is
+        // recomputed from before_quat each frame; translation
+        // stays bit-identical; finishing records exactly one
+        // editor.set_rotation entry whose undo/redo roundtrip
+        // restores the exact quaternions.
+        let loaded = synthetic_loaded([1.0, 2.0, 3.0]);
+        let mut scene = loaded.scene.clone();
+        let mut state = EditorState::new();
+        let origin = egui::pos2(100.0, 100.0);
+        let east = egui::pos2(140.0, 100.0);
+        let north = egui::pos2(100.0, 60.0);
+        let west = egui::pos2(60.0, 100.0);
+        let right = egui::vec2(1.0, 0.0);
+        let apply = |state: &mut EditorState, scene: &mut CanonicalScene, curr: egui::Pos2| {
+            apply_rotation_delta_core(
+                state,
+                scene,
+                Some(0),
+                None,
+                false,
+                0,
+                origin,
+                curr,
+                right,
+                0.0,
+                0.0,
+            )
+        };
+
+        // Creation frame: east press captures before_quat and
+        // contributes no rotation.
+        assert!(apply(&mut state, &mut scene, east));
+        let session = state.viewport_drag.expect("rotate session must exist");
+        match session.kind {
+            SessionKind::Rotate {
+                axis,
+                before_quat,
+                acc_angle,
+                ..
+            } => {
+                assert_eq!(axis, 0);
+                assert_eq!(before_quat, [0.0, 0.0, 0.0, 1.0]);
+                assert_eq!(acc_angle, 0.0, "creation frame must not rotate");
+            }
+            SessionKind::Translate { .. } => panic!("expected a rotate session"),
+        }
+        assert_eq!(scene.nodes[0].rotation_xyzw, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(state.journal.undo_depth(), 0, "nothing mid-drag");
+
+        // CCW to north: +90° about +X =>
+        // [sin45, 0, 0, cos45].
+        assert!(apply(&mut state, &mut scene, north));
+        let s = core::f32::consts::FRAC_1_SQRT_2;
+        let q90 = scene.nodes[0].rotation_xyzw;
+        assert!(
+            (q90[0] - s).abs() < 1e-6
+                && q90[1].abs() < 1e-6
+                && q90[2].abs() < 1e-6
+                && (q90[3] - s).abs() < 1e-6,
+            "+90° about X expected, got {q90:?}"
+        );
+        assert_eq!(state.journal.undo_depth(), 0, "nothing mid-drag");
+
+        // CCW to west: +180° total => [1, 0, 0, 0].
+        assert!(apply(&mut state, &mut scene, west));
+        let q180 = scene.nodes[0].rotation_xyzw;
+        assert!(
+            (q180[0] - 1.0).abs() < 1e-6 && q180[1].abs() < 1e-6 && q180[3].abs() < 1e-6,
+            "+180° about X expected, got {q180:?}"
+        );
+        // Translation bit-identical throughout; acc_angle = π.
+        assert_eq!(
+            scene.nodes[0].translation.map(f32::to_bits),
+            [1.0_f32, 2.0, 3.0].map(f32::to_bits),
+            "rotation must not write translation"
+        );
+        match state.viewport_drag.expect("session").kind {
+            SessionKind::Rotate { acc_angle, .. } => {
+                assert!(
+                    (acc_angle - core::f32::consts::PI).abs() < 1e-5,
+                    "accumulated angle π expected, got {acc_angle}"
+                );
+            }
+            SessionKind::Translate { .. } => panic!("expected a rotate session"),
+        }
+
+        // Finish records exactly one entry; undo restores the
+        // identity quaternion exactly, redo the +180° one.
+        let mut doc = doc_with_scene(&loaded, &scene);
+        assert!(finish_viewport_drag(&mut state, &mut doc));
+        assert_eq!(state.viewport_drag, None);
+        assert_eq!(state.journal.undo_depth(), 1);
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].rotation_xyzw,
+            q180
+        );
+        assert!(state.apply_undo(&mut doc));
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].rotation_xyzw,
+            [0.0, 0.0, 0.0, 1.0]
+        );
+        assert!(state.apply_redo(&mut doc));
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].rotation_xyzw,
+            q180
+        );
+
+        // Net-zero rotate (press east, stay east): finish
+        // records nothing.
+        let mut state2 = EditorState::new();
+        let mut scene2 = loaded.scene.clone();
+        assert!(apply(&mut state2, &mut scene2, east));
+        assert!(apply(&mut state2, &mut scene2, east));
+        assert!(!finish_viewport_drag(
+            &mut state2,
+            &mut doc_with_scene(&loaded, &scene2)
+        ));
+        assert_eq!(state2.journal.undo_depth(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gizmo_rotate_pie_guard_mode_lock_and_bad_axis() {
+        // PIE guard mirrors translate: ignored entirely (no
+        // session, quaternion untouched, no freeze).
+        let loaded = synthetic_loaded([1.0, 2.0, 3.0]);
+        let mut scene = loaded.scene.clone();
+        let mut state = EditorState::new();
+        let origin = egui::pos2(100.0, 100.0);
+        let east = egui::pos2(140.0, 100.0);
+        let north = egui::pos2(100.0, 60.0);
+        assert!(!apply_rotation_delta_core(
+            &mut state,
+            &mut scene,
+            Some(0),
+            Some([1.0, 2.0, 3.0]),
+            true,
+            0,
+            origin,
+            east,
+            egui::vec2(1.0, 0.0),
+            0.0,
+            0.0,
+        ));
+        assert_eq!(state.viewport_drag, None);
+        assert_eq!(state.camera_target, None, "PIE must not freeze");
+        assert_eq!(scene.nodes[0].rotation_xyzw, [0.0, 0.0, 0.0, 1.0]);
+
+        // Out-of-range axis: refused, no session.
+        assert!(!apply_rotation_delta_core(
+            &mut state,
+            &mut scene,
+            Some(0),
+            None,
+            false,
+            3,
+            origin,
+            east,
+            egui::vec2(1.0, 0.0),
+            0.0,
+            0.0,
+        ));
+        assert_eq!(state.viewport_drag, None);
+
+        // No mesh node: refused, no session.
+        assert!(!apply_rotation_delta_core(
+            &mut state,
+            &mut scene,
+            None,
+            None,
+            false,
+            0,
+            origin,
+            east,
+            egui::vec2(1.0, 0.0),
+            0.0,
+            0.0,
+        ));
+        assert_eq!(state.viewport_drag, None);
+
+        // Mode lock, both directions: a translate session
+        // refuses rotate applies (and vice versa), untouched.
+        assert!(apply_translation_delta_core(
+            &mut state,
+            &mut scene,
+            Some(0),
+            None,
+            false,
+            [0.1, 0.0, 0.0],
+            true,
+        ));
+        let translate_session = state.viewport_drag;
+        assert!(!apply_rotation_delta_core(
+            &mut state,
+            &mut scene,
+            Some(0),
+            None,
+            false,
+            0,
+            origin,
+            north,
+            egui::vec2(1.0, 0.0),
+            0.0,
+            0.0,
+        ));
+        assert_eq!(state.viewport_drag, translate_session);
+        assert_eq!(scene.nodes[0].rotation_xyzw, [0.0, 0.0, 0.0, 1.0]);
+
+        let mut state2 = EditorState::new();
+        let mut scene2 = loaded.scene.clone();
+        assert!(apply_rotation_delta_core(
+            &mut state2,
+            &mut scene2,
+            Some(0),
+            None,
+            false,
+            0,
+            origin,
+            east,
+            egui::vec2(1.0, 0.0),
+            0.0,
+            0.0,
+        ));
+        let rotate_session = state2.viewport_drag;
+        assert!(!apply_translation_delta_core(
+            &mut state2,
+            &mut scene2,
+            Some(0),
+            None,
+            false,
+            [0.1, 0.0, 0.0],
+            true,
+        ));
+        assert_eq!(state2.viewport_drag, rotate_session);
+        assert_eq!(scene2.nodes[0].translation, [1.0, 2.0, 3.0]);
+
+        // A rotate apply for a DIFFERENT axis also refuses
+        // (axis latched at creation).
+        assert!(!apply_rotation_delta_core(
+            &mut state2,
+            &mut scene2,
+            Some(0),
+            None,
+            false,
+            1,
+            origin,
+            north,
+            egui::vec2(0.0, -1.0),
+            0.0,
+            0.0,
+        ));
+        assert_eq!(state2.viewport_drag, rotate_session);
     }
 
     #[test]
     fn gizmo_core_axis_locked_translation_records_x_only() {
         // Two axis-locked core applies along +X only: the finished
         // journal entry moves X and leaves Y/Z bit-identical, and
-        // the session is marked from_gizmo.
+        // the session is a gizmo translate session.
         let loaded = synthetic_loaded([1.0, 2.0, 3.0]);
         let mut scene = loaded.scene.clone();
         let mut state = EditorState::new();
@@ -12500,7 +13505,11 @@ mod tests {
             true,
         ));
         let session = state.viewport_drag.expect("gizmo session must exist");
-        assert!(session.from_gizmo, "core must mark gizmo sessions");
+        assert_eq!(
+            session.kind,
+            SessionKind::Translate { from_gizmo: true },
+            "core must mark gizmo sessions"
+        );
         assert!(
             (session.acc_delta[0] - 0.5).abs() < 1e-6
                 && session.acc_delta[1] == 0.0
@@ -12673,6 +13682,43 @@ mod tests {
         output.drop_without_applying_deltas();
     }
 
+    /// Like [`draw_frame_with_texture`] but with a gizmo context
+    /// (the Shift+drag rotation pointer test); returns the
+    /// frame's shapes so the test can locate the drawn gizmo
+    /// arrows on screen instead of guessing layout coordinates.
+    fn draw_frame_with_gizmo_texture(
+        ctx: &egui::Context,
+        state: &mut EditorState,
+        loaded: &mut Option<LoadedScene>,
+        raw_input: egui::RawInput,
+        gizmo: &GizmoContext,
+    ) -> Vec<egui::Shape> {
+        let mut document = SceneDocument {
+            loaded: loaded.take(),
+        };
+        let output = ctx.run_pass(raw_input, |inner_ctx| {
+            draw_editor_ui(
+                inner_ctx,
+                state,
+                &mut document,
+                "Test Adapter (fake) backend=test",
+                Some(egui::TextureId::User(999_004)),
+                Some(gizmo),
+            );
+        });
+        *loaded = document.loaded;
+        assert!(!output.shapes.is_empty(), "expected non-empty shapes");
+        // `FullOutput.shapes` are clipped shapes; the test only
+        // needs the inner primitives (arrow positions).
+        let shapes: Vec<egui::Shape> = output
+            .shapes
+            .iter()
+            .map(|clipped| clipped.shape.clone())
+            .collect();
+        output.drop_without_applying_deltas();
+        shapes
+    }
+
     fn viewport_raw_input(time: f64, events: Vec<egui::Event>) -> egui::RawInput {
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -12797,6 +13843,240 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn viewport_gizmo_shift_pointer_drag_rotates_and_journals() {
+        // End-to-end headless pointer proof for gizmo rotation
+        // (no window/GPU), mirroring the Alt+drag test above:
+        // egui 0.38 carries Shift via `Event::ModifiersChanged`
+        // (persisting across frames on one Context), and
+        // `Sense::drag` reports `dragged()` from the press
+        // frame. The gizmo X tip / origin are read back from
+        // the layout frame's painted red line segment instead
+        // of guessing dock layout coordinates. Pressing the tip
+        // with Shift held must latch a Rotate session on axis
+        // 0; sweeping the pointer CCW (east tip -> north ->
+        // west, y-up) rotates +90°/+180° about world +X by the
+        // documented convention — including after Shift is
+        // released mid-drag (latched) — while translation bits
+        // and yaw/pitch stay untouched; release journals
+        // exactly one editor.set_rotation entry.
+        let loaded = synthetic_loaded([0.0, 0.0, 0.0]);
+        let mvp = viewport_mvp(&loaded.scene, &loaded, None, 0.0, 0.0, 480.0 / 360.0);
+        let gizmo = GizmoContext {
+            mvp,
+            origin_world: [0.0, 0.0, 0.0],
+            axis_length: 0.35,
+        };
+        let ctx = egui::Context::default();
+        let mut loaded_slot = Some(loaded);
+        let mut state = EditorState::new();
+        state.yaw = 0.0;
+        state.pitch = 0.0;
+
+        // Layout frame: locate the painted X arrow (longest red
+        // segment; arrowheads are the short red segments).
+        let shapes = draw_frame_with_gizmo_texture(
+            &ctx,
+            &mut state,
+            &mut loaded_slot,
+            viewport_raw_input(0.0, Vec::new()),
+            &gizmo,
+        );
+        // (The synthetic node sits at the origin, like the Box
+        // fixture the E16 gizmo tests use, so the primary-draw
+        // MVP projects its node origin to the image centre.)
+        let red = egui::Color32::from_rgb(255, 90, 90);
+        let [origin, tip] = shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::LineSegment { points, stroke } if stroke.color == red => Some(*points),
+                _ => None,
+            })
+            .max_by(|a, b| {
+                let la = (a[1] - a[0]).length();
+                let lb = (b[1] - b[0]).length();
+                la.partial_cmp(&lb).expect("finite segment lengths")
+            })
+            .expect("gizmo X arrow must be painted");
+        let radius = (tip - origin).length();
+        assert!(
+            tip.x > origin.x && radius > 20.0,
+            "X tip must be right of the origin at yaw 0: {origin:?} -> {tip:?}"
+        );
+        let north_pos = egui::pos2(origin.x, origin.y - radius);
+        let west_pos = egui::pos2(origin.x - radius, origin.y);
+
+        // Press the X tip with Shift held: latches Rotate(0).
+        draw_frame_with_gizmo_texture(
+            &ctx,
+            &mut state,
+            &mut loaded_slot,
+            viewport_raw_input(
+                1.0 / 60.0,
+                vec![
+                    egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                    egui::Event::PointerButton {
+                        pos: tip,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::SHIFT,
+                    },
+                ],
+            ),
+            &gizmo,
+        );
+        match state
+            .viewport_drag
+            .expect("press must start a drag session")
+            .kind
+        {
+            SessionKind::Rotate {
+                axis, acc_angle, ..
+            } => {
+                assert_eq!(axis, 0, "X axis press must rotate about +X");
+                assert_eq!(acc_angle, 0.0, "creation frame must not rotate");
+            }
+            SessionKind::Translate { .. } => {
+                panic!("Shift+press on a gizmo axis must latch Rotate, not Translate")
+            }
+        }
+        assert_eq!(
+            loaded_slot.as_ref().expect("slot").scene.nodes[0].rotation_xyzw,
+            [0.0, 0.0, 0.0, 1.0],
+            "creation frame leaves the quaternion at identity"
+        );
+        assert_eq!(state.journal.undo_depth(), 0, "nothing mid-drag");
+
+        // Sweep CCW to north (Shift still held): +90° about +X.
+        draw_frame_with_gizmo_texture(
+            &ctx,
+            &mut state,
+            &mut loaded_slot,
+            viewport_raw_input(2.0 / 60.0, vec![egui::Event::PointerMoved(north_pos)]),
+            &gizmo,
+        );
+        let s = core::f32::consts::FRAC_1_SQRT_2;
+        let q90 = loaded_slot.as_ref().expect("slot").scene.nodes[0].rotation_xyzw;
+        assert!(
+            (q90[0] - s).abs() < 1e-5 && q90[1].abs() < 1e-5 && (q90[3] - s).abs() < 1e-5,
+            "CCW sweep to north must give +90° about X, got {q90:?}"
+        );
+
+        // Release Shift mid-drag, then sweep to west: the
+        // latched rotate session keeps rotating to +180°,
+        // exactly as documented (mode decided at drag start).
+        draw_frame_with_gizmo_texture(
+            &ctx,
+            &mut state,
+            &mut loaded_slot,
+            viewport_raw_input(
+                3.0 / 60.0,
+                vec![
+                    egui::Event::ModifiersChanged(egui::Modifiers::default()),
+                    egui::Event::PointerMoved(west_pos),
+                ],
+            ),
+            &gizmo,
+        );
+        let q180 = loaded_slot.as_ref().expect("slot").scene.nodes[0].rotation_xyzw;
+        assert!(
+            (q180[0] - 1.0).abs() < 1e-5 && q180[1].abs() < 1e-5 && q180[3].abs() < 1e-5,
+            "latched rotate must reach +180° about X, got {q180:?}"
+        );
+        // Rotation never writes translation, never orbits,
+        // and records nothing until release.
+        assert_eq!(
+            loaded_slot.as_ref().expect("slot").scene.nodes[0]
+                .translation
+                .map(f32::to_bits),
+            [0.0_f32, 0.0, 0.0].map(f32::to_bits),
+            "Shift+drag rotate must leave translation bit-identical"
+        );
+        assert_eq!(
+            (state.yaw.to_bits(), state.pitch.to_bits()),
+            (0.0_f32.to_bits(), 0.0_f32.to_bits()),
+            "gizmo rotate must not orbit"
+        );
+        assert_eq!(state.journal.undo_depth(), 0, "nothing until release");
+
+        // Release: finish journals exactly one entry; undo
+        // restores the identity quaternion exactly, redo the
+        // +180° rotation.
+        draw_frame_with_gizmo_texture(
+            &ctx,
+            &mut state,
+            &mut loaded_slot,
+            viewport_raw_input(
+                4.0 / 60.0,
+                vec![egui::Event::PointerButton {
+                    pos: west_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+            ),
+            &gizmo,
+        );
+        assert_eq!(state.viewport_drag, None);
+        assert_eq!(state.journal.undo_depth(), 1);
+        let mut doc = SceneDocument {
+            loaded: loaded_slot.clone(),
+        };
+        assert!(state.apply_undo(&mut doc));
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].rotation_xyzw,
+            [0.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].translation,
+            [0.0, 0.0, 0.0]
+        );
+        assert!(state.apply_redo(&mut doc));
+        let redone = doc.loaded.as_ref().expect("doc").scene.nodes[0].rotation_xyzw;
+        assert!(
+            (redone[0] - 1.0).abs() < 1e-5 && redone[3].abs() < 1e-5,
+            "redone rotation must be +180° about X, got {redone:?}"
+        );
+    }
+
+    #[test]
+    fn viewport_draw_pie_discards_rotate_session() {
+        // PIE guard at draw level (mirror of the translate
+        // discard in the next test): a stale rotate session is
+        // cleared wholesale without recording, and the node's
+        // quaternion is left exactly as it was.
+        let ctx = egui::Context::default();
+        let mut loaded_slot = Some(synthetic_loaded([1.0, 2.0, 3.0]));
+        let mut state = EditorState::new();
+        state.pie_active = true;
+        state.viewport_drag = Some(ViewportDragSession {
+            node: 0,
+            before: [1.0, 2.0, 3.0],
+            acc_delta: [0.0; 3],
+            kind: SessionKind::Rotate {
+                axis: 0,
+                before_quat: [0.0, 0.0, 0.0, 1.0],
+                last_pointer_angle: 0.0,
+                acc_angle: 1.0,
+            },
+        });
+        draw_frame_with_texture(
+            &ctx,
+            &mut state,
+            &mut loaded_slot,
+            viewport_raw_input(0.0, Vec::new()),
+        );
+        assert_eq!(
+            state.viewport_drag, None,
+            "PIE must discard rotate sessions too"
+        );
+        assert_eq!(state.journal.undo_depth(), 0, "PIE discard records nothing");
+        let node = &loaded_slot.as_ref().expect("slot").scene.nodes[0];
+        assert_eq!(node.rotation_xyzw, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(node.translation, [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
     fn viewport_draw_pie_discards_session_and_idle_frame_finishes() {
         // Deterministic draw-level guards (no pointer hit-testing):
         // (a) PIE active discards a stale viewport session without
@@ -12812,7 +14092,7 @@ mod tests {
             node: 0,
             before: [0.0; 3],
             acc_delta: [30.0, 0.0, 0.0],
-            from_gizmo: false,
+            kind: SessionKind::Translate { from_gizmo: false },
         });
         draw_frame_with_texture(
             &ctx,
@@ -12833,7 +14113,7 @@ mod tests {
             node: 0,
             before: [0.0; 3],
             acc_delta: [30.0, 0.0, 0.0],
-            from_gizmo: false,
+            kind: SessionKind::Translate { from_gizmo: false },
         });
         draw_frame_with_texture(
             &ctx,

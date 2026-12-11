@@ -10,7 +10,12 @@
 //! probing failure; every failure mode becomes a `warn` or `fail`
 //! check with a remediation hint.
 //!
-//! `inspect` imports an asset through `dabi_import` and summarizes the
+//! `run` launches the located `dabi_runtime` player on a scene
+//! ([`run_scene`]): the scene must exist as a file (checked before
+//! the binary is located), the binary is found with the same
+//! [`locate_runtime_binary_with`] precedence as `export --bundle`,
+//! and the child inherits stdout/stderr and is waited on. `inspect`
+//! imports an asset through `dabi_import` and summarizes the
 //! canonical result ([`run_inspect`], [`InspectSummary`], rendered by
 //! [`render_inspect_human`] or as JSON). `new` scaffolds a minimal
 //! project directory ([`run_new`]): a `<name>.dabiproject` manifest
@@ -51,6 +56,7 @@ Usage: dabi doctor [--json] [--strict] [--project <path>]
        dabi inspect <path> [--json]
        dabi new <dir>
        dabi export <project> [--target desktop|mobile] [--out <dir>] [--bundle] [--runtime-bin <path>]
+       dabi run <scene> [--runtime-bin <path>]
        dabi --help
        dabi --version
 
@@ -70,6 +76,9 @@ Commands:
   export <project>   Cook the project at <project> into
                      <out>/assets.dabipak plus export.json (default
                      out: <project>/dist)
+  run <scene>        Launch the dabi_runtime player on <scene>
+                     (windowed; the child inherits stdout/stderr;
+                     no extra args are forwarded in v1)
 
 Options (doctor):
   --json             Machine-readable JSON report on stdout
@@ -94,12 +103,24 @@ Options (export):
                      <workspace>/target/release/dabi_runtime, then
                      <workspace>/target/debug/dabi_runtime)
 
+Options (run):
+  --runtime-bin <p>  Runtime binary to launch (default:
+                     $DABI_RUNTIME_BIN, then
+                     <workspace>/target/release/dabi_runtime, then
+                     <workspace>/target/debug/dabi_runtime, then a
+                     bare dabi_runtime file in the current
+                     directory; the workspace is searched from the
+                     scene's directory, then the cwd)
+
 Common:
   -h, --help         Show this help and exit 0
 
 Exit codes: 0 success (doctor: all checks ok, or only warns without
 --strict); 1 runtime failure (doctor: a check failed, or any check
-warned with --strict; inspect/new/export: the operation failed); 2 usage error.
+warned with --strict; inspect/new/export: the operation failed);
+2 usage error. For `run`, the exit code is the runtime child's exit
+code when it is >= 0; a child killed by a signal has no exit code
+and maps to 1 (run_scene itself returns -1 for that case).
 
 Blender detection order: $DABI_BLENDER_BIN, then `blender` on $PATH
 (probed with --version), then ~/.local/bin/blender.";
@@ -1406,6 +1427,87 @@ pub fn locate_runtime_binary(
     })
 }
 
+/// Maps a child [`ExitStatus`] to an exit code: the child's code, or
+/// `-1` when it has none (killed by a signal on Unix). Callers that
+/// must produce a process exit code map `-1` to `1` (see `dabi run`
+/// in `main.rs`).
+fn exit_code_of(status: std::process::ExitStatus) -> i32 {
+    status.code().unwrap_or(-1)
+}
+
+/// Derives the workspace-root hint for [`run_scene`] when the caller
+/// passes no explicit hint: search the ancestors of the scene's
+/// canonical parent directory first (canonicalizing resolves `.`/
+/// `..`/symlinks so ancestors are real), then fall back to searching
+/// from the current directory. A scene given as a bare file name has
+/// an empty parent and goes straight to the cwd fallback; a parent
+/// that cannot be canonicalized is tried as given before the cwd.
+fn derive_run_workspace_hint(scene: &Path) -> Option<PathBuf> {
+    let parent = scene
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        let start = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        if let Some(root) = find_workspace_root(&start) {
+            return Some(root);
+        }
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    find_workspace_root(&cwd)
+}
+
+/// Launches the `dabi_runtime` player on `scene` and returns the
+/// child's exit code.
+///
+/// Order (documented, unit-tested): the scene is validated first —
+/// it must exist as a file, else `Err("scene not found: <path>")`
+/// before any binary locate or spawn. The binary is then located
+/// with the exact V3 precedence of [`locate_runtime_binary_with`]:
+/// explicit `runtime_bin`, then `$DABI_RUNTIME_BIN`, then
+/// [`runtime_binary_candidates`] for the effective workspace hint,
+/// with `is_file` as the existence check. The effective hint is
+/// `workspace_hint` when given; otherwise it is derived by
+/// [`derive_run_workspace_hint`] (ancestors of the scene's canonical
+/// parent, then the cwd). An explicit binary bypasses the
+/// candidates entirely.
+///
+/// The child is spawned as `<bin> <scene>` (the runtime binary's
+/// positional scene-path contract; no `--headless-smoke`, `--clip`,
+/// or other args are forwarded in v1) and inherits this process's
+/// stdin/stdout/stderr. Its exit code is returned via
+/// [`exit_code_of`]: `-1` when the child was killed by a signal and
+/// has no code (`dabi run` maps that to process exit `1`).
+///
+/// # Errors
+///
+/// `Err("scene not found: <path>")` when `scene` is not an existing
+/// file; the [`locate_runtime_binary_with`] error when no usable
+/// binary exists; or `"failed to launch runtime <bin>: <error>"`
+/// when the spawn itself fails.
+pub fn run_scene(
+    scene: &Path,
+    runtime_bin: Option<&Path>,
+    workspace_hint: Option<&Path>,
+) -> Result<i32, String> {
+    if !scene.is_file() {
+        return Err(format!("scene not found: {}", scene.display()));
+    }
+    let effective_hint = match workspace_hint {
+        Some(hint) => Some(hint.to_path_buf()),
+        None => derive_run_workspace_hint(scene),
+    };
+    let env_bin = non_empty_var("DABI_RUNTIME_BIN");
+    let candidates = runtime_binary_candidates(effective_hint.as_deref());
+    let bin = locate_runtime_binary_with(runtime_bin, env_bin.as_deref(), &candidates, |path| {
+        path.is_file()
+    })?;
+    let status = Command::new(&bin)
+        .arg(scene)
+        .status()
+        .map_err(|error| format!("failed to launch runtime {}: {error}", bin.display()))?;
+    Ok(exit_code_of(status))
+}
+
 /// Locates the bundle runtime source when `bundle` is true (see
 /// [`locate_runtime_binary`]); `None` when not bundling. The
 /// workspace hint comes from [`find_workspace_root`] on
@@ -1739,6 +1841,15 @@ pub enum CliCommand {
         /// consulted when `bundle` is true.
         runtime_bin: Option<PathBuf>,
     },
+    /// `dabi run <scene> [--runtime-bin <path>]`.
+    Run {
+        /// Scene path passed as the sole argument to the runtime.
+        scene: PathBuf,
+        /// Explicit runtime binary to launch, or `None` to locate
+        /// via `$DABI_RUNTIME_BIN`/workspace candidates (see
+        /// [`run_scene`]).
+        runtime_bin: Option<PathBuf>,
+    },
     /// `dabi --help` / `dabi -h` / `dabi doctor --help`.
     Help,
     /// `dabi --version`.
@@ -1774,7 +1885,7 @@ impl fmt::Display for UsageError {
             Self::MissingCommand => {
                 write!(
                     f,
-                    "missing command (expected `doctor`, `inspect`, `new`, or `export`)"
+                    "missing command (expected `doctor`, `inspect`, `new`, `export`, or `run`)"
                 )
             }
             Self::UnknownCommand(command) => write!(f, "unknown command: {command}"),
@@ -1795,15 +1906,17 @@ impl std::error::Error for UsageError {}
 ///
 /// Hand-written (no `clap` dependency): top level accepts
 /// `--help`/`-h`, `--version`, and the `doctor`, `inspect`, `new`,
-/// and `export` subcommands; `doctor` accepts `--json`, `--strict`,
-/// `--project <path>` (or `--project=<path>`), and `--help`/`-h`;
-/// `inspect` accepts one positional `<path>` plus `--json` and
-/// `--help`/`-h`; `new` accepts one positional `<dir>` plus
-/// `--help`/`-h`; `export` accepts one positional `<project>` plus
-/// `--target desktop|mobile` (default desktop), `--out <dir>`,
+/// `export`, and `run` subcommands; `doctor` accepts `--json`,
+/// `--strict`, `--project <path>` (or `--project=<path>`), and
+/// `--help`/`-h`; `inspect` accepts one positional `<path>` plus
+/// `--json` and `--help`/`-h`; `new` accepts one positional `<dir>`
+/// plus `--help`/`-h`; `export` accepts one positional `<project>`
+/// plus `--target desktop|mobile` (default desktop), `--out <dir>`,
 /// `--bundle`, and `--runtime-bin <path>` (space or `=` forms for
-/// the value flags) and `--help`/`-h`. Anything else is a
-/// [`UsageError`]. Duplicate flags: the last one wins.
+/// the value flags) and `--help`/`-h`; `run` accepts one positional
+/// `<scene>` plus `--runtime-bin <path>` (space or `=` form) and
+/// `--help`/`-h`. Anything else is a [`UsageError`]. Duplicate
+/// flags: the last one wins.
 pub fn parse_args(args: &[String]) -> Result<CliCommand, UsageError> {
     let Some((first, rest)) = args.split_first() else {
         return Err(UsageError::MissingCommand);
@@ -1815,6 +1928,7 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, UsageError> {
         "inspect" => parse_inspect_args(rest),
         "new" => parse_new_args(rest),
         "export" => parse_export_args(rest),
+        "run" => parse_run_args(rest),
         other if other.starts_with('-') => Err(UsageError::UnknownFlag(other.to_owned())),
         other => Err(UsageError::UnknownCommand(other.to_owned())),
     }
@@ -1951,6 +2065,38 @@ fn parse_export_args(args: &[String]) -> Result<CliCommand, UsageError> {
         bundle,
         runtime_bin,
     })
+}
+
+/// Parses the arguments after the `run` subcommand: one positional
+/// `<scene>` (required) plus `--runtime-bin <path>` in space or `=`
+/// form, before or after the positional. Duplicate `--runtime-bin`:
+/// last wins (matching the existing export handling). No other
+/// flags are forwarded to the runtime in v1.
+fn parse_run_args(args: &[String]) -> Result<CliCommand, UsageError> {
+    let mut scene: Option<PathBuf> = None;
+    let mut runtime_bin: Option<PathBuf> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(CliCommand::Help),
+            "--runtime-bin" => {
+                let value = iter
+                    .next()
+                    .ok_or(UsageError::MissingFlagValue("--runtime-bin"))?;
+                runtime_bin = Some(PathBuf::from(value));
+            }
+            _ if arg.starts_with("--runtime-bin=") => {
+                runtime_bin = Some(PathBuf::from(&arg["--runtime-bin=".len()..]));
+            }
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                return Err(UsageError::UnknownFlag(arg.clone()));
+            }
+            _ if scene.is_none() => scene = Some(PathBuf::from(arg)),
+            _ => return Err(UsageError::UnexpectedArgument(arg.clone())),
+        }
+    }
+    let scene = scene.ok_or(UsageError::MissingArgument("<scene>"))?;
+    Ok(CliCommand::Run { scene, runtime_bin })
 }
 
 /// Collects `std::env::args_os()` (skipping the program name) as
@@ -2377,6 +2523,216 @@ mod tests {
             message.contains("--target") && message.contains("bogus"),
             "{message}"
         );
+    }
+
+    // -- Run command parsing --
+
+    fn run_cmd(scene: &str, runtime_bin: Option<&str>) -> CliCommand {
+        CliCommand::Run {
+            scene: PathBuf::from(scene),
+            runtime_bin: runtime_bin.map(PathBuf::from),
+        }
+    }
+
+    #[test]
+    fn parse_run_variants_and_runtime_bin_forms() {
+        assert_eq!(
+            parse_args(&strings(&["run", "fixtures/glb/Box.glb"])),
+            Ok(run_cmd("fixtures/glb/Box.glb", None))
+        );
+        // Space form, before/after the positional.
+        assert_eq!(
+            parse_args(&strings(&[
+                "run",
+                "scene.glb",
+                "--runtime-bin",
+                "target/release/dabi_runtime"
+            ])),
+            Ok(run_cmd("scene.glb", Some("target/release/dabi_runtime")))
+        );
+        assert_eq!(
+            parse_args(&strings(&[
+                "run",
+                "--runtime-bin",
+                "/opt/dabi/dabi_runtime",
+                "scene.dabiscene"
+            ])),
+            Ok(run_cmd("scene.dabiscene", Some("/opt/dabi/dabi_runtime")))
+        );
+        // Equals form.
+        assert_eq!(
+            parse_args(&strings(&[
+                "run",
+                "scene.glb",
+                "--runtime-bin=/opt/dabi/dabi_runtime"
+            ])),
+            Ok(run_cmd("scene.glb", Some("/opt/dabi/dabi_runtime")))
+        );
+        // Duplicate --runtime-bin: last one wins (existing style).
+        assert_eq!(
+            parse_args(&strings(&[
+                "run",
+                "scene.glb",
+                "--runtime-bin",
+                "/first/dabi_runtime",
+                "--runtime-bin=/second/dabi_runtime"
+            ])),
+            Ok(run_cmd("scene.glb", Some("/second/dabi_runtime")))
+        );
+        assert_eq!(
+            parse_args(&strings(&["run", "--help"])),
+            Ok(CliCommand::Help)
+        );
+        assert_eq!(parse_args(&strings(&["run", "-h"])), Ok(CliCommand::Help));
+    }
+
+    #[test]
+    fn parse_run_usage_errors() {
+        // Missing scene.
+        assert_eq!(
+            parse_args(&strings(&["run"])),
+            Err(UsageError::MissingArgument("<scene>"))
+        );
+        assert_eq!(
+            parse_args(&strings(&[
+                "run",
+                "--runtime-bin",
+                "/opt/dabi/dabi_runtime"
+            ])),
+            Err(UsageError::MissingArgument("<scene>"))
+        );
+        // Missing --runtime-bin value.
+        assert_eq!(
+            parse_args(&strings(&["run", "scene.glb", "--runtime-bin"])),
+            Err(UsageError::MissingFlagValue("--runtime-bin"))
+        );
+        // Unknown flag (nothing beyond --runtime-bin is forwarded in v1).
+        assert_eq!(
+            parse_args(&strings(&["run", "scene.glb", "--bogus"])),
+            Err(UsageError::UnknownFlag("--bogus".to_owned()))
+        );
+        assert_eq!(
+            parse_args(&strings(&["run", "scene.glb", "--headless-smoke"])),
+            Err(UsageError::UnknownFlag("--headless-smoke".to_owned()))
+        );
+        // Extra positional.
+        assert_eq!(
+            parse_args(&strings(&["run", "a.glb", "b.glb"])),
+            Err(UsageError::UnexpectedArgument("b.glb".to_owned()))
+        );
+    }
+
+    // -- Run command execution (fake runtime scripts, cfg(unix)) --
+
+    #[cfg(unix)]
+    fn write_unix_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = dir.join(name);
+        std::fs::write(&script, format!("#!/bin/sh\n{body}")).expect("write fake runtime script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("mark fake runtime executable");
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_scene_fake_runtime_records_argv_and_returns_its_exit_code() {
+        let dir = temp_dir("run_fake_argv");
+        let scene = dir.join("scene.glb");
+        std::fs::write(&scene, b"fake scene").expect("write scene file");
+        let argv_file = dir.join("argv.txt");
+        let script = write_unix_script(
+            &dir,
+            "fake_runtime",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nexit 7\n",
+                argv_file.display()
+            ),
+        );
+        // Explicit fake binary bypasses workspace candidates (bogus
+        // hint must not matter).
+        let code = run_scene(
+            &scene,
+            Some(&script),
+            Some(Path::new("/nonexistent/dabi-test-ws")),
+        )
+        .expect("run_scene with explicit fake runtime");
+        assert_eq!(code, 7);
+        let recorded = std::fs::read_to_string(&argv_file).expect("argv file written by script");
+        let argv: Vec<&str> = recorded.lines().collect();
+        assert_eq!(argv, vec![scene.display().to_string().as_str()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_scene_bin_true_is_zero_and_bin_false_is_one() {
+        let dir = temp_dir("run_true_false");
+        let scene = dir.join("scene.glb");
+        std::fs::write(&scene, b"fake scene").expect("write scene file");
+        assert_eq!(
+            run_scene(&scene, Some(Path::new("/bin/true")), None).expect("/bin/true runs"),
+            0
+        );
+        assert_eq!(
+            run_scene(&scene, Some(Path::new("/bin/false")), None).expect("/bin/false runs"),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_scene_missing_scene_errs_before_spawn() {
+        let dir = temp_dir("run_missing_scene");
+        let marker = dir.join("spawned.marker");
+        let script = write_unix_script(
+            &dir,
+            "marker_runtime",
+            &format!("touch '{}'\nexit 0\n", marker.display()),
+        );
+        let missing = dir.join("no-such-scene.glb");
+        let error = run_scene(&missing, Some(&script), None)
+            .expect_err("missing scene must err before locating/spawning");
+        assert_eq!(error, format!("scene not found: {}", missing.display()));
+        assert!(!marker.exists(), "runtime script must not have executed");
+        assert!(!script.exists() || marker != script);
+        // A directory is not a scene file either.
+        let error = run_scene(&dir, Some(&script), None).expect_err("directory scene must err");
+        assert_eq!(error, format!("scene not found: {}", dir.display()));
+        assert!(!marker.exists(), "runtime script must not have executed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_scene_explicit_missing_runtime_bin_errs_naming_it() {
+        let dir = temp_dir("run_missing_bin");
+        let scene = dir.join("scene.glb");
+        std::fs::write(&scene, b"fake scene").expect("write scene file");
+        let missing_bin = dir.join("no-such-runtime");
+        let error = run_scene(&scene, Some(&missing_bin), None)
+            .expect_err("explicit missing runtime binary must err");
+        assert!(
+            error.contains(&missing_bin.display().to_string()),
+            "{error}"
+        );
+        assert!(error.contains("--runtime-bin"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_scene_signal_death_maps_to_minus_one() {
+        // Script kills itself: the wait status has no exit code, so
+        // exit_code_of yields -1 (documented; `dabi run` maps it to 1).
+        let dir = temp_dir("run_signal_death");
+        let scene = dir.join("scene.glb");
+        std::fs::write(&scene, b"fake scene").expect("write scene file");
+        let script = write_unix_script(&dir, "kill_runtime", "kill -9 $$\n");
+        let code =
+            run_scene(&scene, Some(&script), None).expect("signal-killed child still spawns");
+        assert_eq!(code, -1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // -- Runtime-binary locate precedence (injected exists checker) --

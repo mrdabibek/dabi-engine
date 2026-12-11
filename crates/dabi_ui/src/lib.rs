@@ -11,9 +11,13 @@
 //! Slice-2 scope, honestly: layout + shaping + atlas + offscreen
 //! pixels, plus pointer hit-testing, button press/click events, and
 //! keyboard focus over buttons and text inputs (see [`UiState`],
-//! [`hit_test`], [`apply_key_to_tree`]).
-//! Text input is end-cursor only in v1: no caret movement keys, no
-//! selection, no IME/composition (still deferred per ADR-0012 §6).
+//! [`hit_test`], [`apply_key_to_tree`]). Text inputs have a real
+//! caret (`UiState::cursor`, char index, `None` = end): movement
+//! keys (`Left`/`Right`/`Home`/`End`), mid-text insert/delete, and
+//! click-to-position via [`apply_pointer_to_tree`] /
+//! [`UiRenderer::handle_pointer`] (tree-aware tier). Still deferred
+//! in v1: selection / shift-extend, IME/composition, caret blink
+//! (ADR-0012 §6).
 //! Still deferred: IME, localization, themes, and virtualized lists.
 //! Pointer input is left-button only in v1 (see [`PointerEvent`] /
 //! [`UiKey`]).
@@ -242,13 +246,17 @@ pub enum Element {
     /// while focused) with its `value` glyphs drawn in
     /// [`TEXT_INPUT_TEXT_COLOR`] at [`TEXT_INPUT_FONT_SIZE`] — or,
     /// while `value` is empty, its `placeholder` in
-    /// [`TEXT_INPUT_PLACEHOLDER_COLOR`]. A focused input draws an
-    /// end-of-text caret ([`TEXT_INPUT_CARET_COLOR`]).
+    /// [`TEXT_INPUT_PLACEHOLDER_COLOR`]. A focused input draws a
+    /// caret ([`TEXT_INPUT_CARET_COLOR`]) at the cursor (see
+    /// [`UiState::cursor`]; `None` = end of text).
     ///
-    /// Editing is end-cursor only in v1 (documented): characters
-    /// append at the end, `Backspace` pops the last character, and
-    /// there are no caret-movement/selection keys and no IME or
-    /// composition (deferred per ADR-0012 §6). Edits flow through
+    /// Editing (documented v1): characters insert at the cursor,
+    /// `Backspace` deletes before it, `Delete` deletes at it, and
+    /// `Left`/`Right`/`Home`/`End` move it; click-to-position is
+    /// available through the tree-aware pointer tier (see
+    /// [`apply_pointer_to_tree`]). There is no selection /
+    /// shift-extend and no IME or composition (deferred per
+    /// ADR-0012 §6). Edits flow through
     /// [`apply_key_to_tree`], which mutates `value` in the tree
     /// (the tree — not [`UiState`] — owns the text) and emits
     /// [`UiEvent::TextChanged`] / [`UiEvent::TextSubmitted`].
@@ -426,14 +434,37 @@ pub enum UiKey {
     Space,
     /// Clear focus and any pressed-button state.
     Escape,
-    /// A character key. Appends to the focused text input in
-    /// [`apply_key_to_tree`] when `!c.is_control()`; control
-    /// characters are ignored there. No-op without a text input.
+    /// A character key. Inserts at the cursor of the focused text
+    /// input in [`apply_key_to_tree`] when `!c.is_control()`;
+    /// control characters are ignored there. No-op without a text
+    /// input.
     Char(char),
-    /// Delete the last character of the focused text input (the
-    /// cursor is always at the end in v1). No-op without a text
-    /// input, and no event when the value is already empty.
+    /// Delete the character before the cursor of the focused text
+    /// input (cursor moves one char left). No-op without a text
+    /// input, and no event at cursor 0.
     Backspace,
+    /// Move the focused text input's cursor one char left
+    /// (clamped at 0). Cursor-only: never emits an event. Only
+    /// meaningful through [`apply_key_to_tree`]; no-op in the
+    /// tree-less [`UiState::handle_key`].
+    Left,
+    /// Move the focused text input's cursor one char right
+    /// (clamped at the end). Cursor-only: never emits an event.
+    /// Only meaningful through [`apply_key_to_tree`].
+    Right,
+    /// Move the focused text input's cursor to 0. Cursor-only:
+    /// never emits an event. Only meaningful through
+    /// [`apply_key_to_tree`].
+    Home,
+    /// Move the focused text input's cursor to the end
+    /// (`cursor = None`). Cursor-only: never emits an event. Only
+    /// meaningful through [`apply_key_to_tree`].
+    End,
+    /// Forward-delete the character at the cursor of the focused
+    /// text input (cursor index unchanged). No-op without a text
+    /// input, and no event at the end. Only meaningful through
+    /// [`apply_key_to_tree`].
+    Delete,
 }
 
 /// An event emitted by interaction handling ([`UiState`] /
@@ -448,9 +479,10 @@ pub enum UiEvent {
         id: u32,
     },
     /// The text input with this opaque id changed value (a
-    /// character was appended or the last character popped). The
+    /// character was inserted at / deleted around the cursor). The
     /// tree element already holds `value`; this event mirrors it
-    /// for the caller's convenience.
+    /// for the caller's convenience. Cursor-only moves emit no
+    /// event.
     TextChanged {
         /// Opaque id of the edited `Element::TextInput`.
         id: u32,
@@ -469,9 +501,12 @@ pub enum UiEvent {
 
 /// Interactive state for a [`ComputedLayout`]: which rect is
 /// hovered / focused (pre-order indices into
-/// [`ComputedLayout::rects`]) and which button id (if any) is
-/// currently pressed. Owned by [`UiRenderer`] as
-/// [`UiRenderer::state`]; the free functions take a `&UiState`.
+/// [`ComputedLayout::rects`]), which button id (if any) is
+/// currently pressed, and the text-input caret (see
+/// [`cursor`](Self::cursor)). Owned by [`UiRenderer`] as
+/// [`UiRenderer::state`]; the free functions take a `&UiState`
+/// (caret excluded where noted: the tree-less tier cannot
+/// position it within text).
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct UiState {
     /// Pre-order rect index under the pointer, if any.
@@ -481,6 +516,19 @@ pub struct UiState {
     pub focused: Option<usize>,
     /// Opaque id of the button currently pressed, if any.
     pub pressed_button: Option<u32>,
+    /// Caret position in the focused text input as a **char**
+    /// index into its `value` (0..=char count, Unicode scalar
+    /// values — not bytes). `None` is the end-of-text sentinel:
+    /// it resolves to the char count at use, so it stays correct
+    /// as the value grows, and it is also the reset value on every
+    /// focus change (press / `Tab` / `ShiftTab` onto a text input,
+    /// or focus leaving text). Cursor-affecting operations
+    /// canonicalize: a position that lands at the end is stored
+    /// as `None`, any other position as `Some(index)`; a stale
+    /// `Some(index)` past the end (value shrunk externally) is
+    /// clamped to the char count at use. Only meaningful while a
+    /// text input is focused (see [`apply_key_to_tree`]).
+    pub cursor: Option<usize>,
 }
 
 /// Hit-tests `(x, y)` (UI pixels) against `layout`: the **last**
@@ -519,6 +567,14 @@ impl UiState {
     ///   inputs focus but never press); pressing anywhere else
     ///   clears `pressed_button` (a new press supersedes) and
     ///   leaves focus unchanged.
+    /// - Caret (`cursor`): this tree-less tier has no text values
+    ///   to measure, so pressing a text input (or a button)
+    ///   resets `cursor = None` (end sentinel — the documented
+    ///   focus-change reset) and never positions the caret within
+    ///   the text; pressing anywhere else leaves it unchanged.
+    ///   Click-to-position lives in the tree-aware tier
+    ///   ([`apply_pointer_to_tree`] / [`UiRenderer::handle_pointer`]),
+    ///   which overrides the reset with the clicked char index.
     /// - `Released`: `hovered = hit_test(..)`; if a button was
     ///   pressed and the release hits a `Button` with the **same**
     ///   id, emits [`UiEvent::Clicked`]; `pressed_button` is
@@ -535,11 +591,16 @@ impl UiState {
                 let hit_rect = hit.and_then(|index| layout.rects.get(index));
                 if hit_rect.is_some_and(|rect| rect.text_input_id().is_some()) {
                     // Text inputs focus on press but never press.
+                    // Focus change resets the caret to the end
+                    // sentinel (tree-aware tier may then position
+                    // it from the click x).
                     self.focused = hit;
                     self.pressed_button = None;
+                    self.cursor = None;
                 } else if let Some(id) = hit_rect.and_then(ComputedRect::button_id) {
                     self.pressed_button = Some(id);
                     self.focused = hit;
+                    self.cursor = None;
                 } else {
                     self.pressed_button = None;
                 }
@@ -573,23 +634,35 @@ impl UiState {
     ///   rect (button or text input) in pre-order, wrapping; from
     ///   `None` (or a stale / non-focusable focus) `Tab` takes the
     ///   first focusable and `ShiftTab` the last. With no
-    ///   focusables, focus becomes `None`.
+    ///   focusables, focus becomes `None`. Every focus assignment
+    ///   resets `cursor = None` (end sentinel — documented
+    ///   focus-change reset).
     /// - `Enter` / `Space`: if the focused rect is a `Button`,
     ///   emits `Clicked` with its id (Space acts on the key event
     ///   directly — no key-up modelling in v1). On a focused text
     ///   input both return `None` here (no tree to read/submit);
     ///   [`apply_key_to_tree`] gives them their editing meaning.
-    /// - `Char` / `Backspace`: always `None` here (no tree to
-    ///   edit); use [`apply_key_to_tree`].
-    /// - `Escape`: clears `focused` and `pressed_button`.
+    /// - `Char` / `Backspace` / `Left` / `Right` / `Home` / `End` /
+    ///   `Delete`: always `None` here (no tree: cursor moves need
+    ///   the value's char count to clamp); use
+    ///   [`apply_key_to_tree`].
+    /// - `Escape`: clears `focused`, `pressed_button`, and
+    ///   `cursor`.
     pub fn handle_key(&mut self, layout: &ComputedLayout, key: UiKey) -> Option<UiEvent> {
         match key {
             UiKey::Escape => {
                 self.focused = None;
                 self.pressed_button = None;
+                self.cursor = None;
                 None
             }
-            UiKey::Char(_) | UiKey::Backspace => None,
+            UiKey::Char(_)
+            | UiKey::Backspace
+            | UiKey::Left
+            | UiKey::Right
+            | UiKey::Home
+            | UiKey::End
+            | UiKey::Delete => None,
             UiKey::Enter | UiKey::Space => self
                 .focused
                 .and_then(|index| layout.rects.get(index))
@@ -604,6 +677,7 @@ impl UiState {
                     .collect();
                 if focusables.is_empty() {
                     self.focused = None;
+                    self.cursor = None;
                     return None;
                 }
                 let forward = key == UiKey::Tab;
@@ -618,6 +692,9 @@ impl UiState {
                     None if forward => focusables[0],
                     None => focusables[focusables.len() - 1],
                 });
+                // Focus change (incl. wrapping onto the same single
+                // focusable) resets the caret to the end sentinel.
+                self.cursor = None;
                 None
             }
         }
@@ -641,26 +718,83 @@ fn find_text_input_mut(element: &mut Element, id: u32) -> Option<&mut String> {
     }
 }
 
+/// Finds the `value` of the first `Element::TextInput` with `id`
+/// in pre-order, if any (read-only mirror of
+/// [`find_text_input_mut`]; duplicate ids resolve to the first).
+fn find_text_input(element: &Element, id: u32) -> Option<&str> {
+    match element {
+        Element::TextInput {
+            id: element_id,
+            value,
+            ..
+        } if *element_id == id => Some(value),
+        Element::Container { children, .. } => {
+            children.iter().find_map(|child| find_text_input(child, id))
+        }
+        _ => None,
+    }
+}
+
+/// Number of Unicode scalar values (`char`s) in `s` — the unit of
+/// [`UiState::cursor`] (not bytes: `é` is 1 char / 2 bytes, an
+/// emoji is 1 char / 4 bytes).
+fn char_count(s: &str) -> usize {
+    s.chars().count()
+}
+
+/// Byte offset of the `char_idx`-th char in `s` (its `char_indices`
+/// start), or `s.len()` when `char_idx` is at/past the char count.
+/// The result is always a char boundary, so it is safe to slice /
+/// insert / remove at.
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte, _)| byte)
+}
+
+/// Resolves the `cursor` sentinel to a concrete char index for a
+/// value with `count` chars: `None` (end) resolves to `count`, and
+/// a stale `Some(index)` past the end (value shrunk externally)
+/// clamps to `count`. Resolution never mutates `state`.
+fn resolve_cursor(cursor: Option<usize>, count: usize) -> usize {
+    cursor.map_or(count, |index| index.min(count))
+}
+
+/// Stores char position `pos` (for a value with `count` chars) in
+/// canonical form: at/past the end is stored as the `None` end
+/// sentinel, anything else as `Some(pos)`.
+fn store_cursor(state: &mut UiState, pos: usize, count: usize) {
+    state.cursor = if pos >= count { None } else { Some(pos) };
+}
+
 /// Applies a keyboard key to `state` **and** the retained tree
 /// `root` (the tree owns text values; [`UiState`] does not), and
 /// returns the resulting [`UiEvent`], if any.
 ///
 /// Focus precedence (documented): when the focused rect is a
-/// `TextInput`, editing keys take the text path — `Char(c)` with
-/// `!c.is_control()` appends `c` at the end (the cursor is always
-/// at the end in v1; there are no caret-movement keys),
-/// `Backspace` pops the last character, `Space` appends `' '`
-/// (it does **not** activate a button), and `Enter` emits
+/// `TextInput`, editing keys take the text path at the caret
+/// ([`UiState::cursor`], resolved against the live value):
+/// `Char(c)` with `!c.is_control()` inserts `c` at the cursor
+/// (cursor advances one char; inserting at the end keeps the
+/// `None` end sentinel), `Backspace` deletes the char before the
+/// cursor (cursor retreats one; no-op at 0), `Delete` deletes the
+/// char at the cursor (cursor index unchanged; no-op at the end),
+/// `Left`/`Right`/`Home`/`End` move the cursor (clamped;
+/// cursor-only, so they return `None` — the caller observes the
+/// move through `state.cursor`), `Space` inserts `' '` (it does
+/// **not** activate a button), and `Enter` emits
 /// [`UiEvent::TextSubmitted`] with the unchanged value.
-/// `Tab`/`ShiftTab`/`Escape` keep their usual focus semantics.
+/// `Tab`/`ShiftTab`/`Escape` keep their usual focus semantics
+/// (including the caret reset to `None` on focus assignment).
 /// In every other case (focused button, no focus, stale focus)
 /// the key delegates to [`UiState::handle_key`], so `Space`/
-/// `Enter` still click a focused button and `Char`/`Backspace`
-/// are no-ops there.
+/// `Enter` still click a focused button and editing/movement
+/// keys are no-ops there.
 ///
 /// A focused text-input id that no longer exists in `root` (stale
-/// focus after a tree change) yields `None` for editing keys —
-/// never a panic — and leaves the tree untouched.
+/// focus after a tree change) yields `None` for editing and
+/// movement keys — never a panic — and leaves the tree and the
+/// cursor untouched.
 pub fn apply_key_to_tree(
     state: &mut UiState,
     root: &mut Element,
@@ -674,6 +808,22 @@ pub fn apply_key_to_tree(
     let Some(id) = focused_text_input else {
         return state.handle_key(layout, key);
     };
+    // Cursor-only movement: needs the live char count to resolve
+    // and clamp the sentinel. Never emits an event.
+    if matches!(key, UiKey::Left | UiKey::Right | UiKey::Home | UiKey::End) {
+        let value = find_text_input_mut(root, id)?;
+        let count = char_count(value);
+        let current = resolve_cursor(state.cursor, count);
+        let next = match key {
+            UiKey::Left => current.saturating_sub(1),
+            UiKey::Right => (current + 1).min(count),
+            UiKey::Home => 0,
+            // End (the guard above leaves only End here).
+            _ => count,
+        };
+        store_cursor(state, next, count);
+        return None;
+    }
     let text_char = match key {
         UiKey::Char(c) if !c.is_control() => Some(c),
         UiKey::Space => Some(' '),
@@ -681,7 +831,10 @@ pub fn apply_key_to_tree(
     };
     if let Some(c) = text_char {
         let value = find_text_input_mut(root, id)?;
-        value.push(c);
+        let count = char_count(value);
+        let current = resolve_cursor(state.cursor, count);
+        value.insert(char_to_byte(value, current), c);
+        store_cursor(state, current + 1, char_count(value));
         return Some(UiEvent::TextChanged {
             id,
             value: value.clone(),
@@ -690,14 +843,35 @@ pub fn apply_key_to_tree(
     match key {
         UiKey::Backspace => {
             let value = find_text_input_mut(root, id)?;
-            if value.pop().is_some() {
-                Some(UiEvent::TextChanged {
-                    id,
-                    value: value.clone(),
-                })
-            } else {
-                None
+            let count = char_count(value);
+            let current = resolve_cursor(state.cursor, count);
+            if current == 0 {
+                return None;
             }
+            // `current - 1` is a char index < count, so its byte
+            // offset is that char's start boundary.
+            let _deleted = value.remove(char_to_byte(value, current - 1));
+            store_cursor(state, current - 1, count - 1);
+            Some(UiEvent::TextChanged {
+                id,
+                value: value.clone(),
+            })
+        }
+        UiKey::Delete => {
+            let value = find_text_input_mut(root, id)?;
+            let count = char_count(value);
+            let current = resolve_cursor(state.cursor, count);
+            if current >= count {
+                return None;
+            }
+            let _deleted = value.remove(char_to_byte(value, current));
+            // Cursor index unchanged (canonicalized to the end
+            // sentinel when the new end is reached).
+            store_cursor(state, current, count - 1);
+            Some(UiEvent::TextChanged {
+                id,
+                value: value.clone(),
+            })
         }
         UiKey::Enter => {
             let value = find_text_input_mut(root, id)?;
@@ -710,6 +884,96 @@ pub fn apply_key_to_tree(
         // (or no-op for control characters) live in handle_key.
         _ => state.handle_key(layout, key),
     }
+}
+
+/// Char index in `value` for a click at absolute `x` over `rect`:
+/// the nearest caret boundary at or before the click offset
+/// (`x - rect.x`) — i.e. the largest char index whose shaped
+/// prefix width is `<=` the offset. Each char prefix is shaped
+/// separately (documented v1 cost: O(n^2) shaping for an n-char
+/// input — fine for short single-line inputs; ligatures/contextual
+/// forms spanning a prefix boundary also measure slightly
+/// differently than in the full run, accepted in v1). A click at
+/// or before the rect's left edge maps to 0; past the text end
+/// maps to the char count.
+fn cursor_char_index_for_x(
+    fonts: &mut FontSystem,
+    value: &str,
+    rect: &ComputedRect,
+    x: f32,
+) -> usize {
+    let count = char_count(value);
+    let offset = x - rect.x;
+    if count == 0 || offset <= 0.0 || !offset.is_finite() {
+        return 0;
+    }
+    let mut best = 0_usize;
+    for index in 1..=count {
+        let prefix = &value[..char_to_byte(value, index)];
+        let prefix_width = measure_text(fonts, prefix, TEXT_INPUT_FONT_SIZE, rect.width).0;
+        if prefix_width <= offset {
+            best = index;
+        }
+    }
+    best
+}
+
+/// [`apply_pointer_to_tree`] with caller-owned fonts (the
+/// [`UiRenderer`] path, reusing its long-lived `FontSystem`).
+fn apply_pointer_to_tree_with_fonts(
+    state: &mut UiState,
+    root: &Element,
+    layout: &ComputedLayout,
+    ev: PointerEvent,
+    fonts: &mut FontSystem,
+) -> Option<UiEvent> {
+    // Resolve the clicked caret position *before* delegating: the
+    // tree-less tier resets `cursor = None` on a text-input press,
+    // and the measured position below overrides that reset.
+    let clicked_cursor = match ev {
+        PointerEvent::Pressed { x, y } => hit_test(layout, x, y)
+            .and_then(|index| layout.rects.get(index))
+            .and_then(|rect| rect.text_input_id().map(|id| (id, *rect)))
+            .and_then(|(id, rect)| {
+                find_text_input(root, id).map(|value| {
+                    (
+                        cursor_char_index_for_x(fonts, value, &rect, x),
+                        char_count(value),
+                    )
+                })
+            }),
+        PointerEvent::Moved { .. } | PointerEvent::Released { .. } => None,
+    };
+    let event = state.handle_pointer(layout, ev);
+    if let Some((index, count)) = clicked_cursor {
+        store_cursor(state, index, count);
+    }
+    event
+}
+
+/// Applies a pointer event to `state` **and** the retained tree
+/// `root` (the tree-aware tier; see [`UiState::handle_pointer`]
+/// for the base semantics). On `Pressed` over a text input, in
+/// addition to focusing it, the caret is positioned from the
+/// click x (see the `cursor_char_index_for_x` docs for the
+/// measurement method and its O(n^2) v1 cost): stored as
+/// `Some(char_index)`, or the `None` end sentinel when the click
+/// lands at/past the text end. All other events/rects behave
+/// exactly as the tree-less tier (including the focus-change
+/// caret reset, which the click position overrides).
+///
+/// Creates a fresh cosmic-text `FontSystem` per call just to
+/// measure prefix widths (documented v1 cost, like the other
+/// free functions) — prefer [`UiRenderer::handle_pointer`],
+/// which reuses its fonts.
+pub fn apply_pointer_to_tree(
+    state: &mut UiState,
+    root: &Element,
+    layout: &ComputedLayout,
+    ev: PointerEvent,
+) -> Option<UiEvent> {
+    let mut fonts = FontSystem::new();
+    apply_pointer_to_tree_with_fonts(state, root, layout, ev, &mut fonts)
 }
 
 /// One prepared draw command (pure CPU data; see [`prepare_draws`]).
@@ -1520,9 +1784,10 @@ fn emit_focus_outline(draws: &mut Vec<UiDraw>, rect: &ComputedRect) {
 /// Emits one text input's draws: background, focus outline
 /// (focused only — see [`emit_focus_outline`]), displayed glyphs
 /// (value when non-empty, else dimmer placeholder), and the
-/// end-of-value caret (focused only). Like `Text`/`Button` leaves
-/// in v1, glyphs start at the rect's top-left (layout padding is
-/// not re-applied here) and nothing is clipped to the rect.
+/// caret at `state.cursor` (focused only, no blink in v1). Like
+/// `Text`/`Button` leaves in v1, glyphs start at the rect's
+/// top-left (layout padding is not re-applied here) and nothing
+/// is clipped to the rect.
 #[allow(clippy::too_many_arguments)]
 fn emit_text_input_draws(
     value: &str,
@@ -1560,14 +1825,21 @@ fn emit_text_input_draws(
         draws,
     )?;
     if state.focused == Some(rect_index) && rect.width > 0.0 && rect.height > 0.0 {
-        // Caret sits after the *value* only (never after the
-        // placeholder): at the end of the value's shaped width,
-        // or at the text start when empty. The cursor is always
-        // at the end in v1.
-        let caret_width = if value.is_empty() {
+        // Caret sits at the cursor within the *value* only (never
+        // after the placeholder): at the shaped width of the
+        // value prefix up to the resolved cursor char index
+        // (`None` = end, so the full value; empty value / cursor
+        // 0 = text start). The prefix is shaped separately with
+        // the same helper the click-position scan uses, so click
+        // and caret measurements agree (zero-width chars compose
+        // naturally). No blink in v1 (documented).
+        let count = char_count(value);
+        let cursor = resolve_cursor(state.cursor, count);
+        let caret_width = if cursor == 0 {
             0.0
         } else {
-            measure_text(fonts, value, TEXT_INPUT_FONT_SIZE, rect.width).0
+            let prefix = &value[..char_to_byte(value, cursor)];
+            measure_text(fonts, prefix, TEXT_INPUT_FONT_SIZE, rect.width).0
         };
         let caret_height = TEXT_INPUT_FONT_SIZE * LINE_HEIGHT_FACTOR;
         let caret_y = rect.y + ((rect.height - caret_height).max(0.0) * 0.5);
@@ -1987,14 +2259,20 @@ impl UiRenderer {
     }
 
     /// Handles a pointer event against [`last_layout`](Self::last_layout)
-    /// (see [`UiState::handle_pointer`]). With no layout yet,
-    /// returns `None` and leaves [`state`](Self::state) untouched.
-    pub fn handle_pointer(&mut self, ev: PointerEvent) -> Option<UiEvent> {
+    /// and the retained `tree` (see [`apply_pointer_to_tree`]; the
+    /// tree is required so a press on a text input can position
+    /// the caret from the click x, measuring with this renderer's
+    /// long-lived fonts). With no layout yet, returns `None` and
+    /// leaves [`state`](Self::state) untouched.
+    pub fn handle_pointer(&mut self, tree: &Element, ev: PointerEvent) -> Option<UiEvent> {
         let Self {
-            state, last_layout, ..
+            state,
+            last_layout,
+            fonts,
+            ..
         } = self;
         match last_layout {
-            Some(layout) => state.handle_pointer(layout, ev),
+            Some(layout) => apply_pointer_to_tree_with_fonts(state, tree, layout, ev, fonts),
             None => None,
         }
     }
@@ -2728,6 +3006,11 @@ mod tests {
             UiKey::Escape,
             UiKey::Char('a'),
             UiKey::Backspace,
+            UiKey::Left,
+            UiKey::Right,
+            UiKey::Home,
+            UiKey::End,
+            UiKey::Delete,
         ] {
             assert_eq!(
                 state.handle_key(&layout, key),
@@ -2825,7 +3108,7 @@ mod tests {
         let mut ui = UiRenderer::new();
         // No layout yet: handlers return None and do not touch state.
         assert_eq!(
-            ui.handle_pointer(PointerEvent::Pressed { x: 5.0, y: 5.0 }),
+            ui.handle_pointer(&root, PointerEvent::Pressed { x: 5.0, y: 5.0 }),
             None
         );
         assert_eq!(ui.handle_key(&mut root, UiKey::Tab), None);
@@ -2840,14 +3123,14 @@ mod tests {
         let (cx, cy) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
 
         assert_eq!(
-            ui.handle_pointer(PointerEvent::Pressed { x: cx, y: cy }),
+            ui.handle_pointer(&root, PointerEvent::Pressed { x: cx, y: cy }),
             None
         );
         assert_eq!(ui.state.hovered, Some(1));
         assert_eq!(ui.state.focused, Some(1));
         assert_eq!(ui.state.pressed_button, Some(42));
         assert_eq!(
-            ui.handle_pointer(PointerEvent::Released { x: cx, y: cy }),
+            ui.handle_pointer(&root, PointerEvent::Released { x: cx, y: cy }),
             Some(UiEvent::Clicked { id: 42 })
         );
         // Single button: Tab wraps onto itself; Escape clears focus.
@@ -3128,16 +3411,27 @@ mod tests {
         // Tree-less handle_key never edits/clicks on a focused
         // text input (apply_key_to_tree owns those semantics).
         state.focused = Some(2);
+        state.cursor = Some(1);
         for key in [
             UiKey::Enter,
             UiKey::Space,
             UiKey::Char('x'),
             UiKey::Backspace,
+            UiKey::Left,
+            UiKey::Right,
+            UiKey::Home,
+            UiKey::End,
+            UiKey::Delete,
         ] {
             assert_eq!(
                 state.handle_key(&layout, key),
                 None,
                 "{key:?} on tree-less text focus must not emit"
+            );
+            assert_eq!(
+                state.cursor,
+                Some(1),
+                "{key:?} tree-less must not move the cursor (needs the value)"
             );
         }
     }
@@ -3145,14 +3439,20 @@ mod tests {
     #[test]
     fn pointer_press_text_input_focuses_without_pressing() {
         let layout = mixed_focus_layout();
-        let mut state = UiState::default();
+        let mut state = UiState {
+            cursor: Some(1),
+            ..UiState::default()
+        };
         // Press the input (centre 180,56): focuses, never presses.
+        // Tree-less tier: focus change resets cursor to end (None);
+        // click-to-position is the tree-aware tier's job.
         assert_eq!(
             state.handle_pointer(&layout, PointerEvent::Pressed { x: 180.0, y: 56.0 }),
             None
         );
         assert_eq!(state.hovered, Some(2));
         assert_eq!(state.focused, Some(2), "press must focus the input");
+        assert_eq!(state.cursor, None, "press focus reset: cursor = end");
         assert_eq!(
             state.pressed_button, None,
             "text inputs must not set pressed_button"
@@ -3342,6 +3642,11 @@ mod tests {
             UiKey::Space,
             UiKey::Backspace,
             UiKey::Enter,
+            UiKey::Left,
+            UiKey::Right,
+            UiKey::Home,
+            UiKey::End,
+            UiKey::Delete,
         ] {
             assert_eq!(
                 apply_key_to_tree(&mut state, &mut root, &layout, key),
@@ -3402,6 +3707,336 @@ mod tests {
                 .expect("mixed tree input")
                 .as_str(),
             "h"
+        );
+    }
+
+    #[test]
+    fn caret_movement_mid_text_insert_and_delete_sequence() {
+        fn value_of(root: &mut Element) -> String {
+            find_text_input_mut(root, 5)
+                .expect("mixed tree input")
+                .clone()
+        }
+        let mut root = mixed_tree();
+        let layout = compute_layout(&root, 400.0, 200.0).expect("mixed layout");
+        let mut state = UiState::default();
+        // Focus the input (button1 -> input); focus resets caret
+        // to the end sentinel.
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Tab),
+            None
+        );
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Tab),
+            None
+        );
+        assert_eq!(state.focused, Some(2));
+        assert_eq!(state.cursor, None, "focus onto input: cursor = end");
+
+        // Type "héllo": each Char inserts at the (end) cursor.
+        for (c, expected) in [
+            ('h', "h"),
+            ('é', "hé"),
+            ('l', "hél"),
+            ('l', "héll"),
+            ('o', "héllo"),
+        ] {
+            assert_eq!(
+                apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Char(c)),
+                Some(UiEvent::TextChanged {
+                    id: 5,
+                    value: expected.to_owned()
+                }),
+                "typing {c:?}"
+            );
+        }
+        assert_eq!(value_of(&mut root), "héllo");
+        assert_eq!(state.cursor, None, "typing at end keeps the end sentinel");
+
+        // Left x2: cursor-only (no events), lands after "hél".
+        for expected_cursor in [Some(4), Some(3)] {
+            assert_eq!(
+                apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Left),
+                None,
+                "Left must not emit"
+            );
+            assert_eq!(state.cursor, expected_cursor);
+        }
+        // Mid-text insert at char 3.
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Char('X')),
+            Some(UiEvent::TextChanged {
+                id: 5,
+                value: "hélXlo".to_owned()
+            })
+        );
+        assert_eq!(state.cursor, Some(4), "insert advances by one char");
+        // Right: cursor-only move before the final 'o'.
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Right),
+            None
+        );
+        assert_eq!(state.cursor, Some(5));
+        // Home, then forward Delete removes 'h' (index unchanged).
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Home),
+            None
+        );
+        assert_eq!(state.cursor, Some(0));
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Delete),
+            Some(UiEvent::TextChanged {
+                id: 5,
+                value: "élXlo".to_owned()
+            })
+        );
+        assert_eq!(state.cursor, Some(0), "Delete keeps the cursor index");
+        // Backspace at 0: no-op, no event, value untouched.
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Backspace),
+            None,
+            "backspace at 0 must not emit"
+        );
+        assert_eq!(value_of(&mut root), "élXlo");
+        assert_eq!(state.cursor, Some(0));
+        // End sentinel; Delete/Right at the end are no-ops.
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::End),
+            None
+        );
+        assert_eq!(state.cursor, None, "End stores the end sentinel");
+        for key in [UiKey::Delete, UiKey::Right] {
+            assert_eq!(
+                apply_key_to_tree(&mut state, &mut root, &layout, key),
+                None,
+                "{key:?} at end must not emit"
+            );
+            assert_eq!(state.cursor, None, "{key:?} at end keeps the sentinel");
+            assert_eq!(value_of(&mut root), "élXlo");
+        }
+        // Backspace from the end deletes the last char, stays end.
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Backspace),
+            Some(UiEvent::TextChanged {
+                id: 5,
+                value: "élXl".to_owned()
+            })
+        );
+        assert_eq!(state.cursor, None);
+    }
+
+    #[test]
+    fn char_helpers_and_unicode_insert_use_char_indices() {
+        fn value_of(root: &mut Element) -> String {
+            find_text_input_mut(root, 5)
+                .expect("mixed tree input")
+                .clone()
+        }
+        // "aé😀b": 4 chars, 8 bytes (a=1, é=2, emoji=4, b=1).
+        let s = "aé😀b";
+        assert_eq!(char_count(s), 4);
+        assert_eq!(s.len(), 8);
+        for (char_idx, byte) in [(0, 0), (1, 1), (2, 3), (3, 7), (4, 8), (99, 8)] {
+            assert_eq!(
+                char_to_byte(s, char_idx),
+                byte,
+                "byte offset of char {char_idx} in {s:?}"
+            );
+        }
+
+        let mut root = mixed_tree_with(5, s);
+        let layout = compute_layout(&root, 400.0, 200.0).expect("mixed layout");
+        // Cursor 1 = between 'a' and 'é': insert is byte-correct.
+        let mut state = UiState {
+            focused: Some(2),
+            cursor: Some(1),
+            ..UiState::default()
+        };
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Char('X')),
+            Some(UiEvent::TextChanged {
+                id: 5,
+                value: "aXé😀b".to_owned()
+            })
+        );
+        assert_eq!(value_of(&mut root), "aXé😀b");
+        assert_eq!(state.cursor, Some(2));
+        // Cursor 4 in "aXé😀b" = between emoji and 'b'.
+        state.cursor = Some(4);
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Char('Y')),
+            Some(UiEvent::TextChanged {
+                id: 5,
+                value: "aXé😀Yb".to_owned()
+            })
+        );
+        assert_eq!(state.cursor, Some(5));
+        // A stale cursor past the end clamps to the end at use:
+        // the insert appends and canonicalizes to None.
+        let mut root = mixed_tree_with(5, "ab");
+        let mut state = UiState {
+            focused: Some(2),
+            cursor: Some(99),
+            ..UiState::default()
+        };
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Char('Z')),
+            Some(UiEvent::TextChanged {
+                id: 5,
+                value: "abZ".to_owned()
+            })
+        );
+        assert_eq!(value_of(&mut root), "abZ");
+        assert_eq!(state.cursor, None, "clamped end insert stores the sentinel");
+    }
+
+    #[test]
+    fn caret_resets_to_end_on_every_focus_change() {
+        let layout = mixed_focus_layout();
+        let mut state = UiState {
+            cursor: Some(1),
+            ..UiState::default()
+        };
+        // Tab onto button1, then onto the text input: both reset.
+        assert_eq!(state.handle_key(&layout, UiKey::Tab), None);
+        assert_eq!(state.focused, Some(1));
+        assert_eq!(state.cursor, None);
+        state.cursor = Some(2);
+        assert_eq!(state.handle_key(&layout, UiKey::Tab), None);
+        assert_eq!(state.focused, Some(2));
+        assert_eq!(state.cursor, None, "Tab onto text input: cursor = end");
+        // Tab off to button2, ShiftTab back onto the input: reset.
+        state.cursor = Some(0);
+        assert_eq!(state.handle_key(&layout, UiKey::Tab), None);
+        assert_eq!(state.focused, Some(3));
+        assert_eq!(state.cursor, None);
+        state.cursor = Some(1);
+        assert_eq!(state.handle_key(&layout, UiKey::ShiftTab), None);
+        assert_eq!(state.focused, Some(2));
+        assert_eq!(state.cursor, None, "ShiftTab onto text input: cursor = end");
+        // Pressing a button also resets (focus leaves text).
+        state.cursor = Some(3);
+        assert_eq!(
+            state.handle_pointer(&layout, PointerEvent::Pressed { x: 40.0, y: 15.0 }),
+            None
+        );
+        assert_eq!(state.focused, Some(1));
+        assert_eq!(state.cursor, None);
+        // Escape clears focus and caret together.
+        state.cursor = Some(1);
+        assert_eq!(state.handle_key(&layout, UiKey::Escape), None);
+        assert_eq!(state.focused, None);
+        assert_eq!(state.cursor, None);
+    }
+
+    #[test]
+    fn click_to_position_sets_cursor_and_insert_lands_there() {
+        let style = styled(Some(200.0), Some(40.0));
+        let mut root = text_input_root(style, "hello", "");
+        let mut ui = UiRenderer::new();
+        let layout = ui
+            .compute_layout(&root, 400.0, 200.0)
+            .expect("input layout");
+        let rect = layout.rects[0];
+        assert_eq!(rect.kind, ElementKind::TextInput { id: 5 });
+        eprintln!("click-position input rect: {rect:?}");
+
+        // Press 2px into the rect: before the first char's shaped
+        // prefix width (16px 'h' is wider than 2px), so the
+        // nearest boundary at/before the click is char 0.
+        let near_start = PointerEvent::Pressed {
+            x: rect.x + 2.0,
+            y: rect.y + 10.0,
+        };
+        assert_eq!(ui.handle_pointer(&root, near_start), None);
+        eprintln!("cursor after press at rect.x+2: {:?}", ui.state.cursor);
+        assert_eq!(ui.state.focused, Some(0));
+        assert_eq!(
+            ui.state.cursor,
+            Some(0),
+            "click at rect.x+2 must land at char 0"
+        );
+        // The next typed char inserts there.
+        assert_eq!(
+            ui.handle_key(&mut root, UiKey::Char('X')),
+            Some(UiEvent::TextChanged {
+                id: 5,
+                value: "Xhello".to_owned()
+            })
+        );
+        assert_eq!(ui.state.cursor, Some(1));
+
+        // Press near the rect's right edge (past the shaped text
+        // end): caret lands at the end (None sentinel, i.e. the
+        // char count), and typing appends.
+        let near_end = PointerEvent::Pressed {
+            x: rect.x + rect.width - 2.0,
+            y: rect.y + 10.0,
+        };
+        assert_eq!(ui.handle_pointer(&root, near_end), None);
+        eprintln!("cursor after press near rect end: {:?}", ui.state.cursor);
+        assert_eq!(ui.state.focused, Some(0));
+        assert_eq!(ui.state.cursor, None, "click past text end: cursor = end");
+        assert_eq!(
+            ui.handle_key(&mut root, UiKey::Char('!')),
+            Some(UiEvent::TextChanged {
+                id: 5,
+                value: "Xhello!".to_owned()
+            })
+        );
+        assert_eq!(ui.state.cursor, None);
+
+        // The free tree-aware tier agrees (fresh FontSystem path).
+        let mut state = UiState::default();
+        assert_eq!(
+            apply_pointer_to_tree(&mut state, &root, &layout, near_start),
+            None
+        );
+        assert_eq!(state.focused, Some(0));
+        assert_eq!(state.cursor, Some(0));
+    }
+
+    #[test]
+    fn caret_draw_sits_at_cursor_prefix_width() {
+        let style = styled(Some(200.0), Some(40.0));
+        let root = text_input_root(style, "hello", "");
+        let layout = compute_layout(&root, 400.0, 200.0).expect("input layout");
+        let rect = layout.rects[0];
+        let mut atlas = GlyphAtlas::new();
+        let mut caret_xs = Vec::new();
+        for cursor in [Some(0), Some(2), None] {
+            let state = UiState {
+                focused: Some(0),
+                cursor,
+                ..UiState::default()
+            };
+            let draws = prepare_draws(&root, &layout, &state, &mut atlas).expect("input draws");
+            let caret = solid_rects(&draws)
+                .into_iter()
+                .find(|(_, _, color)| *color == TEXT_INPUT_CARET_COLOR)
+                .expect("focused input must draw a caret");
+            caret_xs.push(caret.1[0]);
+        }
+        eprintln!("caret xs for [0, 2, end] in rect {rect:?}: {caret_xs:?}");
+        assert!(
+            (caret_xs[0] - rect.x).abs() <= 1.0,
+            "cursor 0 caret must sit at text start {}, got {}",
+            rect.x,
+            caret_xs[0]
+        );
+        assert!(
+            caret_xs[0] < caret_xs[1] && caret_xs[1] < caret_xs[2],
+            "caret x must increase with cursor: {caret_xs:?}"
+        );
+        assert!(
+            caret_xs[1] > rect.x + 2.0,
+            "cursor 2 caret must sit past 'he' inside the rect, got {} (rect {rect:?})",
+            caret_xs[1]
+        );
+        assert!(
+            caret_xs[2] > rect.x + 5.0 && caret_xs[2] < rect.x + rect.width,
+            "end caret must sit after 'hello' inside the rect, got {} (rect {rect:?})",
+            caret_xs[2]
         );
     }
 
