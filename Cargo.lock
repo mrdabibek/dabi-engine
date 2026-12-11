@@ -926,6 +926,7 @@ dependencies = [
  "dabi_platform",
  "dabi_render",
  "dabi_scene",
+ "dabi_script",
  "egui",
  "egui-wgpu",
  "egui-winit",

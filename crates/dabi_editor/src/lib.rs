@@ -37,10 +37,27 @@
 //!   to the sibling file derived by [`scene_save_path_for`] from the
 //!   loaded model's [`LoadedScene::source_path`] via
 //!   [`apply_save_action`]), and
-//!   **Assets** (a directory of `.glb` and `.dabiscene` files from
-//!   [`list_asset_files`]: editable directory text + Refresh, a
-//!   selectable entry list, and click-to-load via
-//!   [`load_scene_file`] / [`try_replace_model`]). See
+//!   **Assets** (a directory of `.glb`, `.dabiscene` and `.luau`
+//!   files from [`list_asset_files`]: editable directory text +
+//!   Refresh, a selectable entry list, click-to-load for scenes via
+//!   [`load_scene_file`] / [`try_replace_model`], and a **Script**
+//!   section at the bottom — selected `.luau` file, Run button,
+//!   last-run status, and the last 8 log lines (monospace). Run
+//!   requests travel through [`EditorState::script_run_request`]
+//!   (consumed by the windowed host after the UI pass that set it,
+//!   like the PIE flags, via [`handle_script_run_request`]) to a
+//!   lazily created `dabi_script::ScriptHost` owned by the host
+//!   (`main.rs`), **not** by `EditorState` (`ScriptHost` owns a Lua
+//!   state + worker thread and is not `Clone`). Source reads are
+//!   capped at [`SCRIPT_SOURCE_MAX_BYTES`] (1 MiB); logs are capped
+//!   at [`SCRIPT_LOG_CAP`] lines (drop-oldest). The script's
+//!   `dabi.*` world is the host's **own ECS world**, separate from
+//!   the editor scene and from PIE (documented v1 boundary, like
+//!   the PIE isolated clone): running is allowed during PIE and
+//!   never touches the canonical scene. There is **no hot reload**
+//!   in the editor panel v1 (re-clicking Run re-reads and re-runs
+//!   the file on the same host; `register_module` is not used).
+//!   See
 //!   [`apply_orbit_drag`] / [`orbit_mvp`] / [`viewport_mvp`] for the
 //!   viewport orbit.
 //! - [`load_scene`]: GLB-only v1 scene loading (other formats arrive
@@ -63,12 +80,16 @@
 //! - [`dabi_commands::CommandJournal`] (in [`EditorState::journal`]):
 //!   the bounded undo/redo journal (spec §5's "Undo/Redo is a
 //!   user-facing journal … bounded history"), migrated onto
-//!   `dabi_commands` (Tier 2). Two editor commands run against the
+//!   `dabi_commands` (Tier 2). Three editor commands run against the
 //!   [`SceneDocument`] document type: `editor.set_translation`
 //!   (Inspector drags — one transaction per drag session, captured
 //!   by [`update_translation_edit_session`] — and viewport Alt+drag
 //!   translations, one per finished drag via
-//!   [`finish_viewport_drag`]) and `editor.replace_scene`
+//!   [`finish_viewport_drag`]), `editor.set_material_color`
+//!   (Inspector material-color drags — one transaction per drag
+//!   session, captured by [`update_color_edit_session`] /
+//!   [`finish_color_edit`]; transaction label `"edit material
+//!   color"`), and `editor.replace_scene`
 //!   (whole-scene replacements via [`try_replace_model`], full
 //!   before/after [`LoadedScene`] snapshots cloned into the
 //!   document on apply/revert — the documented v1 clone cost).
@@ -126,8 +147,10 @@
 //!   keep the frozen target, so the mesh visibly moves back. The PIE
 //!   fit always uses the PIE bounds centre (it tracks the simulated
 //!   subject) and ignores `camera_target` entirely.
-//! - **Asset browser (v1 limits)**: `.glb` and `.dabiscene` files
-//!   only (no `.gltf` browser/load dispatch in this slice), no
+//! - **Asset browser (v1 limits)**: `.glb`, `.dabiscene` and
+//!   `.luau` files are listed (`.luau` is runnable from the Script
+//!   section, never dispatched to [`load_scene_file`]); no
+//!   `.gltf` browser/load dispatch in this slice, no
 //!   thumbnails, no delete/rename; the asset directory is manual
 //!   text (hosts seed it from the initial model path, then the user
 //!   edits it in the tab). Project open exists via the binary's
@@ -169,15 +192,32 @@
 //!   v1 uses `skins[0]` (see [`viewport_active_skin`]: `NodeData`
 //!   carries no skin reference yet). Morph-weight evaluation is
 //!   still **not** applied (weights channels are skipped). Rotation and scale are
-//!   shown read-only (quaternion editing UI is deferred). Hierarchy rows
+//!   shown read-only (quaternion editing UI is deferred). When the
+//!   selected node's mesh carries a material, the Inspector also
+//!   shows the material name, editable `base_color_factor` RGBA
+//!   sliders (0.0..=1.0 per component, journaled like translation;
+//!   live-written to `scene.materials[m].base_color_factor` during
+//!   the drag), and a read-only texture label
+//!   (`Texture: <name> (#idx)` or `Texture: none`). There is **no
+//!   texture-assignment UI in v1** (documented limitation): the
+//!   texture row is display-only. The windowed viewport derives its
+//!   draw color **live** from `scene.materials[mesh.material]` each
+//!   refresh ([`live_base_color`], falling back to the cached
+//!   [`LoadedScene::base_color`] when the mesh has no/invalid
+//!   material), and the host's refresh condition includes the
+//!   material-color bits ([`viewport_material_color_bits`], held in
+//!   `main.rs`'s `viewport_last_material_color`), so a material edit
+//!   re-renders the viewport exactly like a transform edit. Material
+//!   editing is disabled (read-only) while PIE runs, like
+//!   translation. Hierarchy rows
 //!   expand/collapse via `egui` collapsing headers (parent-row click
 //!   toggles **and** selects; leaf rows are `selectable_label`s);
 //!   malformed scenes are rendered defensively (out-of-range children
 //!   shown as disabled "(missing child #n)" labels, cycles as
 //!   "(cycle)", depth capped at [`HIERARCHY_MAX_DEPTH`]) even though
 //!   importers validate their output.
-//! - **Undo journal (v1 limits)**: only translation edits and whole
-//!   scene replacements are journaled; snapshot memory is two full
+//! - **Undo journal (v1 limits)**: only translation edits, material
+//!   color edits, and whole scene replacements are journaled; snapshot memory is two full
 //!   [`LoadedScene`] clones per replacement entry retained up to
 //!   [`DEFAULT_JOURNAL_LIMIT`] entries (plus one document clone per
 //!   apply/revert replay). A new executed transaction clears the
@@ -405,10 +445,11 @@ pub struct EditorState {
     /// `TextEdit` and read by [`refresh_assets`]. Hosts seed it (the
     /// windowed host from the initial model's parent directory; see
     /// `main.rs`); [`EditorState::new`] leaves it empty, which the
-    /// Assets tab shows alongside "No .glb or .dabiscene assets in
-    /// this directory".
+    /// Assets tab shows alongside "No .glb, .dabiscene or .luau
+    /// assets in this directory".
     pub asset_dir_text: String,
-    /// `.glb`/`.dabiscene` files found by the last [`refresh_assets`]
+    /// `.glb`/`.dabiscene`/`.luau` files found by the last
+    /// [`refresh_assets`]
     /// call, in [`list_asset_files`] order (file name ascending,
     /// mixed across extensions). Empty until the host (or the Assets
     /// tab's Refresh button) refreshes.
@@ -476,6 +517,14 @@ pub struct EditorState {
     /// replacement, on undo/redo, when PIE disables the sliders, and
     /// when the selected node changes mid-session.
     pub translation_edit_session: Option<TranslationEditSession>,
+    /// In-progress Inspector material-color drag session: the
+    /// material index and its pre-drag `base_color_factor` captured
+    /// when the drag began (see [`update_color_edit_session`] /
+    /// [`finish_color_edit`] for the capture rules). `None` between
+    /// edits. Cleared (without recording) on scene replacement, on
+    /// undo/redo, when PIE disables the sliders, and when the
+    /// selected material changes mid-session.
+    pub color_edit_session: Option<ColorEditSession>,
     /// In-progress viewport Alt+drag translation session (see
     /// [`ViewportDragSession`] / [`apply_viewport_drag`]): the mesh
     /// node, its pre-drag translation, and the accumulated drag
@@ -485,6 +534,27 @@ pub struct EditorState {
     /// with a net change executes one `editor.set_translation`
     /// transaction (see [`finish_viewport_drag`]).
     pub viewport_drag: Option<ViewportDragSession>,
+    /// Captured `dabi.log` lines from script runs, oldest first,
+    /// capped at [`SCRIPT_LOG_CAP`] (drop-oldest; see
+    /// [`execute_script_request`]). The Assets Script section shows
+    /// the last 8. Empty until a script logs.
+    pub script_log_lines: Vec<String>,
+    /// Last script-run outcome text (`"Ok: ran …"` or
+    /// `"Err: …"`), shown in the Assets Script section. `None`
+    /// until the first run request is executed.
+    pub script_status: Option<String>,
+    /// `.luau` file selected in the Assets tab (clicking a `.luau`
+    /// entry selects it here; it never loads as a scene).
+    pub selected_script: Option<PathBuf>,
+    /// Pending script run requested by the Assets Script section's
+    /// Run button during the current UI pass; the windowed host
+    /// consumes it after that UI pass (frame-start of the next
+    /// frame, like the PIE flags) via
+    /// [`handle_script_run_request`] / [`execute_script_request`],
+    /// which clears the flag. The `ScriptHost` itself lives in the
+    /// host (`main.rs`), not here — it is not `Clone` (Lua state +
+    /// worker thread).
+    pub script_run_request: Option<PathBuf>,
 }
 
 /// Animation playback transport state. Pure data (seconds + indices);
@@ -546,7 +616,12 @@ impl EditorState {
             pie_error: None,
             journal: CommandJournal::new(DEFAULT_JOURNAL_LIMIT),
             translation_edit_session: None,
+            color_edit_session: None,
             viewport_drag: None,
+            script_log_lines: Vec::new(),
+            script_status: None,
+            selected_script: None,
+            script_run_request: None,
         }
     }
 
@@ -603,6 +678,7 @@ impl EditorState {
     /// [`Self::load_error`] and `false` is returned.
     pub fn apply_undo(&mut self, doc: &mut SceneDocument) -> bool {
         self.translation_edit_session = None;
+        self.color_edit_session = None;
         self.viewport_drag = None;
         match self.journal.undo(doc) {
             Ok(Some(receipt)) => {
@@ -624,6 +700,7 @@ impl EditorState {
     /// [`Self::load_error`]) as [`Self::apply_undo`].
     pub fn apply_redo(&mut self, doc: &mut SceneDocument) -> bool {
         self.translation_edit_session = None;
+        self.color_edit_session = None;
         self.viewport_drag = None;
         match self.journal.redo(doc) {
             Ok(Some(receipt)) => {
@@ -662,6 +739,7 @@ impl EditorState {
             self.pie_error = None;
             // Both drag sessions described the swapped-away scene.
             self.translation_edit_session = None;
+            self.color_edit_session = None;
             self.viewport_drag = None;
             // The frozen fit centre described the swapped-away
             // scene too: clear it so auto-fit resumes on the
@@ -1722,6 +1800,7 @@ pub fn handle_pie_requests(
                         *pie = Some(world);
                         state.pie_error = None;
                         state.viewport_drag = None;
+                        state.color_edit_session = None;
                     }
                     Err(error) => {
                         state.pie_error = Some(error);
@@ -1815,6 +1894,69 @@ impl LoadedScene {
     }
 }
 
+/// The viewport draw color derived **live** from the scene: the
+/// viewport mesh's (`scene.meshes[mesh_index]`) material
+/// `base_color_factor` when that mesh has a material and the index
+/// is in range, otherwise the cached [`LoadedScene::base_color`]
+/// (resolved at load by [`loaded_from_canonical`]).
+///
+/// This is the E15 material-editing fix: the cached `base_color` is
+/// frozen at load, so editing `scene.materials[m]` in the Inspector
+/// would not change the viewport unless the draw path re-derives it.
+/// The windowed host (`main.rs` refresh) and the headless-smoke
+/// render helpers draw with this live value, so material edits show
+/// immediately on the next refresh (the refresh condition keys on
+/// [`viewport_material_color_bits`]).
+#[must_use]
+pub fn live_base_color(loaded: &LoadedScene) -> [f32; 4] {
+    let Some(mesh) = loaded.scene.meshes.get(loaded.mesh_index) else {
+        return loaded.base_color;
+    };
+    mesh.material
+        .and_then(|index| loaded.scene.materials.get(index))
+        .map_or(loaded.base_color, |material| material.base_color_factor)
+}
+
+/// Bit-pattern snapshot of the viewport's live base color (see
+/// [`live_base_color`]): the refresh-condition key the windowed host
+/// stores as `viewport_last_material_color` and compares by exact
+/// bits (so `NaN` components compare equal to themselves, like the
+/// translation/world snapshots).
+#[must_use]
+pub fn viewport_material_color_bits(loaded: &LoadedScene) -> [u32; 4] {
+    live_base_color(loaded).map(f32::to_bits)
+}
+
+/// Whether `previous` (the host's last-attempt
+/// [`viewport_material_color_bits`] snapshot) still matches
+/// `loaded`'s current live color. `None` (never attempted) never
+/// matches, so the first frame always renders.
+#[must_use]
+pub fn material_color_bits_unchanged(previous: Option<[u32; 4]>, loaded: &LoadedScene) -> bool {
+    previous == Some(viewport_material_color_bits(loaded))
+}
+
+/// Display label for a material's base-color texture binding:
+/// `"Texture: <name> (#<idx>)"` when the material binds a texture
+/// that exists in `scene.textures`, `"Texture: #<idx> (missing)"`
+/// when the index is out of range, and `"Texture: none"` when the
+/// material binds no texture (or the material itself is missing).
+/// Read-only in v1: there is no texture-assignment UI.
+#[must_use]
+pub fn material_texture_label(scene: &CanonicalScene, material: usize) -> String {
+    match scene
+        .materials
+        .get(material)
+        .and_then(|mat| mat.base_color_texture)
+    {
+        None => "Texture: none".to_owned(),
+        Some(index) => match scene.textures.get(index) {
+            Some(texture) => format!("Texture: {} (#{index})", texture.name),
+            None => format!("Texture: #{index} (missing)"),
+        },
+    }
+}
+
 /// Default undo/redo history bound (transactions retained on the
 /// `dabi_commands::CommandJournal` undo stack): executing past it
 /// evicts the oldest transaction. Spec §5 requires bounded
@@ -1839,6 +1981,8 @@ pub struct SceneDocument {
 pub const SET_TRANSLATION_COMMAND_NAME: &str = "editor.set_translation";
 /// `DynCommand::name()` of the whole-scene replacement command.
 pub const REPLACE_SCENE_COMMAND_NAME: &str = "editor.replace_scene";
+/// `DynCommand::name()` of the material-color edit command.
+pub const SET_MATERIAL_COLOR_COMMAND_NAME: &str = "editor.set_material_color";
 
 /// Set `nodes[node].translation` to `value`, tolerantly: no scene
 /// loaded or node out of range is a no-op (see the crate docs on
@@ -1881,6 +2025,51 @@ impl DynCommand for SetTranslationCommand {
         ctx.ensure_write().map_err(|error| error.to_string())?;
         let doc = doc_mut::<SceneDocument>(doc)?;
         set_translation_value(doc, self.node, self.before);
+        Ok(())
+    }
+}
+
+/// Set `materials[material].base_color_factor` to `value`,
+/// tolerantly: no scene loaded or material out of range is a no-op
+/// (mirrors [`set_translation_value`]; see the crate docs on the
+/// tolerant editor commands).
+fn set_material_color_value(doc: &mut SceneDocument, material: usize, value: [f32; 4]) {
+    if let Some(mat) = doc
+        .loaded
+        .as_mut()
+        .and_then(|loaded| loaded.scene.materials.get_mut(material))
+    {
+        mat.base_color_factor = value;
+    }
+}
+
+/// One material-color edit (`editor.set_material_color`): `apply`
+/// writes `after`, `revert` writes `before` — both tolerantly
+/// (a vanished scene/material is a no-op success, exactly like
+/// [`SetTranslationCommand`]; the journal revision still bumps).
+#[derive(Debug, Clone, Copy)]
+struct SetMaterialColorCommand {
+    material: usize,
+    before: [f32; 4],
+    after: [f32; 4],
+}
+
+impl DynCommand for SetMaterialColorCommand {
+    fn name(&self) -> &str {
+        SET_MATERIAL_COLOR_COMMAND_NAME
+    }
+
+    fn apply(&mut self, doc: &mut dyn std::any::Any, ctx: &CommandContext) -> Result<(), String> {
+        ctx.ensure_write().map_err(|error| error.to_string())?;
+        let doc = doc_mut::<SceneDocument>(doc)?;
+        set_material_color_value(doc, self.material, self.after);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut dyn std::any::Any, ctx: &CommandContext) -> Result<(), String> {
+        ctx.ensure_write().map_err(|error| error.to_string())?;
+        let doc = doc_mut::<SceneDocument>(doc)?;
+        set_material_color_value(doc, self.material, self.before);
         Ok(())
     }
 }
@@ -1936,6 +2125,29 @@ fn execute_set_translation(
             before,
             after,
         }));
+    journal.execute(doc, transaction, Permission::Write)
+}
+
+/// Execute one `editor.set_material_color` transaction (label
+/// `"edit material color"`) based on the journal's current
+/// revision. Mirror of [`execute_set_translation`]: single-threaded
+/// UI callers always pass the live revision, and the tolerant
+/// command itself only fails on permission/document type.
+fn execute_set_material_color(
+    journal: &mut CommandJournal,
+    doc: &mut SceneDocument,
+    material: usize,
+    before: [f32; 4],
+    after: [f32; 4],
+) -> Result<TransactionReceipt, dabi_commands::CommandError> {
+    let base_revision = journal.revision();
+    let transaction = Transaction::new("edit material color", base_revision).push(Box::new(
+        SetMaterialColorCommand {
+            material,
+            before,
+            after,
+        },
+    ));
     journal.execute(doc, transaction, Permission::Write)
 }
 
@@ -2086,6 +2298,161 @@ pub fn update_translation_edit_session(
             false
         }
     }
+}
+
+/// One in-progress Inspector material-color edit session: which
+/// material is being dragged and its `base_color_factor` when the
+/// drag started. Stored in [`EditorState::color_edit_session`]
+/// between frames; see [`update_color_edit_session`] for the
+/// lifecycle (parallel to [`TranslationEditSession`], without the
+/// camera-target freeze: a color edit does not move geometry).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorEditSession {
+    /// Index into the loaded scene's `materials` being edited.
+    pub material: usize,
+    /// The material's `base_color_factor` at session start (the
+    /// journal entry's `before` when the session finishes with a
+    /// net change).
+    pub before: [f32; 4],
+}
+
+/// Per-frame interaction signals from the four material-color
+/// sliders, aggregated by the Inspector draw into
+/// [`update_color_edit_session`]. Mirror of
+/// [`TranslationEditSignals`] (same egui `Response` methods).
+// Six signal bools: the allow mirrors `TranslationEditSignals`.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ColorEditSignals {
+    /// Any slider reported `drag_started()` this frame.
+    pub drag_started: bool,
+    /// Any slider reported `drag_stopped()` this frame.
+    pub drag_stopped: bool,
+    /// Any slider reported `changed()` this frame.
+    pub changed: bool,
+    /// Any slider reported `dragged()` this frame.
+    pub dragging: bool,
+    /// Any slider reported `has_focus()` this frame.
+    pub has_focus: bool,
+    /// Any slider reported `lost_focus()` this frame.
+    pub lost_focus: bool,
+}
+
+/// Shared finish step for color sessions: take the session and, iff
+/// `current` differs from `before` by exact bit pattern, execute
+/// one `editor.set_material_color` transaction. On execute failure
+/// the error is written to `load_error` and `false` is returned.
+fn finish_color_session(
+    session: &mut Option<ColorEditSession>,
+    journal: &mut CommandJournal,
+    doc: &mut SceneDocument,
+    current: [f32; 4],
+    load_error: &mut Option<String>,
+) -> bool {
+    let Some(active) = session.take() else {
+        return false;
+    };
+    if active.before.map(f32::to_bits) == current.map(f32::to_bits) {
+        return false;
+    }
+    match execute_set_material_color(journal, doc, active.material, active.before, current) {
+        Ok(_) => true,
+        Err(error) => {
+            *load_error = Some(format!("edit material color failed: {error}"));
+            false
+        }
+    }
+}
+
+/// Finish the in-progress Inspector material-color session in
+/// `state` against `doc`: reads the material's current color from
+/// the document and, iff it differs from the session `before` by
+/// exact bit pattern, executes one `editor.set_material_color`
+/// transaction (label `"edit material color"`, journal =
+/// `state.journal`). No session, a missing/out-of-range material,
+/// or a net-zero edit records nothing and returns `false` (a
+/// present session is always taken/cleared). Mirror of
+/// [`finish_viewport_drag`] for translation; the per-frame slider
+/// path is [`update_color_edit_session`], which funnels its finish
+/// through the same core.
+pub fn finish_color_edit(state: &mut EditorState, doc: &mut SceneDocument) -> bool {
+    let Some(active) = state.color_edit_session else {
+        return false;
+    };
+    let Some(current) = doc
+        .loaded
+        .as_ref()
+        .and_then(|loaded| loaded.scene.materials.get(active.material))
+        .map(|mat| mat.base_color_factor)
+    else {
+        state.color_edit_session = None;
+        return false;
+    };
+    // Re-borrow split: `state` supplies both the session slot and
+    // the journal; the finish core takes them separately. `take`
+    // clears the slot in `state` (the local copy is the session
+    // the core consumes).
+    let mut session = state.color_edit_session.take();
+    finish_color_session(
+        &mut session,
+        &mut state.journal,
+        doc,
+        current,
+        &mut state.load_error,
+    )
+}
+
+/// Advance the material-color edit session by one Inspector frame
+/// and execute an `editor.set_material_color` transaction when an
+/// edit finishes. Returns `true` iff a transaction was executed
+/// this call. Mirror of [`update_translation_edit_session`]
+/// without the camera-target freeze (color edits do not move
+/// geometry, so there is no fit centre to freeze):
+///
+/// - No session yet: a session starts when any slider drag-starts
+///   or changes, capturing `frame_start_color` — the material's
+///   color **before this frame's sliders ran**, passed in by the
+///   caller (a click on the rail both starts the drag and jumps
+///   the value in the same frame).
+/// - Session active for a different material: discarded without
+///   recording (selection changed mid-edit), then the no-session
+///   rule applies to the current material.
+/// - Finished: `drag_stopped`, `lost_focus`, or a same-frame
+///   discrete change (`changed` while neither dragging nor
+///   focused). While dragging or focused the session persists
+///   (one entry per drag / per text-edit commit).
+/// - On finish the session clears; an entry is recorded iff
+///   `current_color` differs from `before` by exact bit pattern.
+#[allow(clippy::too_many_arguments)]
+pub fn update_color_edit_session(
+    session: &mut Option<ColorEditSession>,
+    journal: &mut CommandJournal,
+    doc: &mut SceneDocument,
+    material: usize,
+    frame_start_color: [f32; 4],
+    current_color: [f32; 4],
+    signals: ColorEditSignals,
+    load_error: &mut Option<String>,
+) -> bool {
+    if session.is_some_and(|active| active.material != material) {
+        *session = None;
+    }
+    if session.is_none() && (signals.drag_started || signals.changed) {
+        *session = Some(ColorEditSession {
+            material,
+            before: frame_start_color,
+        });
+    }
+    let Some(_active) = *session else {
+        return false;
+    };
+    let finished = signals.drag_stopped
+        || signals.lost_focus
+        || (signals.changed && !signals.dragging && !signals.has_focus);
+    if !finished {
+        return false;
+    }
+    finish_color_session(session, journal, doc, current_color, load_error)
 }
 
 /// One frame's undo-shortcut key state, read from egui by
@@ -2564,8 +2931,8 @@ pub fn apply_save_action(state: &mut EditorState, loaded: &LoadedScene) -> Resul
     }
 }
 
-/// One `.glb`/`.dabiscene` file listed by the Assets tab (see
-/// [`list_asset_files`]).
+/// One `.glb`/`.dabiscene`/`.luau` file listed by the Assets tab
+/// (see [`list_asset_files`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetEntry {
     /// Full path (`dir.join(file_name)` shape); the path
@@ -2578,16 +2945,19 @@ pub struct AssetEntry {
     pub size_bytes: u64,
 }
 
-/// List the loadable asset files directly inside `dir`
-/// (non-recursive), for the Assets tab: `.glb` and `.dabiscene`
-/// files. Pure filesystem read: no GPU/UI access.
+/// List the asset files directly inside `dir` (non-recursive),
+/// for the Assets tab: `.glb`, `.dabiscene` and `.luau` files
+/// (`.luau` entries are runnable scripts, not loadable scenes —
+/// see [`is_script_asset`]). Pure filesystem read: no GPU/UI
+/// access.
 ///
 /// Rules:
 /// - Files only (`Path::is_file`, which follows symlinks): a
-///   directory named `x.glb`/`x.dabiscene` is ignored, as are other
-///   non-files.
-/// - Extension must be `glb` or `dabiscene`, case-insensitive
-///   (`.GLB`/`.DABISCENE` count); non-UTF-8 extensions are skipped.
+///   directory named `x.glb`/`x.dabiscene`/`x.luau` is ignored, as
+///   are other non-files.
+/// - Extension must be `glb`, `dabiscene` or `luau`,
+///   case-insensitive (`.GLB`/`.DABISCENE`/`.LUAU` count);
+///   non-UTF-8 extensions are skipped.
 /// - Sorted by `file_name` ascending (plain `String` order, mixed
 ///   across extensions: e.g. `Box.dabiscene` sorts beside
 ///   `Box.glb`, not in a separate group).
@@ -2596,7 +2966,7 @@ pub struct AssetEntry {
 ///   stat), the size falls back to `0` — documented, never panics.
 /// - An unreadable/missing `dir` yields an empty `Vec` (documented):
 ///   the Assets tab then shows the directory text plus its
-///   "No .glb or .dabiscene assets in this directory" label.
+///   "No .glb, .dabiscene or .luau assets in this directory" label.
 ///   Individual unreadable directory entries are likewise skipped.
 #[must_use]
 pub fn list_asset_files(dir: &Path) -> Vec<AssetEntry> {
@@ -2616,7 +2986,9 @@ pub fn list_asset_files(dir: &Path) -> Vec<AssetEntry> {
             .extension()
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("glb") || extension.eq_ignore_ascii_case("dabiscene")
+                extension.eq_ignore_ascii_case("glb")
+                    || extension.eq_ignore_ascii_case("dabiscene")
+                    || extension.eq_ignore_ascii_case("luau")
             });
         if !is_loadable {
             continue;
@@ -2656,6 +3028,140 @@ pub fn list_glb_assets(dir: &Path) -> Vec<AssetEntry> {
 /// windowed host at startup both call exactly this.
 pub fn refresh_assets(state: &mut EditorState) {
     state.asset_entries = list_asset_files(Path::new(&state.asset_dir_text));
+}
+
+/// Maximum `.luau` source size the Assets Script panel will read
+/// and run (1 MiB, documented v1 cap): larger files are rejected
+/// with an `Err` status before any host work.
+pub const SCRIPT_SOURCE_MAX_BYTES: usize = 1024 * 1024;
+
+/// Maximum retained `dabi.log` lines in
+/// [`EditorState::script_log_lines`] (drop-oldest on overflow).
+pub const SCRIPT_LOG_CAP: usize = 100;
+
+/// Whether `path` names a runnable script asset (extension
+/// `luau`, case-insensitive). The Assets tab uses this to route a
+/// click to script selection instead of scene loading
+/// ([`load_scene_file`] rejects `.luau` as a scene).
+#[must_use]
+pub fn is_script_asset(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("luau"))
+}
+
+/// Read a script file for [`execute_script_request`], bounded by
+/// [`SCRIPT_SOURCE_MAX_BYTES`]. Errors are `read <path>: …` for
+/// I/O and UTF-8 failures (so the status text contains `"read"`),
+/// and `script too large: …` past the cap.
+fn read_script_source(path: &Path) -> Result<String, String> {
+    // Metadata pre-check so an oversized file is rejected without
+    // allocating its full contents first (best-effort; the
+    // post-read length check below still applies).
+    if let Ok(metadata) = std::fs::metadata(path)
+        && metadata.len() > SCRIPT_SOURCE_MAX_BYTES as u64
+    {
+        return Err(format!(
+            "script too large: {} bytes (max {SCRIPT_SOURCE_MAX_BYTES})",
+            metadata.len()
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    if bytes.len() > SCRIPT_SOURCE_MAX_BYTES {
+        return Err(format!(
+            "script too large: {} bytes (max {SCRIPT_SOURCE_MAX_BYTES})",
+            bytes.len()
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| format!("read {}: invalid UTF-8: {error}", path.display()))
+}
+
+/// Append captured `dabi.log` lines to `state.script_log_lines`,
+/// dropping the oldest past [`SCRIPT_LOG_CAP`].
+fn append_script_logs(state: &mut EditorState, logs: Vec<String>) {
+    state.script_log_lines.extend(logs);
+    let excess = state.script_log_lines.len().saturating_sub(SCRIPT_LOG_CAP);
+    if excess > 0 {
+        state.script_log_lines.drain(..excess);
+    }
+}
+
+/// Read `path` (bounded, see [`SCRIPT_SOURCE_MAX_BYTES`]) and run
+/// it on `host`, creating the host lazily on first use, then fold
+/// the outcome into `state`: `dabi.log` lines are drained via
+/// `take_logs` into [`EditorState::script_log_lines`] (capped,
+/// drop-oldest) even when the chunk fails, and
+/// [`EditorState::script_status`] becomes `"Ok: ran <path>"` or
+/// `"Err: <error>"`. The chunk name is the file stem (e.g.
+/// `hello` for `hello.luau`), passed to
+/// `ScriptHost::run(stem, source)` (which names it `=dabi:<stem>`).
+///
+/// Host creation failure (`ScriptHost::new` returns
+/// `ScriptError::HostError`) maps to an `"Err: script host setup
+/// failed: …"` status and leaves `host` as `None`, so a later run
+/// retries creation. A failed chunk never poisons the host: the
+/// next call reuses the same `ScriptHost` (globals persist between
+/// runs, per `dabi_script` semantics). The script runs in the
+/// host's own ECS world — separate from the editor scene and from
+/// PIE (allowed during PIE; never mutates the canonical scene).
+pub fn execute_script_request(
+    state: &mut EditorState,
+    host: &mut Option<dabi_script::ScriptHost>,
+    path: &Path,
+) {
+    let source = match read_script_source(path) {
+        Ok(source) => source,
+        Err(error) => {
+            state.script_status = Some(format!("Err: {error}"));
+            return;
+        }
+    };
+    if host.is_none() {
+        match dabi_script::ScriptHost::new() {
+            Ok(created) => *host = Some(created),
+            Err(error) => {
+                state.script_status = Some(format!("Err: script host setup failed: {error}"));
+                return;
+            }
+        }
+    }
+    let Some(host) = host.as_mut() else {
+        state.script_status =
+            Some("Err: script host setup failed: host missing after creation".to_owned());
+        return;
+    };
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("script");
+    let result = host.run(stem, &source);
+    let logs = host.take_logs();
+    append_script_logs(state, logs);
+    state.script_status = Some(match result {
+        Ok(()) => format!("Ok: ran {}", path.display()),
+        Err(error) => format!("Err: {error}"),
+    });
+}
+
+/// Consume [`EditorState::script_run_request`] (the Assets Run
+/// button's flag): when set, clear it and
+/// [`execute_script_request`] that path against `host`; no flag is
+/// a no-op. Returns `true` iff a request was consumed. The
+/// windowed host calls this at frame start (after the previous
+/// frame's UI pass set the flag, mirroring
+/// [`handle_pie_requests`]' 1-frame transition), so status/log
+/// updates land in the same frame's Assets UI.
+pub fn handle_script_run_request(
+    state: &mut EditorState,
+    host: &mut Option<dabi_script::ScriptHost>,
+) -> bool {
+    let Some(path) = state.script_run_request.take() else {
+        return false;
+    };
+    execute_script_request(state, host, &path);
+    true
 }
 
 /// Apply one Assets-tab load attempt to the document's loaded
@@ -2731,6 +3237,7 @@ pub fn try_replace_model(
                     // A translation session captured the old scene's node:
                     // discard it (both Inspector and viewport Alt+drag).
                     state.translation_edit_session = None;
+                    state.color_edit_session = None;
                     state.viewport_drag = None;
                     // The frozen fit centre described the old scene:
                     // clear it so the new scene auto-fits.
@@ -2975,7 +3482,99 @@ fn render_hierarchy_node(
 /// `camera_target` at the pre-edit centre (see the pure fn); the
 /// PIE branch leaves both untouched (session discarded, target
 /// kept until PIE stop clears it).
+/// Draw the Inspector's material section for the selected node's
+/// mesh material (editable branch only; PIE renders read-only
+/// labels in [`draw_selected_node_inspector`]): material name,
+/// `base_color_factor` RGBA sliders (0.0..=1.0) bound **directly**
+/// to `scene.materials[m].base_color_factor` (live-written during
+/// the drag, so the viewport re-renders via the host's
+/// material-color refresh bits), and the read-only texture label
+/// from [`material_texture_label`]. No material (`None`) renders
+/// nothing and discards any stale color session; an out-of-range
+/// material index renders a "(missing)" label, also discarding the
+/// session. Journal capture mirrors translation: the frame-start
+/// color is snapshotted before the sliders run (inside the mutable
+/// material borrow below) and [`update_color_edit_session`]
+/// executes one `editor.set_material_color` transaction on finish.
+/// `material_name`/`texture_label` are snapshotted immutably by
+/// the caller before the node's mutable borrow.
 #[allow(clippy::too_many_arguments)]
+fn draw_material_inspector(
+    ui: &mut egui::Ui,
+    doc: &mut SceneDocument,
+    material_index: Option<usize>,
+    material_name: Option<&str>,
+    texture_label: Option<&str>,
+    journal: &mut CommandJournal,
+    color_session: &mut Option<ColorEditSession>,
+    load_error: &mut Option<String>,
+) {
+    let Some(material) = material_index else {
+        *color_session = None;
+        return;
+    };
+    let Some(name) = material_name else {
+        ui.label(format!("Material: #{material} (missing)"));
+        ui.label("Texture: none");
+        *color_session = None;
+        return;
+    };
+    if name.is_empty() {
+        ui.label(format!("Material: #{material}"));
+    } else {
+        ui.label(format!("Material: {name} (#{material})"));
+    }
+    ui.label("base_color_factor (editable):");
+    // Re-borrow the material mutably for the sliders; the
+    // frame-start snapshot comes from the live value before any
+    // slider ran this frame (rail-click jump guard, like
+    // translation).
+    let mut signals = ColorEditSignals::default();
+    let mut frame_start_color: Option<[f32; 4]> = None;
+    let mut current_color: Option<[f32; 4]> = None;
+    if let Some(mat) = doc
+        .loaded
+        .as_mut()
+        .and_then(|loaded| loaded.scene.materials.get_mut(material))
+    {
+        frame_start_color = Some(mat.base_color_factor);
+        for (label, component) in ["base R", "base G", "base B", "base A"]
+            .into_iter()
+            .zip(&mut mat.base_color_factor)
+        {
+            let response = ui.add(egui::Slider::new(component, 0.0..=1.0).text(label));
+            signals.drag_started |= response.drag_started();
+            signals.drag_stopped |= response.drag_stopped();
+            signals.changed |= response.changed();
+            signals.dragging |= response.dragged();
+            signals.has_focus |= response.has_focus();
+            signals.lost_focus |= response.lost_focus();
+        }
+        current_color = Some(mat.base_color_factor);
+    }
+    if let Some(texture_label) = texture_label {
+        ui.label(texture_label);
+    }
+    ui.label("texture assignment deferred (read-only in v1)");
+    let (Some(frame_start_color), Some(current_color)) = (frame_start_color, current_color) else {
+        *color_session = None;
+        return;
+    };
+    // `mat` above is dead, so `doc` can be re-borrowed for the
+    // journal execute (same pattern as the translation sliders).
+    let _recorded = update_color_edit_session(
+        color_session,
+        journal,
+        doc,
+        material,
+        frame_start_color,
+        current_color,
+        signals,
+        load_error,
+    );
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn draw_selected_node_inspector(
     ui: &mut egui::Ui,
     doc: &mut SceneDocument,
@@ -2983,10 +3582,37 @@ fn draw_selected_node_inspector(
     pie_active: bool,
     journal: &mut CommandJournal,
     session: &mut Option<TranslationEditSession>,
+    color_session: &mut Option<ColorEditSession>,
     camera_target: &mut Option<[f32; 3]>,
     fit_centre_before_edit: Option<[f32; 3]>,
     load_error: &mut Option<String>,
 ) {
+    // Material snapshot for this node (mesh -> material), read
+    // immutably before the mutable node borrow below: the raw
+    // material index (for the missing-material label), plus the
+    // validated name/color/texture label when the index resolves.
+    let (material_index, material_snapshot) = doc.loaded.as_ref().map_or((None, None), |loaded| {
+        let raw = loaded
+            .scene
+            .nodes
+            .get(index)
+            .and_then(|node| node.mesh)
+            .and_then(|mesh| loaded.scene.meshes.get(mesh))
+            .and_then(|mesh| mesh.material);
+        let snapshot = raw.and_then(|mat_idx| {
+            let mat = loaded.scene.materials.get(mat_idx)?;
+            Some((
+                mat.name.clone(),
+                mat.base_color_factor,
+                material_texture_label(&loaded.scene, mat_idx),
+            ))
+        });
+        (raw, snapshot)
+    });
+    let (material_name, material_texture) = match &material_snapshot {
+        Some((name, _color, texture)) => (Some(name.as_str()), Some(texture.as_str())),
+        None => (None, None),
+    };
     let Some(node) = doc
         .loaded
         .as_mut()
@@ -3018,6 +3644,7 @@ fn draw_selected_node_inspector(
         // Stop discards the PIE world. Any edit session in flight
         // is discarded without recording (journal untouched).
         *session = None;
+        *color_session = None;
         ui.label("translation (PIE running, read-only):");
         for (label, component) in ["translation X", "translation Y", "translation Z"]
             .into_iter()
@@ -3026,6 +3653,21 @@ fn draw_selected_node_inspector(
             let lo = (-10.0f32).min(*component);
             let hi = 10.0f32.max(*component);
             ui.add_enabled(false, egui::Slider::new(component, lo..=hi).text(label));
+        }
+        if let Some((name, color, texture)) = &material_snapshot {
+            if name.is_empty() {
+                ui.label(format!(
+                    "Material: #{} (PIE running, read-only)",
+                    material_index.unwrap_or(0)
+                ));
+            } else {
+                ui.label(format!(
+                    "Material: {name} (#{}) (PIE running, read-only)",
+                    material_index.unwrap_or(0)
+                ));
+            }
+            ui.label(format!("base_color_factor (read-only): {color:?}"));
+            ui.label(texture.as_str());
         }
         ui.label(
             "Scene edits are disabled during PIE: the play world is an \
@@ -3071,6 +3713,18 @@ fn draw_selected_node_inspector(
         signals,
         camera_target,
         fit_centre_before_edit,
+        load_error,
+    );
+    // Material section (after translation; `node` is dead, so the
+    // material borrow inside the helper is disjoint).
+    draw_material_inspector(
+        ui,
+        doc,
+        material_index,
+        material_name,
+        material_texture,
+        journal,
+        color_session,
         load_error,
     );
     ui.label(
@@ -3248,6 +3902,7 @@ impl EditorViewer<'_> {
             // Inspector's PIE session discard); alt-drag is ignored
             // while PIE runs and the drag orbits instead (below).
             state.viewport_drag = None;
+            state.color_edit_session = None;
         }
         if let Some(error) = &state.load_error {
             ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
@@ -3414,6 +4069,7 @@ impl EditorViewer<'_> {
                     pie_active,
                     &mut state.journal,
                     &mut state.translation_edit_session,
+                    &mut state.color_edit_session,
                     &mut state.camera_target,
                     fit_centre_before_edit,
                     &mut state.load_error,
@@ -3472,17 +4128,18 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
             }
             EditorTab::Assets => {
                 // Disjoint field split: `state` (dir text, entries,
-                // errors, generation) and `loaded` (the slot a click
-                // replaces) are borrowed side by side; the clicked
-                // path is copied out of the entry list first, so the
-                // load + `try_replace_model` below run after the
-                // entries borrow has ended.
+                // errors, generation, script selection/log) and
+                // `loaded` (the slot a click replaces) are borrowed
+                // side by side; the clicked path is copied out of
+                // the entry list first, so the load +
+                // `try_replace_model` below run after the entries
+                // borrow has ended.
                 let Self {
                     state, document, ..
                 } = self;
                 ui.add(
                     egui::TextEdit::singleline(&mut state.asset_dir_text)
-                        .hint_text("directory with .glb / .dabiscene files"),
+                        .hint_text("directory with .glb / .dabiscene / .luau files"),
                 );
                 if ui.button("Refresh").clicked() {
                     refresh_assets(state);
@@ -3492,19 +4149,67 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
                     ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
                 }
                 if state.asset_entries.is_empty() {
-                    ui.label("No .glb or .dabiscene assets in this directory");
+                    ui.label("No .glb, .dabiscene or .luau assets in this directory");
                 } else {
-                    let mut clicked_path: Option<PathBuf> = None;
+                    // `.luau` clicks select the script (never load
+                    // it as a scene — `load_scene_file` rejects it);
+                    // scene clicks load. Selection is a selectable
+                    // label, runs only via the explicit Run button
+                    // below (documented: no accidental runs).
+                    let mut clicked_scene: Option<PathBuf> = None;
+                    let mut clicked_script: Option<PathBuf> = None;
                     for entry in &state.asset_entries {
                         let label = format!("{} ({} bytes)", entry.file_name, entry.size_bytes);
-                        if ui.selectable_label(false, label).clicked() {
-                            clicked_path = Some(entry.path.clone());
+                        if is_script_asset(&entry.path) {
+                            let selected =
+                                state.selected_script.as_deref() == Some(entry.path.as_path());
+                            if ui.selectable_label(selected, label).clicked() {
+                                clicked_script = Some(entry.path.clone());
+                            }
+                        } else if ui.selectable_label(false, label).clicked() {
+                            clicked_scene = Some(entry.path.clone());
                         }
                     }
-                    if let Some(path) = clicked_path {
+                    if let Some(path) = clicked_script {
+                        state.selected_script = Some(path);
+                    }
+                    if let Some(path) = clicked_scene {
                         let result = load_scene_file(&path);
                         try_replace_model(state, document, result);
                     }
+                }
+                // Script section (bottom of the Assets tab): the
+                // Run button only sets the request flag; the host
+                // executes it after this UI pass (see
+                // `handle_script_run_request`).
+                ui.separator();
+                ui.label("Script");
+                match &state.selected_script {
+                    Some(path) => {
+                        ui.label(format!("Selected: {}", path.display()));
+                    }
+                    None => {
+                        ui.label("Selected: none");
+                    }
+                }
+                let can_run = state.selected_script.is_some();
+                if ui.add_enabled(can_run, egui::Button::new("Run")).clicked() {
+                    state.script_run_request.clone_from(&state.selected_script);
+                }
+                if let Some(status) = &state.script_status {
+                    if status.starts_with("Err:") {
+                        ui.label(egui::RichText::new(status.clone()).color(egui::Color32::RED));
+                    } else {
+                        ui.label(status.as_str());
+                    }
+                }
+                ui.label(
+                    "script runs in its own world (v1) — separate from the editor scene and PIE",
+                );
+                // Last 8 log lines, oldest first, monospace.
+                let start = state.script_log_lines.len().saturating_sub(8);
+                for line in &state.script_log_lines[start..] {
+                    ui.label(egui::RichText::new(line.clone()).monospace().size(11.0));
                 }
             }
         }
@@ -3688,7 +4393,7 @@ fn viewport_nonclear_count(
         .render_mesh(
             mesh,
             viewport_mvp(&loaded.scene, loaded, None, DEFAULT_YAW, DEFAULT_PITCH, 1.0),
-            loaded.base_color,
+            live_base_color(loaded),
             256,
             256,
         )
@@ -3731,7 +4436,14 @@ fn skin_nonclear_count(
         1.0,
     );
     mesh_renderer
-        .render_mesh_skinned(mesh, &joint_matrices, mvp, loaded.base_color, 256, 256)
+        .render_mesh_skinned(
+            mesh,
+            &joint_matrices,
+            mvp,
+            live_base_color(loaded),
+            256,
+            256,
+        )
         .map(|image| image.non_clear_pixel_count([63, 97, 153, 255]))
         .map_err(|error| format!("skin render: {error}"))
 }
@@ -3930,7 +4642,9 @@ fn run_headless_smoke_loaded(loaded: LoadedScene, project_label: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dabi_asset_types::{AnimOutputs, AnimSampler, Interpolation};
+    use dabi_asset_types::{
+        AnimOutputs, AnimSampler, Interpolation, MaterialData, TextureData, TextureSource,
+    };
 
     #[test]
     fn new_state_uses_platform_clear_color() {
@@ -8547,6 +9261,439 @@ mod tests {
         assert_eq!(
             loaded_slot.as_ref().expect("just loaded").scene.nodes[1].translation,
             [1.0, 1.0, 1.0]
+        );
+    }
+
+    /// Synthetic loaded scene whose single mesh binds material 0
+    /// with `color` (cache `base_color` left at opaque white on
+    /// purpose, so live-vs-cache divergence is observable).
+    fn synthetic_material_loaded(color: [f32; 4]) -> LoadedScene {
+        let mut loaded = synthetic_loaded([0.0; 3]);
+        loaded.scene.meshes[0].material = Some(0);
+        loaded.scene.materials = vec![MaterialData {
+            name: "SyntheticRed".to_owned(),
+            base_color_factor: color,
+            base_color_texture: None,
+        }];
+        loaded
+    }
+
+    fn record_material_color(
+        journal: &mut CommandJournal,
+        doc: &mut SceneDocument,
+        material: usize,
+        before: [f32; 4],
+        after: [f32; 4],
+    ) {
+        execute_set_material_color(journal, doc, material, before, after)
+            .expect("tolerant material execute must succeed");
+    }
+
+    #[test]
+    fn material_color_command_roundtrip_and_label() {
+        let mut doc = SceneDocument {
+            loaded: Some(synthetic_material_loaded([0.8, 0.0, 0.0, 1.0])),
+        };
+        let mut journal = CommandJournal::new(DEFAULT_JOURNAL_LIMIT);
+        let receipt = execute_set_material_color(
+            &mut journal,
+            &mut doc,
+            0,
+            [0.8, 0.0, 0.0, 1.0],
+            [0.1, 0.2, 0.3, 1.0],
+        )
+        .expect("execute must succeed");
+        assert_eq!(receipt.label, "edit material color");
+        assert_eq!(
+            receipt.command_names,
+            vec!["editor.set_material_color".to_owned()]
+        );
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.materials[0].base_color_factor,
+            [0.1, 0.2, 0.3, 1.0]
+        );
+        let undo = journal.undo(&mut doc).expect("undo").expect("receipt");
+        assert_eq!(
+            undo.command_names,
+            vec!["editor.set_material_color".to_owned()]
+        );
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.materials[0].base_color_factor,
+            [0.8, 0.0, 0.0, 1.0]
+        );
+        assert!(journal.redo(&mut doc).expect("redo").is_some());
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.materials[0].base_color_factor,
+            [0.1, 0.2, 0.3, 1.0]
+        );
+    }
+
+    #[test]
+    fn material_color_command_tolerant_oob_and_no_scene() {
+        // Material index out of range: execute/undo/redo all succeed
+        // as no-ops (journal entry still consumed/moved).
+        let mut doc = SceneDocument {
+            loaded: Some(synthetic_material_loaded([0.5, 0.5, 0.5, 1.0])),
+        };
+        let mut journal = CommandJournal::new(DEFAULT_JOURNAL_LIMIT);
+        record_material_color(&mut journal, &mut doc, 99, [0.0; 4], [1.0; 4]);
+        assert_eq!(journal.undo_depth(), 1);
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.materials[0].base_color_factor,
+            [0.5, 0.5, 0.5, 1.0]
+        );
+        assert!(journal.undo(&mut doc).expect("undo").is_some());
+        assert!(journal.redo(&mut doc).expect("redo").is_some());
+
+        // No scene loaded at all: also a tolerant no-op success.
+        let mut empty = SceneDocument::default();
+        let mut journal2 = CommandJournal::new(DEFAULT_JOURNAL_LIMIT);
+        record_material_color(&mut journal2, &mut empty, 0, [0.0; 4], [1.0; 4]);
+        assert!(journal2.undo(&mut empty).expect("undo").is_some());
+        assert!(empty.loaded.is_none());
+    }
+
+    #[test]
+    fn color_edit_session_drag_lifecycle_and_finish_once() {
+        // Drag lifecycle mirrors translation: start (with same-frame
+        // jump) records nothing, mid-drag nothing, stop records one.
+        let mut journal = CommandJournal::new(DEFAULT_JOURNAL_LIMIT);
+        let mut doc = SceneDocument {
+            loaded: Some(synthetic_material_loaded([0.8, 0.0, 0.0, 1.0])),
+        };
+        let mut load_error: Option<String> = None;
+        let mut session: Option<ColorEditSession> = None;
+        assert!(!update_color_edit_session(
+            &mut session,
+            &mut journal,
+            &mut doc,
+            0,
+            [0.8, 0.0, 0.0, 1.0],
+            [0.1, 0.0, 0.0, 1.0],
+            ColorEditSignals {
+                drag_started: true,
+                dragging: true,
+                changed: true,
+                has_focus: true,
+                ..Default::default()
+            },
+            &mut load_error,
+        ));
+        assert_eq!(
+            session,
+            Some(ColorEditSession {
+                material: 0,
+                before: [0.8, 0.0, 0.0, 1.0]
+            })
+        );
+        assert!(!update_color_edit_session(
+            &mut session,
+            &mut journal,
+            &mut doc,
+            0,
+            [0.1, 0.0, 0.0, 1.0],
+            [0.2, 0.0, 0.0, 1.0],
+            ColorEditSignals {
+                dragging: true,
+                changed: true,
+                has_focus: true,
+                ..Default::default()
+            },
+            &mut load_error,
+        ));
+        assert_eq!(journal.undo_depth(), 0);
+        // Live-written scene value (the Inspector sliders wrote it
+        // before calling the pure fn; simulate that write here).
+        doc.loaded.as_mut().expect("doc").scene.materials[0].base_color_factor =
+            [0.2, 0.1, 0.0, 1.0];
+        assert!(update_color_edit_session(
+            &mut session,
+            &mut journal,
+            &mut doc,
+            0,
+            [0.2, 0.0, 0.0, 1.0],
+            [0.2, 0.1, 0.0, 1.0],
+            ColorEditSignals {
+                drag_stopped: true,
+                ..Default::default()
+            },
+            &mut load_error,
+        ));
+        assert_eq!(session, None);
+        assert_eq!(journal.undo_depth(), 1);
+        assert!(journal.undo(&mut doc).expect("undo").is_some());
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.materials[0].base_color_factor,
+            [0.8, 0.0, 0.0, 1.0]
+        );
+        assert!(journal.redo(&mut doc).expect("redo").is_some());
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.materials[0].base_color_factor,
+            [0.2, 0.1, 0.0, 1.0]
+        );
+
+        // finish_color_edit on EditorState: records exactly once.
+        let mut state = EditorState::new();
+        let mut doc2 = SceneDocument {
+            loaded: Some(synthetic_material_loaded([0.9, 0.9, 0.9, 1.0])),
+        };
+        doc2.loaded.as_mut().expect("doc2").scene.materials[0].base_color_factor =
+            [0.1, 0.1, 0.1, 1.0];
+        state.color_edit_session = Some(ColorEditSession {
+            material: 0,
+            before: [0.9, 0.9, 0.9, 1.0],
+        });
+        assert!(finish_color_edit(&mut state, &mut doc2));
+        assert_eq!(state.color_edit_session, None);
+        assert_eq!(state.journal.undo_depth(), 1);
+        assert!(
+            !finish_color_edit(&mut state, &mut doc2),
+            "second finish is a no-op"
+        );
+        assert_eq!(state.journal.undo_depth(), 1);
+    }
+
+    #[test]
+    fn live_base_color_and_material_bits_helper() {
+        // Material present: live color wins over the stale cache.
+        let mut loaded = synthetic_material_loaded([0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(
+            loaded.base_color,
+            [1.0, 1.0, 1.0, 1.0],
+            "cache is stale on purpose"
+        );
+        assert_eq!(live_base_color(&loaded), [0.25, 0.5, 0.75, 1.0]);
+        let bits = viewport_material_color_bits(&loaded);
+        assert!(material_color_bits_unchanged(Some(bits), &loaded));
+        assert!(!material_color_bits_unchanged(None, &loaded));
+        loaded.scene.materials[0].base_color_factor = [0.0, 0.0, 0.0, 1.0];
+        assert!(
+            !material_color_bits_unchanged(Some(bits), &loaded),
+            "color edit must flip the refresh bits"
+        );
+        // No material / OOB material: cached fallback.
+        loaded.scene.meshes[0].material = None;
+        assert_eq!(live_base_color(&loaded), [1.0, 1.0, 1.0, 1.0]);
+        loaded.scene.meshes[0].material = Some(99);
+        assert_eq!(live_base_color(&loaded), [1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn material_texture_label_cases() {
+        let mut loaded = synthetic_material_loaded([1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(material_texture_label(&loaded.scene, 0), "Texture: none");
+        loaded.scene.textures = vec![TextureData {
+            name: "RedChecker".to_owned(),
+            source: TextureSource::External {
+                relative_path: "red.png".to_owned(),
+            },
+            width: None,
+            height: None,
+            color_space: dabi_asset_types::ColorSpace::default(),
+        }];
+        loaded.scene.materials[0].base_color_texture = Some(0);
+        assert_eq!(
+            material_texture_label(&loaded.scene, 0),
+            "Texture: RedChecker (#0)"
+        );
+        loaded.scene.materials[0].base_color_texture = Some(7);
+        assert_eq!(
+            material_texture_label(&loaded.scene, 0),
+            "Texture: #7 (missing)"
+        );
+        assert_eq!(material_texture_label(&loaded.scene, 42), "Texture: none");
+    }
+
+    #[test]
+    fn inspector_material_section_draws_and_pie_discards_color_session() {
+        // Real Box: node 1 -> mesh 0 -> material 0 ("Red").
+        let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        let before_color =
+            loaded_slot.as_ref().expect("loaded").scene.materials[0].base_color_factor;
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
+        state.selected_node = Some(1);
+        draw_one_frame(&mut state, &mut loaded_slot);
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert_eq!(
+            loaded_slot.as_ref().expect("loaded").scene.materials[0].base_color_factor,
+            before_color,
+            "no input: material unchanged"
+        );
+        assert_eq!(state.journal.undo_depth(), 0, "no input: nothing journaled");
+        assert_eq!(state.color_edit_session, None);
+
+        // PIE: a stale color session is discarded, journal untouched.
+        state.color_edit_session = Some(ColorEditSession {
+            material: 0,
+            before: [0.0; 4],
+        });
+        state.pie_active = true;
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert_eq!(state.color_edit_session, None, "PIE discards color session");
+        assert_eq!(state.journal.undo_depth(), 0);
+    }
+
+    #[test]
+    fn list_asset_files_includes_luau_and_glb_filter_excludes_it() {
+        let dir = TempDir::new("list_luau");
+        std::fs::write(dir.path.join("hello.luau"), b"dabi.log(\"hi\")").expect("write hello");
+        std::fs::write(dir.path.join("UPPER.LUAU"), b"-- upper").expect("write upper");
+        std::fs::write(dir.path.join("a.glb"), b"123").expect("write a.glb");
+        std::fs::write(dir.path.join("notes.txt"), b"x").expect("write notes");
+        std::fs::create_dir(dir.path.join("folder.luau")).expect("create folder.luau dir");
+
+        let entries = list_asset_files(&dir.path);
+        let names: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry.file_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["UPPER.LUAU", "a.glb", "hello.luau"]);
+        assert!(is_script_asset(&dir.path.join("hello.luau")));
+        assert!(is_script_asset(&dir.path.join("UPPER.LUAU")));
+        assert!(!is_script_asset(&dir.path.join("a.glb")));
+
+        let glb_names: Vec<String> = list_glb_assets(&dir.path)
+            .iter()
+            .map(|entry| entry.file_name.clone())
+            .collect();
+        assert_eq!(
+            glb_names,
+            vec!["a.glb".to_owned()],
+            "glb wrapper stays glb-only"
+        );
+    }
+
+    #[test]
+    fn execute_script_request_runs_and_collects_logs() {
+        let dir = TempDir::new("script_run");
+        let script = dir.path.join("hello.luau");
+        std::fs::write(&script, "dabi.log(\"from editor panel\")\n").expect("write script");
+
+        let mut state = EditorState::new();
+        let mut host: Option<dabi_script::ScriptHost> = None;
+        execute_script_request(&mut state, &mut host, &script);
+        assert!(host.is_some(), "host created lazily on first run");
+        let status = state.script_status.clone().expect("status set");
+        assert!(status.starts_with("Ok:"), "status: {status}");
+        assert!(
+            state
+                .script_log_lines
+                .iter()
+                .any(|line| line == "from editor panel"),
+            "logs: {:?}",
+            state.script_log_lines
+        );
+
+        // Flag consumption: handle_ clears the flag and runs once.
+        state.script_run_request = Some(script.clone());
+        assert!(handle_script_run_request(&mut state, &mut host));
+        assert_eq!(state.script_run_request, None);
+        assert!(!handle_script_run_request(&mut state, &mut host));
+        assert_eq!(
+            state
+                .script_log_lines
+                .iter()
+                .filter(|line| *line == "from editor panel")
+                .count(),
+            2,
+            "second run appended a second identical log line"
+        );
+    }
+
+    #[test]
+    fn execute_script_request_missing_syntax_and_oversized_errors() {
+        let dir = TempDir::new("script_err");
+        let mut state = EditorState::new();
+        let mut host: Option<dabi_script::ScriptHost> = None;
+
+        // Missing file: Err status containing "read", host not created.
+        execute_script_request(&mut state, &mut host, &dir.path.join("missing.luau"));
+        let status = state.script_status.clone().expect("status");
+        assert!(
+            status.starts_with("Err:") && status.contains("read"),
+            "status: {status}"
+        );
+        assert!(host.is_none(), "read failure must not create the host");
+
+        // Syntax error: Err status, host created and reusable.
+        let bad = dir.path.join("bad.luau");
+        std::fs::write(&bad, "dabi.log(((\n").expect("write bad");
+        execute_script_request(&mut state, &mut host, &bad);
+        let status = state.script_status.clone().expect("status");
+        assert!(status.starts_with("Err:"), "status: {status}");
+        assert!(host.is_some());
+
+        // Subsequent good script still runs on the same host.
+        let good = dir.path.join("good.luau");
+        std::fs::write(&good, "dabi.log(\"recovered\")\n").expect("write good");
+        execute_script_request(&mut state, &mut host, &good);
+        let status = state.script_status.clone().expect("status");
+        assert!(status.starts_with("Ok:"), "status: {status}");
+        assert!(
+            state
+                .script_log_lines
+                .iter()
+                .any(|line| line == "recovered")
+        );
+
+        // Oversized source (>1 MiB): Err before running, host reused.
+        let big = dir.path.join("big.luau");
+        std::fs::write(&big, vec![b'a'; SCRIPT_SOURCE_MAX_BYTES + 1]).expect("write big");
+        execute_script_request(&mut state, &mut host, &big);
+        let status = state.script_status.clone().expect("status");
+        assert!(
+            status.starts_with("Err:") && status.contains("too large"),
+            "status: {status}"
+        );
+    }
+
+    #[test]
+    fn script_log_cap_drops_oldest() {
+        let dir = TempDir::new("script_cap");
+        let script = dir.path.join("many.luau");
+        std::fs::write(&script, "for i = 1, 150 do dabi.log(\"line\" .. i) end\n")
+            .expect("write many");
+        let mut state = EditorState::new();
+        let mut host: Option<dabi_script::ScriptHost> = None;
+        execute_script_request(&mut state, &mut host, &script);
+        assert_eq!(state.script_log_lines.len(), SCRIPT_LOG_CAP);
+        assert_eq!(
+            state.script_log_lines.first().map(String::as_str),
+            Some("line51")
+        );
+        assert_eq!(
+            state.script_log_lines.last().map(String::as_str),
+            Some("line150")
+        );
+    }
+
+    #[test]
+    fn assets_tab_with_luau_draws_without_running() {
+        // No click input in a plain-egui frame: the Script section
+        // draws (selected label, Run button, status, logs) but
+        // nothing runs — the request flag stays unset.
+        let dir = TempDir::new("assets_luau_tab");
+        let script = dir.path.join("hello.luau");
+        std::fs::write(&script, "dabi.log(\"hi\")\n").expect("write hello");
+
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Assets]);
+        state.asset_dir_text = dir.path.to_string_lossy().into_owned();
+        refresh_assets(&mut state);
+        assert_eq!(state.asset_entries.len(), 1);
+        state.selected_script = Some(script);
+        state.script_status = Some("Ok: ran previous".to_owned());
+        state.script_log_lines = vec!["previous log".to_owned()];
+
+        let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert_eq!(state.script_run_request, None, "no click: no run request");
+        assert_eq!(state.script_status.as_deref(), Some("Ok: ran previous"));
+        assert_eq!(state.script_log_lines, vec!["previous log".to_owned()]);
+        assert_eq!(
+            state.model_generation, 0,
+            "luau selection never loads a scene"
         );
     }
 

@@ -22,7 +22,10 @@
 //!   loaded scene, Stop drops it discarding all PIE edits (the
 //!   canonical scene is never touched — spec §5). Frame order:
 //!   `handle_pie_requests` (applies the previous frame UI pass's
-//!   Play/Stop flags) → PIE step (dt from the previous frame's
+//!   Play/Stop flags) → `handle_script_run_request` (same 1-frame
+//!   pattern for the Assets Script panel's Run flag; runs on the
+//!   lazily created `ScriptHost` in `EditorInner::script_host`, in
+//!   its own world) → PIE step (dt from the previous frame's
 //!   `Instant`, clamped at 0.25 s inside `step_pie`) → viewport
 //!   texture refresh (PIE MVP while active) → UI pass, so start/
 //!   stop transitions land one frame after the click, like
@@ -289,6 +292,23 @@ struct EditorInner {
     /// re-renders instead of leaving the texture showing the old
     /// fit until the next orbit edit.
     viewport_last_camera_target: Option<[u32; 4]>,
+    /// Live viewport material-color bits
+    /// (`dabi_editor::viewport_material_color_bits`) at the last
+    /// viewport render attempt. Compared alongside the other
+    /// snapshots: an Inspector material-color edit changes the
+    /// live color derived from `scene.materials[mesh.material]`
+    /// (not the load-time cached `LoadedScene::base_color`), so
+    /// this bits snapshot is what re-renders the viewport texture
+    /// after a material edit at an unchanged orbit. Set together
+    /// with the other snapshots on attempt.
+    viewport_last_material_color: Option<[u32; 4]>,
+    /// Lazily created Luau `ScriptHost` for the Assets-tab Script
+    /// panel (see `dabi_editor::execute_script_request`). Owned
+    /// **here**, outside `editor` state: `ScriptHost` owns a Lua
+    /// state plus a world-worker thread and is not `Clone`. Created
+    /// on the first run request (never at startup, so a host-setup
+    /// failure cannot block the shell) and reused across runs.
+    script_host: Option<dabi_script::ScriptHost>,
 }
 
 /// Snapshot of what the viewport draw depends on besides orbit and
@@ -359,6 +379,8 @@ impl EditorInner {
             last_instant: None,
             viewport_last_pie_world: None,
             viewport_last_camera_target: None,
+            viewport_last_material_color: None,
+            script_host: None,
         }
     }
 
@@ -374,7 +396,10 @@ impl EditorInner {
     /// Re-render the viewport texture iff the orbit angles, **the
     /// loaded model**, **the mesh node's transform**, the
     /// **animation playback snapshot**, the **PIE world
-    /// snapshot**, or the **frozen fit centre**
+    /// snapshot**, the **viewport material color** (live-derived
+    /// via `dabi_editor::live_base_color`, bits via
+    /// `dabi_editor::viewport_material_color_bits`), or the
+    /// **frozen fit centre**
     /// (`EditorState::camera_target`) changed since the last
     /// attempt: bits comparisons
     /// on `yaw`/`pitch`, `EditorState::model_generation`, the mesh
@@ -465,12 +490,28 @@ impl EditorInner {
             None => [0, 0, 0, 0],
         };
         let camera_target_unchanged = self.viewport_last_camera_target == Some(camera_target);
+        // Material-color snapshot: live color bits from the loaded
+        // scene (see the field docs). An Inspector material edit
+        // changes this without touching orbit/generation/transform,
+        // so it must gate the refresh on its own. Pure helper:
+        // `dabi_editor::material_color_bits_unchanged` (bit-pattern
+        // compare of the live-derived color).
+        let material_color = self
+            .document
+            .loaded
+            .as_ref()
+            .map(dabi_editor::viewport_material_color_bits);
+        let material_color_unchanged = match material_color {
+            Some(current) => self.viewport_last_material_color == Some(current),
+            None => false,
+        };
         if self.viewport_last_bits == Some(bits)
             && self.viewport_last_generation == Some(generation)
             && self.viewport_last_playback == Some(playback)
             && transform_unchanged
             && pie_unchanged
             && camera_target_unchanged
+            && material_color_unchanged
         {
             return;
         }
@@ -482,6 +523,7 @@ impl EditorInner {
         self.viewport_last_playback = Some(playback);
         self.viewport_last_pie_world = pie_world;
         self.viewport_last_camera_target = Some(camera_target);
+        self.viewport_last_material_color = material_color;
         if let Some((translation, world_cols)) = snapshot {
             self.viewport_last_translation = Some(translation);
             self.viewport_last_world = Some(world_cols);
@@ -494,6 +536,12 @@ impl EditorInner {
                 return;
             };
             let mesh = loaded.viewport_mesh();
+            // Live-derived draw color (E15): re-derived from
+            // `scene.materials[mesh.material]` every refresh, with
+            // the load-time cached `loaded.base_color` only as the
+            // no-material fallback — so Inspector material edits
+            // show without a model reload.
+            let base_color = dabi_editor::live_base_color(loaded);
             // Frame-start snapshot (this refresh runs before the UI
             // pass): the posed texture therefore applies the clip/
             // time from the previous frame's UI advance (1-frame lag).
@@ -524,14 +572,14 @@ impl EditorInner {
                     mesh,
                     &joint_matrices,
                     mvp,
-                    loaded.base_color,
+                    base_color,
                     VIEWPORT_WIDTH,
                     VIEWPORT_HEIGHT,
                 ),
                 Some((mvp, None)) => mesh_renderer.render_mesh_texture(
                     mesh,
                     mvp,
-                    loaded.base_color,
+                    base_color,
                     VIEWPORT_WIDTH,
                     VIEWPORT_HEIGHT,
                 ),
@@ -569,7 +617,7 @@ impl EditorInner {
                                 mesh,
                                 &joint_matrices,
                                 mvp,
-                                loaded.base_color,
+                                base_color,
                                 VIEWPORT_WIDTH,
                                 VIEWPORT_HEIGHT,
                             )
@@ -577,7 +625,7 @@ impl EditorInner {
                         None => mesh_renderer.render_mesh_texture(
                             mesh,
                             mvp,
-                            loaded.base_color,
+                            base_color,
                             VIEWPORT_WIDTH,
                             VIEWPORT_HEIGHT,
                         ),
@@ -731,6 +779,7 @@ fn encode_clear_and_egui(
 /// Returns `Err` only on internal invariant failure (state/renderer
 /// missing right after lazy init), which the platform turns into a
 /// loop exit with that error.
+#[allow(clippy::too_many_lines)] // frame pipeline (init → PIE/script flags → refresh → UI → present) reads top-to-bottom in one place
 fn draw_frame(
     shared: &Rc<RefCell<EditorInner>>,
     ctx: &DrawContext,
@@ -756,9 +805,19 @@ fn draw_frame(
             editor,
             pie,
             document,
+            script_host,
             ..
         } = &mut *inner;
         dabi_editor::handle_pie_requests(editor, pie, &document.loaded);
+        // 1b) Consume the previous UI pass's Assets-script Run flag
+        // (same 1-frame pattern as PIE above: the flag was set
+        // after the UI pass that drew the Run button, and runs
+        // here at frame start, so status/logs land in this frame's
+        // UI). The ScriptHost (owned in `inner.script_host`, never
+        // in `EditorState`) is created lazily inside
+        // `execute_script_request` on first use; the script's world
+        // is its own, separate from the editor scene and PIE.
+        let _ran = dabi_editor::handle_script_run_request(editor, script_host);
     }
     // 2) PIE physics step, before the viewport refresh below so
     // this frame's texture already shows the stepped pose. dt

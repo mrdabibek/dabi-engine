@@ -184,7 +184,9 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | Runtime audio playback (mixer→ring→cpal sink) | VERIFIED (offline) / sink UNVERIFIED | smoke audio fields 0/0 on Box; rate-mismatch → NullSink fallback documented; never played a sound in tests |
 | `dabi export --bundle` (runtime binary copy) | VERIFIED | bundled binary smoke on pak 52549 (agent manual runs); locate-fail writes nothing; not a stripped release |
 
-Workspace gate: 829 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Editor material inspector + script panel | VERIFIED (headless logic) | material edits journal-integrated + live viewport color; script run via ScriptHost (separate world documented), logs in UI |
+
+Workspace gate: 840 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -193,7 +195,8 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Editor material inspector (base-color editing via journal) + editor script
-panel (run .luau via ScriptHost, logs in UI) — one sequential agent.
-GPU ASTC upload remains blocked (no ARM device; emulator translation only).
-Windowed runtime still needs user-desktop confirmation.
+Multi-mesh rendering (editor + runtime draw every mesh with per-node world
+pose; `NodeData.skin` stored by GLB importer) — next slice, then viewport
+gizmo-lite (axis drag handles). GPU ASTC upload remains blocked (no ARM
+device; emulator translation only). Windowed runtime still needs
+user-desktop confirmation.

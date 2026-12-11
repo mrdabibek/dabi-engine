@@ -33,6 +33,10 @@ dabi_math = { path = "../dabi_math" }
 # section in `src/lib.rs`).
 dabi_ecs = { path = "../dabi_ecs" }
 dabi_physics = { path = "../dabi_physics" }
+# Tier 6 -> Tier 3 (`dabi_script`): Assets-tab script panel runs
+# `.luau` files through a lazily-created sandboxed `ScriptHost`
+# owned by the windowed host (`main.rs`), never by `EditorState`.
+dabi_script = { path = "../dabi_script" }
 dabi_input = { path = "../dabi_input", features = ["winit"] }
 serde.workspace = true
 serde_json.workspace = true
