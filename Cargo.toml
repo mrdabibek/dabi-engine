@@ -21,6 +21,7 @@ members = [
     "crates/dabi_input",
     "crates/dabi_jobs",
     "samples/asset_gallery",
+    "samples/action_3d",
 ]
 
 [workspace.package]

@@ -7,8 +7,10 @@
 //!   model at `--model` (default `fixtures/glb/Box.glb` relative to
 //!   the current working directory) is loaded before the window loop
 //!   and rendered into the egui viewport (fixed 640x480 texture,
-//!   drag-to-orbit; re-rendered only when the orbit angles, the
-//!   loaded model, or the mesh node's world transform change).
+//!   drag-to-orbit plus WASD/arrow keyboard orbit with `R` reset
+//!   via `dabi_input` translation; re-rendered only when the orbit
+//!   angles, the loaded model, or the mesh node's world transform
+//!   change).
 //!   The Assets tab starts in that model's parent directory
 //!   (`fixtures/glb` for the default), refreshed
 //!   once at startup; clicking an entry loads that `.glb` in place.
@@ -656,6 +658,14 @@ fn run_window(model_path: &Path) -> Result<(), String> {
         move |ctx: &DrawContext| draw_frame(&draw_shared, ctx, &draw_exit_flag),
         move |event: &winit::event::WindowEvent, window: &Window| {
             let mut inner = events_shared.borrow_mut();
+            // Feed `dabi_input` first: translated keyboard/mouse/
+            // focus events accumulate in the editor input state and
+            // are consumed by the next draw (`draw_editor_ui`'s
+            // keyboard orbit + `begin_frame`). egui-winit still
+            // receives the raw event below exactly as before.
+            if let Some(input_event) = dabi_input::translate::translate_window_event(event) {
+                inner.editor.input.feed(input_event);
+            }
             inner.ensure_egui_state(window);
             if let Some(state) = inner.egui_state.as_mut() {
                 let response = state.on_window_event(window, event);

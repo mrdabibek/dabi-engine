@@ -1,0 +1,18 @@
+[package]
+name = "action_3d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi sample (Tier 6 app): headless third-person physics+script sim"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_ecs = { path = "../../crates/dabi_ecs" }
+dabi_physics = { path = "../../crates/dabi_physics" }
+dabi_input = { path = "../../crates/dabi_input" }
+dabi_script = { path = "../../crates/dabi_script" }
+dabi_math = { path = "../../crates/dabi_math" }

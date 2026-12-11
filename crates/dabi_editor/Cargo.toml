@@ -19,6 +19,7 @@ dabi_import = { path = "../dabi_import" }
 dabi_render = { path = "../dabi_render" }
 dabi_asset_types = { path = "../dabi_asset_types" }
 dabi_math = { path = "../dabi_math" }
+dabi_input = { path = "../dabi_input", features = ["winit"] }
 wgpu.workspace = true
 winit.workspace = true
 egui.workspace = true

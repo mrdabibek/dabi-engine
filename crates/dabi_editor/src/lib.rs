@@ -51,7 +51,8 @@
 //!   transform change ([`EditorState::model_generation`] plus the
 //!   host's transform snapshot; per-change cost: new texture +
 //!   pipeline via `dabi_render::draw_mesh` + egui texture registration —
-//!   see `main.rs`); orbiting is drag-only in v1 (no wheel zoom/pan).
+//!   see `main.rs`); orbiting is by drag or keyboard (WASD/arrows,
+//!   `R` resets — see [`apply_keyboard_orbit`]; no wheel zoom/pan).
 //! - **Asset browser (v1 limits)**: GLB files only, no thumbnails, no
 //!   delete/rename; the asset directory is manual text (hosts seed it
 //!   from the initial model path, then the user edits it in the tab).
@@ -115,6 +116,7 @@ use dabi_asset_types::{
     AnimClip, AnimOutputs, AnimPath, AnimSampler, CanonicalScene, Interpolation, MeshData,
     NodeData, SkinData,
 };
+use dabi_input::{Control, InputMap, InputState};
 use dabi_math::{EulerRot, Mat4, Quat, Transform3, Vec3};
 
 /// Default viewport orbit yaw (radians), matching the sample fit
@@ -226,6 +228,15 @@ pub struct EditorState {
     /// in seconds); advanced per frame by [`advance_playback`] from
     /// `draw_editor_ui` using egui's `predicted_dt`.
     pub playback: PlaybackState,
+    /// Keyboard input state for viewport orbit (see
+    /// [`default_editor_map`] / [`apply_keyboard_orbit`]). The
+    /// windowed host feeds translated winit events into it from its
+    /// events closure (between presented frames);
+    /// [`draw_editor_ui`] consumes it once per presented frame and
+    /// then calls `begin_frame` to close that frame's edge sets.
+    /// Pure UI-boundary state, like the rest of this struct: no
+    /// window/GPU handles live here.
+    pub input: InputState,
 }
 
 /// Animation playback transport state. Pure data (seconds + indices);
@@ -277,6 +288,7 @@ impl EditorState {
             model_generation: 0,
             dock_state: initial_dock_state(),
             playback: PlaybackState::default(),
+            input: InputState::new(default_editor_map()),
         }
     }
 
@@ -319,6 +331,94 @@ pub fn apply_orbit_drag(state: &mut EditorState, dx: f32, dy: f32) {
     let pi = core::f32::consts::PI;
     state.yaw = (state.yaw + dx * 0.01 + pi).rem_euclid(two_pi) - pi;
     state.pitch = (state.pitch + dy * 0.01).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+}
+
+/// Per-frame keyboard-orbit step in drag-pixel equivalents:
+/// [`apply_orbit_drag`] turns each pixel into 0.01 rad, so 3.0
+/// equals 0.03 rad per presented frame while a key is held
+/// (frame-rate dependent by design in v1 — the editor repaints
+/// continuously; no `dt` scaling yet).
+pub const KEYBOARD_ORBIT_STEP: f32 = 3.0;
+
+/// The editor's default keyboard map: context `"editor"` (active)
+/// with `orbit_left` bound to the `ArrowLeft` and `A` keys,
+/// `orbit_right` to `ArrowRight` and `D`, `orbit_up` to `ArrowUp`
+/// and `W`, `orbit_down` to `ArrowDown` and `S`, and `reset_view`
+/// to `R`. Physical keys ([`dabi_input::KeyCode`]) are
+/// layout-independent positions, so WASD means the W/A/S/D
+/// *positions* on any layout.
+///
+/// # Panics
+/// Panics if a static binding fails on the fresh map — impossible
+/// by construction (see the `expect` comments in the body); a
+/// panic here means this function's own invariant broke.
+#[must_use]
+pub fn default_editor_map() -> InputMap {
+    let mut map = InputMap::new();
+    // These binds are infallible by construction (fresh map, a
+    // just-created context, distinct controls per action), so an
+    // `expect` here can only fire if this fn itself is broken —
+    // preferable to a silently missing binding.
+    let ctx = map
+        .add_context("editor")
+        .expect("fresh map: editor context is new");
+    let key = |code: dabi_input::KeyCode| Control::Key(code);
+    for (action, code) in [
+        ("orbit_left", dabi_input::KeyCode::ArrowLeft),
+        ("orbit_left", dabi_input::KeyCode::A),
+        ("orbit_right", dabi_input::KeyCode::ArrowRight),
+        ("orbit_right", dabi_input::KeyCode::D),
+        ("orbit_up", dabi_input::KeyCode::ArrowUp),
+        ("orbit_up", dabi_input::KeyCode::W),
+        ("orbit_down", dabi_input::KeyCode::ArrowDown),
+        ("orbit_down", dabi_input::KeyCode::S),
+        ("reset_view", dabi_input::KeyCode::R),
+    ] {
+        map.bind(ctx, action, key(code))
+            .expect("fresh map: static editor bindings do not conflict");
+    }
+    map.set_active_context("editor")
+        .expect("editor context was just created");
+    map
+}
+
+/// Apply one presented frame of keyboard orbit to `state`'s
+/// yaw/pitch: held `orbit_left`/`orbit_right`/`orbit_up`/
+/// `orbit_down` actions move the angles by
+/// [`KEYBOARD_ORBIT_STEP`] drag-pixel equivalents (0.03 rad) each
+/// through [`apply_orbit_drag`] (so yaw wrap and pitch clamp are
+/// shared with drag orbit); a `reset_view` just-pressed edge then
+/// restores [`DEFAULT_YAW`]/[`DEFAULT_PITCH`] (reset wins over a
+/// same-frame held orbit key).
+///
+/// Frame lifecycle: this consumes edges accumulated since the last
+/// presented frame (hosts feed translated events between draws and
+/// [`draw_editor_ui`] calls this once per frame). The *caller*
+/// closes the frame with `state.input.begin_frame()` afterwards —
+/// [`draw_editor_ui`] does exactly that — so `reset_view` fires
+/// once per physical press, not once per frame while held.
+pub fn apply_keyboard_orbit(state: &mut EditorState) {
+    let mut dx = 0.0_f32;
+    let mut dy = 0.0_f32;
+    if state.input.is_down("orbit_left") {
+        dx -= KEYBOARD_ORBIT_STEP;
+    }
+    if state.input.is_down("orbit_right") {
+        dx += KEYBOARD_ORBIT_STEP;
+    }
+    if state.input.is_down("orbit_up") {
+        dy += KEYBOARD_ORBIT_STEP;
+    }
+    if state.input.is_down("orbit_down") {
+        dy -= KEYBOARD_ORBIT_STEP;
+    }
+    if dx != 0.0 || dy != 0.0 {
+        apply_orbit_drag(state, dx, dy);
+    }
+    if state.input.just_pressed("reset_view") {
+        state.yaw = DEFAULT_YAW;
+        state.pitch = DEFAULT_PITCH;
+    }
 }
 
 /// Bounds-centred orbit fit shared by [`orbit_mvp`] (mesh-local
@@ -1726,6 +1826,20 @@ pub fn draw_editor_ui(
     if let Some(loaded) = loaded.as_ref() {
         advance_playback(state, &loaded.scene, dt);
     }
+    // Keyboard orbit before the viewport tab renders below: events
+    // fed between presented frames (windowed host's events closure)
+    // take effect in this frame's orbit state. The host's viewport
+    // texture refresh keys off the yaw/pitch bits at the *next*
+    // frame start — the same 1-frame path drag orbit and transport
+    // edits already take, visible immediately under busy repaint.
+    apply_keyboard_orbit(state);
+    // Frame lifecycle close: events arrive between presented frames
+    // (events-then-redraw in `run_windowed_full`), so the
+    // just-pressed/released edges accumulated since the last draw
+    // were just consumed by `apply_keyboard_orbit` and are cleared
+    // here. Clearing at draw *start* would erase those edges
+    // (e.g. `reset_view`) before they are ever read.
+    state.input.begin_frame();
     ctx.request_repaint();
     ctx.root_ui(|ui| {
         // The viewer holds `&mut EditorState` while `DockArea` holds
@@ -2157,6 +2271,90 @@ mod tests {
             "wrapped yaw must be near -PI, got {}",
             state.yaw
         );
+    }
+
+    #[test]
+    fn default_editor_map_binds_orbit_and_reset_keys() {
+        use dabi_input::{InputEvent, KeyCode};
+        assert_eq!(
+            EditorState::new().input.active_context_name(),
+            Some("editor")
+        );
+        // Each action is down via *either* of its two controls.
+        for (key, action) in [
+            (KeyCode::ArrowLeft, "orbit_left"),
+            (KeyCode::A, "orbit_left"),
+            (KeyCode::ArrowRight, "orbit_right"),
+            (KeyCode::D, "orbit_right"),
+            (KeyCode::ArrowUp, "orbit_up"),
+            (KeyCode::W, "orbit_up"),
+            (KeyCode::ArrowDown, "orbit_down"),
+            (KeyCode::S, "orbit_down"),
+        ] {
+            let mut state = EditorState::new();
+            state.input.feed(InputEvent::KeyPressed(key));
+            assert!(state.input.is_down(action), "{action} via {key:?}");
+            assert!(
+                state.input.just_pressed(action),
+                "{action} edge via {key:?}"
+            );
+        }
+        let mut state = EditorState::new();
+        state.input.feed(InputEvent::KeyPressed(KeyCode::R));
+        assert!(state.input.is_down("reset_view"));
+        assert!(state.input.just_pressed("reset_view"));
+    }
+
+    #[test]
+    fn apply_keyboard_orbit_moves_resets_and_consumes_edges() {
+        use dabi_input::{InputEvent, KeyCode};
+        // One simulated presented frame, in the host's cadence:
+        // events fed between draws are consumed by
+        // `apply_keyboard_orbit`, then `begin_frame` closes the
+        // frame (what draw_editor_ui does every frame).
+        fn frame(state: &mut EditorState) {
+            apply_keyboard_orbit(state);
+            state.input.begin_frame();
+        }
+
+        let mut state = EditorState::new();
+        assert_eq!((state.yaw, state.pitch), (DEFAULT_YAW, DEFAULT_PITCH));
+
+        // ArrowLeft held: -0.03 rad/frame, pitch untouched.
+        state.input.feed(InputEvent::KeyPressed(KeyCode::ArrowLeft));
+        frame(&mut state);
+        assert!((state.yaw - 0.67).abs() < 1e-6, "yaw {}", state.yaw);
+        assert_eq!(state.pitch, DEFAULT_PITCH);
+        // Still held next frame (no new event): moves again.
+        frame(&mut state);
+        assert!((state.yaw - 0.64).abs() < 1e-6, "yaw {}", state.yaw);
+        // Released: no further movement.
+        state
+            .input
+            .feed(InputEvent::KeyReleased(KeyCode::ArrowLeft));
+        frame(&mut state);
+        assert!((state.yaw - 0.64).abs() < 1e-6, "yaw {}", state.yaw);
+
+        // W held one frame: pitch +0.03.
+        state.input.feed(InputEvent::KeyPressed(KeyCode::W));
+        frame(&mut state);
+        assert!((state.pitch - 0.53).abs() < 1e-6, "pitch {}", state.pitch);
+        state.input.feed(InputEvent::KeyReleased(KeyCode::W));
+        frame(&mut state);
+
+        // R just-pressed resets to the defaults ...
+        state.yaw = 1.2;
+        state.pitch = -0.3;
+        state.input.feed(InputEvent::KeyPressed(KeyCode::R));
+        frame(&mut state);
+        assert_eq!((state.yaw, state.pitch), (DEFAULT_YAW, DEFAULT_PITCH));
+        // ... exactly once per press: R still held, the edge was
+        // consumed by begin_frame, so the next frame keeps the
+        // manually moved yaw instead of resetting again.
+        state.yaw = 1.0;
+        frame(&mut state);
+        assert_eq!(state.yaw, 1.0);
+        assert_eq!(state.pitch, DEFAULT_PITCH);
     }
 
     #[test]

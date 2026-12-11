@@ -9,5 +9,9 @@ description = "Dabi Engine input: action maps, contexts, rebinding (Tier 1)"
 [lints]
 workspace = true
 
+[features]
+winit = ["dep:winit"]
+
 [dependencies]
 thiserror.workspace = true
+winit = { workspace = true, optional = true }

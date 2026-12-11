@@ -17,4 +17,6 @@ dabi_asset_types = { path = "../../crates/dabi_asset_types" }
 dabi_import = { path = "../../crates/dabi_import" }
 dabi_render = { path = "../../crates/dabi_render" }
 dabi_math = { path = "../../crates/dabi_math" }
+dabi_input = { path = "../../crates/dabi_input", features = ["winit"] }
+winit.workspace = true
 pollster.workspace = true

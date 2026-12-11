@@ -180,11 +180,13 @@ version = "0.1.0"
 dependencies = [
  "dabi_asset_types",
  "dabi_import",
+ "dabi_input",
  "dabi_math",
  "dabi_platform",
  "dabi_render",
  "pollster",
  "wgpu",
+ "winit",
 ]
 
 [[package]]
@@ -712,6 +714,7 @@ version = "0.1.0"
 dependencies = [
  "dabi_asset_types",
  "dabi_import",
+ "dabi_input",
  "dabi_math",
  "dabi_platform",
  "dabi_render",
@@ -741,6 +744,14 @@ version = "0.1.0"
 
 [[package]]
 name = "dabi_input"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "winit",
+]
+
+[[package]]
+name = "dabi_jobs"
 version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",

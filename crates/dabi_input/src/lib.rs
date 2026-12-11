@@ -1,10 +1,11 @@
 //! Dabi Engine input (Tier 1): platform-agnostic action maps over
 //! abstract events.
 //!
-//! This crate deliberately does **not** depend on `winit` or
-//! `dabi_platform`. Platform translation (turning winit events into
-//! [`InputEvent`]s, including OS key-repeat handling) is a later slice.
-//! Callers feed [`InputEvent`]s into [`InputState::feed`], call
+//! By default this crate does **not** depend on `winit` or
+//! `dabi_platform`. The optional `winit` feature enables the
+//! `translate` module (winit `WindowEvent` -> [`InputEvent`]
+//! translation over a documented subset of keys/buttons). Callers
+//! feed [`InputEvent`]s into [`InputState::feed`], call
 //! [`InputState::begin_frame`] once per frame to clear edge sets, and
 //! query named actions/axes.
 //!
@@ -53,8 +54,11 @@
 //!
 //! # Limitations (v1)
 //!
-//! No gamepad, touch, gesture, or analog sources yet, and no winit
-//! translation. The extension point is [`Control`] (new source kinds)
+//! No gamepad, touch, gesture, or analog sources yet. The optional
+//! `winit` translation (feature `winit`) covers only the key/button
+//! subset documented in the `translate` module; unmapped platform
+//! events yield `None` there. The extension point is [`Control`]
+//! (new source kinds)
 //! and [`InputEvent`] (new event kinds); adding variants is a breaking
 //! change for downstream exhaustive matches and will be done
 //! deliberately when a platform-translation slice needs a variant.
@@ -62,6 +66,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
+
+#[cfg(feature = "winit")]
+pub mod translate;
 
 /// Abstract keyboard key. A deliberately small subset for this slice;
 /// variants may be added freely as platform translation needs them.
@@ -79,6 +86,8 @@ pub enum KeyCode {
     E,
     /// `F` key.
     F,
+    /// `R` key.
+    R,
     /// `W` key.
     W,
     /// `S` key.

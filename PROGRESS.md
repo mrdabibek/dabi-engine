@@ -133,7 +133,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | `dabi_input` action maps (Tier 1) | VERIFIED (scoped) | 21 tests: chords/axes/contexts/rebind-conflicts/focus-lost |
 | CLI `inspect` + `new` | VERIFIED | Fox inspect lead-verified (1 skin/3 anims/1728v); new project scaffold+scene load tests |
 
-Workspace gate: 545 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| `dabi_jobs` scoped pool v1 | VERIFIED (scoped) | 10 tests + doctest, 3× repeat-stable; structured scope, cooperative cancel, inline-after-shutdown |
+| winit→input translation + WASD orbit (editor/gallery) | VERIFIED (headless) | feature-gated translator (26 tests winit mode); windowed runtime IMPLEMENTED-UNVERIFIED |
+
+Workspace gate: 566 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -142,7 +145,8 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-`dabi_jobs` scoped thread-pool first slice + winit→input translation
-(feature-gated in `dabi_input`) wired to editor/gallery WASD orbit — parallel.
-GPU ASTC upload remains blocked (no Android device). Windowed runtime still
-needs user-desktop confirmation.
+Editor save-scene workflow (edited CanonicalScene → `.dabiscene` via
+`dabi_scene`, reloadable) + `action_3d` headless gameplay sim sample
+(input→physics→ECS→script composition) — parallel. GPU ASTC upload remains
+blocked (no Android device). Windowed runtime still needs user-desktop
+confirmation.
