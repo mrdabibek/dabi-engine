@@ -1061,6 +1061,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dabi_net"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "dabi_physics"
 version = "0.1.0"
 dependencies = [

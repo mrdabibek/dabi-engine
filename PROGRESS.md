@@ -224,7 +224,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | UI caret movement (Home/End/Delete/click-position) | VERIFIED (headless) | unicode char-index cursor; click-position via prefix shaping |
 | CLI `run` + release strip | VERIFIED | release runtime 12MB vs 289MB debug (lead-verified sizes) |
 
-Workspace gate: 1043 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Gizmo placement fix (fit-only MVP) | VERIFIED (headless) | regression test: translated-node origin projects centre (400,300) vs old double-transform (2512,300) |
+| `dabi_net` first slice (UDP transport + PacketSim + reliable lane) | VERIFIED (scoped) | 31 tests; virtual-time E2E 50/50 in-order under 2% loss; contiguous-ack bug found+fixed during slice |
+
+Workspace gate: 1077 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,

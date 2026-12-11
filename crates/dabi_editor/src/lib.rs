@@ -1634,16 +1634,32 @@ pub const GIZMO_AXIS_MIN_LENGTH: f32 = 0.1;
 pub const GIZMO_HIT_TOLERANCE: f32 = 6.0;
 
 /// Host-supplied gizmo placement for one frame: the primary mesh
-/// draw's MVP, the mesh-node origin in world space, and the arrow
-/// length in world units. The Viewport tab projects the origin and
-/// the three world-axis tips through `mvp` onto the displayed
-/// image rect (see [`project_to_screen`]) and draws/drags along
-/// **world** axes (v1: local-axis gizmo needs the node rotation and
-/// is deferred). `None` (smoke/headless/no texture) draws nothing.
+/// draw's FIT-ONLY matrix, the mesh-node origin in world space,
+/// and the arrow length in world units.
+///
+/// **Projection contract:** [`MeshDraw::fit_mvp`] is the
+/// projection/view/fit matrix only (`P * T(0,0,-2.4) * R * S *
+/// T(-centre)`, WITHOUT any node's world transform; per draw
+/// `mvp == fit_mvp * world`). The Viewport tab feeds
+/// **world-space** points (the node origin and the three
+/// world-axis tips) into [`project_to_screen`] with this
+/// fit-only matrix, so the node world transform is applied
+/// exactly once. (Feeding the full `fit * world` MVP instead
+/// would apply the node world twice and offset the gizmo for
+/// every non-identity-world node; identity-world nodes like the
+/// Box fixture were unaffected, which is why the double-apply
+/// only showed on translated/rotated nodes in a real window.)
+/// The tab then draws/drags along **world** axes (v1: local-axis
+/// gizmo needs the node rotation and is deferred). `None`
+/// (smoke/headless/no texture) draws nothing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GizmoContext {
-    /// `fit * world` MVP of the primary mesh node.
-    pub mvp: Mat4,
+    /// FIT-ONLY matrix of the primary draw (`MeshDraw::fit_mvp`):
+    /// projection * view * fit scale/centre, WITHOUT the node
+    /// world. Project world-space points through it (see the
+    /// struct docs) — never substitute the full `fit * world`
+    /// [`MeshDraw::mvp`].
+    pub fit_mvp: Mat4,
     /// Mesh-node origin in world space (world matrix col 3).
     pub origin_world: [f32; 3],
     /// Arrow length in world units along each axis.
@@ -1652,11 +1668,20 @@ pub struct GizmoContext {
 
 /// Derive the [`GizmoContext`] for the primary draw of `draws`
 /// (the entry with `mesh_index == loaded.mesh_index`, else the
-/// first): its MVP, its world translation (col 3), and an axis
-/// length of [`GIZMO_AXIS_LENGTH_FRACTION`] × the primary mesh's
+/// first): its **fit-only** matrix ([`MeshDraw::fit_mvp`], NOT
+/// the full `fit * world` [`MeshDraw::mvp`] — the Viewport tab
+/// projects world-space points through it, so carrying the full
+/// MVP would apply the node world twice; see [`GizmoContext`]),
+/// its world translation (col 3), and an axis length of
+/// [`GIZMO_AXIS_LENGTH_FRACTION`] × the primary mesh's
 /// world-bounds max extent (see [`world_bounds`]), floored at
 /// [`GIZMO_AXIS_MIN_LENGTH`] (also the value for a missing mesh or
 /// a non-finite extent). `None` when there are no draws.
+///
+/// Built from PIE draws the context is likewise well-formed (the
+/// PIE batch carries its own pie-bounds fit), but the Viewport
+/// tab skips the gizmo entirely while PIE is active, so it is
+/// never drawn then.
 #[must_use]
 pub fn gizmo_context_for_primary_draw(
     loaded: &LoadedScene,
@@ -1683,7 +1708,7 @@ pub fn gizmo_context_for_primary_draw(
                 }
             });
     Some(GizmoContext {
-        mvp: primary.mvp,
+        fit_mvp: primary.fit_mvp,
         origin_world: [cols[12], cols[13], cols[14]],
         axis_length,
     })
@@ -1698,6 +1723,12 @@ pub fn gizmo_context_for_primary_draw(
 /// `y = max.y - (ndc.y*0.5+0.5)*height` — so `+X` NDC is screen
 /// right and `+Y` NDC is screen **up** (smaller `y`). Points
 /// outside NDC `[-1, 1]` still project (no clipping).
+///
+/// `mvp` must be composed for the points being projected: for
+/// WORLD-space points it must be a fit-only matrix (no node
+/// world factor), e.g. [`GizmoContext::fit_mvp`] — passing a
+/// full `fit * world` MVP with world points would apply the
+/// node world twice (see [`GizmoContext`]).
 ///
 /// **Orientation assumption (unverified without a GUI window):**
 /// this mapping assumes the viewport texture appears upright in
@@ -2209,6 +2240,20 @@ pub struct MeshDraw {
     /// `fit * world`: the union-fit MVP for this mesh (see
     /// [`viewport_mesh_worlds`]).
     pub mvp: Mat4,
+    /// The FIT-ONLY matrix behind [`Self::mvp`]: the union orbit
+    /// fit itself (`P * T(0,0,-2.4) * R_yxz * S(fit) *
+    /// T(-centre)` over the union bounds — see
+    /// [`orbit_mvp_bounds_centered`]), WITHOUT this node's
+    /// `world`. Identical for every draw in a batch (computed
+    /// once per [`compute_mesh_draws`] call), so
+    /// `fit_mvp * world == mvp` holds per draw, and world-space
+    /// points (the gizmo origin/tips) project correctly through
+    /// `fit_mvp` alone (see [`GizmoContext`] — feeding them the
+    /// full `mvp` would apply `world` twice). On the PIE path the
+    /// fit covers the PIE-union bounds instead; the documented
+    /// `mvp == fit_mvp * world` identity holds there too (with
+    /// `world` the PIE world for the PIE-conditioned entry).
+    pub fit_mvp: Mat4,
     /// GPU skin matrices for this mesh's node-resolved skin
     /// (`node.skin`), when the mesh carries skinning data and the
     /// node's skin resolves; else `None` (plain pipeline).
@@ -2382,6 +2427,7 @@ fn compute_mesh_draws(
                 node_index,
                 world,
                 mvp: fit * world,
+                fit_mvp: fit,
                 skin,
                 base_color: mesh_draw_base_color(scene, loaded, mesh_index),
             }
@@ -2447,19 +2493,22 @@ pub fn viewport_mesh_worlds(
 
 /// Deterministic bit-pattern signature of a [`MeshDraw`] batch: the
 /// windowed host's multi-mesh refresh key. Concatenates, per draw in
-/// order, the mesh/node indices, world and MVP column bits, base
-/// colour bits, and skin presence/length/matrix bits — so ANY change
-/// to any drawn mesh's transform, colour, or pose (including a
-/// non-primary mesh node's Inspector edit or animation) changes the
-/// signature, while an unchanged frame reproduces it exactly
-/// (`NaN` components compare by bits, like the other snapshots).
-/// Pure; unit-tested.
+/// order, the mesh/node indices, world, MVP, and fit-only matrix
+/// column bits, base colour bits, and skin presence/length/matrix
+/// bits — so ANY change to any drawn mesh's transform, colour, or
+/// pose (including a non-primary mesh node's Inspector edit or
+/// animation, and any orbit/fit change) changes the signature,
+/// while an unchanged frame reproduces it exactly (`NaN`
+/// components compare by bits, like the other snapshots). Pure;
+/// unit-tested.
 #[must_use]
 pub fn draws_signature(draws: &[MeshDraw]) -> Vec<u32> {
     fn as_u32(value: usize) -> u32 {
         u32::try_from(value).unwrap_or(u32::MAX)
     }
-    let mut signature = Vec::with_capacity(1 + draws.len() * 42);
+    // Per draw: 2 indices + 16 world + 16 mvp + 16 fit_mvp + 4
+    // colour bits, plus skin header/matrices handled below.
+    let mut signature = Vec::with_capacity(1 + draws.len() * 58);
     signature.push(as_u32(draws.len()));
     for draw in draws {
         signature.push(as_u32(draw.mesh_index));
@@ -2469,6 +2518,7 @@ pub fn draws_signature(draws: &[MeshDraw]) -> Vec<u32> {
         });
         signature.extend(draw.world.to_cols_array().map(f32::to_bits));
         signature.extend(draw.mvp.to_cols_array().map(f32::to_bits));
+        signature.extend(draw.fit_mvp.to_cols_array().map(f32::to_bits));
         signature.extend(draw.base_color.map(f32::to_bits));
         match &draw.skin {
             None => signature.push(0),
@@ -7129,8 +7179,11 @@ fn finish_active_viewport_drag(state: &mut EditorState, doc: &mut SceneDocument)
 /// Draw the primary mesh node's world-axis gizmo over the
 /// viewport image and apply any axis drags: projects the origin
 /// and the three axis tips (world `+X`/`+Y`/`+Z` at the node
-/// origin, see [`GizmoContext`]) through [`project_to_screen`]
-/// onto `image_rect`, draws each arrow (segment + arrowhead;
+/// origin, see [`GizmoContext`]) through the context's FIT-ONLY
+/// matrix (`gizmo.fit_mvp`, so each world point's node transform
+/// is applied once — see [`GizmoContext`]'s projection contract)
+/// via [`project_to_screen`] onto `image_rect`, draws each arrow
+/// (segment + arrowhead;
 /// hovered axis thicker), and registers a `Sense::drag` interact
 /// per axis over the segment's bounding rect expanded by
 /// [`GIZMO_HIT_TOLERANCE`]. A dragged axis projects the pointer
@@ -7177,7 +7230,7 @@ fn draw_gizmo_and_apply_drag(
     const ARROWHEAD_SIDE: f32 = 0.5;
     const ARROWHEAD_LEN: f32 = 8.0;
 
-    let Some(origin) = project_to_screen(&gizmo.mvp, gizmo.origin_world, image_rect) else {
+    let Some(origin) = project_to_screen(&gizmo.fit_mvp, gizmo.origin_world, image_rect) else {
         return false;
     };
     let mut tips: [Option<egui::Pos2>; 3] = [None, None, None];
@@ -7188,7 +7241,7 @@ fn draw_gizmo_and_apply_drag(
             gizmo.origin_world[1] + world[1] * gizmo.axis_length,
             gizmo.origin_world[2] + world[2] * gizmo.axis_length,
         ];
-        *tip = project_to_screen(&gizmo.mvp, tip_world, image_rect);
+        *tip = project_to_screen(&gizmo.fit_mvp, tip_world, image_rect);
     }
     let hovered = match tips {
         [Some(x), Some(y), Some(z)] => ui
@@ -13538,7 +13591,7 @@ mod tests {
     }
 
     #[test]
-    fn gizmo_context_for_primary_draw_uses_mvp_origin_and_clamped_len() {
+    fn gizmo_context_for_primary_draw_uses_fit_mvp_origin_and_clamped_len() {
         // Real Box: origin at its (identity) node origin, axis
         // length 0.35 * extent-1 world bounds = 0.35.
         let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
@@ -13557,7 +13610,12 @@ mod tests {
             .iter()
             .find(|draw| draw.mesh_index == loaded.mesh_index)
             .expect("primary draw present");
-        assert_eq!(ctx.mvp, primary.mvp);
+        // The context carries the FIT-ONLY matrix, not the full
+        // MVP: `fit_mvp * world == mvp` (Box's node world is the
+        // identity, so here fit and full MVP coincide — the
+        // translated-node regression test below separates them).
+        assert_eq!(ctx.fit_mvp, primary.fit_mvp);
+        assert_eq!(primary.fit_mvp * primary.world, primary.mvp);
         for component in ctx.origin_world {
             assert!(component.abs() < 1e-6, "origin {ctx:?}");
         }
@@ -13579,20 +13637,202 @@ mod tests {
             )],
             MeshData::default(),
         );
+        // Distinct fit-only marker (≠ the stub's full MVP) proves
+        // the context propagates `fit_mvp`, not `mvp`.
+        let stub_fit = Mat4::from_translation(Vec3::new(7.0, 8.0, 9.0));
         let stub_draw = MeshDraw {
             mesh_index: 0,
             node_index: Some(0),
             world: Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)),
             mvp: Mat4::IDENTITY,
+            fit_mvp: stub_fit,
             skin: None,
             base_color: [1.0; 4],
         };
         let clamped = gizmo_context_for_primary_draw(&empty, std::slice::from_ref(&stub_draw))
             .expect("stub draw");
+        assert_eq!(clamped.fit_mvp, stub_fit);
         assert_eq!(clamped.origin_world, [1.0, 2.0, 3.0]);
         assert_eq!(clamped.axis_length, GIZMO_AXIS_MIN_LENGTH);
         // No draws at all -> None.
         assert_eq!(gizmo_context_for_primary_draw(&loaded, &[]), None);
+    }
+
+    #[test]
+    fn gizmo_fit_mvp_projects_translated_node_origin_once() {
+        // Regression (E19): the gizmo context must carry the
+        // FIT-ONLY matrix. Feeding world points through the full
+        // `fit * world` MVP applies the node world twice; for a
+        // node translated to x=5 that flung the projected origin
+        // far outside the image rect (identity-world nodes like
+        // Box were unaffected, which hid the bug). Here auto-fit
+        // centres the union bounds at (5,0,0), so the node origin
+        // must land at the image centre (400,300) of an 800x600
+        // rect — and the OLD full-MVP projection must not.
+        let loaded = synthetic_loaded([5.0, 0.0, 0.0]);
+        let draws = viewport_mesh_worlds(
+            &loaded.scene,
+            &loaded,
+            None,
+            None,
+            0.0,
+            0.0,
+            0.0,
+            480.0 / 360.0,
+        );
+        assert_eq!(draws.len(), 1);
+        let draw = &draws[0];
+        assert_eq!(draw.fit_mvp * draw.world, draw.mvp);
+        let gizmo = gizmo_context_for_primary_draw(&loaded, &draws)
+            .expect("primary draw for translated node");
+        assert_eq!(gizmo.fit_mvp, draw.fit_mvp);
+        assert_eq!(gizmo.origin_world, [5.0, 0.0, 0.0]);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let new_pos = project_to_screen(&gizmo.fit_mvp, gizmo.origin_world, rect)
+            .expect("fit-only origin must be in front of the camera");
+        let new_tip_world = [5.0 + gizmo.axis_length, 0.0, 0.0];
+        let new_tip = project_to_screen(&gizmo.fit_mvp, new_tip_world, rect)
+            .expect("fit-only X tip must be in front of the camera");
+        let old_pos = project_to_screen(&draw.mvp, gizmo.origin_world, rect)
+            .expect("old double-transformed origin is still in front");
+        let old_tip = project_to_screen(&draw.mvp, new_tip_world, rect)
+            .expect("old double-transformed tip is still in front");
+        assert!(
+            rect.contains(new_pos),
+            "fit-only origin must land inside the rect: {new_pos:?}"
+        );
+        assert!(
+            (new_pos.x - 400.0).abs() < 1.0 && (new_pos.y - 300.0).abs() < 1.0,
+            "auto-fit centres (5,0,0) on the image centre: {new_pos:?}"
+        );
+        assert!(
+            rect.contains(new_tip),
+            "fit-only X tip must land inside the rect: {new_tip:?}"
+        );
+        assert!(
+            old_pos.x > rect.max.x,
+            "old double-transformed origin must project outside the rect: {old_pos:?}"
+        );
+        assert!(
+            old_tip.x > rect.max.x,
+            "old double-transformed X tip must project outside the rect: {old_tip:?}"
+        );
+    }
+
+    #[test]
+    fn mesh_draws_fit_mvp_times_world_equals_mvp_for_every_draw() {
+        // Exact composition identity `fit_mvp * world == mvp` for
+        // EVERY draw of every batch (translated single mesh,
+        // rotated+translated mesh, two offset meshes at ±3, and a
+        // PIE batch whose PIE entry's world is the simulated
+        // world), with one batch-identical fit matrix per batch.
+        let rotated = loaded_with(
+            vec![trs_node(
+                "rot",
+                [5.0, 0.0, 0.0],
+                quat_y_90(),
+                [1.0; 3],
+                Some(0),
+                Vec::new(),
+            )],
+            cube_mesh_with_bounds([-0.5; 3], [0.5; 3]),
+        );
+        for loaded in [
+            synthetic_loaded([5.0, 0.0, 0.0]),
+            rotated,
+            two_offset_loaded(),
+        ] {
+            let draws = viewport_mesh_worlds(
+                &loaded.scene,
+                &loaded,
+                None,
+                None,
+                0.0,
+                DEFAULT_YAW,
+                DEFAULT_PITCH,
+                480.0 / 360.0,
+            );
+            assert!(!draws.is_empty(), "batch must not be empty");
+            for draw in &draws {
+                assert_eq!(draw.fit_mvp * draw.world, draw.mvp, "draw {draw:?}");
+                assert_eq!(
+                    draw.fit_mvp, draws[0].fit_mvp,
+                    "fit must be batch-identical"
+                );
+            }
+        }
+        // PIE batch (fit over the PIE bounds; the gizmo context
+        // derived from it is well-formed but never drawn while
+        // PIE is active — see `GizmoContext`).
+        let loaded = synthetic_loaded([5.0, 0.0, 0.0]);
+        let pie = build_pie(&loaded.scene, &loaded).expect("synthetic PIE world builds");
+        let pie_draws = pie_viewport_mesh_draws(
+            &loaded.scene,
+            &loaded,
+            &pie,
+            None,
+            0.0,
+            DEFAULT_YAW,
+            DEFAULT_PITCH,
+            480.0 / 360.0,
+        );
+        assert!(!pie_draws.is_empty(), "PIE batch must not be empty");
+        for draw in &pie_draws {
+            assert_eq!(draw.fit_mvp * draw.world, draw.mvp, "pie draw {draw:?}");
+            assert_eq!(draw.fit_mvp, pie_draws[0].fit_mvp);
+        }
+    }
+
+    #[test]
+    fn draw_editor_ui_with_translated_node_gizmo_runs_without_gpu() {
+        // Draw-executes proof for the migrated context on a
+        // TRANSLATED node (the case the double-apply bug broke):
+        // one headless frame with a fake viewport texture id, no
+        // pointer input — the overlay path must run, and orbit /
+        // journal state must stay untouched.
+        let loaded = synthetic_loaded([5.0, 0.0, 0.0]);
+        let draws = viewport_mesh_worlds(
+            &loaded.scene,
+            &loaded,
+            None,
+            None,
+            0.0,
+            0.0,
+            0.0,
+            480.0 / 360.0,
+        );
+        let gizmo =
+            gizmo_context_for_primary_draw(&loaded, &draws).expect("translated primary draw");
+        let ctx = egui::Context::default();
+        let mut state = EditorState::new();
+        state.yaw = 0.0;
+        state.pitch = 0.0;
+        let mut document = SceneDocument {
+            loaded: Some(loaded),
+        };
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let output = ctx.run_pass(raw_input, |inner_ctx| {
+            draw_editor_ui(
+                inner_ctx,
+                &mut state,
+                &mut document,
+                "Test Adapter (fake) backend=test",
+                Some(egui::TextureId::User(999_005)),
+                Some(&gizmo),
+            );
+        });
+        assert!(!output.shapes.is_empty(), "expected non-empty shapes");
+        output.drop_without_applying_deltas();
+        assert_eq!((state.yaw, state.pitch), (0.0, 0.0));
+        assert_eq!(state.journal.undo_depth(), 0);
+        assert_eq!(state.viewport_drag, None);
     }
 
     #[test]
@@ -13603,7 +13843,11 @@ mod tests {
         // behind-camera origin draws nothing and also cannot
         // panic. Orbit angles and the journal stay untouched.
         let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
-        let mvp = viewport_mvp(
+        // Box's mesh-node world is the identity, so the full
+        // viewport MVP and the fit-only matrix coincide here;
+        // the field is `fit_mvp` per the projection contract
+        // (see `GizmoContext`).
+        let fit_mvp = viewport_mvp(
             &loaded.scene,
             &loaded,
             None,
@@ -13612,7 +13856,7 @@ mod tests {
             480.0 / 360.0,
         );
         let gizmo = GizmoContext {
-            mvp,
+            fit_mvp,
             origin_world: [0.0, 0.0, 0.0],
             axis_length: 0.35,
         };
@@ -13861,9 +14105,13 @@ mod tests {
         // and yaw/pitch stay untouched; release journals
         // exactly one editor.set_rotation entry.
         let loaded = synthetic_loaded([0.0, 0.0, 0.0]);
-        let mvp = viewport_mvp(&loaded.scene, &loaded, None, 0.0, 0.0, 480.0 / 360.0);
+        // Identity node world at the origin: full MVP == fit-only
+        // matrix here (the E18 pointer behaviour is origin-relative
+        // and unchanged by the fit-only migration — see
+        // `GizmoContext`); the field name follows the contract.
+        let fit_mvp = viewport_mvp(&loaded.scene, &loaded, None, 0.0, 0.0, 480.0 / 360.0);
         let gizmo = GizmoContext {
-            mvp,
+            fit_mvp,
             origin_world: [0.0, 0.0, 0.0],
             axis_length: 0.35,
         };
@@ -14575,6 +14823,7 @@ mod tests {
                 node_index: Some(0),
                 world: Mat4::IDENTITY,
                 mvp: Mat4::IDENTITY,
+                fit_mvp: Mat4::IDENTITY,
                 skin: None,
                 base_color: [1.0, 1.0, 1.0, 1.0],
             }

@@ -346,7 +346,9 @@ struct EditorInner {
     viewport_last_draws_signature: Option<Vec<u32>>,
     /// Gizmo placement (`dabi_editor::GizmoContext`) derived from
     /// the most recent refresh's computed draws (primary mesh
-    /// node's MVP/origin/axis length, via
+    /// draw's FIT-ONLY matrix/origin/axis length — the fit matrix
+    /// carries no node world, so world-space origin/tips project
+    /// with the node transform applied once, via
     /// `dabi_editor::gizmo_context_for_primary_draw`): set in
     /// `refresh_viewport_texture` right after the draws are
     /// computed (before the unchanged-signature early return, so
@@ -675,8 +677,10 @@ impl EditorInner {
             }
         });
         let draws_signature = computed_draws.as_deref().map(dabi_editor::draws_signature);
-        // Gizmo placement from this frame's draws (primary mesh
-        // node's MVP + world origin + clamped axis length): set
+        // Gizmo placement from this frame's draws (primary draw's
+        // fit-only matrix + world origin + clamped axis length —
+        // during PIE this derives from the PIE draws, but the
+        // library never draws the gizmo while PIE is active): set
         // before the unchanged gate below so the first frame (and
         // every moved frame) populates it; an unchanged signature
         // re-derives the identical context. Clears with the scene.

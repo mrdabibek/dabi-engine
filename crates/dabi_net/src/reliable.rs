@@ -1,0 +1,596 @@
+//! Reliable-ordered lane over any [`Transport`] (ADR-0014 Decision 1).
+//!
+//! `ReliableChannel<T>` is a decorator: `ReliableChannel<PacketSim<UdpTransport>>`
+//! is the intended stack. It owns the reliable/unreliable send sequence
+//! spaces and talks to the inner transport via `send_with_seq`, so inner
+//! transports used here must honour explicit seq/ack fields (the default
+//! trait impl silently ignores them — see [`Transport::send_with_seq`]).
+//!
+//! Semantics (v1, documented limitations included):
+//! * Header `seq` meaning depends on kind: reliable seq space when
+//!   `PacketKind::Reliable`, unreliable seq space otherwise. Both start at
+//!   0 per sender; the receiver's reliable `expected` starts at 0.
+//! * Header `ack`/`ack_bits` always refer to the **reliable** seq space of
+//!   the packet's sender, with contiguous semantics: `ack` is the highest
+//!   reliable seq *delivered in order* to the application (`expected - 1`;
+//!   the `u32::MAX` sentinel before seq 0 is delivered), and bit `i` of
+//!   `ack_bits` covers buffered seq `ack + 2 + i` for `i` in `0..=30`.
+//!   Contiguous ack is what makes clearing window-slide-proof: a plain
+//!   "latest + 31 behind" bitfield can never ack a seq once the receiver's
+//!   window has slid 32 past it, stranding it unacked forever (observed in
+//!   the E2E test during development). Ack fields are piggybacked on every
+//!   outgoing
+//!   packet, plus pure ack-only packets (kind Reliable, empty payload,
+//!   seq ignored by the receiver) are sent immediately on receipt of any
+//!   reliable data — including duplicates — so a one-way reliable flow
+//!   still clears the sender's unacked set when acks are lost and data is
+//!   retransmitted. Empty reliable payloads are reserved for this marker:
+//!   `send_reliable(dest, &[], _)` sends an ack-only packet and delivers
+//!   nothing.
+//! * Receiver per peer: reliable seqs arriving ahead of `expected` are
+//!   buffered and delivered strictly in order; duplicates (already
+//!   delivered or already buffered) are dropped and counted. Unreliable
+//!   packets are newest-wins: a seq not newer than the last delivered
+//!   unreliable seq from that peer is dropped as stale.
+//! * Sender: `tick(now)` retransmits unacked reliable payloads whose last
+//!   send is at least [`RTO_MS`] old, under the same seq. There is no
+//!   congestion control, no fragmentation (payload bound enforced), and no
+//!   bound on the unacked/buffer maps beyond packet counts the caller
+//!   drives — v1 limits, recorded honestly.
+//! * Callers drive the loop: `tick(now)` + `poll_deliver(now)` each tick,
+//!   draining the inner socket every tick (Probe A drain rule).
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::SocketAddr;
+
+use crate::codec::{
+    MAX_PAYLOAD, NO_ACK_SENTINEL, NetError, PacketHeader, PacketKind, seq_diff, seq_newer,
+};
+use crate::transport::Transport;
+
+/// Retransmission timeout: unacked reliable packets older than this (by
+/// caller-supplied simulated/wall tick time) are resent by
+/// [`ReliableChannel::tick`]. Fixed 100 ms in v1 — note this is below the
+/// 150 ms RTT of the Phase-8 sim preset, so spurious retransmits (harmless:
+/// receiver dedups and re-acks) are expected there.
+pub const RTO_MS: u64 = 100;
+
+/// Counters for a [`ReliableChannel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReliableStats {
+    /// Reliable payloads retransmitted by `tick`.
+    pub retransmits: u64,
+    /// Reliable arrivals dropped as duplicates (already delivered/buffered).
+    pub duplicates_dropped: u64,
+    /// Unreliable arrivals dropped as stale (not newer than last delivered).
+    pub stale_unreliable_dropped: u64,
+    /// Ack-only packets successfully sent.
+    pub ack_only_sent: u64,
+    /// Ack-only packets received (payload empty, kind Reliable).
+    pub ack_only_received: u64,
+    /// Reliable payloads handed to the caller via `poll_deliver`.
+    pub reliable_delivered: u64,
+    /// Unreliable payloads handed to the caller via `poll_deliver`.
+    pub unreliable_delivered: u64,
+    /// Out-of-order reliable arrivals inserted into a reorder buffer.
+    pub buffered_events: u64,
+}
+
+struct Unacked {
+    dest: SocketAddr,
+    payload: Vec<u8>,
+    last_sent_ms: u64,
+}
+
+#[derive(Default)]
+struct PeerState {
+    /// Next reliable seq to deliver in order. Protocol seqs start at 0, so
+    /// `expected - 1` is the contiguous ack (`u32::MAX` sentinel initially).
+    expected: u32,
+    /// Out-of-order reliable payloads waiting for `expected`.
+    buffered: BTreeMap<u32, Vec<u8>>,
+    /// Last unreliable seq delivered from this peer (newest-wins gate).
+    last_unreliable_seq: Option<u32>,
+}
+
+/// Reliable-ordered + unreliable-sequenced channel over a [`Transport`].
+pub struct ReliableChannel<T: Transport> {
+    inner: T,
+    tx_reliable_seq: u32,
+    tx_unreliable_seq: u32,
+    unacked: BTreeMap<u32, Unacked>,
+    peers: HashMap<SocketAddr, PeerState>,
+    delivered: VecDeque<(SocketAddr, PacketKind, Vec<u8>)>,
+    stats: ReliableStats,
+}
+
+impl<T: Transport> ReliableChannel<T> {
+    /// Wrap `inner` (fresh seq spaces starting at 0, no peers yet).
+    pub fn new(inner: T) -> Self {
+        Self {
+            inner,
+            tx_reliable_seq: 0,
+            tx_unreliable_seq: 0,
+            unacked: BTreeMap::new(),
+            peers: HashMap::new(),
+            delivered: VecDeque::new(),
+            stats: ReliableStats::default(),
+        }
+    }
+
+    /// The wrapped transport.
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
+
+    /// Mutable access to the wrapped transport.
+    pub fn inner_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+
+    /// Local address of the wrapped transport, if known.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    /// Snapshot of counters.
+    pub fn stats(&self) -> ReliableStats {
+        self.stats
+    }
+
+    /// Reliable payloads sent but not yet acked by their destination.
+    pub fn pending_unacked(&self) -> usize {
+        self.unacked.len()
+    }
+
+    /// Reliable payloads sent but not yet acked to one destination.
+    pub fn pending_unacked_for(&self, dest: SocketAddr) -> usize {
+        self.unacked.values().filter(|u| u.dest == dest).count()
+    }
+
+    fn ack_fields_for(&self, dest: SocketAddr) -> (u32, u32) {
+        match self.peers.get(&dest) {
+            Some(peer) => {
+                // Contiguous ack + bits for buffered seqs ahead of it:
+                // bit i covers seq ack+2+i (buffered seqs are > expected
+                // = ack+1, so ack+1 itself is never buffered).
+                let ack = peer.expected.wrapping_sub(1);
+                let mut bits: u32 = 0;
+                for seq in peer.buffered.keys() {
+                    let ahead = seq.wrapping_sub(ack);
+                    if (2..=32).contains(&ahead) {
+                        bits |= 1u32 << (ahead - 2);
+                    }
+                }
+                (ack, bits)
+            }
+            None => (NO_ACK_SENTINEL, 0),
+        }
+    }
+
+    /// Send an unreliable (newest-wins) payload. Oversize payloads fail with
+    /// [`NetError::PayloadTooLarge`] before consuming a seq.
+    pub fn send_unreliable(&mut self, dest: SocketAddr, payload: &[u8]) -> Result<(), NetError> {
+        if payload.len() > MAX_PAYLOAD {
+            return Err(NetError::PayloadTooLarge { len: payload.len() });
+        }
+        let (ack, ack_bits) = self.ack_fields_for(dest);
+        let seq = self.tx_unreliable_seq;
+        self.inner
+            .send_with_seq(dest, PacketKind::Unreliable, seq, ack, ack_bits, payload)?;
+        self.tx_unreliable_seq = self.tx_unreliable_seq.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Send a reliable-ordered payload; retransmitted by [`Self::tick`]
+    /// until acked. Empty payloads are reserved as ack-only markers (see
+    /// module docs) and send no data. Oversize fails before consuming a seq.
+    pub fn send_reliable(
+        &mut self,
+        dest: SocketAddr,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<(), NetError> {
+        if payload.len() > MAX_PAYLOAD {
+            return Err(NetError::PayloadTooLarge { len: payload.len() });
+        }
+        if payload.is_empty() {
+            self.send_ack_only(dest);
+            return Ok(());
+        }
+        let (ack, ack_bits) = self.ack_fields_for(dest);
+        let seq = self.tx_reliable_seq;
+        self.inner
+            .send_with_seq(dest, PacketKind::Reliable, seq, ack, ack_bits, payload)?;
+        self.tx_reliable_seq = self.tx_reliable_seq.wrapping_add(1);
+        self.unacked.insert(
+            seq,
+            Unacked {
+                dest,
+                payload: payload.to_vec(),
+                last_sent_ms: now_ms,
+            },
+        );
+        Ok(())
+    }
+
+    /// Retransmit every unacked reliable payload last sent at least
+    /// [`RTO_MS`] ago (same seq). Attempts all due payloads; returns the
+    /// first error encountered, if any.
+    pub fn tick(&mut self, now_ms: u64) -> Result<(), NetError> {
+        let due: Vec<u32> = self
+            .unacked
+            .iter()
+            .filter(|(_, u)| now_ms.saturating_sub(u.last_sent_ms) >= RTO_MS)
+            .map(|(seq, _)| *seq)
+            .collect();
+        let mut first_err: Option<NetError> = None;
+        for seq in due {
+            let Some(entry) = self.unacked.get(&seq) else {
+                continue;
+            };
+            let dest = entry.dest;
+            let payload = entry.payload.clone();
+            let (ack, ack_bits) = self.ack_fields_for(dest);
+            match self
+                .inner
+                .send_with_seq(dest, PacketKind::Reliable, seq, ack, ack_bits, &payload)
+            {
+                Ok(()) => {
+                    self.stats.retransmits += 1;
+                    if let Some(e) = self.unacked.get_mut(&seq) {
+                        e.last_sent_ms = now_ms;
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Drain every raw packet the inner transport currently offers into
+    /// receiver state (deliverable payloads queue for [`Self::poll_deliver`]).
+    /// Returns how many raw packets were processed. Drive this (directly or
+    /// via `poll_deliver`) until it reports no progress each tick — the
+    /// Probe A drain rule.
+    pub fn pump(&mut self, now_ms: u64) -> usize {
+        let mut processed = 0usize;
+        while let Some((src, kind, header, payload)) = self.inner.poll_recv(now_ms) {
+            self.process_packet(src, kind, header, &payload);
+            processed += 1;
+        }
+        processed
+    }
+
+    /// Pump the inner transport, then pop the next deliverable payload
+    /// (reliable payloads surface strictly in per-peer seq order).
+    pub fn poll_deliver(&mut self, now_ms: u64) -> Option<(SocketAddr, PacketKind, Vec<u8>)> {
+        let _ = self.pump(now_ms);
+        self.delivered.pop_front()
+    }
+
+    fn send_ack_only(&mut self, dest: SocketAddr) {
+        let (ack, ack_bits) = self.ack_fields_for(dest);
+        // Seq is ignored by receivers of empty-payload reliable packets;
+        // use the last reliable seq we sent (documented protocol trick).
+        let seq = self.tx_reliable_seq.wrapping_sub(1);
+        if self
+            .inner
+            .send_with_seq(dest, PacketKind::Reliable, seq, ack, ack_bits, &[])
+            .is_ok()
+        {
+            self.stats.ack_only_sent += 1;
+        }
+        // Send errors have no error channel in poll paths; the peer's
+        // retransmit timer re-triggers an ack on the duplicate's arrival.
+    }
+
+    fn process_ack_from(&mut self, src: SocketAddr, header: &PacketHeader) {
+        if header.ack == NO_ACK_SENTINEL && header.ack_bits == 0 {
+            return; // "no ack yet" sentinel
+        }
+        let ack = header.ack;
+        let ack_bits = header.ack_bits;
+        let acked: Vec<u32> = self
+            .unacked
+            .iter()
+            .filter(|(_, u)| u.dest == src)
+            .map(|(seq, _)| *seq)
+            .filter(|seq| remote_acked(*seq, ack, ack_bits))
+            .collect();
+        for seq in acked {
+            self.unacked.remove(&seq);
+        }
+    }
+
+    fn process_packet(
+        &mut self,
+        src: SocketAddr,
+        kind: PacketKind,
+        header: PacketHeader,
+        payload: &[u8],
+    ) {
+        self.process_ack_from(src, &header);
+        match kind {
+            PacketKind::Unreliable => {
+                let peer = self.peers.entry(src).or_default();
+                let accept = match peer.last_unreliable_seq {
+                    None => true,
+                    Some(last) => seq_newer(header.seq, last),
+                };
+                if accept {
+                    peer.last_unreliable_seq = Some(header.seq);
+                    self.stats.unreliable_delivered += 1;
+                    self.delivered
+                        .push_back((src, PacketKind::Unreliable, payload.to_vec()));
+                } else {
+                    self.stats.stale_unreliable_dropped += 1;
+                }
+            }
+            PacketKind::Reliable => {
+                if payload.is_empty() {
+                    // Ack-only marker: ack fields already processed above.
+                    self.stats.ack_only_received += 1;
+                    return;
+                }
+                let mut to_deliver: Vec<Vec<u8>> = Vec::new();
+                let peer = self.peers.entry(src).or_default();
+                if header.seq == peer.expected {
+                    to_deliver.push(payload.to_vec());
+                    peer.expected = peer.expected.wrapping_add(1);
+                    while let Some(buf) = peer.buffered.remove(&peer.expected) {
+                        to_deliver.push(buf);
+                        peer.expected = peer.expected.wrapping_add(1);
+                    }
+                } else if seq_newer(header.seq, peer.expected) {
+                    match peer.buffered.entry(header.seq) {
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert(payload.to_vec());
+                            self.stats.buffered_events += 1;
+                        }
+                        std::collections::btree_map::Entry::Occupied(_) => {
+                            self.stats.duplicates_dropped += 1;
+                        }
+                    }
+                } else {
+                    self.stats.duplicates_dropped += 1;
+                }
+                for p in to_deliver {
+                    self.stats.reliable_delivered += 1;
+                    self.delivered.push_back((src, PacketKind::Reliable, p));
+                }
+                // Ack immediately (also on duplicates/buffered arrivals, so
+                // a lost ack is repaired by the peer's retransmit).
+                self.send_ack_only(src);
+            }
+        }
+    }
+}
+
+/// Contiguous-ack interpretation (see module docs): `seq` at or behind
+/// `ack` was delivered in order by the receiver; seqs ahead of `ack` are
+/// acked only via `ack_bits` (bit `i` covers `ack + 2 + i`).
+fn remote_acked(seq: u32, ack: u32, ack_bits: u32) -> bool {
+    let diff = seq_diff(seq, ack);
+    if diff <= 0 {
+        return true;
+    }
+    let ahead = diff.unsigned_abs();
+    (2..=32).contains(&ahead) && (ack_bits & (1u32 << (ahead - 2))) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::FakeTransport;
+    use std::net::SocketAddr;
+
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    fn header(seq: u32) -> PacketHeader {
+        PacketHeader {
+            session: 0,
+            seq,
+            ack: NO_ACK_SENTINEL,
+            ack_bits: 0,
+        }
+    }
+
+    fn peer_src() -> SocketAddr {
+        addr(8001)
+    }
+
+    #[test]
+    fn unreliable_stale_seq_dropped_latest_wins() {
+        let mut ch = ReliableChannel::new(FakeTransport::new(addr(8000)));
+        let src = peer_src();
+        ch.inner_mut()
+            .push_inbound(src, PacketKind::Unreliable, header(5), b"five");
+        ch.inner_mut()
+            .push_inbound(src, PacketKind::Unreliable, header(3), b"three");
+        ch.inner_mut()
+            .push_inbound(src, PacketKind::Unreliable, header(6), b"six");
+        // Duplicate of the latest delivered seq is also stale.
+        ch.inner_mut()
+            .push_inbound(src, PacketKind::Unreliable, header(6), b"six-again");
+
+        let mut got = Vec::new();
+        while let Some((from, kind, payload)) = ch.poll_deliver(0) {
+            assert_eq!(from, src);
+            assert_eq!(kind, PacketKind::Unreliable);
+            got.push(payload);
+        }
+        assert_eq!(got, vec![b"five".to_vec(), b"six".to_vec()]);
+        assert_eq!(ch.stats().stale_unreliable_dropped, 2);
+        assert_eq!(ch.stats().unreliable_delivered, 2);
+    }
+
+    #[test]
+    fn reliable_out_of_order_buffered_until_gap_filled() {
+        let mut ch = ReliableChannel::new(FakeTransport::new(addr(8100)));
+        let src = peer_src();
+        // Reliable seqs start at 0: feed 2 then 1 — nothing deliverable.
+        ch.inner_mut()
+            .push_inbound(src, PacketKind::Reliable, header(2), b"two");
+        ch.inner_mut()
+            .push_inbound(src, PacketKind::Reliable, header(1), b"one");
+        assert!(ch.poll_deliver(0).is_none());
+        assert_eq!(ch.stats().buffered_events, 2);
+        assert_eq!(ch.stats().reliable_delivered, 0);
+
+        // Gap filler 0 releases 0,1,2 in order.
+        ch.inner_mut()
+            .push_inbound(src, PacketKind::Reliable, header(0), b"zero");
+        let mut got = Vec::new();
+        while let Some((_, kind, payload)) = ch.poll_deliver(0) {
+            assert_eq!(kind, PacketKind::Reliable);
+            got.push(payload);
+        }
+        assert_eq!(
+            got,
+            vec![b"zero".to_vec(), b"one".to_vec(), b"two".to_vec()]
+        );
+
+        // Re-delivery of an old seq is a counted duplicate, not re-delivered.
+        ch.inner_mut()
+            .push_inbound(src, PacketKind::Reliable, header(1), b"one");
+        assert!(ch.poll_deliver(0).is_none());
+        assert_eq!(ch.stats().duplicates_dropped, 1);
+    }
+
+    #[test]
+    fn reliable_duplicate_while_buffered_dropped_and_reacked() {
+        let mut ch = ReliableChannel::new(FakeTransport::new(addr(8200)));
+        let src = peer_src();
+        ch.inner_mut()
+            .push_inbound(src, PacketKind::Reliable, header(1), b"one");
+        ch.inner_mut()
+            .push_inbound(src, PacketKind::Reliable, header(1), b"one");
+        assert!(ch.poll_deliver(0).is_none());
+        assert_eq!(ch.stats().duplicates_dropped, 1);
+        // Each reliable arrival (incl. the duplicate) triggers an ack-only.
+        assert_eq!(ch.stats().ack_only_sent, 2);
+        assert_eq!(ch.inner().sent.len(), 2);
+        for (dest, kind, hdr, payload) in &ch.inner().sent {
+            assert_eq!(*dest, src);
+            assert_eq!(*kind, PacketKind::Reliable);
+            assert!(payload.is_empty(), "ack-only payload must be empty");
+            // Nothing delivered contiguously yet (seq 0 missing): ack is the
+            // sentinel, and buffered seq 1 is covered by ack_bits bit 0
+            // (ack+2+0 wraps to 1 when ack == u32::MAX).
+            assert_eq!(hdr.ack, NO_ACK_SENTINEL);
+            assert_eq!(hdr.ack_bits, 0b01);
+        }
+    }
+
+    #[test]
+    fn send_reliable_acks_clear_unacked_via_piggyback_and_ack_only() {
+        let mut ch = ReliableChannel::new(FakeTransport::new(addr(8300)));
+        let peer = peer_src();
+        ch.send_reliable(peer, b"m0", 0).expect("send m0");
+        ch.send_reliable(peer, b"m1", 0).expect("send m1");
+        assert_eq!(ch.pending_unacked(), 2);
+        assert_eq!(ch.pending_unacked_for(peer), 2);
+
+        // Peer acks seq 1 with bit for seq 0 (ack=1, bits=0b01) on an
+        // unreliable packet piggyback.
+        let mut ack_header = header(0);
+        ack_header.ack = 1;
+        ack_header.ack_bits = 0b01;
+        ch.inner_mut()
+            .push_inbound(peer, PacketKind::Unreliable, ack_header, b"u");
+        let _ = ch.poll_deliver(0);
+        assert_eq!(ch.pending_unacked(), 0);
+
+        // Outgoing seq capture: reliable seqs 0 and 1 in order.
+        let seqs: Vec<u32> = ch
+            .inner()
+            .sent
+            .iter()
+            .filter(|(_, k, _, _)| *k == PacketKind::Reliable)
+            .map(|(_, _, h, _)| h.seq)
+            .collect();
+        assert_eq!(seqs, vec![0, 1]);
+    }
+
+    #[test]
+    fn no_ack_sentinel_does_not_clear_seq_zero() {
+        let mut ch = ReliableChannel::new(FakeTransport::new(addr(8400)));
+        let peer = peer_src();
+        ch.send_reliable(peer, b"m0", 0).expect("send");
+        // An unreliable packet from the peer whose ack fields are the
+        // sentinel (peer has received nothing reliable from us yet) must
+        // NOT clear seq 0 even though ack()==0 would look like "seq 0".
+        ch.inner_mut()
+            .push_inbound(peer, PacketKind::Unreliable, header(0), b"u");
+        let _ = ch.poll_deliver(0);
+        assert_eq!(ch.pending_unacked(), 1);
+
+        // But a genuine ack=0 (peer recorded our seq 0) clears it.
+        let mut genuine = header(1);
+        genuine.ack = 0;
+        genuine.ack_bits = 0;
+        ch.inner_mut()
+            .push_inbound(peer, PacketKind::Unreliable, genuine, b"u2");
+        let _ = ch.poll_deliver(0);
+        assert_eq!(ch.pending_unacked(), 0);
+    }
+
+    #[test]
+    fn tick_retransmits_only_after_rto_same_seq() {
+        let mut ch = ReliableChannel::new(FakeTransport::new(addr(8500)));
+        let peer = peer_src();
+        ch.send_reliable(peer, b"m0", 1_000).expect("send");
+        ch.tick(1_000 + RTO_MS - 1).expect("tick early");
+        assert_eq!(ch.stats().retransmits, 0);
+        ch.tick(1_000 + RTO_MS).expect("tick at rto");
+        assert_eq!(ch.stats().retransmits, 1);
+        // Timer reset: next retransmit is another RTO later.
+        ch.tick(1_000 + 2 * RTO_MS - 1).expect("tick early2");
+        assert_eq!(ch.stats().retransmits, 1);
+        ch.tick(1_000 + 2 * RTO_MS).expect("tick rto2");
+        assert_eq!(ch.stats().retransmits, 2);
+        // All sends carried reliable seq 0.
+        assert!(
+            ch.inner()
+                .sent
+                .iter()
+                .all(|(_, k, h, _)| *k == PacketKind::Reliable && h.seq == 0)
+        );
+        assert_eq!(ch.inner().sent.len(), 3);
+        assert_eq!(ch.pending_unacked(), 1);
+    }
+
+    #[test]
+    fn send_reliable_empty_is_ack_only_and_oversize_rejected() {
+        let mut ch = ReliableChannel::new(FakeTransport::new(addr(8600)));
+        let peer = peer_src();
+        ch.send_reliable(peer, b"", 0).expect("empty ack-only");
+        assert_eq!(ch.pending_unacked(), 0);
+        assert_eq!(ch.inner().sent.len(), 1);
+        assert_eq!(ch.inner().sent[0].3, Vec::<u8>::new());
+
+        let big = vec![0u8; MAX_PAYLOAD + 1];
+        let err = ch
+            .send_reliable(peer, &big, 0)
+            .expect_err("oversize reliable");
+        assert!(matches!(err, NetError::PayloadTooLarge { len } if len == MAX_PAYLOAD + 1));
+        let err = ch
+            .send_unreliable(peer, &big)
+            .expect_err("oversize unreliable");
+        assert!(matches!(err, NetError::PayloadTooLarge { .. }));
+        // Failed sends consumed no seqs: next reliable is still seq 0.
+        ch.send_reliable(peer, b"ok", 0).expect("send ok");
+        let last = ch.inner().sent.last().expect("sent");
+        assert_eq!(last.2.seq, 0);
+    }
+}
