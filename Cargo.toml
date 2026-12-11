@@ -24,6 +24,7 @@ members = [
     "crates/dabi_commands",
     "crates/dabi_runtime",
     "crates/dabi_audio",
+    "crates/dabi_ui",
     "samples/asset_gallery",
     "samples/action_3d",
     "samples/platformer_2d",
@@ -81,6 +82,9 @@ mlua = { version = "=0.12.3", default-features = false, features = ["luau", "ven
 # used as unmodified external dep only (see dabi_audio NOTICE.md).
 cpal = "=0.18.2"
 symphonia = { version = "=0.6.1", default-features = false, features = ["wav", "pcm", "ogg", "vorbis", "flac", "mp3"] }
+# Exact pins per runtime-UI probe (ADR-0012).
+taffy = "=0.16.1"
+cosmic-text = "=0.19.0"
 criterion = "0.8.2"
 
 [profile.dev]

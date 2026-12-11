@@ -4,7 +4,10 @@
 //! What is real in this slice (no placeholder UI):
 //! - [`EditorState`]: the clear color actually used by the host's clear
 //!   pass, the presented-frame counter, an adapter-info toggle, the
-//!   viewport orbit angles (`yaw`/`pitch`), and an optional model-load
+//!   viewport orbit angles (`yaw`/`pitch`), the persistent viewport
+//!   fit centre (`camera_target`: `None` = auto-fit the current world
+//!   bounds every frame, `Some(centre)` = frozen fit centre, see the
+//!   Viewport-size/orbit limitation below), and an optional model-load
 //!   error shown in the UI.
 //! - [`draw_editor_ui`]: one `egui_dock` dock area (see
 //!   [`initial_dock_state`]) with four real tabs — **Viewport** (the
@@ -101,7 +104,22 @@
 //!   Alt+drag on the image translates the mesh node in the camera
 //!   plane instead (mesh-node only, no gizmo handles/axes; the
 //!   grab scale is the documented approximation in
-//!   [`viewport_world_per_pixel`]).
+//!   [`viewport_world_per_pixel`]). The fit centre is **persistent**
+//!   ([`EditorState::camera_target`]): while it is `None` the viewport
+//!   auto-fits the current world-bounds midpoint every frame (the old
+//!   behaviour, which also re-centred a pure mesh-node translation
+//!   away). The first Alt+drag or Inspector translation-slider
+//!   session freezes the pre-edit world-bounds centre into it, so
+//!   the edit visibly moves the mesh; orbiting then rotates around
+//!   that frozen centre (there is no pan/zoom camera yet). Auto-fit
+//!   resumes when the target clears: `R` reset
+//!   ([`apply_keyboard_orbit`]), a successful
+//!   [`try_replace_model`], a scene-replaced undo/redo
+//!   ([`EditorState::apply_undo`]), or PIE stop
+//!   ([`handle_pie_requests`]). Translation undo/redo deliberately
+//!   keep the frozen target, so the mesh visibly moves back. The PIE
+//!   fit always uses the PIE bounds centre (it tracks the simulated
+//!   subject) and ignores `camera_target` entirely.
 //! - **Asset browser (v1 limits)**: `.glb` and `.dabiscene` files
 //!   only (no `.gltf` browser/load dispatch in this slice), no
 //!   thumbnails, no delete/rename; the asset directory is manual
@@ -127,9 +145,14 @@
 //!   Inspector edits the selected node's `translation` in the loaded
 //!   scene directly (real scene data, mutated in place), and the
 //!   viewport applies the mesh node's world matrix (see
-//!   [`viewport_mvp`] / [`node_world_matrix`]) on its next refresh, so
-//!   translation edits on the mesh node or an ancestor are visible in
-//!   the viewport. The viewport applies the active clip's sampled
+//!   [`viewport_mvp`] / [`node_world_matrix`]) on its next refresh.
+//!   Starting a slider edit also freezes the viewport fit centre
+//!   ([`EditorState::camera_target`], see the Viewport bullet above),
+//!   so a pure translation of the mesh node or an ancestor is
+//!   *visibly* offset in the viewport instead of being re-centred
+//!   away by the bounds fit; resetting the view, replacing the
+//!   model, or stopping PIE resumes auto-fit. The viewport applies
+//!   the active clip's sampled
 //!   mesh-node TRS pose ([`posed_local_matrices`] /
 //!   [`viewport_mvp_posed`], driven by the transport); when the
 //!   viewport mesh carries skinning data and the scene has skins,
@@ -201,7 +224,11 @@
 //!   carries `pie_world` as the MVP model factor, so the rigid
 //!   PIE motion moves skinned vertices while the clip's joint
 //!   pose still applies; the rigid body itself remains the mesh
-//!   node only (joints are not simulated).
+//!   node only (joints are not simulated). The PIE fit ignores
+//!   [`EditorState::camera_target`] (it always centres the PIE
+//!   bounds, tracking the simulated subject); PIE stop clears a
+//!   frozen target so the static view re-centres on the canonical
+//!   scene (see [`handle_pie_requests`]).
 //!
 //! The windowed runtime path (in `main.rs`) is
 //! IMPLEMENTED-UNVERIFIED: it compiles and shares the headless-verified
@@ -305,6 +332,24 @@ pub struct EditorState {
     /// Viewport orbit pitch in radians (YXZ X angle), default
     /// [`DEFAULT_PITCH`]. Kept in `[-1.4, 1.4]` by [`apply_orbit_drag`].
     pub pitch: f32,
+    /// Persistent viewport fit centre in world space (the point the
+    /// bounds fit centres on): `None` = auto-fit (current behaviour:
+    /// centre on the mesh's current world-bounds midpoint every
+    /// frame, see [`viewport_mvp`]); `Some(centre)` = frozen centre
+    /// (orbiting still rotates around it; there is no pan/zoom yet).
+    /// Frozen by the first Alt+drag session
+    /// ([`apply_viewport_drag`]) or Inspector slider session
+    /// ([`update_translation_edit_session`]) after a clear — to the
+    /// mesh node's pre-edit static world-bounds centre — so a pure
+    /// translation visibly moves the mesh instead of being
+    /// re-centred away; later sessions keep the frozen centre (so
+    /// cumulative edits stay visible) until a clear rule fires:
+    /// `R` reset ([`apply_keyboard_orbit`]), successful
+    /// [`try_replace_model`], scene-replaced undo/redo
+    /// ([`Self::apply_undo`]), or PIE stop
+    /// ([`handle_pie_requests`]). Translation undo/redo keep it.
+    /// The PIE fit ignores it. Default `None`.
+    pub camera_target: Option<[f32; 3]>,
     /// Model-load failure text, shown in the UI when the host set it
     /// (windowed host sets it when [`load_scene_file`] /
     /// [`resolve_start_scene`] fails). `None`
@@ -464,6 +509,7 @@ impl EditorState {
             show_adapter_info: true,
             yaw: DEFAULT_YAW,
             pitch: DEFAULT_PITCH,
+            camera_target: None,
             load_error: None,
             last_saved_path: None,
             save_error: None,
@@ -521,10 +567,15 @@ impl EditorState {
     /// re-renders the viewport, the selection and save bookkeeping
     /// clear (they described the other scene), and a running PIE
     /// session requests its stop (it was built from the replaced
-    /// scene; the host drops it via [`handle_pie_requests`]). A
+    /// scene; the host drops it via [`handle_pie_requests`]) and the
+    /// frozen viewport fit centre clears
+    /// ([`Self::camera_target`] described the swapped-away scene, so
+    /// auto-fit resumes on the restored scene). A
     /// translation undo deliberately does **not** bump the
-    /// generation: the host's world-matrix snapshot comparison
-    /// already detects the translation change.
+    /// generation or clear the frozen target: the host's
+    /// world-matrix snapshot comparison already detects the
+    /// translation change, and keeping the target lets the mesh
+    /// visibly move back.
     pub fn apply_undo(&mut self, loaded: &mut Option<LoadedScene>) -> JournalApplyResult {
         self.translation_edit_session = None;
         self.viewport_drag = None;
@@ -566,6 +617,12 @@ impl EditorState {
             // Both drag sessions described the swapped-away scene.
             self.translation_edit_session = None;
             self.viewport_drag = None;
+            // The frozen fit centre described the swapped-away
+            // scene too: clear it so auto-fit resumes on the
+            // restored scene (mirrors `try_replace_model`).
+            // Translation applies never reach this branch, so they
+            // keep the target and the mesh visibly moves back.
+            self.camera_target = None;
         }
     }
 }
@@ -657,6 +714,31 @@ pub fn viewport_world_per_pixel(loaded: &LoadedScene, scene: &CanonicalScene) ->
     max_extent / VIEWPORT_WORLD_PER_PIXEL_DIVISOR
 }
 
+/// The viewport mesh's current **static** world-bounds centre: the
+/// midpoint of [`world_bounds`] of `loaded`'s viewport mesh under
+/// the mesh node's static world matrix ([`node_world_matrix`],
+/// identity when no node references the mesh — the same static
+/// locals source [`viewport_mvp`] fits from, deliberately *not*
+/// the posed locals: Alt+drag and the Inspector sliders edit the
+/// static scene data, so the frozen centre must be the static
+/// pre-edit centre those edits are measured against).
+///
+/// This is the value frozen into [`EditorState::camera_target`]
+/// when a translation edit session starts (see
+/// [`apply_viewport_drag`] / [`update_translation_edit_session`]).
+/// `None` when the loaded slot has no viewport mesh (defensive;
+/// loaders guarantee one, hand-built scenes may not) — callers
+/// then leave the target untouched. `scene` must be
+/// `loaded.scene`'s contents (same two-borrow pattern as
+/// [`viewport_world_per_pixel`]).
+fn static_mesh_fit_centre(scene: &CanonicalScene, loaded: &LoadedScene) -> Option<[f32; 3]> {
+    let mesh = loaded.scene.meshes.get(loaded.mesh_index)?;
+    let world = find_mesh_node(scene, loaded.mesh_index)
+        .map_or(Mat4::IDENTITY, |node| node_world_matrix(scene, node));
+    let (min, max) = world_bounds(mesh, world);
+    Some(effective_fit_centre(min, max, None))
+}
+
 /// One in-progress viewport Alt+drag translation session: the mesh
 /// node being dragged, its translation when the drag started, and
 /// the drag delta accumulated (in egui points) since then. Stored
@@ -686,24 +768,38 @@ pub struct ViewportDragSession {
 /// into the session in `state` (creating it from the mesh node's
 /// current translation on first call) and write
 /// `before + drag_translation_delta(yaw, pitch, acc, wpp)` into
-/// `scene.nodes[node].translation`. `mesh_node`/`world_per_pixel`
-/// are precomputed by the caller (the public wrapper resolves
-/// them from `loaded`+`scene`; the Viewport tab resolves them in
-/// an immutable phase because it cannot borrow `loaded.scene`
-/// mutably while also borrowing `loaded` immutably — the fields
-/// it needs, mesh index and mesh-node index/scale, are all
-/// readable before the mutable borrow).
+/// `scene.nodes[node].translation`. `mesh_node`/`world_per_pixel`/
+/// `pre_drag_fit_centre` are precomputed by the caller (the public
+/// wrapper resolves them from `loaded`+`scene`; the Viewport tab
+/// resolves them in an immutable phase because it cannot borrow
+/// `loaded.scene` mutably while also borrowing `loaded`
+/// immutably — the fields it needs, mesh index and mesh-node
+/// index/scale/fit-centre, are all readable before the mutable
+/// borrow). `pre_drag_fit_centre` is the mesh node's static
+/// world-bounds centre *before* this frame's write (see
+/// [`static_mesh_fit_centre`]).
+///
+/// Freeze rule: creating a session freezes
+/// [`EditorState::camera_target`] to `pre_drag_fit_centre` — but
+/// only when the target is still `None` (auto-fit). A target
+/// frozen by an earlier drag/slider session is preserved, so
+/// cumulative edits stay visible instead of re-centring at the
+/// next drag's first frame; it clears only via the `reset_view` /
+/// model-replace / scene-replaced-undo / PIE-stop rules (see the
+/// field docs). Mid-session calls never re-freeze.
 ///
 /// Returns `false` (no-op, session cleared) when `pie_active` is
 /// set, when there is no mesh node, or when the session's node is
 /// out of range for `scene`. A session whose node no longer
 /// matches `mesh_node` (scene swapped mid-drag) is discarded and
 /// a fresh one starts from the current mesh node.
+#[allow(clippy::too_many_arguments)]
 fn apply_viewport_drag_scaled(
     state: &mut EditorState,
     scene: &mut CanonicalScene,
     mesh_node: Option<usize>,
     world_per_pixel: f32,
+    pre_drag_fit_centre: Option<[f32; 3]>,
     pie_active: bool,
     dx: f32,
     dy: f32,
@@ -722,6 +818,15 @@ fn apply_viewport_drag_scaled(
                 state.viewport_drag = None;
                 return false;
             };
+            // Freeze the fit centre at the pre-edit static bounds
+            // centre (only on the auto-fit -> frozen transition;
+            // see the freeze rule above), before this call writes
+            // the new translation below.
+            if state.camera_target.is_none()
+                && let Some(centre) = pre_drag_fit_centre
+            {
+                state.camera_target = Some(centre);
+            }
             ViewportDragSession {
                 node,
                 before: current.translation,
@@ -780,6 +885,12 @@ fn apply_viewport_drag_scaled(
 /// serves callers holding `scene` as a separate value (tests).
 /// Finishing (journal recording) is [`finish_viewport_drag`]'s
 /// job; this fn never records.
+///
+/// Freeze: the first call creating a session freezes
+/// `state.camera_target` to the mesh node's current static
+/// world-bounds centre (see [`static_mesh_fit_centre`]) when it
+/// is still `None`, so the drag visibly moves the mesh (see the
+/// shared core's freeze rule). Finishing keeps the target.
 pub fn apply_viewport_drag(
     state: &mut EditorState,
     scene: &mut CanonicalScene,
@@ -793,7 +904,17 @@ pub fn apply_viewport_drag(
     }
     let mesh_node = find_mesh_node(scene, loaded.mesh_index);
     let world_per_pixel = viewport_world_per_pixel(loaded, scene);
-    apply_viewport_drag_scaled(state, scene, mesh_node, world_per_pixel, false, dx, dy)
+    let pre_drag_fit_centre = static_mesh_fit_centre(scene, loaded);
+    apply_viewport_drag_scaled(
+        state,
+        scene,
+        mesh_node,
+        world_per_pixel,
+        pre_drag_fit_centre,
+        false,
+        dx,
+        dy,
+    )
 }
 
 /// Finish the in-progress viewport Alt+drag: takes the session
@@ -806,7 +927,10 @@ pub fn apply_viewport_drag(
 /// treats both drag kinds identically. Returns `true` iff an
 /// entry was recorded. No session, a missing/out-of-range node,
 /// or a net-zero drag records nothing and returns `false` (a
-/// present session is always taken/cleared).
+/// present session is always taken/cleared). The frozen fit
+/// centre ([`EditorState::camera_target`]) is deliberately kept:
+/// the mesh must stay visibly offset after the drag ends (only
+/// the reset/replace/scene-replaced/PIE-stop rules clear it).
 pub fn finish_viewport_drag(state: &mut EditorState, scene: &CanonicalScene) -> bool {
     let Some(session) = state.viewport_drag.take() else {
         return false;
@@ -884,8 +1008,11 @@ pub fn default_editor_map() -> InputMap {
 /// [`KEYBOARD_ORBIT_STEP`] drag-pixel equivalents (0.03 rad) each
 /// through [`apply_orbit_drag`] (so yaw wrap and pitch clamp are
 /// shared with drag orbit); a `reset_view` just-pressed edge then
-/// restores [`DEFAULT_YAW`]/[`DEFAULT_PITCH`] (reset wins over a
-/// same-frame held orbit key).
+/// restores [`DEFAULT_YAW`]/[`DEFAULT_PITCH`] **and clears the
+/// frozen fit centre** ([`EditorState::camera_target`] → `None`,
+/// resuming auto-fit; reset wins over a same-frame held orbit
+/// key). Plain orbit keys never touch the target: orbiting around
+/// a frozen centre is the intended behaviour.
 ///
 /// Frame lifecycle: this consumes edges accumulated since the last
 /// presented frame (hosts feed translated events between draws and
@@ -914,27 +1041,77 @@ pub fn apply_keyboard_orbit(state: &mut EditorState) {
     if state.input.just_pressed("reset_view") {
         state.yaw = DEFAULT_YAW;
         state.pitch = DEFAULT_PITCH;
+        // Reset means "back to auto-fit": drop any frozen centre
+        // so the next fit uses the current bounds midpoint again.
+        state.camera_target = None;
     }
 }
 
-/// Bounds-centred orbit fit shared by [`orbit_mvp`] (mesh-local
-/// bounds) and [`viewport_mvp`] (world bounds): centre the given
-/// bounds, scale the largest extent (floored at `1e-6`) to `1.4`,
-/// rotate YXZ `(yaw, pitch, 0)`, then place the result in front of a
-/// perspective camera (`view` translates `z` by `-2.4`;
-/// `perspective_rh` 45° vertical FOV, near `0.1`, far `10.0`).
-/// Expands to `P * T(0,0,-2.4) * R_yxz * S * T(-centre)`.
-fn orbit_mvp_bounds(min: [f32; 3], max: [f32; 3], yaw: f32, pitch: f32, aspect: f32) -> Mat4 {
-    let center = Vec3::from(min).lerp(Vec3::from(max), 0.5);
-    let extent = Vec3::from(max) - Vec3::from(min);
+/// The fit centre to use for bounds `bounds_min..=bounds_max`:
+/// the explicit `camera_target` when present (a frozen
+/// world-space centre, see [`EditorState::camera_target`]),
+/// otherwise the bounds midpoint (auto-fit). Pure; unit-tested.
+#[must_use]
+pub fn effective_fit_centre(
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    camera_target: Option<[f32; 3]>,
+) -> [f32; 3] {
+    camera_target.unwrap_or_else(|| {
+        Vec3::from(bounds_min)
+            .lerp(Vec3::from(bounds_max), 0.5)
+            .to_array()
+    })
+}
+
+/// Bounds-centred orbit fit with an explicit fit centre: scale
+/// the largest extent of `bounds_min..=bounds_max` (floored at
+/// `1e-6`) to `1.4` exactly as before, rotate YXZ `(yaw, pitch,
+/// 0)`, then place the result in front of a perspective camera
+/// (`view` translates `z` by `-2.4`; `perspective_rh` 45° vertical
+/// FOV, near `0.1`, far `10.0`) — but translate by the **given**
+/// `centre` instead of the bounds midpoint. Expands to
+/// `P * T(0,0,-2.4) * R_yxz * S * T(-centre)`; only the fit scale
+/// depends on the bounds, so a frozen centre keeps the mesh's
+/// offset when its bounds move (see [`viewport_mvp`]).
+///
+/// `aspect` is width/height and must be positive/finite (as in
+/// [`orbit_mvp`]).
+#[must_use]
+pub fn orbit_mvp_bounds_centered(
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    centre: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+    aspect: f32,
+) -> Mat4 {
+    let extent = Vec3::from(bounds_max) - Vec3::from(bounds_min);
     let max_extent = extent.x.max(extent.y).max(extent.z).max(1e-6);
     let scale = 1.4 / max_extent;
     let rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
     let model = Mat4::from_scale_rotation_translation(Vec3::splat(scale), rotation, Vec3::ZERO)
-        * Mat4::from_translation(-center);
+        * Mat4::from_translation(-Vec3::from(centre));
     let view = Mat4::from_translation(Vec3::new(0.0, 0.0, -2.4));
     let proj = dabi_math::perspective_rh(45f32.to_radians(), aspect, 0.1, 10.0);
     proj * view * model
+}
+
+/// Bounds-centred orbit fit shared by [`orbit_mvp`] (mesh-local
+/// bounds), [`viewport_mvp`] (world bounds) and the PIE fit:
+/// centre the given bounds on their midpoint. Delegates to
+/// [`orbit_mvp_bounds_centered`] with
+/// [`effective_fit_centre`]`(…, None)`, so its behaviour is
+/// bit-identical to the pre-freeze implementation.
+fn orbit_mvp_bounds(min: [f32; 3], max: [f32; 3], yaw: f32, pitch: f32, aspect: f32) -> Mat4 {
+    orbit_mvp_bounds_centered(
+        min,
+        max,
+        effective_fit_centre(min, max, None),
+        yaw,
+        pitch,
+        aspect,
+    )
 }
 
 /// Fit `mesh` into view for the given orbit angles, mirroring the
@@ -989,18 +1166,25 @@ pub fn world_bounds(mesh: &MeshData, world: Mat4) -> ([f32; 3], [f32; 3]) {
 
 /// Hierarchy-aware viewport MVP: the mesh-local [`orbit_mvp`] fit
 /// generalized to the mesh node's world transform,
-/// `P * T(0,0,-2.4) * R_yxz(yaw, pitch) * S(fit) * T(-centre_world) * World`,
+/// `P * T(0,0,-2.4) * R_yxz(yaw, pitch) * S(fit) * T(-centre) * World`,
 /// where `World` is [`node_world_matrix`] of the mesh node and the
-/// fit centre/scale come from the *world* bounds (see
-/// [`world_bounds`]), so a translated/rotated/scaled node stays
-/// framed instead of drifting out of view.
+/// fit scale comes from the *world* bounds (see [`world_bounds`]),
+/// so a translated/rotated/scaled node stays framed instead of
+/// drifting out of view. The fit centre is
+/// [`effective_fit_centre`]`(world_bounds, camera_target)`: the
+/// explicit `camera_target` when `Some` (pass
+/// `state.camera_target`), else the current bounds midpoint
+/// (auto-fit, the pre-freeze behaviour — a pure translation is
+/// then re-centred away, which the frozen target exists to
+/// prevent; see [`EditorState::camera_target`]).
 ///
 /// `scene` must be `loaded.scene` (the host passes the same scene
 /// under two borrows); the rendered mesh and its index come from
 /// `loaded`. When no node references `loaded.mesh_index`, `World`
-/// falls back to the identity and the result equals [`orbit_mvp`].
-/// Only the static node-TRS pose is applied — animation channels
-/// are not evaluated (see crate docs).
+/// falls back to the identity and the result equals [`orbit_mvp`]
+/// (with `camera_target == None`). Only the static node-TRS pose
+/// is applied — animation channels are not evaluated (see crate
+/// docs).
 ///
 /// `aspect` is width/height and must be positive/finite (as in
 /// [`orbit_mvp`]).
@@ -1008,6 +1192,7 @@ pub fn world_bounds(mesh: &MeshData, world: Mat4) -> ([f32; 3], [f32; 3]) {
 pub fn viewport_mvp(
     scene: &CanonicalScene,
     loaded: &LoadedScene,
+    camera_target: Option<[f32; 3]>,
     yaw: f32,
     pitch: f32,
     aspect: f32,
@@ -1015,25 +1200,34 @@ pub fn viewport_mvp(
     let world = find_mesh_node(scene, loaded.mesh_index)
         .map_or(Mat4::IDENTITY, |node| node_world_matrix(scene, node));
     let (world_min, world_max) = world_bounds(loaded.viewport_mesh(), world);
-    orbit_mvp_bounds(world_min, world_max, yaw, pitch, aspect) * world
+    let centre = effective_fit_centre(world_min, world_max, camera_target);
+    orbit_mvp_bounds_centered(world_min, world_max, centre, yaw, pitch, aspect) * world
 }
 
 /// Hierarchy-aware viewport MVP with an optional animation pose —
 /// the posed generalization of [`viewport_mvp`]: with `clip ==
-/// None` the result is exactly [`viewport_mvp`]'s; with `Some`,
-/// the mesh node's world matrix is composed from
-/// [`posed_local_matrices`] at `time` (static local matrices are
-/// the per-node base pose of that same computation). The fit still
-/// uses the posed world bounds, so an animated node stays framed.
-/// Morph evaluation is deferred; GPU skinning consumes the same
-/// locals via [`skin_matrices`] (see [`viewport_skin_matrices`]).
+/// None` the result is exactly [`viewport_mvp`]'s (same
+/// `camera_target`); with `Some`, the mesh node's world matrix is
+/// composed from [`posed_local_matrices`] at `time` (static local
+/// matrices are the per-node base pose of that same computation).
+/// The fit scale still uses the posed world bounds and the fit
+/// centre is [`effective_fit_centre`]`(posed_bounds,
+/// camera_target)`, so an animated node stays framed under
+/// auto-fit while a frozen target keeps its offset. (The frozen
+/// target is captured from the *static* pose — see
+/// [`static_mesh_fit_centre`] — which is the pose translation
+/// edits mutate.) Morph evaluation is deferred; GPU skinning
+/// consumes the same locals via [`skin_matrices`] (see
+/// [`viewport_skin_matrices`]).
 ///
 /// `aspect` is width/height and must be positive/finite (as in
 /// [`orbit_mvp`]).
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn viewport_mvp_posed(
     scene: &CanonicalScene,
     loaded: &LoadedScene,
+    camera_target: Option<[f32; 3]>,
     clip: Option<&AnimClip>,
     time: f32,
     yaw: f32,
@@ -1041,14 +1235,15 @@ pub fn viewport_mvp_posed(
     aspect: f32,
 ) -> Mat4 {
     let Some(clip) = clip else {
-        return viewport_mvp(scene, loaded, yaw, pitch, aspect);
+        return viewport_mvp(scene, loaded, camera_target, yaw, pitch, aspect);
     };
     let locals = posed_local_matrices(scene, clip, time);
     let world = find_mesh_node(scene, loaded.mesh_index).map_or(Mat4::IDENTITY, |node| {
         world_from_locals(scene, &locals, node)
     });
     let (world_min, world_max) = world_bounds(loaded.viewport_mesh(), world);
-    orbit_mvp_bounds(world_min, world_max, yaw, pitch, aspect) * world
+    let centre = effective_fit_centre(world_min, world_max, camera_target);
+    orbit_mvp_bounds_centered(world_min, world_max, centre, yaw, pitch, aspect) * world
 }
 
 /// The skin the viewport draws `mesh` with, when skinning applies:
@@ -1318,6 +1513,12 @@ pub fn pie_mesh_world(pie: &PieWorld) -> Mat4 {
 ///   simulated bounds, so a falling mesh stays framed). The
 ///   `pie_world` factor at the head of the MVP is the rigid model
 ///   transform the skinning below is composed *under*.
+///   **Decision (freeze-fit slice):** this path takes no
+///   `camera_target` — the PIE fit always centres the PIE bounds
+///   midpoint, tracking the simulated subject, even when the
+///   static viewport has a frozen target. PIE stop clears the
+///   frozen target (see [`handle_pie_requests`]) so the static
+///   view re-centres afterwards.
 /// - Skin matrices are
 ///   `skin_matrices(scene, skins[0], pose_locals, static_mesh_world)`
 ///   whenever the mesh has skinning data and the scene has skins
@@ -1412,8 +1613,11 @@ pub fn pie_viewport_mvp(
 /// - **Stop wins:** with `pie_wants_stop` set (button, or
 ///   [`try_replace_model`] rejecting the old scene), the slot is
 ///   dropped — discarding every PIE edit, the canonical scene
-///   untouched — `pie_active` and both request flags clear, and
-///   any `pie_error` clears.
+///   untouched — `pie_active` and both request flags clear, any
+///   `pie_error` clears, and the frozen fit centre clears
+///   ([`EditorState::camera_target`] → `None`): PIE exits to the
+///   static view, which re-centres via auto-fit instead of
+///   orbiting around a centre frozen before the session.
 /// - **Start:** with `pie_wants_start` set and no world yet, build
 ///   one from `loaded` via [`build_pie`]: success sets
 ///   `pie_active`, clears `pie_error`, and discards any in-progress
@@ -1423,7 +1627,10 @@ pub fn pie_viewport_mvp(
 ///   `loaded == None`, reported as `"no scene loaded"`) keeps the
 ///   slot empty, `pie_active` false, and records `pie_error`. A
 ///   start request while a world already exists is an idempotent
-///   no-op that just re-asserts `pie_active`.
+///   no-op that just re-asserts `pie_active`. Start leaves
+///   `camera_target` unchanged: the PIE fit ignores it (it always
+///   centres the PIE bounds — see [`pie_viewport_mvp_posed`]), and
+///   the stop branch above decides the post-PIE static centre.
 /// - Afterwards the invariant `pie_active == pie.is_some()` is
 ///   re-asserted, so an externally dropped world cannot leave the
 ///   UI claiming PIE is running.
@@ -1438,6 +1645,9 @@ pub fn handle_pie_requests(
         *pie = None;
         state.pie_active = false;
         state.pie_error = None;
+        // Back to the static view: resume auto-fit (see the Stop
+        // docs above) instead of keeping a pre-PIE frozen centre.
+        state.camera_target = None;
         return;
     }
     if state.pie_wants_start {
@@ -1827,7 +2037,15 @@ pub struct TranslationEditSignals {
 ///   the caller. This matters because a click on the slider rail
 ///   both starts the drag and jumps the value in the same frame;
 ///   snapshotting at the `drag_started` response would capture the
-///   post-jump value as `before`.
+///   post-jump value as `before`. The same start also freezes the
+///   viewport fit centre: `*camera_target` becomes
+///   `fit_centre_before_edit` (the mesh node's static
+///   world-bounds centre before this frame's sliders ran, passed
+///   in by the caller like `frame_start_translation`) — but only
+///   when `camera_target` is still `None`, so later edit sessions
+///   keep the frozen centre instead of re-centring (see
+///   [`EditorState::camera_target`]). `fit_centre_before_edit ==
+///   None` (no viewport mesh) leaves the target untouched.
 /// - Session active for a different node: discarded without
 ///   recording (selection changed mid-edit), then the no-session
 ///   rule applies to the current node.
@@ -1839,7 +2057,8 @@ pub struct TranslationEditSignals {
 ///   text-edit commit, never per frame).
 /// - On finish the session clears; an entry is recorded iff
 ///   `current_translation != session.before`, with `after` =
-///   `current_translation`.
+///   `current_translation`. Finishing keeps the frozen target.
+#[allow(clippy::too_many_arguments)]
 pub fn update_translation_edit_session(
     session: &mut Option<TranslationEditSession>,
     journal: &mut UndoJournal,
@@ -1847,6 +2066,8 @@ pub fn update_translation_edit_session(
     frame_start_translation: [f32; 3],
     current_translation: [f32; 3],
     signals: TranslationEditSignals,
+    camera_target: &mut Option<[f32; 3]>,
+    fit_centre_before_edit: Option<[f32; 3]>,
 ) -> bool {
     // Selection changed mid-session: the captured `before` belongs
     // to another node; discard instead of recording a wrong entry.
@@ -1858,6 +2079,14 @@ pub fn update_translation_edit_session(
             node,
             before: frame_start_translation,
         });
+        // Freeze the fit centre at the pre-edit bounds centre
+        // (only on the auto-fit -> frozen transition; see the
+        // rules above), alongside the `before` capture.
+        if camera_target.is_none()
+            && let Some(centre) = fit_centre_before_edit
+        {
+            *camera_target = Some(centre);
+        }
     }
     let Some(active) = *session else {
         return false;
@@ -2458,7 +2687,9 @@ pub fn refresh_assets(state: &mut EditorState) {
 /// `selected_node` is cleared (its index belonged to the old scene),
 /// `model_generation` increments by 1 (wrapping at `u64::MAX`), and
 /// any previous `load_error`, `save_error`, and `last_saved_path` are
-/// cleared (they described the old scene) — the windowed host's
+/// cleared (they described the old scene), and the frozen fit
+/// centre clears ([`EditorState::camera_target`] → `None`, so the
+/// new scene auto-fits) — the windowed host's
 /// viewport-texture refresh keys off that generation bump. A running
 /// PIE session was built from the *old* scene, so success also
 /// requests its stop (`pie_wants_stop` set when `pie_active`, both
@@ -2510,6 +2741,9 @@ pub fn try_replace_model(
             // then journal the swap post-commit.
             state.translation_edit_session = None;
             state.viewport_drag = None;
+            // The frozen fit centre described the old scene:
+            // clear it so the new scene auto-fits.
+            state.camera_target = None;
             state
                 .journal
                 .record(JournalEntry::SceneReplaced { before, after });
@@ -2739,7 +2973,13 @@ fn render_hierarchy_node(
 /// [`TranslationEditSignals`], and
 /// [`update_translation_edit_session`] records exactly one
 /// [`JournalEntry::TranslationEdited`] when the drag/commit finishes
-/// — frames mid-drag record nothing.
+/// — frames mid-drag record nothing. The caller likewise snapshots
+/// `fit_centre_before_edit` (the mesh node's static world-bounds
+/// centre before this frame) so the session start can freeze
+/// `camera_target` at the pre-edit centre (see the pure fn); the
+/// PIE branch leaves both untouched (session discarded, target
+/// kept until PIE stop clears it).
+#[allow(clippy::too_many_arguments)]
 fn draw_selected_node_inspector(
     ui: &mut egui::Ui,
     scene: &mut CanonicalScene,
@@ -2747,6 +2987,8 @@ fn draw_selected_node_inspector(
     pie_active: bool,
     journal: &mut UndoJournal,
     session: &mut Option<TranslationEditSession>,
+    camera_target: &mut Option<[f32; 3]>,
+    fit_centre_before_edit: Option<[f32; 3]>,
 ) {
     let Some(node) = scene.nodes.get_mut(index) else {
         ui.label("Select a node in Hierarchy");
@@ -2822,6 +3064,8 @@ fn draw_selected_node_inspector(
         frame_start,
         node.translation,
         signals,
+        camera_target,
+        fit_centre_before_edit,
     );
     ui.label(
         "rotation/scale editing deferred (quaternion UI); \
@@ -2932,13 +3176,18 @@ fn draw_viewport_image(
         let dragged = response.dragged();
         let delta = response.drag_delta();
         if alt && dragged && !pie_active {
+            // Resolved immutably before the mutable borrow: mesh
+            // node, grab scale, and the pre-drag static fit centre
+            // (frozen into `state.camera_target` if this frame
+            // creates the session — see `apply_viewport_drag_scaled`).
             let drag_inputs = loaded.as_ref().map(|loaded_scene| {
                 (
                     find_mesh_node(&loaded_scene.scene, loaded_scene.mesh_index),
                     viewport_world_per_pixel(loaded_scene, &loaded_scene.scene),
+                    static_mesh_fit_centre(&loaded_scene.scene, loaded_scene),
                 )
             });
-            if let (Some(loaded_scene), Some((mesh_node, world_per_pixel))) =
+            if let (Some(loaded_scene), Some((mesh_node, world_per_pixel, pre_drag_fit_centre))) =
                 (loaded.as_mut(), drag_inputs)
             {
                 let _applied = apply_viewport_drag_scaled(
@@ -2946,6 +3195,7 @@ fn draw_viewport_image(
                     &mut loaded_scene.scene,
                     mesh_node,
                     world_per_pixel,
+                    pre_drag_fit_centre,
                     pie_active,
                     delta.x,
                     delta.y,
@@ -3141,6 +3391,14 @@ impl EditorViewer<'_> {
         let Self { state, loaded, .. } = self;
         let selected = state.selected_node;
         let pie_active = state.pie_active;
+        // Pre-slider fit-centre snapshot (like the Inspector's
+        // `frame_start` translation): the mesh node's static
+        // world-bounds centre before this frame's sliders run, so
+        // a session starting this frame freezes the pre-edit
+        // centre. Computed immutably before the mutable borrow.
+        let fit_centre_before_edit = loaded
+            .as_ref()
+            .and_then(|loaded_scene| static_mesh_fit_centre(&loaded_scene.scene, loaded_scene));
         match (selected, loaded.as_mut()) {
             (Some(index), Some(loaded_scene)) => {
                 draw_selected_node_inspector(
@@ -3150,6 +3408,8 @@ impl EditorViewer<'_> {
                     pie_active,
                     &mut state.journal,
                     &mut state.translation_edit_session,
+                    &mut state.camera_target,
+                    fit_centre_before_edit,
                 );
             }
             _ => {
@@ -3403,6 +3663,9 @@ fn wait_for_gpu_completion(device: &wgpu::Device, queue: &wgpu::Queue) -> Result
 /// count pixels differing from the clear bytes `[63, 97, 153, 255]`
 /// (the sRGB encoding of `dabi_render`'s clear color, as used by
 /// `asset_gallery`). Exercises the `new_from_handles` constructor.
+/// The smoke renders a freshly loaded scene with no edit session,
+/// so it passes `camera_target = None` (auto-fit) explicitly —
+/// the byte-identical pre-freeze path.
 fn viewport_nonclear_count(
     loaded: &LoadedScene,
     device: &wgpu::Device,
@@ -3413,7 +3676,7 @@ fn viewport_nonclear_count(
     mesh_renderer
         .render_mesh(
             mesh,
-            viewport_mvp(&loaded.scene, loaded, DEFAULT_YAW, DEFAULT_PITCH, 1.0),
+            viewport_mvp(&loaded.scene, loaded, None, DEFAULT_YAW, DEFAULT_PITCH, 1.0),
             loaded.base_color,
             256,
             256,
@@ -3445,9 +3708,11 @@ fn skin_nonclear_count(
     let time = clip_duration(clip) * 0.5;
     let mesh_renderer = dabi_render::OffscreenRenderer::new_from_handles(device, queue);
     let joint_matrices = viewport_skin_matrices(&loaded.scene, loaded, skin, Some(clip), time);
+    // Auto-fit (`None`), same as `viewport_nonclear_count`.
     let mvp = viewport_mvp_posed(
         &loaded.scene,
         loaded,
+        None,
         Some(clip),
         time,
         DEFAULT_YAW,
@@ -3694,6 +3959,8 @@ mod tests {
         assert!(!state.journal.can_redo());
         assert_eq!(state.translation_edit_session, None);
         assert_eq!(state.viewport_drag, None);
+        // Fresh state auto-fits: no frozen viewport centre.
+        assert_eq!(state.camera_target, None);
     }
 
     #[test]
@@ -3888,6 +4155,34 @@ mod tests {
     }
 
     #[test]
+    fn reset_view_clears_camera_target_but_orbit_keys_keep_it() {
+        use dabi_input::{InputEvent, KeyCode};
+        fn frame(state: &mut EditorState) {
+            apply_keyboard_orbit(state);
+            state.input.begin_frame();
+        }
+        let mut state = EditorState::new();
+        state.camera_target = Some([9.0, 9.0, 9.0]);
+        state.yaw = 1.2;
+        state.pitch = -0.3;
+        // A plain orbit key rotates around the frozen centre and
+        // leaves the target alone.
+        state.input.feed(InputEvent::KeyPressed(KeyCode::ArrowLeft));
+        frame(&mut state);
+        assert_eq!(state.camera_target, Some([9.0, 9.0, 9.0]));
+        state
+            .input
+            .feed(InputEvent::KeyReleased(KeyCode::ArrowLeft));
+        frame(&mut state);
+        // `R` reset restores the default angles and clears the
+        // frozen centre back to auto-fit.
+        state.input.feed(InputEvent::KeyPressed(KeyCode::R));
+        frame(&mut state);
+        assert_eq!(state.camera_target, None);
+        assert_eq!((state.yaw, state.pitch), (DEFAULT_YAW, DEFAULT_PITCH));
+    }
+
+    #[test]
     fn orbit_mvp_projects_centre_inside_ndc_grid() {
         // Offset-bounds mesh so the centre/translation path is exercised:
         // bounds [1,2,3]..[3,4,5], centre [2,3,4], extent 2 per axis.
@@ -4047,7 +4342,14 @@ mod tests {
         let mut loaded = loaded;
         loaded.scene.nodes[0].children = vec![1];
         assert_eq!(
-            viewport_mvp(&loaded.scene, &loaded, DEFAULT_YAW, DEFAULT_PITCH, 1.0),
+            viewport_mvp(
+                &loaded.scene,
+                &loaded,
+                None,
+                DEFAULT_YAW,
+                DEFAULT_PITCH,
+                1.0
+            ),
             orbit_mvp(&mesh, DEFAULT_YAW, DEFAULT_PITCH, 1.0)
         );
 
@@ -4064,7 +4366,14 @@ mod tests {
             mesh.clone(),
         );
         assert_eq!(
-            viewport_mvp(&orphan.scene, &orphan, DEFAULT_YAW, DEFAULT_PITCH, 1.0),
+            viewport_mvp(
+                &orphan.scene,
+                &orphan,
+                None,
+                DEFAULT_YAW,
+                DEFAULT_PITCH,
+                1.0
+            ),
             orbit_mvp(&mesh, DEFAULT_YAW, DEFAULT_PITCH, 1.0)
         );
     }
@@ -4095,7 +4404,14 @@ mod tests {
             ],
             mesh.clone(),
         );
-        let mvp = viewport_mvp(&loaded.scene, &loaded, DEFAULT_YAW, DEFAULT_PITCH, 1.0);
+        let mvp = viewport_mvp(
+            &loaded.scene,
+            &loaded,
+            None,
+            DEFAULT_YAW,
+            DEFAULT_PITCH,
+            1.0,
+        );
         assert_ne!(mvp, orbit_mvp(&mesh, DEFAULT_YAW, DEFAULT_PITCH, 1.0));
         // The MVP maps mesh-local points (World is innermost); the
         // local centre [0,0,0] is the point World sends to (10,2,0).
@@ -4132,12 +4448,146 @@ mod tests {
             ],
             mesh,
         );
-        let mvp = viewport_mvp(&loaded.scene, &loaded, DEFAULT_YAW, DEFAULT_PITCH, 1.0);
+        let mvp = viewport_mvp(
+            &loaded.scene,
+            &loaded,
+            None,
+            DEFAULT_YAW,
+            DEFAULT_PITCH,
+            1.0,
+        );
         // Local centre [0,0,0] again (World maps it to (5,0,-1)).
         let ndc = project_ndc(mvp, [0.0, 0.0, 0.0]);
         assert!(
             ndc.x.abs() <= 1.05 && ndc.y.abs() <= 1.05,
             "rotated-parent centre must stay in frame, got NDC {ndc}"
+        );
+    }
+
+    #[test]
+    fn effective_fit_centre_and_orbit_mvp_bounds_centered() {
+        // `None` picks the bounds midpoint; `Some` passes through.
+        assert_eq!(
+            effective_fit_centre([-1.0, 2.0, 0.0], [3.0, 6.0, 4.0], None),
+            [1.0, 4.0, 2.0]
+        );
+        assert_eq!(
+            effective_fit_centre([-1.0, 2.0, 0.0], [3.0, 6.0, 4.0], Some([9.0, 9.0, 9.0])),
+            [9.0, 9.0, 9.0]
+        );
+
+        let (min, max) = ([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]);
+        // Midpoint delegation is bit-identical to the old fit at
+        // several orbits/aspects (fit scale from the extent only).
+        for (yaw, pitch, aspect) in [
+            (0.0, 0.0, 1.0),
+            (DEFAULT_YAW, DEFAULT_PITCH, 1.0),
+            (-1.2, -0.9, 640.0 / 480.0),
+        ] {
+            assert_eq!(
+                orbit_mvp_bounds(min, max, yaw, pitch, aspect),
+                orbit_mvp_bounds_centered(
+                    min,
+                    max,
+                    effective_fit_centre(min, max, None),
+                    yaw,
+                    pitch,
+                    aspect,
+                ),
+                "midpoint delegation at yaw {yaw} pitch {pitch} aspect {aspect}"
+            );
+        }
+
+        // Sign derivation (yaw = pitch = 0, scale = 1.4 / 1): the
+        // model is `S * T(-centre)`, so the original centre
+        // C1=(0,0,0) seen through a fit centred on
+        // C2=C1+(2,0,0) sits at view x = 1.4*(0-2) = -2.8 (left of
+        // centre), i.e. NDC x = -2.8 * (1/tan(22.5°)) / 2.4 =
+        // -2.816…; conversely C2 seen through the C1 fit is at
+        // +2.816…, and each centre is at 0 under its own fit.
+        let base = orbit_mvp_bounds(min, max, 0.0, 0.0, 1.0);
+        let shifted = orbit_mvp_bounds_centered(min, max, [2.0, 0.0, 0.0], 0.0, 0.0, 1.0);
+        let centre_at_base = project_ndc(base, [0.0, 0.0, 0.0]);
+        let centre_at_shifted = project_ndc(shifted, [0.0, 0.0, 0.0]);
+        let override_at_shifted = project_ndc(shifted, [2.0, 0.0, 0.0]);
+        let override_at_base = project_ndc(base, [2.0, 0.0, 0.0]);
+        eprintln!(
+            "centred fit evidence: C1@C1 x={} C1@C2 x={} C2@C2 x={} C2@C1 x={}",
+            centre_at_base.x, centre_at_shifted.x, override_at_shifted.x, override_at_base.x
+        );
+        assert!(centre_at_base.x.abs() < 1e-6, "C1@C1 {centre_at_base}");
+        assert!(
+            (-2.9..=-2.7).contains(&centre_at_shifted.x),
+            "centre override +2x must move C1 left to NDC x ~-2.816, got {}",
+            centre_at_shifted.x
+        );
+        assert!(
+            centre_at_shifted.y.abs() < 1e-6,
+            "C1@C2 {centre_at_shifted}"
+        );
+        assert!(
+            override_at_shifted.x.abs() < 1e-6,
+            "C2@C2 {override_at_shifted}"
+        );
+        assert!(
+            (2.7..=2.9).contains(&override_at_base.x),
+            "C2@C1 must be ~+2.816, got {}",
+            override_at_base.x
+        );
+    }
+
+    #[test]
+    fn viewport_mvp_camera_target_override_offsets_translated_centre() {
+        // Mesh node translated +0.4x; at yaw = pitch = 0 the frozen
+        // pre-translation centre (the origin) must leave the mesh
+        // centre right of screen centre by the derived amount
+        // 0.4 * 1.4 * (1/tan(22.5°)) / 2.4 ≈ 0.563 NDC, while
+        // auto-fit centres it exactly.
+        let mesh = cube_mesh_with_bounds([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]);
+        let loaded = loaded_with(
+            vec![trs_node(
+                "mesh-node",
+                [0.4, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                Some(0),
+                Vec::new(),
+            )],
+            mesh,
+        );
+        let auto = viewport_mvp(&loaded.scene, &loaded, None, 0.0, 0.0, 1.0);
+        let frozen = viewport_mvp(&loaded.scene, &loaded, Some([0.0, 0.0, 0.0]), 0.0, 0.0, 1.0);
+        // Local centre [0,0,0] is the point World sends to (0.4,0,0).
+        let auto_ndc = project_ndc(auto, [0.0, 0.0, 0.0]);
+        let frozen_ndc = project_ndc(frozen, [0.0, 0.0, 0.0]);
+        eprintln!(
+            "viewport override evidence: auto_ndc_x={} frozen_ndc_x={}",
+            auto_ndc.x, frozen_ndc.x
+        );
+        assert!(
+            auto_ndc.x.abs() < 1e-6 && auto_ndc.y.abs() < 1e-6,
+            "auto {auto_ndc}"
+        );
+        assert!(
+            (0.5..=0.65).contains(&frozen_ndc.x),
+            "frozen centre must offset the mesh centre to NDC x ~0.563, got {}",
+            frozen_ndc.x
+        );
+        assert!(frozen_ndc.y.abs() < 1e-6, "frozen {frozen_ndc}");
+        // The posed path with no clip is exactly the static path
+        // for the same target.
+        assert_eq!(
+            viewport_mvp_posed(
+                &loaded.scene,
+                &loaded,
+                Some([0.0, 0.0, 0.0]),
+                None,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            ),
+            frozen
         );
     }
 
@@ -5431,6 +5881,7 @@ mod tests {
                 viewport_mvp(
                     &loaded.scene,
                     &loaded,
+                    None,
                     DEFAULT_YAW,
                     DEFAULT_PITCH,
                     640.0 / 480.0,
@@ -5620,11 +6071,19 @@ mod tests {
     #[test]
     fn viewport_mvp_posed_none_clip_equals_static() {
         let loaded = load_scene(&box_animated_glb_path()).expect("real BoxAnimated.glb must load");
-        let static_mvp = viewport_mvp(&loaded.scene, &loaded, DEFAULT_YAW, DEFAULT_PITCH, 1.0);
+        let static_mvp = viewport_mvp(
+            &loaded.scene,
+            &loaded,
+            None,
+            DEFAULT_YAW,
+            DEFAULT_PITCH,
+            1.0,
+        );
         assert_eq!(
             viewport_mvp_posed(
                 &loaded.scene,
                 &loaded,
+                None,
                 None,
                 0.0,
                 DEFAULT_YAW,
@@ -5638,6 +6097,7 @@ mod tests {
         let posed = viewport_mvp_posed(
             &loaded.scene,
             &loaded,
+            None,
             Some(&loaded.scene.animations[0]),
             1.875,
             DEFAULT_YAW,
@@ -5775,6 +6235,7 @@ mod tests {
                     viewport_mvp_posed(
                         &loaded.scene,
                         &loaded,
+                        None,
                         Some(clip),
                         time,
                         DEFAULT_YAW,
@@ -5808,6 +6269,99 @@ mod tests {
         assert!(
             differing > 0,
             "posed renders at t=0 vs t=1.875 must differ (nonclear {count0} vs {count1875})"
+        );
+    }
+
+    /// GPU proof that a frozen fit centre makes a pure mesh-node
+    /// translation *visible*: real Box, mesh-node translation
+    /// +0.6x in the scene data, rendered at yaw = pitch = 0
+    /// (screen-right is world +X there). Auto-fit (`None`)
+    /// re-centres the cube (centre pixel is mesh colour); with
+    /// the pre-translation centre frozen, the centre pixel is
+    /// the clear colour and the cube shows at the +x offset
+    /// pixel instead.
+    ///
+    /// Variant choice measured on the reference host (256²):
+    /// +0.4x leaves the centre pixel covered at *every* orbit
+    /// (frozen centre pixel `[124, 0, 0, 255]`, the front-face
+    /// shade — the 0.4 shift is smaller than the cube's
+    /// ~0.5-extent screen half-width), and at the default orbit
+    /// even +0.6x still covers it (rotated silhouette). At
+    /// yaw = pitch = 0 with +0.6x: auto centre =
+    /// `[124, 0, 0, 255]` (nonclear 64516), frozen centre =
+    /// clear `[63, 97, 153, 255]`, frozen pixel (180, 128) =
+    /// `[124, 0, 0, 255]` (nonclear 28296, cube clipped at the
+    /// right edge). Asserts pin those measured values as ranges
+    /// (exact for the clear colour, which is adapter-stable).
+    #[test]
+    fn headless_frozen_camera_target_translation_moves_mesh_off_centre() {
+        let base = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let frozen = static_mesh_fit_centre(&base.scene, &base).expect("Box fit centre");
+        assert_eq!(frozen, [0.0, 0.0, 0.0]);
+        let mesh_node = find_mesh_node(&base.scene, base.mesh_index).expect("Box mesh node");
+        let mut loaded = base.clone();
+        loaded.scene.nodes[mesh_node].translation[0] += 0.6;
+
+        let gpu = match pollster::block_on(dabi_platform::request_headless_device()) {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                eprintln!("skipping frozen-target GPU test (no GPU): {error}");
+                return;
+            }
+        };
+        let device = gpu.device();
+        let queue = gpu.queue();
+        let renderer = dabi_render::OffscreenRenderer::new_from_handles(device, queue);
+        let clear = [63_u8, 97, 153, 255];
+        let render = |target: Option<[f32; 3]>| {
+            renderer
+                .render_mesh(
+                    loaded.viewport_mesh(),
+                    viewport_mvp(&loaded.scene, &loaded, target, 0.0, 0.0, 1.0),
+                    loaded.base_color,
+                    256,
+                    256,
+                )
+                .expect("frozen-target render must succeed")
+        };
+        let auto = render(None);
+        let frozen_image = render(Some(frozen));
+        let auto_centre = auto.pixel(128, 128).expect("centre in bounds");
+        let frozen_centre = frozen_image.pixel(128, 128).expect("centre in bounds");
+        let frozen_offset = frozen_image.pixel(180, 128).expect("offset in bounds");
+        let auto_nonclear = auto.non_clear_pixel_count(clear);
+        let frozen_nonclear = frozen_image.non_clear_pixel_count(clear);
+        eprintln!(
+            "frozen-target GPU evidence: auto_centre={auto_centre:?} auto_nonclear={auto_nonclear} frozen_centre={frozen_centre:?} frozen_offset(180,128)={frozen_offset:?} frozen_nonclear={frozen_nonclear}"
+        );
+
+        // Auto-fit re-centres: the centre pixel is the cube's
+        // front-face shade (measured [124, 0, 0, 255]).
+        assert_ne!(auto_centre, clear, "auto-fit must centre the cube");
+        assert!(
+            (100..=160).contains(&auto_centre[0]) && auto_centre[1] <= 40 && auto_centre[2] <= 40,
+            "auto centre must be the red front face, got {auto_centre:?}"
+        );
+        // Frozen pre-translation centre: the centre is vacated
+        // (exact clear bytes) and the cube appears at +x.
+        assert_eq!(
+            frozen_centre, clear,
+            "frozen centre must be vacated to clear"
+        );
+        assert_ne!(frozen_offset, clear, "offset pixel must be cube, not clear");
+        assert!(
+            (100..=160).contains(&frozen_offset[0])
+                && frozen_offset[1] <= 40
+                && frozen_offset[2] <= 40
+                && frozen_offset[3] == 255,
+            "offset pixel must be the red front face (measured [124, 0, 0, 255]), got {frozen_offset:?}"
+        );
+        // Same face, moved: auto centre and frozen offset are the
+        // same measured shade on the reference host.
+        assert_eq!(auto_centre, frozen_offset);
+        assert!(
+            auto_nonclear > frozen_nonclear && frozen_nonclear > 0,
+            "frozen cube is clipped at the right edge: auto {auto_nonclear} vs frozen {frozen_nonclear}"
         );
     }
 
@@ -5951,7 +6505,7 @@ mod tests {
         let clear = [63_u8, 97, 153, 255];
 
         let rest_mats = viewport_skin_matrices(scene, &loaded, skin, None, 0.0);
-        let static_mvp = viewport_mvp(scene, &loaded, DEFAULT_YAW, DEFAULT_PITCH, 1.0);
+        let static_mvp = viewport_mvp(scene, &loaded, None, DEFAULT_YAW, DEFAULT_PITCH, 1.0);
         let unskinned = renderer
             .render_mesh(mesh, static_mvp, loaded.base_color, 256, 256)
             .expect("Fox unskinned render");
@@ -5993,6 +6547,7 @@ mod tests {
         let posed_mvp = viewport_mvp_posed(
             scene,
             &loaded,
+            None,
             Some(walk),
             t,
             DEFAULT_YAW,
@@ -6304,6 +6859,31 @@ mod tests {
     }
 
     #[test]
+    fn pie_start_keeps_camera_target_and_stop_clears_it() {
+        // PIE start leaves the frozen target unchanged (the PIE
+        // fit ignores it and tracks the simulated bounds); PIE
+        // stop clears it so the static view re-centres.
+        let loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        let mut state = EditorState::new();
+        state.camera_target = Some([4.0, 4.0, 4.0]);
+        let mut pie: Option<PieWorld> = None;
+
+        state.pie_wants_start = true;
+        handle_pie_requests(&mut state, &mut pie, &loaded_slot);
+        assert!(pie.is_some() && state.pie_active);
+        assert_eq!(
+            state.camera_target,
+            Some([4.0, 4.0, 4.0]),
+            "PIE start must not disturb the frozen target"
+        );
+
+        state.pie_wants_stop = true;
+        handle_pie_requests(&mut state, &mut pie, &loaded_slot);
+        assert!(pie.is_none() && !state.pie_active);
+        assert_eq!(state.camera_target, None, "PIE stop resumes auto-fit");
+    }
+
+    #[test]
     fn try_replace_model_requests_pie_stop() {
         let mesh = || cube_mesh_with_bounds([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]);
         let mut slot = Some(loaded_with(
@@ -6370,7 +6950,14 @@ mod tests {
         );
         assert_ne!(
             pie_mvp,
-            viewport_mvp(&loaded.scene, &loaded, DEFAULT_YAW, DEFAULT_PITCH, 1.0),
+            viewport_mvp(
+                &loaded.scene,
+                &loaded,
+                None,
+                DEFAULT_YAW,
+                DEFAULT_PITCH,
+                1.0
+            ),
             "settled PIE pose must change the viewport MVP"
         );
 
@@ -6821,12 +7408,88 @@ mod tests {
     }
 
     #[test]
+    fn camera_target_clears_on_replace_and_scene_replaced_journal_only() {
+        let mesh = || cube_mesh_with_bounds([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]);
+        let node = |translation: [f32; 3]| {
+            trs_node(
+                "mesh-node",
+                translation,
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                Some(0),
+                Vec::new(),
+            )
+        };
+        let mut slot = Some(loaded_with(vec![node([0.0; 3])], mesh()));
+        let mut state = EditorState::new();
+
+        // Failed replace: scene retained, frozen target retained.
+        state.camera_target = Some([1.0, 2.0, 3.0]);
+        try_replace_model(&mut state, &mut slot, Err("nope".to_owned()));
+        assert_eq!(state.camera_target, Some([1.0, 2.0, 3.0]));
+        assert_eq!(state.load_error.as_deref(), Some("nope"));
+
+        // Successful replace: target clears (new scene auto-fits)
+        // and the swap is journaled as SceneReplaced.
+        try_replace_model(
+            &mut state,
+            &mut slot,
+            Ok(loaded_with(vec![node([2.0, 0.0, 0.0])], mesh())),
+        );
+        assert_eq!(state.camera_target, None);
+
+        // Scene-replaced undo/redo clear the target too.
+        state.camera_target = Some([9.0, 9.0, 9.0]);
+        assert_eq!(
+            state.apply_undo(&mut slot),
+            JournalApplyResult::AppliedSceneReplaced
+        );
+        assert_eq!(state.camera_target, None);
+        assert_eq!(
+            slot.as_ref().expect("slot after undo").scene.nodes[0].translation,
+            [0.0; 3]
+        );
+        state.camera_target = Some([8.0, 8.0, 8.0]);
+        assert_eq!(
+            state.apply_redo(&mut slot),
+            JournalApplyResult::AppliedSceneReplaced
+        );
+        assert_eq!(state.camera_target, None);
+        assert_eq!(
+            slot.as_ref().expect("slot after redo").scene.nodes[0].translation,
+            [2.0, 0.0, 0.0]
+        );
+
+        // Translation undo/redo keep the target, so the mesh
+        // visibly moves back under the same frozen centre.
+        state.journal.record(JournalEntry::TranslationEdited {
+            node: 0,
+            before: [2.0, 0.0, 0.0],
+            after: [3.0, 0.0, 0.0],
+        });
+        state.camera_target = Some([7.0, 7.0, 7.0]);
+        assert_eq!(state.apply_undo(&mut slot), JournalApplyResult::Applied);
+        assert_eq!(state.camera_target, Some([7.0, 7.0, 7.0]));
+        assert_eq!(
+            slot.as_ref().expect("slot after undo").scene.nodes[0].translation,
+            [2.0, 0.0, 0.0]
+        );
+        assert_eq!(state.apply_redo(&mut slot), JournalApplyResult::Applied);
+        assert_eq!(state.camera_target, Some([7.0, 7.0, 7.0]));
+        assert_eq!(
+            slot.as_ref().expect("slot after redo").scene.nodes[0].translation,
+            [3.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
     fn translation_edit_session_drag_lifecycle() {
         // Drag lifecycle: start (with a same-frame click-jump)
         // records nothing, mid-drag records nothing, stop records
         // exactly one entry spanning frame-start -> final value.
         let mut journal = UndoJournal::new();
         let mut session: Option<TranslationEditSession> = None;
+        let mut camera_target: Option<[f32; 3]> = None;
         let idle = TranslationEditSignals::default();
         assert!(!update_translation_edit_session(
             &mut session,
@@ -6835,6 +7498,8 @@ mod tests {
             [0.0; 3],
             [0.0; 3],
             idle,
+            &mut camera_target,
+            None,
         ));
         assert_eq!(session, None);
 
@@ -6852,6 +7517,8 @@ mod tests {
             [0.0; 3],
             [5.0, 0.0, 0.0],
             started,
+            &mut camera_target,
+            None,
         ));
         assert_eq!(
             session,
@@ -6874,6 +7541,8 @@ mod tests {
             [5.0, 0.0, 0.0],
             [7.0, 0.0, 0.0],
             dragging,
+            &mut camera_target,
+            None,
         ));
         assert_eq!(journal.undo_depth(), 0, "no per-frame flooding");
         let stopped = TranslationEditSignals {
@@ -6887,6 +7556,8 @@ mod tests {
             [7.0, 0.0, 0.0],
             [7.0, 0.0, 0.0],
             stopped,
+            &mut camera_target,
+            None,
         ));
         assert_eq!(session, None);
         assert_eq!(journal.undo_depth(), 1);
@@ -6916,6 +7587,7 @@ mod tests {
         // No-net-change drag: stops without recording.
         let mut journal = UndoJournal::new();
         let mut session: Option<TranslationEditSession> = None;
+        let mut camera_target: Option<[f32; 3]> = None;
         assert!(!update_translation_edit_session(
             &mut session,
             &mut journal,
@@ -6928,6 +7600,8 @@ mod tests {
                 has_focus: true,
                 ..Default::default()
             },
+            &mut camera_target,
+            None,
         ));
         assert!(!update_translation_edit_session(
             &mut session,
@@ -6936,6 +7610,8 @@ mod tests {
             [2.0, 0.0, 0.0],
             [2.0, 0.0, 0.0],
             stopped,
+            &mut camera_target,
+            None,
         ));
         assert_eq!(session, None);
         assert_eq!(journal.undo_depth(), 0);
@@ -6944,6 +7620,7 @@ mod tests {
         // session; losing focus records one entry.
         let mut journal = UndoJournal::new();
         let mut session: Option<TranslationEditSession> = None;
+        let mut camera_target: Option<[f32; 3]> = None;
         assert!(!update_translation_edit_session(
             &mut session,
             &mut journal,
@@ -6955,6 +7632,8 @@ mod tests {
                 has_focus: true,
                 ..Default::default()
             },
+            &mut camera_target,
+            None,
         ));
         assert!(session.is_some());
         assert!(update_translation_edit_session(
@@ -6967,6 +7646,8 @@ mod tests {
                 lost_focus: true,
                 ..Default::default()
             },
+            &mut camera_target,
+            None,
         ));
         assert_eq!(journal.undo_depth(), 1);
     }
@@ -6982,6 +7663,7 @@ mod tests {
         // focused): records immediately.
         let mut journal = UndoJournal::new();
         let mut session: Option<TranslationEditSession> = None;
+        let mut camera_target: Option<[f32; 3]> = None;
         assert!(update_translation_edit_session(
             &mut session,
             &mut journal,
@@ -6992,6 +7674,8 @@ mod tests {
                 changed: true,
                 ..Default::default()
             },
+            &mut camera_target,
+            None,
         ));
         assert_eq!(journal.undo_depth(), 1);
 
@@ -7008,9 +7692,80 @@ mod tests {
             [1.0, 0.0, 0.0],
             [1.0, 0.0, 0.0],
             stopped,
+            &mut camera_target,
+            None,
         ));
         assert_eq!(session, None);
         assert_eq!(journal.undo_depth(), 0);
+    }
+
+    #[test]
+    fn translation_slider_session_start_freezes_camera_target() {
+        // Synthetic mesh node at x=5 (bounds 4.5..=5.5): the
+        // pre-edit static fit centre is exactly (5, 0, 0).
+        let loaded = synthetic_loaded([5.0, 0.0, 0.0]);
+        let fit_centre = static_mesh_fit_centre(&loaded.scene, &loaded);
+        assert_eq!(fit_centre, Some([5.0, 0.0, 0.0]));
+
+        let mut journal = UndoJournal::new();
+        let mut session: Option<TranslationEditSession> = None;
+        let mut camera_target: Option<[f32; 3]> = None;
+        // Session start (with a same-frame rail jump 5 -> 6): the
+        // target freezes at the pre-edit centre, nothing records.
+        assert!(!update_translation_edit_session(
+            &mut session,
+            &mut journal,
+            0,
+            [5.0, 0.0, 0.0],
+            [6.0, 0.0, 0.0],
+            TranslationEditSignals {
+                drag_started: true,
+                dragging: true,
+                changed: true,
+                has_focus: true,
+                ..Default::default()
+            },
+            &mut camera_target,
+            fit_centre,
+        ));
+        assert_eq!(camera_target, Some([5.0, 0.0, 0.0]));
+        assert_eq!(journal.undo_depth(), 0);
+
+        // Mid-drag frames never re-freeze, even if the caller
+        // recomputes a (now moved) centre argument.
+        assert!(!update_translation_edit_session(
+            &mut session,
+            &mut journal,
+            0,
+            [6.0, 0.0, 0.0],
+            [7.0, 0.0, 0.0],
+            TranslationEditSignals {
+                dragging: true,
+                changed: true,
+                has_focus: true,
+                ..Default::default()
+            },
+            &mut camera_target,
+            Some([6.0, 0.0, 0.0]),
+        ));
+        assert_eq!(camera_target, Some([5.0, 0.0, 0.0]));
+
+        // Finish records one entry and keeps the frozen target.
+        assert!(update_translation_edit_session(
+            &mut session,
+            &mut journal,
+            0,
+            [7.0, 0.0, 0.0],
+            [7.0, 0.0, 0.0],
+            TranslationEditSignals {
+                drag_stopped: true,
+                ..Default::default()
+            },
+            &mut camera_target,
+            Some([7.0, 0.0, 0.0]),
+        ));
+        assert_eq!(camera_target, Some([5.0, 0.0, 0.0]));
+        assert_eq!(journal.undo_depth(), 1);
     }
 
     #[test]
@@ -7173,6 +7928,66 @@ mod tests {
     }
 
     #[test]
+    fn apply_viewport_drag_freezes_camera_target_and_finish_keeps_it() {
+        // Synthetic mesh node at x=5 (extent-1 bounds 4.5..=5.5):
+        // the first drag call freezes the pre-drag static bounds
+        // centre (5, 0, 0) exactly (the `.scene` clone pattern of
+        // the accumulates test above).
+        let loaded = synthetic_loaded([5.0, 0.0, 0.0]);
+        let mut scene = loaded.scene.clone();
+        let mut state = EditorState::new();
+        state.yaw = 0.0;
+        state.pitch = 0.0;
+        assert_eq!(state.camera_target, None);
+
+        assert!(apply_viewport_drag(
+            &mut state, &mut scene, &loaded, false, 30.0, 0.0
+        ));
+        assert_eq!(state.camera_target, Some([5.0, 0.0, 0.0]));
+
+        // Mid-drag calls never re-freeze the (moved) centre.
+        assert!(apply_viewport_drag(
+            &mut state, &mut scene, &loaded, false, 0.0, 30.0
+        ));
+        assert_eq!(state.camera_target, Some([5.0, 0.0, 0.0]));
+
+        // Finish keeps the target (mesh stays visibly offset).
+        assert!(finish_viewport_drag(&mut state, &scene));
+        assert_eq!(state.camera_target, Some([5.0, 0.0, 0.0]));
+
+        // A later drag session preserves the frozen centre
+        // instead of re-centring to the moved bounds (5.1, -0.1, 0)
+        // at its first frame — cumulative edits stay visible
+        // until a reset/replace clear rule fires.
+        assert!(apply_viewport_drag(
+            &mut state, &mut scene, &loaded, false, 30.0, 0.0
+        ));
+        assert_eq!(state.camera_target, Some([5.0, 0.0, 0.0]));
+        assert!(finish_viewport_drag(&mut state, &scene));
+        assert_eq!(state.camera_target, Some([5.0, 0.0, 0.0]));
+
+        // Real Box fixture: bounds ±0.5 at the origin, so the
+        // frozen centre is ~(0, 0, 0).
+        let box_loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let mut box_scene = box_loaded.scene.clone();
+        let mut box_state = EditorState::new();
+        box_state.yaw = 0.0;
+        box_state.pitch = 0.0;
+        assert!(apply_viewport_drag(
+            &mut box_state,
+            &mut box_scene,
+            &box_loaded,
+            false,
+            30.0,
+            0.0
+        ));
+        let target = box_state.camera_target.expect("Box drag must freeze");
+        for component in target {
+            assert!(component.abs() < 1e-6, "Box frozen centre {target:?}");
+        }
+    }
+
+    #[test]
     fn apply_viewport_drag_no_change_missing_node_and_pie_guards() {
         let loaded = synthetic_loaded([1.0, 2.0, 3.0]);
         let mut scene = loaded.scene.clone();
@@ -7186,16 +8001,21 @@ mod tests {
             &mut state, &mut scene, &loaded, false, 0.0, 0.0
         ));
         assert_eq!(scene.nodes[0].translation, [1.0, 2.0, 3.0]);
+        // Even a zero drag creates the session, so it freezes the
+        // fit centre at the pre-drag bounds centre (1, 2, 3)+centre.
+        assert_eq!(state.camera_target, Some([1.0, 2.0, 3.0]));
         assert!(!finish_viewport_drag(&mut state, &scene));
         assert_eq!(state.viewport_drag, None);
         assert_eq!(state.journal.undo_depth(), 0);
         // Finish without a session: false, no-op.
         assert!(!finish_viewport_drag(&mut state, &scene));
 
-        // PIE active (factored bool param): ignored entirely.
+        // PIE active (factored bool param): ignored entirely,
+        // including the freeze (target untouched).
         assert!(!apply_viewport_drag(
             &mut state, &mut scene, &loaded, true, 30.0, 30.0
         ));
+        assert_eq!(state.camera_target, Some([1.0, 2.0, 3.0]));
         assert_eq!(state.viewport_drag, None);
         assert_eq!(scene.nodes[0].translation, [1.0, 2.0, 3.0]);
         assert_eq!(state.journal.undo_depth(), 0);
@@ -7237,6 +8057,7 @@ mod tests {
             &mut scene,
             Some(99),
             0.01,
+            None,
             false,
             1.0,
             0.0,

@@ -1,0 +1,18 @@
+[package]
+name = "dabi_ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi runtime UI: retained layout (taffy) + text (cosmic-text) (Tier 3b)"
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_render = { path = "../dabi_render" }
+dabi_math = { path = "../dabi_math" }
+thiserror.workspace = true
+taffy.workspace = true
+cosmic-text.workspace = true
+wgpu.workspace = true

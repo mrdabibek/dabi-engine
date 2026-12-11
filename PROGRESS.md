@@ -169,7 +169,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | Editor Alt-drag translation (journal-integrated) | VERIFIED (logic) | pointer-injection draw test; KNOWN visual limit: centre-fit re-centres translation away (freeze-fit fix next) |
 | `dabi_commands` Tier-2 foundation (registry+journal) | VERIFIED (scoped) | 16 tests incl. rollback-failure broken policy; editor migration deferred (documented debt) |
 
-Workspace gate: 751 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Viewport freeze-fit camera target | VERIFIED (headless) | GPU proof: +0.6x translation visible only with frozen centre (centre pixel exact clear vs mesh); auto-fit path byte-identical |
+| Runtime-UI probe (taffy+cosmic-text) | VERIFIED (research) | ADR-0012 ACCEPTED (subtier 3b + alpha-blend prerequisite signed off); pins taffy =0.16.1, cosmic-text =0.19.0 |
+
+Workspace gate: 759 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -178,8 +181,7 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Editor Alt-drag mesh translation (viewport direct manipulation feeding the
-undo journal) + Tier-2 `dabi_commands` foundation (typed command registry +
-transaction journal with rollback semantics) — parallel. GPU ASTC upload
-remains blocked (no ARM device; emulator translation only). Windowed runtime
-still needs user-desktop confirmation.
+First `dabi_ui` slice (alpha-blend sprite variant + taffy layout + cosmic-text
+atlas + offscreen HUD render). GPU ASTC upload remains blocked (no ARM
+device; emulator translation only). Windowed runtime still needs
+user-desktop confirmation.

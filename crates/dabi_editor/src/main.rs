@@ -278,6 +278,16 @@ struct EditorInner {
     /// viewport texture during playback; a settled (sleeping)
     /// body stops changing it and the texture goes idle again.
     viewport_last_pie_world: Option<[u32; 16]>,
+    /// Frozen fit centre bits at the last viewport render attempt,
+    /// tagged: outer `None` = never attempted (initial value);
+    /// `Some([0, 0, 0, 0])` = auto-fit (`camera_target == None`);
+    /// `Some([1, x, y, z])` = frozen centre (component bits).
+    /// Compared alongside the other snapshots so a target *clear*
+    /// (e.g. `R` reset while the orbit angles already sit at the
+    /// defaults, where no other snapshot changes) or *freeze*
+    /// re-renders instead of leaving the texture showing the old
+    /// fit until the next orbit edit.
+    viewport_last_camera_target: Option<[u32; 4]>,
 }
 
 /// Snapshot of what the viewport draw depends on besides orbit and
@@ -347,6 +357,7 @@ impl EditorInner {
             pie: None,
             last_instant: None,
             viewport_last_pie_world: None,
+            viewport_last_camera_target: None,
         }
     }
 
@@ -361,19 +372,27 @@ impl EditorInner {
 
     /// Re-render the viewport texture iff the orbit angles, **the
     /// loaded model**, **the mesh node's transform**, the
-    /// **animation playback snapshot**, or the **PIE world
-    /// snapshot** changed since the last attempt: bits comparisons
+    /// **animation playback snapshot**, the **PIE world
+    /// snapshot**, or the **frozen fit centre**
+    /// (`EditorState::camera_target`) changed since the last
+    /// attempt: bits comparisons
     /// on `yaw`/`pitch`, `EditorState::model_generation`, the mesh
     /// node's local translation/world-matrix snapshots (the latter
     /// also catches ancestor edits), `(playing, time bits,
     /// clip_index)` — the latter changes every frame while playing
     /// (time advances in the UI pass) and on slider scrubs, and is
     /// stable while paused, so an idle paused viewport does not
-    /// churn — and the PIE mesh-world column bits (`Some` while a
+    /// churn — the PIE mesh-world column bits (`Some` while a
     /// PIE session is active, `None` otherwise), which change
-    /// while the simulated mesh moves and stabilize once it sleeps.
+    /// while the simulated mesh moves and stabilize once it sleeps,
+    /// and the tagged fit-centre bits (tag 0 = auto-fit), which
+    /// change when an edit session freezes the centre or a
+    /// reset/replace/PIE-stop clears it — including an `R` reset at
+    /// the default angles, where no other snapshot moves.
     /// An Inspector translation edit made during one frame's UI
-    /// pass therefore re-renders here on the next frame.
+    /// pass therefore re-renders here on the next frame, now
+    /// visibly offset around the frozen centre instead of being
+    /// re-centred away (the PIE path still ignores the centre).
     ///
     /// On change: free the old egui texture id
     /// (`Renderer::free_texture`), render a fresh 640x480 texture via
@@ -396,8 +415,8 @@ impl EditorInner {
     /// creation — paid once per drag frame, model swap, or transform
     /// edit, never on idle frames. On render failure the previous
     /// texture (if any) stays registered and the error is logged to
-    /// stderr; no retry until the orbit, generation, or transform
-    /// snapshot changes again.
+    /// stderr; no retry until the orbit, generation, transform, or
+    /// fit-centre snapshot changes again.
     // 640/480 are exact in f32 (far below 2^24).
     // Long on purpose: snapshot gate + PIE/posed/skinned render
     // branching read top-to-bottom in one place (same precedent as
@@ -435,11 +454,22 @@ impl EditorInner {
             _ => None,
         };
         let pie_unchanged = self.viewport_last_pie_world == pie_world;
+        // Fit-centre snapshot (see the field docs): tag 0 =
+        // auto-fit, tag 1 + component bits = frozen centre.
+        let camera_target = match self.editor.camera_target {
+            Some(centre) => {
+                let [x, y, z] = centre.map(f32::to_bits);
+                [1, x, y, z]
+            }
+            None => [0, 0, 0, 0],
+        };
+        let camera_target_unchanged = self.viewport_last_camera_target == Some(camera_target);
         if self.viewport_last_bits == Some(bits)
             && self.viewport_last_generation == Some(generation)
             && self.viewport_last_playback == Some(playback)
             && transform_unchanged
             && pie_unchanged
+            && camera_target_unchanged
         {
             return;
         }
@@ -450,6 +480,7 @@ impl EditorInner {
         self.viewport_last_generation = Some(generation);
         self.viewport_last_playback = Some(playback);
         self.viewport_last_pie_world = pie_world;
+        self.viewport_last_camera_target = Some(camera_target);
         if let Some((translation, world_cols)) = snapshot {
             self.viewport_last_translation = Some(translation);
             self.viewport_last_world = Some(world_cols);
@@ -503,9 +534,13 @@ impl EditorInner {
                     VIEWPORT_HEIGHT,
                 ),
                 None => {
+                    // Static/posed path uses the frozen fit centre
+                    // when set (auto-fit midpoint when `None`); the
+                    // PIE branch above deliberately ignores it.
                     let mvp = dabi_editor::viewport_mvp_posed(
                         &loaded.scene,
                         loaded,
+                        self.editor.camera_target,
                         clip,
                         self.editor.playback.time,
                         self.editor.yaw,
