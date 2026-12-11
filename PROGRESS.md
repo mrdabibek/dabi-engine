@@ -188,7 +188,9 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 
 | Multi-mesh rendering (`NodeData.skin` + editor/runtime every-mesh draws) | VERIFIED (headless) | Box/Fox smokes byte-identical (52549; 5300/5201 both apps); BoxAnimated viewport 34348→52456 (inner+outer) in editor AND runtime smokes; single union-fit camera, per-node skin via stored `node.skin`, `draw_meshes` first-Clear/rest-Load; golden byte-exact; windowed paths IMPLEMENTED-UNVERIFIED (no GUI) |
 
-Workspace gate: 850 tests pass, clippy -D warnings clean (2026-12-11, multi-mesh slice).
+| Viewport gizmo-lite (world-axis drag handles) | VERIFIED (headless logic) | pointer-injection + projection tests; orientation assumption documented (GUI-unverified, 1-line flip risk) |
+
+Workspace gate: 857 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,

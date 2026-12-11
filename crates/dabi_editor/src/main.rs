@@ -14,7 +14,9 @@
 //!   startup source is loaded before the window loop
 //!   and rendered into the egui viewport (fixed 640x480 texture,
 //!   drag-to-orbit plus WASD/arrow keyboard orbit with `R` reset
-//!   via `dabi_input` translation; re-rendered only when the orbit
+//!   via `dabi_input` translation, world-axis gizmo-lite handles
+//!   at the mesh-node origin derived from each refresh's draws;
+//!   re-rendered only when the orbit
 //!   angles, the loaded model, or the mesh node's world transform
 //!   change). The Viewport tab's "Play (PIE physics)" / "Stop"
 //!   toggle runs an isolated PIE physics session in an ECS+physics
@@ -310,6 +312,20 @@ struct EditorInner {
     /// current frame's draws before the gate (v1 cost: pose/skin
     /// math per frame, accepted/documented). Set on attempt.
     viewport_last_draws_signature: Option<Vec<u32>>,
+    /// Gizmo placement (`dabi_editor::GizmoContext`) derived from
+    /// the most recent refresh's computed draws (primary mesh
+    /// node's MVP/origin/axis length, via
+    /// `dabi_editor::gizmo_context_for_primary_draw`): set in
+    /// `refresh_viewport_texture` right after the draws are
+    /// computed (before the unchanged-signature early return, so
+    /// it is populated on the first frame and refreshed whenever
+    /// the draws move); `None` until the first refresh with a
+    /// loaded scene, and whenever no scene is loaded. Handed to
+    /// `draw_editor_ui` each frame (copied out before the UI
+    /// destructure): the Viewport tab overlays world-axis drag
+    /// handles from it (never while PIE runs — the library guards
+    /// that).
+    viewport_gizmo: Option<dabi_editor::GizmoContext>,
     /// Lazily created Luau `ScriptHost` for the Assets-tab Script
     /// panel (see `dabi_editor::execute_script_request`). Owned
     /// **here**, outside `editor` state: `ScriptHost` owns a Lua
@@ -389,6 +405,7 @@ impl EditorInner {
             viewport_last_camera_target: None,
             viewport_last_material_color: None,
             viewport_last_draws_signature: None,
+            viewport_gizmo: None,
             script_host: None,
         }
     }
@@ -558,6 +575,17 @@ impl EditorInner {
             }
         });
         let draws_signature = computed_draws.as_deref().map(dabi_editor::draws_signature);
+        // Gizmo placement from this frame's draws (primary mesh
+        // node's MVP + world origin + clamped axis length): set
+        // before the unchanged gate below so the first frame (and
+        // every moved frame) populates it; an unchanged signature
+        // re-derives the identical context. Clears with the scene.
+        self.viewport_gizmo = computed_draws.as_deref().and_then(|draws| {
+            self.document
+                .loaded
+                .as_ref()
+                .and_then(|loaded| dabi_editor::gizmo_context_for_primary_draw(loaded, draws))
+        });
         let draws_unchanged = matches!(
             (self.viewport_last_draws_signature.as_deref(), draws_signature.as_deref()),
             (Some(last), Some(current)) if last == current
@@ -812,6 +840,9 @@ fn draw_frame(
     // `pie_viewport_mvp_posed` instead of the posed path.
     inner.refresh_viewport_texture(ctx.device);
     let viewport_texture = inner.viewport_texture_id;
+    // Copy out (disjoint-field destructure below cannot borrow it):
+    // this frame's gizmo placement, derived by the refresh above.
+    let viewport_gizmo = inner.viewport_gizmo;
 
     // Disjoint field split: `editor` (UI state) and `document`
     // (loaded scene document) are separate fields, so both can be
@@ -854,6 +885,7 @@ fn draw_frame(
             document,
             adapter_summary,
             viewport_texture,
+            viewport_gizmo.as_ref(),
         );
     });
     editor.frame_count += 1;

@@ -15,7 +15,10 @@
 //!   viewport texture id (Alt+drag instead translates the mesh node
 //!   in the camera plane, feeding the undo journal — see
 //!   [`apply_viewport_drag`] / [`finish_viewport_drag`]), otherwise
-//!   an "unavailable" label, any
+//!   an "unavailable" label, world-axis gizmo-lite drag handles
+//!   overlaid at the mesh-node origin when the host supplies a
+//!   [`GizmoContext`] (see [`project_to_screen`] for the documented
+//!   orientation assumption), any
 //!   model-load error, and — above the image — the animation
 //!   transport: clip selector, Play/Pause, time slider, and time
 //!   label, plus the isolated PIE-physics Play/Stop toggle — see
@@ -129,9 +132,13 @@
 //!   see `main.rs`); orbiting is by drag or keyboard (WASD/arrows,
 //!   `R` resets — see [`apply_keyboard_orbit`]; no wheel zoom/pan).
 //!   Alt+drag on the image translates the mesh node in the camera
-//!   plane instead (mesh-node only, no gizmo handles/axes; the
-//!   grab scale is the documented approximation in
-//!   [`viewport_world_per_pixel`]). The fit centre is **persistent**
+//!   plane instead (mesh-node only; the grab scale is the documented
+//!   approximation in [`viewport_world_per_pixel`]). Gizmo-lite
+//!   handles (world X/Y/Z arrows at the mesh-node origin, drawn when
+//!   the host passes a [`GizmoContext`] and PIE is inactive) translate
+//!   **only along the dragged world axis** and take precedence over
+//!   Alt+drag and orbit (see [`viewport_drag_mode`]); there are no
+//!   rotation/scale handles and no local-axis gizmo in v1. The fit centre is **persistent**
 //!   ([`EditorState::camera_target`]): while it is `None` the viewport
 //!   auto-fits the current world-bounds midpoint every frame (the old
 //!   behaviour, which also re-centred a pure mesh-node translation
@@ -304,7 +311,7 @@ use dabi_commands::{
     doc_mut,
 };
 use dabi_input::{Control, InputMap, InputState};
-use dabi_math::{EulerRot, Mat4, Quat, Transform3, Vec3};
+use dabi_math::{EulerRot, Mat4, Quat, Transform3, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
 // Animation sampling/pose/skin-matrix math lives in `dabi_anim`
@@ -529,14 +536,18 @@ pub struct EditorState {
     /// undo/redo, when PIE disables the sliders, and when the
     /// selected material changes mid-session.
     pub color_edit_session: Option<ColorEditSession>,
-    /// In-progress viewport Alt+drag translation session (see
-    /// [`ViewportDragSession`] / [`apply_viewport_drag`]): the mesh
-    /// node, its pre-drag translation, and the accumulated drag
-    /// delta in egui points. `None` between drags. Cleared (without
-    /// recording) on scene replacement, on undo/redo, and when PIE
-    /// becomes active (PIE alt-drag is ignored); a finished drag
-    /// with a net change executes one `editor.set_translation`
-    /// transaction (see [`finish_viewport_drag`]).
+    /// In-progress viewport Alt+drag / gizmo-axis translation
+    /// session (see [`ViewportDragSession`] /
+    /// [`apply_viewport_drag`]): the mesh node, its pre-drag
+    /// translation, and the accumulated delta in **world units**
+    /// (Alt+drag accumulates camera-plane deltas from
+    /// [`drag_translation_delta`]; gizmo drags accumulate deltas
+    /// along one world axis). `None` between drags. Cleared
+    /// (without recording) on scene replacement, on undo/redo, and
+    /// when PIE becomes active (PIE alt-drag/gizmo are ignored); a
+    /// finished drag with a net change executes one
+    /// `editor.set_translation` transaction (see
+    /// [`finish_viewport_drag`]).
     pub viewport_drag: Option<ViewportDragSession>,
     /// Captured `dabi.log` lines from script runs, oldest first,
     /// capped at [`SCRIPT_LOG_CAP`] (drop-oldest; see
@@ -868,11 +879,11 @@ fn static_mesh_fit_centre(scene: &CanonicalScene, loaded: &LoadedScene) -> Optio
     Some(effective_fit_centre(min, max, None))
 }
 
-/// One in-progress viewport Alt+drag translation session: the mesh
-/// node being dragged, its translation when the drag started, and
-/// the drag delta accumulated (in egui points) since then. Stored
-/// in [`EditorState::viewport_drag`] between frames; see
-/// [`apply_viewport_drag`] for the lifecycle (one
+/// One in-progress viewport Alt+drag / gizmo-axis translation
+/// session: the mesh node being dragged, its translation when the
+/// drag started, and the world-space translation delta accumulated
+/// since then. Stored in [`EditorState::viewport_drag`] between
+/// frames; see [`apply_viewport_drag`] for the lifecycle (one
 /// `editor.set_translation` transaction per finished drag,
 /// executed by [`finish_viewport_drag`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -885,28 +896,44 @@ pub struct ViewportDragSession {
     /// entry's `before` when the session finishes with a net
     /// change).
     pub before: [f32; 3],
-    /// Accumulated horizontal drag delta (egui points, right +)
-    /// since session start.
-    pub acc_dx: f32,
-    /// Accumulated vertical drag delta (egui points, down + —
-    /// egui screen-space `dy`) since session start.
-    pub acc_dy: f32,
+    /// Accumulated world-space translation delta since session
+    /// start (world units per component). Alt+drag adds one
+    /// [`drag_translation_delta`] per frame; a gizmo-axis drag adds
+    /// deltas along a single world axis only. `node.translation`
+    /// is always `before + acc_delta` while the session lives.
+    pub acc_delta: [f32; 3],
+    /// Whether this session was started by a gizmo-axis drag
+    /// (set at creation by the gizmo path via
+    /// `apply_translation_delta_core`'s `from_gizmo` parameter;
+    /// Alt+drag sessions carry `false`). While a gizmo session is
+    /// active it takes precedence over Alt+drag and orbit (see
+    /// [`viewport_drag_mode`]) and suppresses the finish-on-release
+    /// check until the axis drag itself ends.
+    pub from_gizmo: bool,
 }
 
-/// Shared core of [`apply_viewport_drag`]: accumulate `dx`/`dy`
-/// into the session in `state` (creating it from the mesh node's
-/// current translation on first call) and write
-/// `before + drag_translation_delta(yaw, pitch, acc, wpp)` into
-/// `scene.nodes[node].translation`. `mesh_node`/`world_per_pixel`/
-/// `pre_drag_fit_centre` are precomputed by the caller (the public
-/// wrapper resolves them from `loaded`+`scene`; the Viewport tab
-/// resolves them in an immutable phase because it cannot borrow
-/// `loaded.scene` mutably while also borrowing `loaded`
-/// immutably — the fields it needs, mesh index and mesh-node
-/// index/scale/fit-centre, are all readable before the mutable
-/// borrow). `pre_drag_fit_centre` is the mesh node's static
-/// world-bounds centre *before* this frame's write (see
-/// [`static_mesh_fit_centre`]).
+/// Shared session-apply core for viewport Alt+drag and gizmo-axis
+/// drags: accumulate one **world-space** `delta_world` into the
+/// session in `state` (creating it from the mesh node's current
+/// translation on first call) and write
+/// `before + session.acc_delta` into
+/// `scene.nodes[node].translation`.
+///
+/// Callers pre-resolve `mesh_node`/`pre_drag_fit_centre` immutably
+/// (the public wrapper resolves them from `loaded`+`scene`; the
+/// Viewport tab resolves them in an immutable phase because it
+/// cannot borrow `loaded.scene` mutably while also borrowing
+/// `loaded` immutably — see [`apply_viewport_drag`]'s borrow note;
+/// the task shorthand `(state, scene, loaded, delta)` is therefore
+/// realised with these resolved inputs instead of `loaded`).
+/// `pre_drag_fit_centre` is the mesh node's static world-bounds
+/// centre *before* this frame's write (see
+/// [`static_mesh_fit_centre`]). The Alt+drag path
+/// ([`apply_viewport_drag_scaled`]) converts its pixel delta via
+/// [`drag_translation_delta`] and calls this core with
+/// `from_gizmo = false`; the gizmo path passes an axis-locked
+/// world delta with `from_gizmo = true` (consulted only when a
+/// session is first created — an existing session keeps its flag).
 ///
 /// Freeze rule: creating a session freezes
 /// [`EditorState::camera_target`] to `pre_drag_fit_centre` — but
@@ -923,15 +950,14 @@ pub struct ViewportDragSession {
 /// matches `mesh_node` (scene swapped mid-drag) is discarded and
 /// a fresh one starts from the current mesh node.
 #[allow(clippy::too_many_arguments)]
-fn apply_viewport_drag_scaled(
+fn apply_translation_delta_core(
     state: &mut EditorState,
     scene: &mut CanonicalScene,
     mesh_node: Option<usize>,
-    world_per_pixel: f32,
     pre_drag_fit_centre: Option<[f32; 3]>,
     pie_active: bool,
-    dx: f32,
-    dy: f32,
+    delta_world: [f32; 3],
+    from_gizmo: bool,
 ) -> bool {
     if pie_active {
         return false;
@@ -959,31 +985,60 @@ fn apply_viewport_drag_scaled(
             ViewportDragSession {
                 node,
                 before: current.translation,
-                acc_dx: 0.0,
-                acc_dy: 0.0,
+                acc_delta: [0.0, 0.0, 0.0],
+                from_gizmo,
             }
         }
     };
-    session.acc_dx += dx;
-    session.acc_dy += dy;
+    session.acc_delta = [
+        session.acc_delta[0] + delta_world[0],
+        session.acc_delta[1] + delta_world[1],
+        session.acc_delta[2] + delta_world[2],
+    ];
     let Some(node_data) = scene.nodes.get_mut(session.node) else {
         state.viewport_drag = None;
         return false;
     };
-    let delta = drag_translation_delta(
-        state.yaw,
-        state.pitch,
-        session.acc_dx,
-        session.acc_dy,
-        world_per_pixel,
-    );
     node_data.translation = [
-        session.before[0] + delta[0],
-        session.before[1] + delta[1],
-        session.before[2] + delta[2],
+        session.before[0] + session.acc_delta[0],
+        session.before[1] + session.acc_delta[1],
+        session.before[2] + session.acc_delta[2],
     ];
     state.viewport_drag = Some(session);
     true
+}
+
+/// Alt+drag adapter over [`apply_translation_delta_core`]:
+/// converts this frame's pixel delta (`dx`/`dy` egui points) to a
+/// camera-plane world delta via [`drag_translation_delta`] at the
+/// current orbit and pre-resolved `world_per_pixel` grab scale,
+/// then delegates (accumulation happens inside the core, in world
+/// space). Behaviour-preserving versus the pre-refactor core,
+/// which recomputed the delta from the accumulated pixel totals
+/// each frame: identical while yaw/pitch stay fixed during an
+/// Alt+drag (orbit is suppressed then), and the incremental form
+/// is the correct one if they ever move mid-session.
+#[allow(clippy::too_many_arguments)]
+fn apply_viewport_drag_scaled(
+    state: &mut EditorState,
+    scene: &mut CanonicalScene,
+    mesh_node: Option<usize>,
+    world_per_pixel: f32,
+    pre_drag_fit_centre: Option<[f32; 3]>,
+    pie_active: bool,
+    dx: f32,
+    dy: f32,
+) -> bool {
+    let delta_world = drag_translation_delta(state.yaw, state.pitch, dx, dy, world_per_pixel);
+    apply_translation_delta_core(
+        state,
+        scene,
+        mesh_node,
+        pre_drag_fit_centre,
+        pie_active,
+        delta_world,
+        false,
+    )
 }
 
 /// Advance the viewport Alt+drag by one frame's drag delta
@@ -1096,6 +1151,192 @@ pub fn finish_viewport_drag(state: &mut EditorState, doc: &mut SceneDocument) ->
             state.load_error = Some(format!("edit translation failed: {error}"));
             false
         }
+    }
+}
+
+/// Fraction of the primary mesh's world-bounds max extent used
+/// for the gizmo axis length (see [`gizmo_context_for_primary_draw`]).
+pub const GIZMO_AXIS_LENGTH_FRACTION: f32 = 0.35;
+/// Minimum gizmo axis length in world units (the fraction above,
+/// floored): keeps degenerate/empty meshes' handles grabbable.
+pub const GIZMO_AXIS_MIN_LENGTH: f32 = 0.1;
+/// Hit tolerance (egui points) for gizmo axis picking: the hover
+/// distance in [`gizmo_axis_at`] and the hit-rect expansion around
+/// each axis segment in the Viewport tab.
+pub const GIZMO_HIT_TOLERANCE: f32 = 6.0;
+
+/// Host-supplied gizmo placement for one frame: the primary mesh
+/// draw's MVP, the mesh-node origin in world space, and the arrow
+/// length in world units. The Viewport tab projects the origin and
+/// the three world-axis tips through `mvp` onto the displayed
+/// image rect (see [`project_to_screen`]) and draws/drags along
+/// **world** axes (v1: local-axis gizmo needs the node rotation and
+/// is deferred). `None` (smoke/headless/no texture) draws nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GizmoContext {
+    /// `fit * world` MVP of the primary mesh node.
+    pub mvp: Mat4,
+    /// Mesh-node origin in world space (world matrix col 3).
+    pub origin_world: [f32; 3],
+    /// Arrow length in world units along each axis.
+    pub axis_length: f32,
+}
+
+/// Derive the [`GizmoContext`] for the primary draw of `draws`
+/// (the entry with `mesh_index == loaded.mesh_index`, else the
+/// first): its MVP, its world translation (col 3), and an axis
+/// length of [`GIZMO_AXIS_LENGTH_FRACTION`] × the primary mesh's
+/// world-bounds max extent (see [`world_bounds`]), floored at
+/// [`GIZMO_AXIS_MIN_LENGTH`] (also the value for a missing mesh or
+/// a non-finite extent). `None` when there are no draws.
+#[must_use]
+pub fn gizmo_context_for_primary_draw(
+    loaded: &LoadedScene,
+    draws: &[MeshDraw],
+) -> Option<GizmoContext> {
+    let primary = draws
+        .iter()
+        .find(|draw| draw.mesh_index == loaded.mesh_index)
+        .or_else(|| draws.first())?;
+    let cols = primary.world.to_cols_array();
+    let axis_length =
+        loaded
+            .scene
+            .meshes
+            .get(primary.mesh_index)
+            .map_or(GIZMO_AXIS_MIN_LENGTH, |mesh| {
+                let (min, max) = world_bounds(mesh, primary.world);
+                let extent = Vec3::from(max) - Vec3::from(min);
+                let scaled = GIZMO_AXIS_LENGTH_FRACTION * extent.x.max(extent.y).max(extent.z);
+                if scaled.is_finite() {
+                    scaled.max(GIZMO_AXIS_MIN_LENGTH)
+                } else {
+                    GIZMO_AXIS_MIN_LENGTH
+                }
+            });
+    Some(GizmoContext {
+        mvp: primary.mvp,
+        origin_world: [cols[12], cols[13], cols[14]],
+        axis_length,
+    })
+}
+
+/// Project a world point to an egui screen position inside
+/// `image_rect` through `mvp`: `clip = mvp * (world, 1)`, `None`
+/// when `clip.w` is non-finite or `<= 0` (point at/behind the
+/// camera plane) or the resulting NDC is non-finite. Otherwise
+/// NDC (`[-1, 1]`, Y-up) maps to the rect with egui's Y-down
+/// convention: `x = min.x + (ndc.x*0.5+0.5)*width`,
+/// `y = max.y - (ndc.y*0.5+0.5)*height` — so `+X` NDC is screen
+/// right and `+Y` NDC is screen **up** (smaller `y`). Points
+/// outside NDC `[-1, 1]` still project (no clipping).
+///
+/// **Orientation assumption (unverified without a GUI window):**
+/// this mapping assumes the viewport texture appears upright in
+/// the egui `Image` — egui samples the texture with UV `(0, 0)` at
+/// the rect's top-left, and texture row 0 is the top row of the
+/// rendered image (NDC `+y` up), matching the CPU readback
+/// orientation of the smoke renders. The headless smokes cannot
+/// prove the windowed display orientation (they read pixels back
+/// CPU-side only, never presenting through egui). If a windowed
+/// run shows the gizmo Y/Z tips mirrored against the mesh, the fix
+/// is one line: swap `image_rect.max.y - …` for
+/// `image_rect.min.y + …` (and symmetrically check x). Pure;
+/// unit-tested with a synthetic MVP and the real Box `viewport_mvp`.
+#[must_use]
+pub fn project_to_screen(
+    mvp: &Mat4,
+    world: [f32; 3],
+    image_rect: egui::Rect,
+) -> Option<egui::Pos2> {
+    let clip = *mvp * Vec4::new(world[0], world[1], world[2], 1.0);
+    if !clip.w.is_finite() || clip.w <= 0.0 {
+        return None;
+    }
+    let ndc_x = clip.x / clip.w;
+    let ndc_y = clip.y / clip.w;
+    if !ndc_x.is_finite() || !ndc_y.is_finite() {
+        return None;
+    }
+    Some(egui::pos2(
+        image_rect.min.x + (ndc_x * 0.5 + 0.5) * image_rect.width(),
+        image_rect.max.y - (ndc_y * 0.5 + 0.5) * image_rect.height(),
+    ))
+}
+
+/// Nearest gizmo axis segment (`origin → tips[i]`) within
+/// `tolerance` points of `point`, by point-segment distance
+/// (projection clamped to the segment, so endpoints hit too);
+/// ties keep the lowest axis index. `None` when every axis is
+/// farther than `tolerance` (a `NaN` tolerance hits nothing).
+/// Pure; unit-tested.
+#[must_use]
+pub fn gizmo_axis_at(
+    origin: egui::Pos2,
+    tips: [egui::Pos2; 3],
+    point: egui::Pos2,
+    tolerance: f32,
+) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (index, tip) in tips.iter().enumerate() {
+        let segment = *tip - origin;
+        let len_sq = segment.length_sq();
+        let t = if len_sq > 0.0 {
+            ((point - origin).dot(segment) / len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let distance = (point - (origin + segment * t)).length();
+        if distance <= tolerance && best.is_none_or(|(_, best_d)| distance < best_d) {
+            best = Some((index, distance));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Normalized screen direction `origin → tip` for axis-locked
+/// drag projection; `None` for a zero-length or non-finite
+/// segment. Pure; unit-tested.
+#[must_use]
+pub fn axis_screen_dir(origin: egui::Pos2, tip: egui::Pos2) -> Option<egui::Vec2> {
+    let dir = tip - origin;
+    let len = dir.length();
+    if len.is_finite() && len > 0.0 {
+        Some(dir / len)
+    } else {
+        None
+    }
+}
+
+/// Which viewport drag owns this frame (pure precedence decision,
+/// see [`viewport_drag_mode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewportDragMode {
+    /// Plain drag orbits the camera.
+    Orbit,
+    /// Alt+drag translates in the camera plane.
+    Translate,
+    /// A gizmo axis drag (or an active gizmo session) translates
+    /// along one world axis.
+    Gizmo,
+}
+
+/// Viewport drag precedence: **gizmo > Alt+drag translate >
+/// orbit**. `gizmo_active` is "a gizmo axis was dragged this
+/// frame OR a gizmo session is active" (the latter keeps the
+/// session owning frames after the pointer moves off the axis
+/// hit-rect, until release finishes it); `alt` is the frame's Alt
+/// modifier (callers pass `alt && !pie_active`, so during PIE an
+/// Alt+drag still orbits exactly as before PIE existed — the
+/// translation/gizmo paths are inert there). Pure; table-tested.
+#[must_use]
+pub fn viewport_drag_mode(alt: bool, gizmo_active: bool) -> ViewportDragMode {
+    if gizmo_active {
+        ViewportDragMode::Gizmo
+    } else if alt {
+        ViewportDragMode::Translate
+    } else {
+        ViewportDragMode::Orbit
     }
 }
 
@@ -3784,6 +4025,9 @@ pub struct EditorViewer<'a> {
     pub adapter_summary: String,
     /// Registered viewport texture, when the host has one.
     pub viewport_texture: Option<egui::TextureId>,
+    /// Gizmo placement for this frame (owned copy of the host's
+    /// `Option<&GizmoContext>`; `None` draws no handles).
+    pub gizmo: Option<GizmoContext>,
 }
 
 /// Display label for a node: its name, or `#<index>` when unnamed
@@ -4210,29 +4454,169 @@ fn finish_active_viewport_drag(state: &mut EditorState, doc: &mut SceneDocument)
     }
 }
 
+/// Draw the primary mesh node's world-axis gizmo over the
+/// viewport image and apply any axis drags: projects the origin
+/// and the three axis tips (world `+X`/`+Y`/`+Z` at the node
+/// origin, see [`GizmoContext`]) through [`project_to_screen`]
+/// onto `image_rect`, draws each arrow (segment + arrowhead;
+/// hovered axis thicker), and registers a `Sense::drag` interact
+/// per axis over the segment's bounding rect expanded by
+/// [`GIZMO_HIT_TOLERANCE`]. A dragged axis projects the pointer
+/// delta onto its screen direction and feeds
+/// `axis * (mag_px * viewport_world_per_pixel)` to
+/// [`apply_translation_delta_core`] with `from_gizmo = true` —
+/// translation **only along that world axis** (the grab scale is
+/// the same documented approximation as Alt+drag).
+///
+/// Returns `true` iff any axis reported `dragged()` this frame
+/// (egui keeps the drag source for the whole press, so it stays
+/// true even when the pointer moves off the hit-rect). Axes whose
+/// origin or tip projects to `None` (behind the camera) are
+/// skipped entirely; an unprojectable origin draws nothing. The
+/// caller suppresses orbit/Alt handling and the
+/// finish-on-release check while this (or an active gizmo
+/// session) owns the drag — see [`viewport_drag_mode`].
+fn draw_gizmo_and_apply_drag(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    document: &mut SceneDocument,
+    gizmo: &GizmoContext,
+    image_rect: egui::Rect,
+) -> bool {
+    const AXIS_WORLD: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    const AXIS_COLORS: [egui::Color32; 3] = [
+        egui::Color32::from_rgb(255, 90, 90),
+        egui::Color32::from_rgb(120, 255, 120),
+        egui::Color32::from_rgb(100, 140, 255),
+    ];
+    // Arrowhead: 8pt segments at ±150° from the axis direction —
+    // cos(150°) = −√3/2 ≈ −0.8660, sin(150°) = 0.5 (perpendicular).
+    const ARROWHEAD_BACK: f32 = -0.866_025_4;
+    const ARROWHEAD_SIDE: f32 = 0.5;
+    const ARROWHEAD_LEN: f32 = 8.0;
+
+    let Some(origin) = project_to_screen(&gizmo.mvp, gizmo.origin_world, image_rect) else {
+        return false;
+    };
+    let mut tips: [Option<egui::Pos2>; 3] = [None, None, None];
+    for (axis, tip) in tips.iter_mut().enumerate() {
+        let world = AXIS_WORLD[axis];
+        let tip_world = [
+            gizmo.origin_world[0] + world[0] * gizmo.axis_length,
+            gizmo.origin_world[1] + world[1] * gizmo.axis_length,
+            gizmo.origin_world[2] + world[2] * gizmo.axis_length,
+        ];
+        *tip = project_to_screen(&gizmo.mvp, tip_world, image_rect);
+    }
+    let hovered = match tips {
+        [Some(x), Some(y), Some(z)] => ui
+            .ctx()
+            .input(|input| input.pointer.latest_pos())
+            .and_then(|pos| gizmo_axis_at(origin, [x, y, z], pos, GIZMO_HIT_TOLERANCE)),
+        _ => None,
+    };
+
+    let painter = ui.painter();
+    let mut any_dragged = false;
+    let mut pending: Vec<(usize, f32)> = Vec::new();
+    for axis in 0..3 {
+        let Some(tip) = tips[axis] else {
+            continue;
+        };
+        let width = if hovered == Some(axis) { 3.0 } else { 2.0 };
+        let stroke = egui::Stroke::new(width, AXIS_COLORS[axis]);
+        painter.line_segment([origin, tip], stroke);
+        if let Some(dir) = axis_screen_dir(origin, tip) {
+            let perp = egui::vec2(-dir.y, dir.x);
+            for sign in [ARROWHEAD_SIDE, -ARROWHEAD_SIDE] {
+                let head_dir = dir * ARROWHEAD_BACK + perp * sign;
+                painter.line_segment([tip, tip + head_dir * ARROWHEAD_LEN], stroke);
+            }
+        }
+        let hit_rect = egui::Rect::from_two_pos(origin, tip).expand(GIZMO_HIT_TOLERANCE);
+        let axis_response = ui.interact(
+            hit_rect,
+            // `Id::unique` (egui 0.38's `Id::new` replacement):
+            // deterministic hash of the ("gizmo_axis", axis) salt.
+            egui::Id::unique(("gizmo_axis", axis)),
+            egui::Sense::drag(),
+        );
+        if axis_response.dragged() {
+            any_dragged = true;
+            if let Some(dir) = axis_screen_dir(origin, tip) {
+                let mag_px = axis_response.drag_delta().dot(dir);
+                pending.push((axis, mag_px));
+            }
+        }
+    }
+    if !pending.is_empty() {
+        // Resolved immutably before the mutable borrow (same
+        // pattern as the Alt+drag path; see `draw_viewport_image`).
+        let drag_inputs = document.loaded.as_ref().map(|loaded_scene| {
+            (
+                find_mesh_node(&loaded_scene.scene, loaded_scene.mesh_index),
+                viewport_world_per_pixel(loaded_scene, &loaded_scene.scene),
+                static_mesh_fit_centre(&loaded_scene.scene, loaded_scene),
+            )
+        });
+        if let (Some(loaded_scene), Some((mesh_node, world_per_pixel, pre_drag_fit_centre))) =
+            (document.loaded.as_mut(), drag_inputs)
+        {
+            for (axis, mag_px) in pending {
+                let scale = mag_px * world_per_pixel;
+                let world = AXIS_WORLD[axis];
+                let delta_world = [world[0] * scale, world[1] * scale, world[2] * scale];
+                // PIE is excluded by the caller (no gizmo drawn or
+                // interacted while PIE runs), hence `false` here.
+                let _applied = apply_translation_delta_core(
+                    state,
+                    &mut loaded_scene.scene,
+                    mesh_node,
+                    pre_drag_fit_centre,
+                    false,
+                    delta_world,
+                    true,
+                );
+            }
+        }
+    }
+    any_dragged
+}
+
 /// Draw the viewport image (or the unavailable label) and handle
-/// its drag: Alt+drag translates the mesh node in the camera
-/// plane (see [`apply_viewport_drag`]), a plain drag orbits (see
-/// [`apply_orbit_drag`]). Extracted from
+/// its drag: gizmo-axis drags first, then Alt+drag translates the
+/// mesh node in the camera plane (see [`apply_viewport_drag`]),
+/// a plain drag orbits (see [`apply_orbit_drag`]) — the pure
+/// precedence is [`viewport_drag_mode`]. Extracted from
 /// `EditorViewer::draw_viewport_tab` (which captures `alt` /
 /// `pie_active` at tab start) to keep that fn readable.
 ///
 /// Rules per frame, with the image `Response`:
-/// - `alt && dragged && !pie_active`: translate via the shared
-///   core (session created on the first applied frame). The mesh
-///   node + grab scale are resolved immutably first:
-///   `loaded.scene` cannot be borrowed mutably and immutably at
-///   once (see `apply_viewport_drag`'s borrow note).
-/// - Plain drag orbits only when `dragged`, there is **no active
-///   translation session**, and `!alt || pie_active`: releasing
-///   Alt mid-drag must not suddenly orbit with the remaining
-///   movement — the session simply pauses (translation resumes
-///   if Alt is re-pressed before release). While PIE runs
-///   alt-drag is ignored, so this orbit path is what an Alt+drag
-///   does there.
-/// - `!dragged` with an active session finishes it (pointer
-///   released): one journal entry iff the mesh node moved. With
-///   no texture at all, any stale session finishes the same way.
+/// - Gizmo (`gizmo.is_some() && !pie_active`): world-axis arrows
+///   at the mesh-node origin (see [`draw_gizmo_and_apply_drag`]).
+///   An axis `dragged()` — or an active gizmo session — owns the
+///   frame: neither Alt+drag nor orbit runs, and the
+///   finish-on-release check below is suppressed until the axis
+///   drag itself reports not-dragged (egui retains the drag
+///   source off-rect, so the session continues until release).
+/// - `alt && dragged && !pie_active` (and no gizmo ownership):
+///   translate via the shared core (session created on the first
+///   applied frame), resolving mesh node + grab scale + fit
+///   centre immutably first (`loaded.scene` cannot be borrowed
+///   mutably and immutably at once — see `apply_viewport_drag`'s
+///   borrow note).
+/// - Orbit otherwise when `dragged`, delta non-zero, and there is
+///   **no active translation session**: releasing Alt mid-drag
+///   must not suddenly orbit with the remaining movement — the
+///   session simply pauses (translation resumes if Alt is
+///   re-pressed before release). `alt && !pie_active` is passed
+///   to [`viewport_drag_mode`] as its `alt`, so while PIE runs an
+///   Alt+drag falls through to this orbit path (translation is
+///   inert there), exactly as before.
+/// - `!dragged && !gizmo_axis_dragged` with an active session
+///   finishes it (pointer released): one journal entry iff the
+///   mesh node moved. With no texture at all, any stale session
+///   finishes the same way.
 fn draw_viewport_image(
     ui: &mut egui::Ui,
     state: &mut EditorState,
@@ -4240,46 +4624,67 @@ fn draw_viewport_image(
     viewport_texture: Option<egui::TextureId>,
     alt: bool,
     pie_active: bool,
+    gizmo: Option<&GizmoContext>,
 ) {
     if let Some(id) = viewport_texture {
         let response =
             ui.add(egui::Image::new((id, egui::vec2(480.0, 360.0))).sense(egui::Sense::drag()));
         let dragged = response.dragged();
         let delta = response.drag_delta();
-        if alt && dragged && !pie_active {
-            // Resolved immutably before the mutable borrow: mesh
-            // node, grab scale, and the pre-drag static fit centre
-            // (frozen into `state.camera_target` if this frame
-            // creates the session — see `apply_viewport_drag_scaled`).
-            let drag_inputs = document.loaded.as_ref().map(|loaded_scene| {
-                (
-                    find_mesh_node(&loaded_scene.scene, loaded_scene.mesh_index),
-                    viewport_world_per_pixel(loaded_scene, &loaded_scene.scene),
-                    static_mesh_fit_centre(&loaded_scene.scene, loaded_scene),
-                )
-            });
-            if let (Some(loaded_scene), Some((mesh_node, world_per_pixel, pre_drag_fit_centre))) =
-                (document.loaded.as_mut(), drag_inputs)
-            {
-                let _applied = apply_viewport_drag_scaled(
-                    state,
-                    &mut loaded_scene.scene,
-                    mesh_node,
-                    world_per_pixel,
-                    pre_drag_fit_centre,
-                    pie_active,
-                    delta.x,
-                    delta.y,
-                );
+        // Gizmo first: drawn/interacted only outside PIE (the PIE
+        // tab start already discarded any gizmo session).
+        let gizmo_axis_dragged = match gizmo {
+            Some(gizmo_ctx) if !pie_active => {
+                draw_gizmo_and_apply_drag(ui, state, document, gizmo_ctx, response.rect)
             }
-        } else if dragged
-            && delta != egui::Vec2::ZERO
-            && state.viewport_drag.is_none()
-            && (!alt || pie_active)
-        {
-            apply_orbit_drag(state, delta.x, delta.y);
+            _ => false,
+        };
+        let gizmo_session_active =
+            matches!(state.viewport_drag, Some(session) if session.from_gizmo);
+        let gizmo_active = gizmo_axis_dragged || gizmo_session_active;
+        match viewport_drag_mode(alt && !pie_active, gizmo_active) {
+            ViewportDragMode::Gizmo => {
+                // Already applied above; consumes the drag.
+            }
+            ViewportDragMode::Translate => {
+                if dragged {
+                    // Resolved immutably before the mutable borrow:
+                    // mesh node, grab scale, and the pre-drag static
+                    // fit centre (frozen into `state.camera_target`
+                    // if this frame creates the session — see
+                    // `apply_translation_delta_core`).
+                    let drag_inputs = document.loaded.as_ref().map(|loaded_scene| {
+                        (
+                            find_mesh_node(&loaded_scene.scene, loaded_scene.mesh_index),
+                            viewport_world_per_pixel(loaded_scene, &loaded_scene.scene),
+                            static_mesh_fit_centre(&loaded_scene.scene, loaded_scene),
+                        )
+                    });
+                    if let (
+                        Some(loaded_scene),
+                        Some((mesh_node, world_per_pixel, pre_drag_fit_centre)),
+                    ) = (document.loaded.as_mut(), drag_inputs)
+                    {
+                        let _applied = apply_viewport_drag_scaled(
+                            state,
+                            &mut loaded_scene.scene,
+                            mesh_node,
+                            world_per_pixel,
+                            pre_drag_fit_centre,
+                            pie_active,
+                            delta.x,
+                            delta.y,
+                        );
+                    }
+                }
+            }
+            ViewportDragMode::Orbit => {
+                if dragged && delta != egui::Vec2::ZERO && state.viewport_drag.is_none() {
+                    apply_orbit_drag(state, delta.x, delta.y);
+                }
+            }
         }
-        if !dragged {
+        if !dragged && !gizmo_axis_dragged {
             finish_active_viewport_drag(state, document);
         }
     } else {
@@ -4302,6 +4707,7 @@ impl EditorViewer<'_> {
             state,
             document,
             viewport_texture,
+            gizmo,
             ..
         } = self;
         // Alt snapshot for this frame, captured before the image
@@ -4373,7 +4779,15 @@ impl EditorViewer<'_> {
                 ui.label("Skinning not evaluated; mesh-node animation only");
             }
         }
-        draw_viewport_image(ui, state, document, *viewport_texture, alt, pie_active);
+        draw_viewport_image(
+            ui,
+            state,
+            document,
+            *viewport_texture,
+            alt,
+            pie_active,
+            gizmo.as_ref(),
+        );
     }
 
     /// Draw the Inspector tab: heading, the Undo/Redo journal row
@@ -4668,6 +5082,11 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
 /// whether or not the Inspector tab is the active one this frame, so
 /// slider sanitization is never skipped for a hidden Inspector.
 ///
+/// `gizmo` is the host's per-frame [`GizmoContext`] (primary
+/// mesh-node world-axis handles overlaid on the viewport image);
+/// `None` — headless smoke, no texture — draws no handles and
+/// leaves drag behaviour exactly as before.
+///
 /// Must be called from a `Context::run_pass` callback (see crate docs
 /// for the host contract).
 pub fn draw_editor_ui(
@@ -4676,6 +5095,7 @@ pub fn draw_editor_ui(
     document: &mut SceneDocument,
     adapter_summary: &str,
     viewport_texture: Option<egui::TextureId>,
+    gizmo: Option<&GizmoContext>,
 ) {
     // Advance animation playback before rendering content so the
     // transport labels/slider show the new time this frame. The
@@ -4733,6 +5153,7 @@ pub fn draw_editor_ui(
                 document: &mut *document,
                 adapter_summary: adapter_summary.to_owned(),
                 viewport_texture,
+                gizmo: gizmo.copied(),
             };
             egui_dock::DockArea::new(&mut dock_state)
                 .id(egui::Id::unique("dabi_main_dock"))
@@ -4965,7 +5386,17 @@ fn run_headless_smoke_loaded(loaded: LoadedScene, project_label: &str) -> Result
         ..Default::default()
     };
     let output = ctx.run_pass(raw_input, |inner_ctx| {
-        draw_editor_ui(inner_ctx, &mut state, &mut document, &adapter_summary, None);
+        // Headless smoke: gizmo handles are a windowed-host
+        // overlay only (nothing to drag without a window), so the
+        // smoke passes `None` and its pixel counts are unchanged.
+        draw_editor_ui(
+            inner_ctx,
+            &mut state,
+            &mut document,
+            &adapter_summary,
+            None,
+            None,
+        );
     });
     state.frame_count += 1;
     state.clamp_clear_color();
@@ -6699,6 +7130,7 @@ mod tests {
                 &mut document,
                 "Test Adapter (fake) backend=test",
                 None,
+                None,
             );
         });
         *loaded = document.loaded;
@@ -6941,6 +7373,7 @@ mod tests {
                 &mut document,
                 "Test Adapter (fake) backend=test",
                 None,
+                None,
             );
         });
         // The UI really produced shapes (heading/sliders/labels).
@@ -6989,6 +7422,7 @@ mod tests {
                 &mut document,
                 "Test Adapter (fake) backend=test",
                 Some(egui::TextureId::User(999_001)),
+                None,
             );
         });
         assert!(!output.shapes.is_empty(), "expected non-empty shapes");
@@ -7072,6 +7506,7 @@ mod tests {
                 &mut document,
                 "Test Adapter (fake) backend=test",
                 Some(texture_id),
+                None,
             );
         });
 
@@ -9420,8 +9855,12 @@ mod tests {
             Some(ViewportDragSession {
                 node: 0,
                 before: [1.0, 2.0, 3.0],
-                acc_dx: 30.0,
-                acc_dy: 0.0,
+                // World-space accumulation (post-refactor): the
+                // incremental camera-plane delta for +30pt at
+                // yaw/pitch 0 with the extent-1 synthetic mesh
+                // (wpp = 1/300), computed exactly as the core did.
+                acc_delta: drag_translation_delta(0.0, 0.0, 30.0, 0.0, 1.0 / 300.0),
+                from_gizmo: false,
             })
         );
         let t = scene.nodes[0].translation;
@@ -9600,8 +10039,8 @@ mod tests {
         state.viewport_drag = Some(ViewportDragSession {
             node: 99,
             before: [0.0; 3],
-            acc_dx: 0.0,
-            acc_dy: 0.0,
+            acc_delta: [0.0; 3],
+            from_gizmo: false,
         });
         assert!(!apply_viewport_drag_scaled(
             &mut state,
@@ -9618,6 +10057,298 @@ mod tests {
             &mut state,
             &mut doc_with_scene(&loaded, &scene)
         ));
+    }
+
+    #[test]
+    fn project_to_screen_synthetic_mvp_origin_center_axes_and_behind() {
+        // Scale-2 identity-ish MVP (w = 1): world origin maps to
+        // the rect centre, +X to screen right, +Y to screen UP
+        // (smaller egui y) — the documented orientation assumption.
+        let mvp = Mat4::from_cols_array(&[
+            2.0, 0.0, 0.0, 0.0, //
+            0.0, 2.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0,
+        ]);
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(480.0, 360.0));
+        assert_eq!(
+            project_to_screen(&mvp, [0.0, 0.0, 0.0], rect),
+            Some(egui::pos2(250.0, 200.0))
+        );
+        assert_eq!(
+            project_to_screen(&mvp, [0.25, 0.0, 0.0], rect),
+            Some(egui::pos2(370.0, 200.0))
+        );
+        assert_eq!(
+            project_to_screen(&mvp, [0.0, 0.25, 0.0], rect),
+            Some(egui::pos2(250.0, 110.0))
+        );
+        // Behind: w = 1 - z here (col2 carries -1 into w), so
+        // z = 2 gives w = -1 <= 0 -> None; z = 0.5 (w = 0.5) is in
+        // front and projects.
+        let behind_mvp = Mat4::from_cols_array(&[
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, -1.0, //
+            0.0, 0.0, 0.0, 1.0,
+        ]);
+        assert_eq!(project_to_screen(&behind_mvp, [0.0, 0.0, 2.0], rect), None);
+        assert!(project_to_screen(&behind_mvp, [0.0, 0.0, 0.5], rect).is_some());
+        // Exactly on the camera plane (w = 0) is also None.
+        assert_eq!(project_to_screen(&behind_mvp, [0.0, 0.0, 1.0], rect), None);
+    }
+
+    #[test]
+    fn project_to_screen_real_viewport_mvp_box_axes_and_behind() {
+        // Real Box fit at yaw/pitch 0: the centred origin projects
+        // to the rect centre, +X world to screen right, +Y world
+        // to screen up, and a point behind the camera (world
+        // z = +10, camera looks down -Z from z = +2.4 in view
+        // space) returns None.
+        let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let mvp = viewport_mvp(&loaded.scene, &loaded, None, 0.0, 0.0, 480.0 / 360.0);
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(480.0, 360.0));
+        let centre = project_to_screen(&mvp, [0.0, 0.0, 0.0], rect).expect("origin in front");
+        assert!(
+            (centre.x - 250.0).abs() < 1e-3 && (centre.y - 200.0).abs() < 1e-3,
+            "origin must project to the centre, got {centre:?}"
+        );
+        let plus_x = project_to_screen(&mvp, [0.1, 0.0, 0.0], rect).expect("+X point in front");
+        assert!(plus_x.x > centre.x, "+X must go right: {plus_x:?}");
+        let plus_y = project_to_screen(&mvp, [0.0, 0.1, 0.0], rect).expect("+Y point in front");
+        assert!(plus_y.y < centre.y, "+Y must go up (smaller y): {plus_y:?}");
+        assert_eq!(project_to_screen(&mvp, [0.0, 0.0, 10.0], rect), None);
+    }
+
+    #[test]
+    fn gizmo_axis_at_hits_nearest_endpoint_and_tolerance() {
+        let origin = egui::pos2(100.0, 100.0);
+        let tips = [
+            egui::pos2(200.0, 100.0), // X: right
+            egui::pos2(100.0, 20.0),  // Y: up
+            egui::pos2(170.0, 170.0), // Z: diagonal
+        ];
+        // On the X segment (4pt below it, within tolerance).
+        assert_eq!(
+            gizmo_axis_at(origin, tips, egui::pos2(150.0, 104.0), 6.0),
+            Some(0)
+        );
+        // On the Y segment.
+        assert_eq!(
+            gizmo_axis_at(origin, tips, egui::pos2(104.0, 50.0), 6.0),
+            Some(1)
+        );
+        // Endpoint hit (projection clamped to the tip).
+        assert_eq!(
+            gizmo_axis_at(origin, tips, egui::pos2(202.0, 100.0), 6.0),
+            Some(0)
+        );
+        // Nearest wins near the shared origin: (103, 100) is ON
+        // the X segment (distance 0) but 3pt from Y, ~2.1pt from Z.
+        assert_eq!(
+            gizmo_axis_at(origin, tips, egui::pos2(103.0, 100.0), 6.0),
+            Some(0)
+        );
+        // Beyond tolerance of every axis.
+        assert_eq!(
+            gizmo_axis_at(origin, tips, egui::pos2(40.0, 180.0), 6.0),
+            None
+        );
+        // Zero tolerance still hits a point exactly on an axis.
+        assert_eq!(
+            gizmo_axis_at(origin, tips, egui::pos2(150.0, 100.0), 0.0),
+            Some(0)
+        );
+        // axis_screen_dir: normalized, and None for zero-length.
+        let dir = axis_screen_dir(origin, tips[0]).expect("nonzero segment");
+        assert!((dir - egui::vec2(1.0, 0.0)).length() < 1e-6, "{dir:?}");
+        assert_eq!(axis_screen_dir(origin, origin), None);
+        let diag =
+            axis_screen_dir(egui::pos2(0.0, 0.0), egui::pos2(3.0, 4.0)).expect("3-4-5 segment");
+        assert!(
+            (diag - egui::vec2(0.6, 0.8)).length() < 1e-6,
+            "expected (0.6, 0.8), got {diag:?}"
+        );
+    }
+
+    #[test]
+    fn viewport_drag_mode_precedence_table() {
+        // Gizmo beats everything; Alt beats orbit; plain = orbit.
+        assert_eq!(viewport_drag_mode(false, false), ViewportDragMode::Orbit);
+        assert_eq!(viewport_drag_mode(true, false), ViewportDragMode::Translate);
+        assert_eq!(viewport_drag_mode(false, true), ViewportDragMode::Gizmo);
+        assert_eq!(viewport_drag_mode(true, true), ViewportDragMode::Gizmo);
+    }
+
+    #[test]
+    fn gizmo_core_axis_locked_translation_records_x_only() {
+        // Two axis-locked core applies along +X only: the finished
+        // journal entry moves X and leaves Y/Z bit-identical, and
+        // the session is marked from_gizmo.
+        let loaded = synthetic_loaded([1.0, 2.0, 3.0]);
+        let mut scene = loaded.scene.clone();
+        let mut state = EditorState::new();
+        assert!(apply_translation_delta_core(
+            &mut state,
+            &mut scene,
+            Some(0),
+            None,
+            false,
+            [0.3, 0.0, 0.0],
+            true,
+        ));
+        assert!(apply_translation_delta_core(
+            &mut state,
+            &mut scene,
+            Some(0),
+            None,
+            false,
+            [0.2, 0.0, 0.0],
+            true,
+        ));
+        let session = state.viewport_drag.expect("gizmo session must exist");
+        assert!(session.from_gizmo, "core must mark gizmo sessions");
+        assert!(
+            (session.acc_delta[0] - 0.5).abs() < 1e-6
+                && session.acc_delta[1] == 0.0
+                && session.acc_delta[2] == 0.0,
+            "accumulated delta must be X-only, got {:?}",
+            session.acc_delta
+        );
+        let mutated = scene.nodes[0].translation;
+        assert!((mutated[0] - 1.5).abs() < 1e-6, "{mutated:?}");
+        assert_eq!(mutated[1].to_bits(), 2.0f32.to_bits());
+        assert_eq!(mutated[2].to_bits(), 3.0f32.to_bits());
+
+        let mut doc = doc_with_scene(&loaded, &scene);
+        assert!(finish_viewport_drag(&mut state, &mut doc));
+        assert_eq!(state.journal.undo_depth(), 1);
+        let after = doc.loaded.as_ref().expect("doc").scene.nodes[0].translation;
+        assert!((after[0] - 1.5).abs() < 1e-6, "{after:?}");
+        assert_eq!(after[1].to_bits(), 2.0f32.to_bits(), "Y must be untouched");
+        assert_eq!(after[2].to_bits(), 3.0f32.to_bits(), "Z must be untouched");
+        // Undo restores the exact pre-drag translation.
+        assert!(state.apply_undo(&mut doc));
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].translation,
+            [1.0, 2.0, 3.0]
+        );
+    }
+
+    #[test]
+    fn gizmo_context_for_primary_draw_uses_mvp_origin_and_clamped_len() {
+        // Real Box: origin at its (identity) node origin, axis
+        // length 0.35 * extent-1 world bounds = 0.35.
+        let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let draws = viewport_mesh_worlds(
+            &loaded.scene,
+            &loaded,
+            None,
+            None,
+            0.0,
+            DEFAULT_YAW,
+            DEFAULT_PITCH,
+            480.0 / 360.0,
+        );
+        let ctx = gizmo_context_for_primary_draw(&loaded, &draws).expect("primary draw");
+        let primary = draws
+            .iter()
+            .find(|draw| draw.mesh_index == loaded.mesh_index)
+            .expect("primary draw present");
+        assert_eq!(ctx.mvp, primary.mvp);
+        for component in ctx.origin_world {
+            assert!(component.abs() < 1e-6, "origin {ctx:?}");
+        }
+        assert!(
+            (ctx.axis_length - GIZMO_AXIS_LENGTH_FRACTION).abs() < 1e-6,
+            "extent-1 box axis length must be the fraction itself: {ctx:?}"
+        );
+
+        // Degenerate (empty positions -> zero bounds): the length
+        // clamps to the floor, and the origin is world col 3.
+        let empty = loaded_with(
+            vec![trs_node(
+                "only-node",
+                [0.0; 3],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                Some(0),
+                Vec::new(),
+            )],
+            MeshData::default(),
+        );
+        let stub_draw = MeshDraw {
+            mesh_index: 0,
+            node_index: Some(0),
+            world: Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)),
+            mvp: Mat4::IDENTITY,
+            skin: None,
+            base_color: [1.0; 4],
+        };
+        let clamped = gizmo_context_for_primary_draw(&empty, std::slice::from_ref(&stub_draw))
+            .expect("stub draw");
+        assert_eq!(clamped.origin_world, [1.0, 2.0, 3.0]);
+        assert_eq!(clamped.axis_length, GIZMO_AXIS_MIN_LENGTH);
+        // No draws at all -> None.
+        assert_eq!(gizmo_context_for_primary_draw(&loaded, &[]), None);
+    }
+
+    #[test]
+    fn draw_editor_ui_with_gizmo_context_runs_without_gpu() {
+        // Draw-executes proof (no pointer input): the gizmo
+        // overlay path (project + arrows + per-axis interacts)
+        // runs headlessly with a fake viewport texture id; a
+        // behind-camera origin draws nothing and also cannot
+        // panic. Orbit angles and the journal stay untouched.
+        let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let mvp = viewport_mvp(
+            &loaded.scene,
+            &loaded,
+            None,
+            DEFAULT_YAW,
+            DEFAULT_PITCH,
+            480.0 / 360.0,
+        );
+        let gizmo = GizmoContext {
+            mvp,
+            origin_world: [0.0, 0.0, 0.0],
+            axis_length: 0.35,
+        };
+        let behind = GizmoContext {
+            origin_world: [0.0, 0.0, 10.0],
+            ..gizmo
+        };
+        let ctx = egui::Context::default();
+        let mut state = EditorState::new();
+        let mut document = SceneDocument {
+            loaded: Some(loaded),
+        };
+        for (gizmo_ctx, time) in [(gizmo, 0.0), (behind, 1.0 / 60.0)] {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(time),
+                ..Default::default()
+            };
+            let output = ctx.run_pass(raw_input, |inner_ctx| {
+                draw_editor_ui(
+                    inner_ctx,
+                    &mut state,
+                    &mut document,
+                    "Test Adapter (fake) backend=test",
+                    Some(egui::TextureId::User(999_003)),
+                    Some(&gizmo_ctx),
+                );
+            });
+            assert!(!output.shapes.is_empty(), "expected non-empty shapes");
+            output.drop_without_applying_deltas();
+        }
+        assert_eq!(state.yaw, DEFAULT_YAW);
+        assert_eq!(state.pitch, DEFAULT_PITCH);
+        assert_eq!(state.journal.undo_depth(), 0);
+        assert_eq!(state.viewport_drag, None);
     }
 
     /// One `draw_editor_ui` frame with a (fake, GPU-less) viewport
@@ -9641,6 +10372,7 @@ mod tests {
                 &mut document,
                 "Test Adapter (fake) backend=test",
                 Some(egui::TextureId::User(999_002)),
+                None,
             );
         });
         *loaded = document.loaded;
@@ -9786,8 +10518,8 @@ mod tests {
         state.viewport_drag = Some(ViewportDragSession {
             node: 0,
             before: [0.0; 3],
-            acc_dx: 30.0,
-            acc_dy: 0.0,
+            acc_delta: [30.0, 0.0, 0.0],
+            from_gizmo: false,
         });
         draw_frame_with_texture(
             &ctx,
@@ -9807,8 +10539,8 @@ mod tests {
         state.viewport_drag = Some(ViewportDragSession {
             node: 0,
             before: [0.0; 3],
-            acc_dx: 30.0,
-            acc_dy: 0.0,
+            acc_delta: [30.0, 0.0, 0.0],
+            from_gizmo: false,
         });
         draw_frame_with_texture(
             &ctx,
