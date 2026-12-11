@@ -4,8 +4,14 @@
 //! - (no args) windowed shell on `dabi_platform::run_windowed_full`
 //!   with manually integrated `egui-winit` events + `egui-wgpu`
 //!   rendering over the platform clear pass (ADR-0008 Option 1). The
-//!   model at `--model` (default `fixtures/glb/Box.glb` relative to
-//!   the current working directory) is loaded before the window loop
+//!   startup source is `--model <file>` (default
+//!   `fixtures/glb/Box.glb` relative to the current working
+//!   directory) **or** `--project <dir>` (exactly one
+//!   `.dabiproject` manifest in `dir`, as written by `dabi new`;
+//!   its `start_scene` is resolved and loaded — see
+//!   `dabi_editor::resolve_start_scene`); `--model` and
+//!   `--project` given together are a usage error (exit 2). The
+//!   startup source is loaded before the window loop
 //!   and rendered into the egui viewport (fixed 640x480 texture,
 //!   drag-to-orbit plus WASD/arrow keyboard orbit with `R` reset
 //!   via `dabi_input` translation; re-rendered only when the orbit
@@ -25,10 +31,20 @@
 //!   (`fixtures/glb` for the default), refreshed
 //!   once at startup; clicking an entry loads that `.glb` or
 //!   `.dabiscene` in place (via `dabi_editor::load_scene_file`).
-//! - `--headless-smoke [--model <path>]`: one real egui frame on a
-//!   headless GPU device plus the offscreen viewport render proof
-//!   (see `dabi_editor::run_headless_smoke`); prints the summary line
-//!   and exits 0 on success, 1 on failure. No window is created.
+//!   With `--project` the Assets tab instead seeds to the start
+//!   scene's parent directory (`scenes/` for a `dabi new`
+//!   project, so the saved scenes are listed; the listing is
+//!   non-recursive over that one directory), or to the project
+//!   root when the manifest cannot be read. A startup load
+//!   failure (model or project start scene) keeps the shell
+//!   usable with `load_error` shown and no scene loaded.
+//! - `--headless-smoke [--model <path> | --project <dir>]`: one
+//!   real egui frame on a headless GPU device plus the offscreen
+//!   viewport render proof (see
+//!   `dabi_editor::run_headless_smoke` /
+//!   `run_headless_smoke_project`); prints the summary line
+//!   (always carrying `project=<name|none>`) and exits 0 on
+//!   success, 1 on failure. No window is created.
 //! - `--help`: usage. Unknown args exit 2.
 //!
 //! Runtime status of the windowed path: IMPLEMENTED-UNVERIFIED. It
@@ -70,15 +86,25 @@ const DEFAULT_MODEL: &str = "fixtures/glb/Box.glb";
 const VIEWPORT_WIDTH: u32 = 640;
 const VIEWPORT_HEIGHT: u32 = 480;
 
-const USAGE: &str =
-    "usage: dabi_editor [--model <path.glb|.dabiscene>] [--headless-smoke | --help]";
+const USAGE: &str = "usage: dabi_editor [--model <path.glb|.dabiscene> | --project <dir>] [--headless-smoke | --help]";
+
+/// What to open at startup: a single model file (`--model`, the
+/// default when neither flag is given) or a project directory
+/// (`--project`, whose manifest's `start_scene` is loaded). The
+/// two flags conflict — the parser rejects them together rather
+/// than this enum representing both.
+#[derive(Debug, PartialEq)]
+enum StartSource {
+    Model(PathBuf),
+    Project(PathBuf),
+}
 
 /// Parsed command-line mode. Pure parsing (`parse_args`) is
 /// unit-tested; actually opening a window is not (see crate docs).
 #[derive(Debug, PartialEq)]
 enum Mode {
-    Window { model: PathBuf },
-    HeadlessSmoke { model: PathBuf },
+    Window { start: StartSource },
+    HeadlessSmoke { start: StartSource },
     Help,
 }
 
@@ -86,44 +112,80 @@ fn default_model() -> PathBuf {
     PathBuf::from(DEFAULT_MODEL)
 }
 
+/// Lossy text for an asset-directory path, with `"."` for an
+/// empty path.
+fn path_asset_dir_text(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        ".".to_owned()
+    } else {
+        path.to_string_lossy().into_owned()
+    }
+}
+
 /// Initial Assets-tab directory for `model`: its parent directory
 /// (`fixtures/glb/Box.glb` → `fixtures/glb`), or `"."` when the model
 /// path has no parent or an empty one (`Box.glb` → `"."`).
+///
+/// For `--project` startup the windowed host passes the resolved
+/// start-scene path here, so the tab seeds to the start scene's
+/// parent directory (`scenes/` for a `dabi new` project — the
+/// documented seeding decision, so saved scenes are listed).
 fn initial_asset_dir(model: &Path) -> String {
     match model.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.to_string_lossy().into_owned(),
+        Some(parent) => path_asset_dir_text(parent),
         _ => ".".to_owned(),
     }
 }
 
+/// Fallback Assets-tab directory for `--project` startup when the
+/// manifest cannot be read (so no start-scene parent is known):
+/// the project directory itself.
+fn project_dir_asset_text(project_dir: &Path) -> String {
+    path_asset_dir_text(project_dir)
+}
+
+/// Parse CLI args (`std::env::args().skip(1)` shape). Rules:
+///
+/// - `--help` / `-h` only as the sole argument → [`Mode::Help`].
+/// - `--headless-smoke` selects [`Mode::HeadlessSmoke`] (in either
+///   position relative to a source flag); otherwise
+///   [`Mode::Window`].
+/// - `--model <path>` and `--project <dir>` select the startup
+///   source ([`StartSource::Model`] / [`StartSource::Project`]);
+///   neither flag means the default model. **Both flags together
+///   are a usage error** (`Err`, exit 2 in `main`), as are
+///   duplicates of any flag, a missing value, a flag-like value
+///   (starting with `-`), and any unknown token.
 fn parse_args(args: &[String]) -> Result<Mode, ()> {
-    match args {
-        [] => Ok(Mode::Window {
-            model: default_model(),
-        }),
-        [only] if only == "--headless-smoke" => Ok(Mode::HeadlessSmoke {
-            model: default_model(),
-        }),
-        [only] if only == "--help" || only == "-h" => Ok(Mode::Help),
-        [flag, path] if flag == "--model" && !path.starts_with('-') => Ok(Mode::Window {
-            model: PathBuf::from(path),
-        }),
-        [smoke, flag, path]
-            if smoke == "--headless-smoke" && flag == "--model" && !path.starts_with('-') =>
-        {
-            Ok(Mode::HeadlessSmoke {
-                model: PathBuf::from(path),
-            })
-        }
-        [flag, path, smoke]
-            if flag == "--model" && smoke == "--headless-smoke" && !path.starts_with('-') =>
-        {
-            Ok(Mode::HeadlessSmoke {
-                model: PathBuf::from(path),
-            })
-        }
-        _ => Err(()),
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        return Ok(Mode::Help);
     }
+    let mut smoke = false;
+    let mut start: Option<StartSource> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--headless-smoke" if !smoke => smoke = true,
+            "--model" | "--project" if start.is_none() => {
+                let value = iter.next().filter(|value| !value.starts_with('-'));
+                let Some(value) = value else {
+                    return Err(());
+                };
+                start = Some(if arg == "--model" {
+                    StartSource::Model(PathBuf::from(value))
+                } else {
+                    StartSource::Project(PathBuf::from(value))
+                });
+            }
+            _ => return Err(()),
+        }
+    }
+    let start = start.unwrap_or_else(|| StartSource::Model(default_model()));
+    Ok(if smoke {
+        Mode::HeadlessSmoke { start }
+    } else {
+        Mode::Window { start }
+    })
 }
 
 /// Windowed-host state behind `Rc<RefCell<…>>`: the winit event
@@ -252,10 +314,19 @@ impl EditorInner {
     /// with the model's parent directory as the Assets-tab directory
     /// (see [`initial_asset_dir`]) and refreshed once here, before
     /// the first frame, so the tab lists the initial model's
-    /// neighbours without a manual Refresh.
+    /// neighbours without a manual Refresh. For `--project` the
+    /// caller passes the resolved start-scene path, seeding the
+    /// tab to the start scene's parent (`scenes/`).
     fn new(model_path: &Path) -> Self {
+        Self::from_asset_dir(initial_asset_dir(model_path))
+    }
+
+    /// Fresh host state with an explicit Assets-tab directory
+    /// (see [`project_dir_asset_text`] for the `--project`
+    /// fallback), refreshed once here before the first frame.
+    fn from_asset_dir(asset_dir_text: String) -> Self {
         let mut editor = dabi_editor::EditorState::new();
-        editor.asset_dir_text = initial_asset_dir(model_path);
+        editor.asset_dir_text = asset_dir_text;
         dabi_editor::refresh_assets(&mut editor);
         Self {
             editor,
@@ -762,9 +833,10 @@ fn draw_frame(
     Ok(())
 }
 
-/// Windowed shell. Event forwarding happens before platform handling
-/// (platform docs): egui-winit sees every event first; Esc/close exit
-/// stays platform-owned afterwards.
+/// Windowed shell for a `--model` startup source. Event
+/// forwarding happens before platform handling (platform docs):
+/// egui-winit sees every event first; Esc/close exit stays
+/// platform-owned afterwards.
 fn run_window(model_path: &Path) -> Result<(), String> {
     // `EditorInner::new` also seeds + refreshes the Assets-tab
     // directory from `model_path` (its parent dir) before first frame.
@@ -778,6 +850,44 @@ fn run_window(model_path: &Path) -> Result<(), String> {
         Ok(loaded) => initial.loaded = Some(loaded),
         Err(error) => initial.editor.load_error = Some(error),
     }
+    run_window_inner(initial)
+}
+
+/// Windowed shell for a `--project` startup source: resolve the
+/// manifest in `project_dir` and load its start scene before
+/// opening the window. Failure handling mirrors the `--model`
+/// path (existing behaviour): the shell still opens with no
+/// scene and the error in `load_error`.
+///
+/// Assets seeding (documented decision): when the manifest
+/// resolves, the tab seeds to the start scene's parent directory
+/// (`scenes/` for a `dabi new` project) via
+/// `EditorInner::new(&start_scene_path)`, so saved scenes are
+/// listed (non-recursive over that one directory in v1). When
+/// the manifest itself fails there is no start parent to seed,
+/// so the tab seeds to the project root instead.
+fn run_window_project(project_dir: &Path) -> Result<(), String> {
+    match dabi_editor::load_project_manifest(project_dir) {
+        Ok((_manifest, start_scene_path)) => {
+            let mut initial = EditorInner::new(&start_scene_path);
+            match dabi_editor::resolve_start_scene(project_dir) {
+                Ok(loaded) => initial.loaded = Some(loaded),
+                Err(error) => initial.editor.load_error = Some(error),
+            }
+            run_window_inner(initial)
+        }
+        Err(error) => {
+            let mut initial = EditorInner::from_asset_dir(project_dir_asset_text(project_dir));
+            initial.editor.load_error = Some(error);
+            run_window_inner(initial)
+        }
+    }
+}
+
+/// Shared windowed loop for both startup sources, taking the
+/// pre-seeded host state (loaded scene or `load_error` already
+/// applied by the caller).
+fn run_window_inner(initial: EditorInner) -> Result<(), String> {
     let shared = Rc::new(RefCell::new(initial));
     let exit_flag = Rc::new(Cell::new(false));
 
@@ -824,34 +934,54 @@ fn main() -> ExitCode {
                 "  --model <path>      .glb or .dabiscene model to show (default {DEFAULT_MODEL}, relative to cwd)"
             );
             println!(
-                "  --headless-smoke    one headless egui frame + viewport render proof, then exit"
+                "  --project <dir>     project directory holding one .dabiproject manifest; loads its start_scene (conflicts with --model)"
+            );
+            println!(
+                "  --headless-smoke    one headless egui frame + viewport render proof, then exit (summary includes project=<name|none>)"
             );
             ExitCode::SUCCESS
         }
-        Ok(Mode::HeadlessSmoke { model }) => match dabi_editor::run_headless_smoke(&model) {
-            Ok(summary) => {
-                println!("headless-smoke: {summary}");
-                ExitCode::SUCCESS
+        Ok(Mode::HeadlessSmoke { start }) => {
+            let result = match &start {
+                StartSource::Model(model) => dabi_editor::run_headless_smoke(model),
+                StartSource::Project(project_dir) => {
+                    dabi_editor::run_headless_smoke_project(project_dir)
+                }
+            };
+            match result {
+                Ok(summary) => {
+                    println!("headless-smoke: {summary}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("headless-smoke: {error}");
+                    ExitCode::FAILURE
+                }
             }
-            Err(error) => {
-                eprintln!("headless-smoke: {error}");
-                ExitCode::FAILURE
+        }
+        Ok(Mode::Window { start }) => {
+            let result = match &start {
+                StartSource::Model(model) => run_window(model),
+                StartSource::Project(project_dir) => run_window_project(project_dir),
+            };
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("dabi_editor: {error}");
+                    ExitCode::FAILURE
+                }
             }
-        },
-        Ok(Mode::Window { model }) => match run_window(&model) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("dabi_editor: {error}");
-                ExitCode::FAILURE
-            }
-        },
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_MODEL, Mode, initial_asset_dir, parse_args};
-    use std::path::PathBuf;
+    use super::{
+        DEFAULT_MODEL, EditorInner, Mode, StartSource, initial_asset_dir, parse_args,
+        project_dir_asset_text,
+    };
+    use std::path::{Path, PathBuf};
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
@@ -859,6 +989,30 @@ mod tests {
 
     fn default_model() -> PathBuf {
         PathBuf::from(DEFAULT_MODEL)
+    }
+
+    fn window_model(path: &str) -> Mode {
+        Mode::Window {
+            start: StartSource::Model(PathBuf::from(path)),
+        }
+    }
+
+    fn smoke_model(path: &str) -> Mode {
+        Mode::HeadlessSmoke {
+            start: StartSource::Model(PathBuf::from(path)),
+        }
+    }
+
+    fn window_project(path: &str) -> Mode {
+        Mode::Window {
+            start: StartSource::Project(PathBuf::from(path)),
+        }
+    }
+
+    fn smoke_project(path: &str) -> Mode {
+        Mode::HeadlessSmoke {
+            start: StartSource::Project(PathBuf::from(path)),
+        }
     }
 
     #[test]
@@ -874,21 +1028,63 @@ mod tests {
             "/tmp/models"
         );
         assert_eq!(initial_asset_dir(&PathBuf::from("Box.glb")), ".");
+        // Project seeding reuses the same rule on the resolved
+        // start-scene path: a `dabi new` project seeds `scenes/`.
+        assert_eq!(
+            initial_asset_dir(&PathBuf::from("/tmp/proj/scenes/main.dabiscene")),
+            "/tmp/proj/scenes"
+        );
+        assert_eq!(
+            initial_asset_dir(&PathBuf::from("/tmp/proj/main.dabiscene")),
+            "/tmp/proj"
+        );
+        // Manifest-failure fallback seeds the project root itself.
+        assert_eq!(project_dir_asset_text(Path::new("/tmp/proj")), "/tmp/proj");
+        assert_eq!(project_dir_asset_text(Path::new("")), ".");
+    }
+
+    #[test]
+    fn editor_inner_seeds_assets_to_start_scene_parent() {
+        // The documented `--project` seeding decision, exercised
+        // headlessly (struct construction only, no window/GPU):
+        // `EditorInner::new(start_scene_path)` seeds + refreshes
+        // `scenes/`, so the saved start scene is listed.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the Unix epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "dabi_editor_main_seed_{}_{nanos}_{n}",
+            std::process::id()
+        ));
+        let scenes = root.join("scenes");
+        std::fs::create_dir_all(&scenes).expect("create scenes dir");
+        std::fs::write(scenes.join("main.dabiscene"), b"dummy").expect("write dummy scene");
+
+        let inner = EditorInner::new(&scenes.join("main.dabiscene"));
+        assert_eq!(
+            inner.editor.asset_dir_text,
+            scenes.to_string_lossy().into_owned()
+        );
+        let names: Vec<&str> = inner
+            .editor
+            .asset_entries
+            .iter()
+            .map(|entry| entry.file_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["main.dabiscene"]);
+        std::fs::remove_dir_all(&root).expect("remove temp seed dir");
     }
 
     #[test]
     fn parse_args_modes() {
-        assert_eq!(
-            parse_args(&[]),
-            Ok(Mode::Window {
-                model: default_model()
-            })
-        );
+        assert_eq!(parse_args(&[]), Ok(window_model(DEFAULT_MODEL)));
         assert_eq!(
             parse_args(&args(&["--headless-smoke"])),
-            Ok(Mode::HeadlessSmoke {
-                model: default_model()
-            })
+            Ok(smoke_model(DEFAULT_MODEL))
         );
         assert_eq!(parse_args(&args(&["--help"])), Ok(Mode::Help));
         assert_eq!(parse_args(&args(&["-h"])), Ok(Mode::Help));
@@ -900,23 +1096,59 @@ mod tests {
         // --model alone selects the windowed mode with that model.
         assert_eq!(
             parse_args(&args(&["--model", "custom.glb"])),
-            Ok(Mode::Window {
-                model: PathBuf::from("custom.glb")
-            })
+            Ok(window_model("custom.glb"))
         );
         // --headless-smoke uses --model when given (both orders).
         assert_eq!(
             parse_args(&args(&["--headless-smoke", "--model", "custom.glb"])),
-            Ok(Mode::HeadlessSmoke {
-                model: PathBuf::from("custom.glb")
-            })
+            Ok(smoke_model("custom.glb"))
         );
         assert_eq!(
             parse_args(&args(&["--model", "custom.glb", "--headless-smoke"])),
-            Ok(Mode::HeadlessSmoke {
-                model: PathBuf::from("custom.glb")
-            })
+            Ok(smoke_model("custom.glb"))
         );
+    }
+
+    #[test]
+    fn parse_args_project_flag() {
+        // --project alone selects the windowed project mode.
+        assert_eq!(
+            parse_args(&args(&["--project", "myproj"])),
+            Ok(window_project("myproj"))
+        );
+        assert_eq!(
+            parse_args(&args(&["--project", "/tmp/some/proj"])),
+            Ok(window_project("/tmp/some/proj"))
+        );
+        // --headless-smoke respects --project (both orders).
+        assert_eq!(
+            parse_args(&args(&["--headless-smoke", "--project", "myproj"])),
+            Ok(smoke_project("myproj"))
+        );
+        assert_eq!(
+            parse_args(&args(&["--project", "myproj", "--headless-smoke"])),
+            Ok(smoke_project("myproj"))
+        );
+    }
+
+    #[test]
+    fn parse_args_rejects_model_project_conflict() {
+        // Both source flags together are a usage error (exit 2),
+        // in either order, with or without the smoke flag.
+        for conflict in [
+            args(&["--model", "a.glb", "--project", "proj"]),
+            args(&["--project", "proj", "--model", "a.glb"]),
+            args(&["--headless-smoke", "--model", "a.glb", "--project", "proj"]),
+            args(&["--model", "a.glb", "--headless-smoke", "--project", "proj"]),
+            args(&["--project", "proj", "--headless-smoke", "--model", "a.glb"]),
+        ] {
+            assert_eq!(
+                parse_args(&conflict),
+                Err(()),
+                "conflict {conflict:?} must be Err"
+            );
+        }
+        assert_eq!(default_model(), PathBuf::from(DEFAULT_MODEL));
     }
 
     #[test]
@@ -925,7 +1157,7 @@ mod tests {
         assert_eq!(parse_args(&args(&["--window"])), Err(()));
         assert_eq!(parse_args(&args(&["--headless-smoke", "extra"])), Err(()));
         assert_eq!(parse_args(&args(&["file.glb"])), Err(()));
-        // Missing --model value, flag-like value, duplicated/unknown combos.
+        // Missing values, flag-like values, duplicated flags.
         assert_eq!(parse_args(&args(&["--model"])), Err(()));
         assert_eq!(parse_args(&args(&["--model", "--headless-smoke"])), Err(()));
         assert_eq!(
@@ -934,5 +1166,22 @@ mod tests {
         );
         assert_eq!(parse_args(&args(&["--headless-smoke", "--model"])), Err(()));
         assert_eq!(parse_args(&args(&["--help", "--model", "a.glb"])), Err(()));
+        assert_eq!(parse_args(&args(&["--project"])), Err(()));
+        assert_eq!(
+            parse_args(&args(&["--project", "--model", "a.glb"])),
+            Err(())
+        );
+        assert_eq!(
+            parse_args(&args(&["--project", "a", "--project", "b"])),
+            Err(())
+        );
+        assert_eq!(
+            parse_args(&args(&["--headless-smoke", "--project"])),
+            Err(())
+        );
+        assert_eq!(
+            parse_args(&args(&["--headless-smoke", "--headless-smoke"])),
+            Err(())
+        );
     }
 }

@@ -47,6 +47,13 @@
 //!   (load-back of a saved scene, completing the editor save/load
 //!   loop), any other extension (including `.gltf` in this slice)
 //!   an `unsupported scene file extension` error.
+//! - [`load_project_manifest`] / [`resolve_start_scene`]: project
+//!   open used by the binary's `--project <dir>` startup — finds the
+//!   single `*.dabiproject` manifest in the project directory
+//!   (the format `dabi new` writes), validates `format_version`
+//!   and guards `start_scene` against escaping the project
+//!   directory, then loads the start scene through
+//!   [`load_scene_file`] (so `source_path` is the start-scene path).
 //! - [`UndoJournal`]: the v1 bounded undo/redo journal (spec §5's
 //!   "Undo/Redo is a user-facing journal … bounded history", sliced
 //!   to the two mutation kinds the editor has today — see
@@ -63,6 +70,9 @@
 //! - [`run_headless_smoke`]: one real egui frame on a real headless GPU
 //!   device (`Renderer::new` → `run_pass` → tessellate → texture upload →
 //!   render into an offscreen texture → submitted-work completion).
+//!   Its summary always carries a `project=<name|none>` field
+//!   (`none` for a plain model path, the manifest `name` via
+//!   [`run_headless_smoke_project`]).
 //!
 //! Host contract for [`draw_editor_ui`]: call it from a
 //! `Context::run_pass` callback (or between `begin_pass`/`end_pass`),
@@ -87,8 +97,14 @@
 //!   only (no `.gltf` browser/load dispatch in this slice), no
 //!   thumbnails, no delete/rename; the asset directory is manual
 //!   text (hosts seed it from the initial model path, then the user
-//!   edits it in the tab). There is no `.dabiproject` open in the
-//!   editor yet (project-less startup and `--model <file>` only).
+//!   edits it in the tab). Project open exists via the binary's
+//!   `--project <dir>` (see [`resolve_start_scene`]): hosts seed
+//!   the Assets tab to the start scene's parent directory (e.g.
+//!   `scenes/`, so saved scenes are listed; the listing itself is
+//!   still non-recursive — only top-level entries of the seeded
+//!   directory are shown), and to the project root when the
+//!   manifest cannot be read. There are no project settings beyond
+//!   the manifest fields and no recent-projects list in v1.
 //! - **Save scene (v1 limits)**: the Inspector save always targets the
 //!   sibling `<stem>.dabiscene` of the loaded model (no Save-As
 //!   dialog), overwriting it atomically via `dabi_scene::save_scene`.
@@ -178,11 +194,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::{Path, PathBuf};
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
 
 use dabi_asset_types::{AnimClip, CanonicalScene, MeshData, NodeData, SkinData};
 use dabi_input::{Control, InputMap, InputState};
 use dabi_math::{EulerRot, Mat4, Quat, Transform3, Vec3};
+use serde::{Deserialize, Serialize};
 
 // Animation sampling/pose/skin-matrix math lives in `dabi_anim`
 // (Tier 3); the editor consumes it and re-exports the moved names so
@@ -273,7 +291,8 @@ pub struct EditorState {
     /// [`DEFAULT_PITCH`]. Kept in `[-1.4, 1.4]` by [`apply_orbit_drag`].
     pub pitch: f32,
     /// Model-load failure text, shown in the UI when the host set it
-    /// (windowed host sets it when [`load_scene_file`] fails). `None`
+    /// (windowed host sets it when [`load_scene_file`] /
+    /// [`resolve_start_scene`] fails). `None`
     /// when the model loaded (or in headless contexts without a model).
     pub load_error: Option<String>,
     /// Path of the last successful Inspector save
@@ -1670,6 +1689,251 @@ pub fn load_scene_file(path: &Path) -> Result<LoadedScene, String> {
     }
 }
 
+/// The only supported `.dabiproject` manifest `format_version`
+/// (v1, as written by `dabi new`; see [`load_project_manifest`]).
+pub const PROJECT_FORMAT_VERSION: u32 = 1;
+
+/// Maximum accepted size of a `.dabiproject` manifest file in
+/// bytes (16 MiB, the same cap style as the external glTF JSON
+/// cap in `dabi_import`). Larger manifests are rejected by
+/// [`load_project_manifest`] before any parsing happens.
+pub const MAX_PROJECT_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// A `.dabiproject` project manifest: the JSON document `dabi new`
+/// writes into a project directory (pretty JSON, exactly these
+/// four fields at v1).
+///
+/// - `name`: project name (`dabi new` derives it from the project
+///   directory's file name).
+/// - `format_version`: manifest format version; only
+///   [`PROJECT_FORMAT_VERSION`] (= 1) is accepted by
+///   [`load_project_manifest`].
+/// - `engine_version`: engine version stamp (`"0.1.0"` at v1).
+///   Recorded for information only in this slice — it is **not**
+///   compared against the running editor version.
+/// - `start_scene`: path of the scene to open at startup,
+///   relative to the project directory (e.g.
+///   `"scenes/main.dabiscene"`); validated by
+///   [`load_project_manifest`] so it cannot escape the project
+///   directory.
+///
+/// Unknown JSON fields are ignored by `serde`'s default struct
+/// behaviour (forward-compatible reading of additive fields); a
+/// missing or mistyped required field is a parse error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectManifest {
+    /// Project name from the manifest (`name` field).
+    pub name: String,
+    /// Manifest format version (`format_version` field; only
+    /// [`PROJECT_FORMAT_VERSION`] is accepted).
+    pub format_version: u32,
+    /// Engine version stamp recorded in the manifest
+    /// (`engine_version` field; informational in v1).
+    pub engine_version: String,
+    /// Start-scene path relative to the project directory
+    /// (`start_scene` field).
+    pub start_scene: String,
+}
+
+/// Validate a manifest `start_scene` against `project_dir` and
+/// return `project_dir.join(start_scene)`.
+///
+/// Guard (documented, strict): the path must be non-empty and
+/// relative, and it must contain no `..` component at all — even
+/// one that would stay inside the project directory
+/// (`scenes/../scenes/main.dabiscene` is rejected). `.` components
+/// are allowed. Absolute paths, an empty path, and any `..`
+/// component are rejected, so the returned path cannot escape
+/// `project_dir` through the manifest text (symlinks inside the
+/// project are a filesystem-level concern outside this guard).
+fn project_start_scene_path(project_dir: &Path, start_scene: &str) -> Result<PathBuf, String> {
+    if start_scene.is_empty() {
+        return Err(format!(
+            "invalid start_scene \"\": empty path (project directory {})",
+            project_dir.display()
+        ));
+    }
+    let relative = Path::new(start_scene);
+    if relative.is_absolute() {
+        return Err(format!(
+            "invalid start_scene {start_scene:?}: absolute paths are not allowed (project directory {})",
+            project_dir.display()
+        ));
+    }
+    for component in relative.components() {
+        match component {
+            Component::ParentDir => {
+                return Err(format!(
+                    "invalid start_scene {start_scene:?}: escapes project directory {}",
+                    project_dir.display()
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "invalid start_scene {start_scene:?}: absolute paths are not allowed (project directory {})",
+                    project_dir.display()
+                ));
+            }
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    Ok(project_dir.join(relative))
+}
+
+/// Find and parse the single `.dabiproject` manifest in
+/// `project_dir` and return it together with the resolved
+/// start-scene path (`project_dir.join(manifest.start_scene)`).
+///
+/// This is the manifest format written by `dabi new`
+/// (`dabi_cli::run_new`): pretty JSON with `name`,
+/// `format_version` 1, `engine_version`, and `start_scene`.
+///
+/// Discovery and error rules (all errors are strings):
+/// - Exactly one file directly inside `project_dir` whose
+///   extension is `dabiproject` (case-insensitive, so
+///   `proj.DABIPROJECT` counts; directories with that extension
+///   are ignored) is expected:
+///   - zero → exactly `"no .dabiproject manifest in <dir>"`;
+///   - more than one → `multiple .dabiproject manifests in <dir>: a, b`
+///     with the bare file names sorted ascending, joined by `", "`.
+/// - The manifest is read bounded by
+///   [`MAX_PROJECT_MANIFEST_BYTES`] (16 MiB): a file larger than
+///   the cap is rejected before parsing with
+///   `"project manifest <path> exceeds <cap>-byte limit …"`.
+///   I/O failures reading the directory or the file are reported
+///   as `"read project directory <dir>: …"` / `"read <path>: …"`.
+/// - JSON that does not parse as a [`ProjectManifest`] fails as
+///   `"parse <path>: …"`.
+/// - `format_version` other than [`PROJECT_FORMAT_VERSION`]
+///   fails as exactly
+///   `"unsupported project format_version N (expected 1)"`.
+/// - `start_scene` is validated by the documented strict guard
+///   in `project_start_scene_path` (non-empty, relative, no `..`
+///   component), failing as `"invalid start_scene …"`; see that
+///   helper's docs. The version check runs before the guard.
+///
+/// The returned start-scene path is **not** checked for existence
+/// here (that is [`resolve_start_scene`]'s load step): the pair
+/// this returns is exactly
+/// `(manifest, project_dir.join(manifest.start_scene))`.
+pub fn load_project_manifest(project_dir: &Path) -> Result<(ProjectManifest, PathBuf), String> {
+    let read_dir = std::fs::read_dir(project_dir)
+        .map_err(|error| format!("read project directory {}: {error}", project_dir.display()))?;
+    let mut manifests: Vec<PathBuf> = Vec::new();
+    for entry in read_dir {
+        let entry = entry.map_err(|error| {
+            format!("read project directory {}: {error}", project_dir.display())
+        })?;
+        let path = entry.path();
+        let is_manifest = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("dabiproject"));
+        if is_manifest && path.is_file() {
+            manifests.push(path);
+        }
+    }
+    manifests.sort();
+    if manifests.is_empty() {
+        return Err(format!(
+            "no .dabiproject manifest in {}",
+            project_dir.display()
+        ));
+    }
+    if manifests.len() > 1 {
+        let names: Vec<String> = manifests
+            .iter()
+            .map(|path| {
+                path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        return Err(format!(
+            "multiple .dabiproject manifests in {}: {}",
+            project_dir.display(),
+            names.join(", ")
+        ));
+    }
+    let Some(manifest_path) = manifests.first() else {
+        // Unreachable after the emptiness check above; reported
+        // with the same text rather than panicking.
+        return Err(format!(
+            "no .dabiproject manifest in {}",
+            project_dir.display()
+        ));
+    };
+
+    let file = std::fs::File::open(manifest_path)
+        .map_err(|error| format!("read {}: {error}", manifest_path.display()))?;
+    if let Ok(metadata) = file.metadata()
+        && metadata.len() > MAX_PROJECT_MANIFEST_BYTES
+    {
+        return Err(format!(
+            "project manifest {} exceeds {MAX_PROJECT_MANIFEST_BYTES}-byte limit ({} bytes)",
+            manifest_path.display(),
+            metadata.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PROJECT_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read {}: {error}", manifest_path.display()))?;
+    if bytes.len() as u64 > MAX_PROJECT_MANIFEST_BYTES {
+        return Err(format!(
+            "project manifest {} exceeds {MAX_PROJECT_MANIFEST_BYTES}-byte limit ({} bytes)",
+            manifest_path.display(),
+            bytes.len()
+        ));
+    }
+
+    let manifest: ProjectManifest = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("parse {}: {error}", manifest_path.display()))?;
+    if manifest.format_version != PROJECT_FORMAT_VERSION {
+        return Err(format!(
+            "unsupported project format_version {} (expected {PROJECT_FORMAT_VERSION})",
+            manifest.format_version
+        ));
+    }
+    let start_scene_path = project_start_scene_path(project_dir, &manifest.start_scene)?;
+    Ok((manifest, start_scene_path))
+}
+
+/// Load the manifest and the start scene of the project in
+/// `project_dir`: [`load_project_manifest`] plus
+/// [`load_scene_file`] on the resolved start-scene path (E9
+/// extension dispatch, so a `.dabiscene` or `.glb` start scene
+/// both load).
+///
+/// The returned scene's [`LoadedScene::source_path`] is the
+/// start-scene path, so an Inspector save of a `.dabiscene`
+/// start scene overwrites that file in place (same rule as a
+/// direct [`load_scene_file`] load).
+///
+/// Errors are the [`load_project_manifest`] strings, or the
+/// [`load_scene_file`] load error for the start scene — notably
+/// a missing start-scene file surfaces its `load <path>: …` /
+/// `read <path>: …` text, and a mesh-less start scene (such as
+/// the empty scene `dabi new` scaffolds) fails with exactly
+/// `"no meshes"`, the same rule as every other scene load.
+fn load_project_scene(project_dir: &Path) -> Result<(ProjectManifest, LoadedScene), String> {
+    let (manifest, start_scene_path) = load_project_manifest(project_dir)?;
+    let loaded = load_scene_file(&start_scene_path)?;
+    Ok((manifest, loaded))
+}
+
+/// Resolve and load the start scene of the project in
+/// `project_dir` (see [`load_project_scene`] for the full
+/// contract): manifest discovery/validation, traversal guard on
+/// `start_scene`, then [`load_scene_file`] dispatch on the
+/// resolved path. Only the [`LoadedScene`] is returned; callers
+/// that also need the manifest (name, start-scene path for
+/// asset seeding) call [`load_project_manifest`] themselves.
+pub fn resolve_start_scene(project_dir: &Path) -> Result<LoadedScene, String> {
+    Ok(load_project_scene(project_dir)?.1)
+}
+
 /// Sibling `.dabiscene` path for a model file: the same directory and
 /// file stem as `model_path`, with the extension replaced by
 /// `dabiscene` (e.g. `fixtures/glb/Box.glb` → `fixtures/glb/Box.dabiscene`).
@@ -2766,7 +3030,7 @@ fn skin_nonclear_count(
 
 /// Run one real egui frame headlessly on a real GPU device and return a
 /// one-line summary of the form:
-/// `frames=1 shapes=N paint_jobs=M textures_updated=K renderer_ok=true viewport_nonclear=N skin_nonclear=N anim_clips=N pie=0 adapter=<summary>` (`pie=0`: the smoke never starts a PIE session — PIE is exercised by the `build_pie`/`step_pie` unit tests and the windowed host)
+/// `frames=1 shapes=N paint_jobs=M textures_updated=K renderer_ok=true viewport_nonclear=N skin_nonclear=N anim_clips=N pie=0 project=<name|none> adapter=<summary>` (`pie=0`: the smoke never starts a PIE session — PIE is exercised by the `build_pie`/`step_pie` unit tests and the windowed host; `project=none` for this model-path entry point, the manifest `name` verbatim for [`run_headless_smoke_project`])
 /// where `shapes` is the clipped-shape count before tessellation,
 /// `paint_jobs` the tessellated primitive count,
 /// `textures_updated` the number of `ImageDelta`s applied via
@@ -2798,12 +3062,38 @@ fn skin_nonclear_count(
 /// `adapter: …`, `viewport render: …`, `render submit: …`, …) so
 /// callers/tests can distinguish "no GPU on this host"/"model missing"
 /// from a real failure. Load failure returns `Err` before any GPU work.
+///
+/// The summary's `project=` field is always printed (documented
+/// format addition; existing consumers match substrings): `none`
+/// here. For a project directory use
+/// [`run_headless_smoke_project`], which resolves the manifest
+/// and smokes its start scene with `project=<manifest name>`.
+pub fn run_headless_smoke(model_path: &Path) -> Result<String, String> {
+    let loaded = load_scene_file(model_path).map_err(|error| format!("load model: {error}"))?;
+    run_headless_smoke_loaded(loaded, "none")
+}
+
+/// Project form of [`run_headless_smoke`]: resolve the project in
+/// `project_dir` via [`load_project_scene`] (manifest discovery,
+/// version and `start_scene` guard, then [`load_scene_file`]
+/// dispatch on the start scene) and smoke that scene, with the
+/// summary's `project=` field set to the manifest `name`
+/// verbatim. All other summary fields are identical to
+/// [`run_headless_smoke`]'s.
+///
+/// Errors are prefixed `load project <dir>: …` wrapping the
+/// manifest/load error text (so the documented manifest errors
+/// stay substrings), then the usual stage-prefixed GPU errors.
+pub fn run_headless_smoke_project(project_dir: &Path) -> Result<String, String> {
+    let (manifest, loaded) = load_project_scene(project_dir)
+        .map_err(|error| format!("load project {}: {error}", project_dir.display()))?;
+    run_headless_smoke_loaded(loaded, &manifest.name)
+}
+
 // Long on purpose: the whole load→frame→submit pipeline is walked
 // once, inline, so the smoke proof reads top-to-bottom.
 #[allow(clippy::too_many_lines)]
-pub fn run_headless_smoke(model_path: &Path) -> Result<String, String> {
-    let loaded = load_scene_file(model_path).map_err(|error| format!("load model: {error}"))?;
-
+fn run_headless_smoke_loaded(loaded: LoadedScene, project_label: &str) -> Result<String, String> {
     let gpu = pollster::block_on(dabi_platform::request_headless_device())
         .map_err(|error| format!("adapter: {error}"))?;
     let adapter_summary = gpu.report().summary();
@@ -2920,7 +3210,7 @@ pub fn run_headless_smoke(model_path: &Path) -> Result<String, String> {
     drop(textures_delta);
 
     Ok(format!(
-        "frames={} shapes={} paint_jobs={} textures_updated={} renderer_ok=true viewport_nonclear={} skin_nonclear={} anim_clips={} pie=0 adapter={}",
+        "frames={} shapes={} paint_jobs={} textures_updated={} renderer_ok=true viewport_nonclear={} skin_nonclear={} anim_clips={} pie=0 project={} adapter={}",
         state.frame_count,
         shape_count,
         paint_job_count,
@@ -2928,6 +3218,7 @@ pub fn run_headless_smoke(model_path: &Path) -> Result<String, String> {
         viewport_nonclear,
         skin_nonclear,
         anim_clips,
+        project_label,
         adapter_summary
     ))
 }
@@ -3899,6 +4190,269 @@ mod tests {
         assert!(error.starts_with("unsupported scene file extension:"));
     }
 
+    fn project_manifest(start_scene: &str) -> ProjectManifest {
+        ProjectManifest {
+            name: "testproj".to_owned(),
+            format_version: 1,
+            engine_version: "0.1.0".to_owned(),
+            start_scene: start_scene.to_owned(),
+        }
+    }
+
+    fn write_project_manifest(dir: &Path, file_name: &str, manifest: &ProjectManifest) -> PathBuf {
+        let text = serde_json::to_string_pretty(manifest).expect("manifest serializes");
+        let path = dir.join(file_name);
+        std::fs::write(&path, format!("{text}\n")).expect("write manifest");
+        path
+    }
+
+    fn write_project_main_scene(project_dir: &Path) -> PathBuf {
+        let scenes_dir = project_dir.join("scenes");
+        std::fs::create_dir_all(&scenes_dir).expect("create scenes dir");
+        let mut node = node_helper("root", Vec::new());
+        node.mesh = Some(0);
+        let scene = CanonicalScene {
+            name: "main".to_owned(),
+            nodes: vec![node],
+            meshes: vec![cube_mesh_with_bounds([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])],
+            ..CanonicalScene::default()
+        };
+        let path = scenes_dir.join("main.dabiscene");
+        dabi_scene::save_scene(&path, &scene).expect("save main.dabiscene");
+        path
+    }
+
+    #[test]
+    fn project_manifest_roundtrips_and_resolve_loads_start_scene() {
+        // Serialize roundtrip (the struct is Serialize + Deserialize).
+        let manifest = project_manifest("scenes/main.dabiscene");
+        let reparsed: ProjectManifest =
+            serde_json::from_str(&serde_json::to_string(&manifest).expect("serialize manifest"))
+                .expect("manifest JSON parses back");
+        assert_eq!(reparsed, manifest);
+
+        let dir = TempDir::new("project_resolve_dabiscene");
+        write_project_manifest(&dir.path, "testproj.dabiproject", &manifest);
+        let scene_path = write_project_main_scene(&dir.path);
+
+        let (loaded_manifest, start_path) =
+            load_project_manifest(&dir.path).expect("manifest must load");
+        assert_eq!(loaded_manifest, manifest);
+        assert_eq!(start_path, scene_path);
+
+        let loaded = resolve_start_scene(&dir.path).expect("start scene must load");
+        assert_eq!(loaded.scene.name, "main");
+        assert_eq!(loaded.source_path, scene_path);
+        assert_eq!(loaded.mesh_index, 0);
+        assert_eq!(loaded.scene.meshes.len(), 1);
+
+        // Asset-seeding basis (binary seeds the start scene's
+        // parent dir): the seeded `scenes/` listing contains the
+        // saved start scene.
+        let entries = list_asset_files(&dir.path.join("scenes"));
+        let names: Vec<&str> = entries.iter().map(|e| e.file_name.as_str()).collect();
+        assert_eq!(names, vec!["main.dabiscene"]);
+    }
+
+    #[test]
+    fn resolve_start_scene_loads_glb_start_scene() {
+        // E9 dispatch covers both start-scene kinds: a `.glb`
+        // start scene loads through the same resolve path.
+        let dir = TempDir::new("project_resolve_glb");
+        std::fs::create_dir_all(dir.path.join("scenes")).expect("create scenes dir");
+        let glb_path = dir.path.join("scenes").join("Box.glb");
+        std::fs::copy(box_glb_path(), &glb_path).expect("copy Box.glb into project");
+        write_project_manifest(
+            &dir.path,
+            "testproj.dabiproject",
+            &project_manifest("scenes/Box.glb"),
+        );
+
+        let loaded = resolve_start_scene(&dir.path).expect(".glb start scene must load");
+        assert_eq!(loaded.source_path, glb_path);
+        assert_eq!(loaded.scene.nodes.len(), 2);
+    }
+
+    #[test]
+    fn load_project_manifest_rejects_escaping_start_scene() {
+        let dir = TempDir::new("project_traversal");
+        // Any `..` component is rejected, even mid-path.
+        for start_scene in ["../evil.dabiscene", "scenes/../../evil.dabiscene"] {
+            write_project_manifest(
+                &dir.path,
+                "testproj.dabiproject",
+                &project_manifest(start_scene),
+            );
+            let error =
+                load_project_manifest(&dir.path).expect_err("escaping start_scene must be Err");
+            assert!(
+                error.contains("invalid start_scene") && error.contains("escapes"),
+                "error must name the traversal guard: {error}"
+            );
+            assert!(
+                error.contains(start_scene),
+                "error must show the start_scene {start_scene:?}: {error}"
+            );
+        }
+        // Absolute start_scene is rejected as well.
+        let absolute = dir.path.join("evil.dabiscene");
+        write_project_manifest(
+            &dir.path,
+            "testproj.dabiproject",
+            &project_manifest(&absolute.to_string_lossy()),
+        );
+        let error = load_project_manifest(&dir.path).expect_err("absolute start_scene must be Err");
+        assert!(
+            error.contains("invalid start_scene") && error.contains("absolute"),
+            "error must name the absolute-path rejection: {error}"
+        );
+    }
+
+    #[test]
+    fn load_project_manifest_errors_on_zero_and_multiple_manifests() {
+        let dir = TempDir::new("project_count");
+        let error = load_project_manifest(&dir.path).expect_err("zero manifests must be Err");
+        assert_eq!(
+            error,
+            format!("no .dabiproject manifest in {}", dir.path.display())
+        );
+
+        // Written reverse-alphabetical on purpose: the error
+        // lists bare names sorted ascending.
+        write_project_manifest(
+            &dir.path,
+            "b.dabiproject",
+            &project_manifest("scenes/main.dabiscene"),
+        );
+        write_project_manifest(
+            &dir.path,
+            "a.dabiproject",
+            &project_manifest("scenes/main.dabiscene"),
+        );
+        let error = load_project_manifest(&dir.path).expect_err("two manifests must be Err");
+        assert_eq!(
+            error,
+            format!(
+                "multiple .dabiproject manifests in {}: a.dabiproject, b.dabiproject",
+                dir.path.display()
+            )
+        );
+    }
+
+    #[test]
+    fn load_project_manifest_rejects_bad_version_and_malformed_json() {
+        let dir = TempDir::new("project_bad");
+        let mut future = project_manifest("scenes/main.dabiscene");
+        future.format_version = 99;
+        write_project_manifest(&dir.path, "testproj.dabiproject", &future);
+        let error = load_project_manifest(&dir.path).expect_err("format_version 99 must be Err");
+        assert_eq!(error, "unsupported project format_version 99 (expected 1)");
+
+        std::fs::write(dir.path.join("testproj.dabiproject"), "{ not json")
+            .expect("write malformed manifest");
+        let error = load_project_manifest(&dir.path).expect_err("malformed JSON must be Err");
+        assert!(
+            error.contains("parse ") && error.contains("testproj.dabiproject"),
+            "parse error must carry path context: {error}"
+        );
+    }
+
+    #[test]
+    fn load_project_manifest_missing_start_file_surfaces_on_resolve() {
+        // Manifest resolution itself succeeds (it does not stat
+        // the start scene); the load step surfaces the missing
+        // file error from `load_scene_file`.
+        let dir = TempDir::new("project_missing_start");
+        write_project_manifest(
+            &dir.path,
+            "testproj.dabiproject",
+            &project_manifest("scenes/main.dabiscene"),
+        );
+        let (_manifest, start_path) = load_project_manifest(&dir.path).expect("manifest must load");
+        assert_eq!(start_path, dir.path.join("scenes").join("main.dabiscene"));
+
+        let error = resolve_start_scene(&dir.path).expect_err("missing start file must be Err");
+        assert!(
+            error.contains("main.dabiscene"),
+            "load error must name the missing start scene: {error}"
+        );
+    }
+
+    #[test]
+    fn load_project_manifest_matches_extension_case_insensitively() {
+        let dir = TempDir::new("project_uppercase_ext");
+        write_project_manifest(
+            &dir.path,
+            "proj.DABIPROJECT",
+            &project_manifest("scenes/main.dabiscene"),
+        );
+        write_project_main_scene(&dir.path);
+
+        let (manifest, _start_path) =
+            load_project_manifest(&dir.path).expect("uppercase .DABIPROJECT must be found");
+        assert_eq!(manifest.name, "testproj");
+        let loaded = resolve_start_scene(&dir.path).expect("start scene must load");
+        assert_eq!(loaded.scene.name, "main");
+    }
+
+    #[test]
+    fn load_project_manifest_rejects_oversized_manifest() {
+        let dir = TempDir::new("project_oversized");
+        let size = usize::try_from(MAX_PROJECT_MANIFEST_BYTES).expect("cap fits in usize") + 1;
+        std::fs::write(dir.path.join("testproj.dabiproject"), vec![b' '; size])
+            .expect("write oversized manifest");
+
+        let error = load_project_manifest(&dir.path).expect_err("oversized manifest must be Err");
+        assert!(
+            error.contains(&format!("exceeds {MAX_PROJECT_MANIFEST_BYTES}-byte limit")),
+            "error must name the size cap: {error}"
+        );
+    }
+
+    #[test]
+    fn project_smoke_reports_project_name_or_no_adapter() {
+        // Project smoke (manual-run path): temp project whose
+        // start scene is the real Box.glb; same GPU-skip
+        // semantics as the model smoke tests (only a missing
+        // adapter/device may skip; load failures panic).
+        let dir = TempDir::new("project_smoke");
+        std::fs::create_dir_all(dir.path.join("scenes")).expect("create scenes dir");
+        std::fs::copy(box_glb_path(), dir.path.join("scenes").join("Box.glb"))
+            .expect("copy Box.glb into project");
+        write_project_manifest(
+            &dir.path,
+            "testproj.dabiproject",
+            &project_manifest("scenes/Box.glb"),
+        );
+
+        match run_headless_smoke_project(&dir.path) {
+            Ok(summary) => {
+                assert!(summary.contains("renderer_ok=true"), "summary: {summary}");
+                assert!(
+                    summary.contains("project=testproj "),
+                    "summary must carry the manifest name: {summary}"
+                );
+                assert!(
+                    summary.contains("viewport_nonclear=52549 "),
+                    "project Box smoke must match the GLB Box count: {summary}"
+                );
+            }
+            Err(error) => {
+                let lower = error.to_lowercase();
+                if lower.contains("adapter")
+                    || lower.contains("noadapter")
+                    || lower.contains("device")
+                {
+                    eprintln!("skipping project smoke GPU assertions: {error}");
+                } else {
+                    panic!(
+                        "unexpected project smoke failure (expected only no-adapter on GPU-less hosts): {error}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn apply_save_after_dabiscene_load_overwrites_same_file() {
         // Load back a saved .dabiscene via dispatch, edit it, then
@@ -3990,6 +4544,10 @@ mod tests {
         match run_headless_smoke(&saved_path) {
             Ok(summary) => {
                 assert!(summary.contains("renderer_ok=true"), "summary: {summary}");
+                assert!(
+                    summary.contains("project=none "),
+                    "model-path smoke must report project=none: {summary}"
+                );
                 assert!(
                     summary.contains("viewport_nonclear=52549 "),
                     "dabiscene Box smoke must match the GLB Box count: {summary}"
@@ -5929,6 +6487,10 @@ mod tests {
         match run_headless_smoke(&box_glb_path()) {
             Ok(summary) => {
                 assert!(summary.contains("renderer_ok=true"), "summary: {summary}");
+                assert!(
+                    summary.contains("project=none "),
+                    "model-path smoke must report project=none: {summary}"
+                );
                 assert!(summary.contains("viewport_nonclear="), "summary: {summary}");
                 assert!(summary.contains("frames=1"), "summary: {summary}");
                 assert!(summary.contains("shapes="), "summary: {summary}");

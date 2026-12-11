@@ -746,6 +746,8 @@ dependencies = [
  "egui-winit",
  "egui_dock",
  "pollster",
+ "serde",
+ "serde_json",
  "wgpu",
  "winit",
 ]
@@ -2655,6 +2657,19 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+
+[[package]]
+name = "platformer_2d"
+version = "0.1.0"
+dependencies = [
+ "dabi_input",
+ "dabi_math",
+ "dabi_platform",
+ "dabi_render",
+ "pollster",
+ "wgpu",
+ "winit",
+]
 
 [[package]]
 name = "plotters"

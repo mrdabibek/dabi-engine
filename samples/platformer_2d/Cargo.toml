@@ -16,4 +16,5 @@ dabi_platform = { path = "../../crates/dabi_platform" }
 dabi_math = { path = "../../crates/dabi_math" }
 dabi_input = { path = "../../crates/dabi_input", features = ["winit"] }
 wgpu.workspace = true
+winit.workspace = true
 pollster.workspace = true

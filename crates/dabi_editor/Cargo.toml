@@ -31,6 +31,8 @@ dabi_math = { path = "../dabi_math" }
 dabi_ecs = { path = "../dabi_ecs" }
 dabi_physics = { path = "../dabi_physics" }
 dabi_input = { path = "../dabi_input", features = ["winit"] }
+serde.workspace = true
+serde_json.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 egui.workspace = true

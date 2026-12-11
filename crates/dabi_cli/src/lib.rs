@@ -14,8 +14,9 @@
 //! canonical result ([`run_inspect`], [`InspectSummary`], rendered by
 //! [`render_inspect_human`] or as JSON). `new` scaffolds a minimal
 //! project directory ([`run_new`]): a `<name>.dabiproject` manifest
-//! (v1 shape documented there) plus an empty `scenes/main.dabiscene`
-//! written with `dabi_scene::save_scene`.
+//! (v1 shape documented there) plus `scenes/main.dabiscene` holding a
+//! starter cube scene ([`starter_scene`]), written with
+//! `dabi_scene::save_scene`.
 
 #![forbid(unsafe_code)]
 
@@ -926,14 +927,84 @@ pub fn run_new(dir: &Path) -> Result<PathBuf, String> {
         )
     })?;
     let scene_path = scenes_dir.join("main.dabiscene");
-    let scene = dabi_asset_types::CanonicalScene {
-        name: "main".to_owned(),
-        ..dabi_asset_types::CanonicalScene::default()
-    };
+    let scene = starter_scene();
     dabi_scene::save_scene(&scene_path, &scene)
         .map_err(|error| format!("failed to save {}: {error}", scene_path.display()))?;
 
     Ok(dir.to_path_buf())
+}
+
+/// Starter scene for `dabi new`: one unit cube mesh + its node, so a fresh
+/// project opens with visible content in the editor/runtime (an empty scene
+/// would fail the editor's mesh requirement). Bounds are ±0.5 m.
+pub fn starter_scene() -> dabi_asset_types::CanonicalScene {
+    use dabi_asset_types::{MeshData, NodeData};
+    // (face normal, 4 corners CCW seen from outside, half-extent 0.5)
+    let h = 0.5f32;
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        (
+            [1.0, 0.0, 0.0],
+            [[h, -h, -h], [h, h, -h], [h, h, h], [h, -h, h]],
+        ),
+        (
+            [-1.0, 0.0, 0.0],
+            [[-h, -h, h], [-h, h, h], [-h, h, -h], [-h, -h, -h]],
+        ),
+        (
+            [0.0, 1.0, 0.0],
+            [[-h, h, -h], [-h, h, h], [h, h, h], [h, h, -h]],
+        ),
+        (
+            [0.0, -1.0, 0.0],
+            [[-h, -h, h], [-h, -h, -h], [h, -h, -h], [h, -h, h]],
+        ),
+        (
+            [0.0, 0.0, 1.0],
+            [[-h, -h, h], [h, -h, h], [h, h, h], [-h, h, h]],
+        ),
+        (
+            [0.0, 0.0, -1.0],
+            [[h, -h, -h], [-h, -h, -h], [-h, h, -h], [h, h, -h]],
+        ),
+    ];
+    let mut positions = Vec::with_capacity(24);
+    let mut normals = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(36);
+    for (face_index, (normal, corners)) in faces.iter().enumerate() {
+        // face_index < 6 by construction (fixed array), cast cannot truncate.
+        #[allow(clippy::cast_possible_truncation)]
+        let base = (face_index * 4) as u32;
+        positions.extend(corners.iter().copied());
+        normals.extend(std::iter::repeat_n(*normal, 4));
+        indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    let (bounds_min, bounds_max) = MeshData::compute_bounds(&positions);
+    let mesh = MeshData {
+        name: "StarterCube".to_owned(),
+        positions,
+        normals,
+        indices,
+        bounds_min,
+        bounds_max,
+        uvs: Vec::new(),
+        material: None,
+        joint_indices: Vec::new(),
+        joint_weights: Vec::new(),
+    };
+    let node = NodeData {
+        name: "StarterCube".to_owned(),
+        mesh: Some(0),
+        ..NodeData::default()
+    };
+    dabi_asset_types::CanonicalScene {
+        name: "main".to_owned(),
+        nodes: vec![node],
+        meshes: vec![mesh],
+        materials: Vec::new(),
+        textures: Vec::new(),
+        animations: Vec::new(),
+        skins: Vec::new(),
+    }
 }
 
 /// Parsed top-level command.
@@ -1881,6 +1952,10 @@ mod tests {
         let scene_path = dir.join("scenes/main.dabiscene");
         let scene = dabi_scene::load_scene(&scene_path).expect("main scene loads");
         assert_eq!(scene.name, "main");
+        // Starter scene carries a visible cube (editor requires meshes).
+        assert_eq!(scene.meshes.len(), 1);
+        assert_eq!(scene.meshes[0].triangle_count(), 12);
+        assert_eq!(scene.nodes[0].mesh, Some(0));
 
         let error = run_new(&dir).expect_err("second run_new must err");
         assert_eq!(error, "target directory exists and is not empty");

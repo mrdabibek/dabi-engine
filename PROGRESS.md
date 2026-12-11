@@ -153,7 +153,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | Editor undo journal (translation + scene-replace, Ctrl+Z/Y) | VERIFIED (headless) | drag-session capture via egui drag_started/stopped; PIE interplay documented |
 | 2D sprite renderer (`SpriteTexture`/`SpriteRenderer` in dabi_render) | VERIFIED | 43 render tests, golden still byte-exact; tint is linear-space (187 not 127 — corrected with math in tests) |
 
-Workspace gate: 652 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| `platformer_2d` sample (tile sim + sprite view) | VERIFIED (headless) | lead re-run identical trajectory (goal at 600 steps, grounded); CPU-composite sprite workaround documented (draw_sprite clears per call) |
+| Editor project open (`--project` .dabiproject→start scene) | VERIFIED (headless) | lead re-run: new scaffold (starter cube fix) smoke project=... viewport 52549; pure-empty scaffold failure documented pre-fix |
+
+Workspace gate: 680 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -162,7 +165,8 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-`platformer_2d` sample (headless tile-physics sim + sprite window view) and
-editor project open (`.dabiproject` manifest → start scene) — parallel.
-GPU ASTC upload remains blocked (no ARM device; emulator translation only).
-Windowed runtime still needs user-desktop confirmation.
+Sprite batching pass API in `dabi_render` (multi-sprite single pass; platformer
+draws tiles GPU-side) and `dabi export` CLI (project → cooked .dabipak bundle +
+runtime load-from-pack) — parallel. GPU ASTC upload remains blocked (no ARM
+device; emulator translation only). Windowed runtime still needs
+user-desktop confirmation.
