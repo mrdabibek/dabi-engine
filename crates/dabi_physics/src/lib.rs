@@ -62,22 +62,63 @@
 //! velocity/pose sync in slice 1 (documented limitation, not a silent
 //! pass-through).
 //!
-//! # Limitations (slice 1)
+//! # Character controller (kinematic slice)
 //!
-//! No joints, character controller, vehicles, sensors/events, queries,
-//! kinematic bodies, 2D world, debug rendering, or snapshot/serialization
-//! yet — each arrives as its own slice with its own probe (ADR-0009).
+//! [`PhysicsWorld::spawn_character`] creates a capsule character on a
+//! **position-based kinematic** body — the mechanism every upstream
+//! Rapier 0.36.1 character-controller usage uses
+//! (`RigidBodyBuilder::kinematic_position_based()` plus
+//! `set_next_kinematic_translation(pose + movement)`; see the registry
+//! `character_controller.rs` internal tests and
+//! `tests/issue_485_kcc_depenetration.rs`). Velocity-based kinematics
+//! (`set_linvel`, integrated over the pipeline dt) are *not* used: the
+//! controller computes an exact collision-checked translation, and a
+//! position target applies that translation exactly, independent of
+//! any controller-dt vs fixed-dt mismatch. [`PhysicsWorld::move_character`]
+//! runs Rapier's `KinematicCharacterController::move_shape` and then
+//! applies the result immediately (`set_next_kinematic_translation`
+//! plus `set_translation`, which also syncs Rapier's next position),
+//! so `body_position`/`sync_to_ecs` reflect the move without waiting
+//! for the next [`PhysicsWorld::step_fixed`]. Trade-off, documented
+//! rather than hidden: dynamic bodies therefore meet the character at
+//! its final pose on the next step instead of being swept/pushed
+//! during this move — Rapier's impulse solver for character collisions
+//! (`solve_character_collision_impulses`) is not wired up in this
+//! slice, and auto-stepping (`autostep`) is deferred (no step-up).
+//! Like upstream's own loops, call [`PhysicsWorld::step_fixed`] at
+//! least once after spawning geometry before the first
+//! [`PhysicsWorld::move_character`]: character queries run against
+//! the broad/narrow-phase state built by stepping.
+//!
+//! Slope angles in [`CharacterDesc`] are in **degrees** (converted to
+//! radians internally for Rapier). `grounded` in [`CharacterMove`] is
+//! Rapier's own `EffectiveCharacterMovement::grounded`: a contact
+//! manifold within the controller's ground prediction
+//! (`skin_width + 0.05`) whose normal makes < 89.94° with up
+//! (`normal · up >= 1e-3` in Rapier source) — note this test does
+//! **not** use `max_slope_climb`, so a surface steeper than the climb
+//! limit can still report grounded while blocking/climbing fails.
+//!
+//! # Limitations (slice 1 + character slice)
+//!
+//! No joints, vehicles, sensors/events, queries, 2D world, debug
+//! rendering, or snapshot/serialization yet — each arrives as its own
+//! slice with its own probe (ADR-0009). `spawn_body` still cannot
+//! create kinematic bodies; kinematics exist only for characters.
 //! One collider per body; `BodyId`s are sequential and never reused
 //! within a world. Third-party licenses (Apache-2.0 chain pulled by
 //! Rapier) are recorded in `NOTICE.md` next to this crate's manifest.
 
 #![forbid(unsafe_code)]
 
+use rapier3d::control::{CharacterLength, KinematicCharacterController};
 use rapier3d::prelude::{
     CCDSolver, ColliderBuilder, ColliderSet, DefaultBroadPhase, ImpulseJointSet,
     IntegrationParameters, IslandManager, MultibodyJointSet, NarrowPhase, PhysicsPipeline, Pose,
-    RigidBody, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Rotation, SoftBodySet, Vector,
+    QueryFilter, RigidBody, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Rotation, SoftBodySet,
+    Vector,
 };
+use std::collections::HashMap;
 use std::fmt;
 
 /// Fixed simulation step in seconds. [`PhysicsWorld::step_fixed`]
@@ -185,6 +226,102 @@ impl Default for BodyDesc {
     }
 }
 
+/// Description of a kinematic capsule character to spawn with
+/// [`PhysicsWorld::spawn_character`].
+///
+/// Angle fields are in **degrees** (chosen for authoring in level
+/// data; converted to radians internally for Rapier's
+/// `KinematicCharacterController`, whose `max_slope_climb_angle` /
+/// `min_slope_slide_angle` are radians in Rapier 0.36.1 source). The
+/// capsule is aligned with +Y in body space: it spans
+/// `±(half_height + radius)` along Y from `position`, so a character
+/// resting on a floor with top at `floor_top` has centre
+/// `y = floor_top + half_height + radius + skin_width` (the
+/// controller preserves the `skin_width` gap).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterDesc {
+    /// World-space position (capsule centre) in meters.
+    pub position: [f32; 3],
+    /// Orientation as a quaternion in `x, y, z, w` order; normalized
+    /// at spawn, must be finite and non-zero.
+    pub rotation_xyzw: [f32; 4],
+    /// Half height of the capsule's cylindrical section in meters
+    /// (excluding the hemispherical caps); must be finite and
+    /// `>= 0` (`0` gives a sphere-like capsule).
+    pub half_height: f32,
+    /// Capsule radius in meters; must be finite and `> 0`.
+    pub radius: f32,
+    /// Gap preserved between the capsule and its surroundings,
+    /// in meters (Rapier's controller `offset`). Must be finite and
+    /// `>= 0`. Default `0.01`.
+    pub skin_width: f32,
+    /// Maximum slope angle, **in degrees**, between the up vector
+    /// and a floor normal that the character can climb. Must be
+    /// finite and in `0..=90`.
+    pub max_slope_climb: f32,
+    /// Minimum slope angle, **in degrees**, between the up vector
+    /// and a floor normal before the character starts sliding down
+    /// it. Must be finite and in `0..=90`.
+    pub min_slope_slide: f32,
+    /// Distance in meters within which the character snaps down to
+    /// the ground while grounded; `None` disables snapping. When
+    /// `Some`, the value must be finite and `>= 0`.
+    pub snap_to_ground_distance: Option<f32>,
+}
+
+impl Default for CharacterDesc {
+    /// Capsule `half_height 0.5`, `radius 0.3` at the origin, identity
+    /// rotation, `skin_width 0.01`, slope limits `45`/`45` degrees,
+    /// snap distance `Some(0.5)`. Valid by construction.
+    fn default() -> Self {
+        Self {
+            position: [0.0, 0.0, 0.0],
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            half_height: 0.5,
+            radius: 0.3,
+            skin_width: 0.01,
+            max_slope_climb: 45.0,
+            min_slope_slide: 45.0,
+            snap_to_ground_distance: Some(0.5),
+        }
+    }
+}
+
+/// Result of one [`PhysicsWorld::move_character`] call.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterMove {
+    /// The desired translation passed to `move_character`, echoed
+    /// back verbatim (meters).
+    pub translation: [f32; 3],
+    /// Whether the character is touching the ground after the move,
+    /// per Rapier's `EffectiveCharacterMovement::grounded` (contact
+    /// within `skin_width + 0.05` whose normal is < 89.94° from up;
+    /// see the crate-level derivation note — this does not consult
+    /// `max_slope_climb`).
+    pub grounded: bool,
+    /// Whether any collision during this move was classified as a
+    /// wall: hit normal at angle `>= max_slope_climb` from up and
+    /// not a ceiling (mirrors Rapier's private `compute_hit_info`).
+    pub hit_wall: bool,
+    /// Whether any collision during this move was a ceiling: hit
+    /// normal pointing against up (`normal · up < 0`, same test as
+    /// Rapier's `compute_hit_info`).
+    pub hit_ceiling: bool,
+    /// The collision-checked translation actually applied (meters):
+    /// the controller's `EffectiveCharacterMovement::translation`.
+    pub actual_translation: [f32; 3],
+}
+
+/// Per-character facade record: the validated description plus the
+/// last move result (backing [`PhysicsWorld::character_grounded`]).
+/// Stored in a `HashMap` keyed by id; lookups only (never iterated
+/// for simulation order), so determinism is unaffected.
+#[derive(Debug, Clone, Copy)]
+struct CharacterState {
+    desc: CharacterDesc,
+    last_move: Option<CharacterMove>,
+}
+
 /// Errors returned by [`PhysicsWorld`] operations.
 #[derive(Debug, thiserror::Error)]
 pub enum PhysicsError {
@@ -197,6 +334,12 @@ pub enum PhysicsError {
     /// quaternion). The payload names the offending field group.
     #[error("invalid body description: {0}")]
     InvalidDesc(&'static str),
+    /// The [`BodyId`] refers to a live body that is not a character
+    /// spawned with [`PhysicsWorld::spawn_character`] (e.g. a dynamic
+    /// or static `spawn_body` body) — character operations reject it
+    /// instead of silently treating it as a character.
+    #[error("body {0} is not a character")]
+    NotCharacter(BodyId),
 }
 
 /// ECS component pairing an entity with its facade body.
@@ -248,6 +391,10 @@ pub struct PhysicsWorld {
     /// Drives the world-global `max_ccd_substeps` CCD gate in
     /// `step_fixed` (see crate docs).
     ccd_body_count: usize,
+    /// Character records by id (validated desc + last move). Entries
+    /// are removed on despawn; presence in this map is what makes a
+    /// body a character for `move_character`/`character_grounded`.
+    characters: HashMap<BodyId, CharacterState>,
 }
 
 impl Default for PhysicsWorld {
@@ -299,6 +446,7 @@ impl PhysicsWorld {
             entries: Vec::new(),
             live_count: 0,
             ccd_body_count: 0,
+            characters: HashMap::new(),
         }
     }
 
@@ -360,6 +508,210 @@ impl PhysicsWorld {
         Ok(id)
     }
 
+    /// Spawn a kinematic capsule character from `desc`.
+    ///
+    /// The body is position-based kinematic (see the crate-level
+    /// character section for why, with upstream source citations) and
+    /// is moved exclusively through [`PhysicsWorld::move_character`]
+    /// (plus teleports via [`PhysicsWorld::set_body_position`]); it
+    /// belongs to the same body set as `spawn_body` bodies, so
+    /// [`PhysicsWorld::sync_to_ecs`] works for it unchanged. The
+    /// validated description is stored and re-applied (as a fresh
+    /// Rapier controller, plus a fresh capsule shape) on every move —
+    /// Rapier's controller is a stateless config struct, so per-move
+    /// construction is exact at a small per-call cost (documented
+    /// v1 performance limitation, not optimized yet).
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::InvalidDesc`] if any position/quaternion
+    /// component is non-finite, the quaternion is zero,
+    /// `half_height` is non-finite or `< 0`, `radius` is non-finite
+    /// or `<= 0`, `skin_width` is non-finite or `< 0`, either slope
+    /// angle (degrees) is non-finite or outside `0..=90`, or
+    /// `snap_to_ground_distance` is `Some` with a non-finite or
+    /// negative value. Nothing is spawned on error.
+    pub fn spawn_character(&mut self, desc: &CharacterDesc) -> Result<BodyId, PhysicsError> {
+        let quat = validate_character_desc(desc)?;
+        let raw_id = u32::try_from(self.entries.len())
+            .map_err(|_| PhysicsError::InvalidDesc("body id space exhausted"))?;
+        let id = BodyId(raw_id);
+
+        let builder = RigidBodyBuilder::kinematic_position_based().pose(Pose::from_parts(
+            Vector::new(desc.position[0], desc.position[1], desc.position[2]),
+            Rotation::from_xyzw(quat[0], quat[1], quat[2], quat[3]),
+        ));
+        let handle = self.bodies.insert(builder.build());
+        let collider = ColliderBuilder::capsule_y(desc.half_height, desc.radius);
+        self.colliders
+            .insert_with_parent(collider, handle, &mut self.bodies);
+
+        self.live_count = self.live_count.saturating_add(1);
+        self.entries.push(Some(BodyEntry { handle, ccd: false }));
+        self.characters.insert(
+            id,
+            CharacterState {
+                desc: *desc,
+                last_move: None,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Move a character by `desired` translation (meters) for a
+    /// controller step of `controller_dt` seconds, collision-checked
+    /// by Rapier's `KinematicCharacterController::move_shape`
+    /// (sliding along floors/walls enabled, auto-stepping disabled —
+    /// see limitations). The caller owns velocity/gravity
+    /// integration: fold gravity into `desired` each call (the
+    /// character body itself ignores gravity).
+    ///
+    /// `controller_dt` is passed to Rapier's controller (it scales
+    /// ground-friction/platform-velocity terms inside `move_shape`);
+    /// it does not need to equal [`FIXED_DT`] because the applied
+    /// translation is position-based, not velocity-integrated. The
+    /// result is applied immediately (see crate docs) and cached for
+    /// [`PhysicsWorld::character_grounded`].
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::UnknownBody`] if `id` is not a live body;
+    /// [`PhysicsError::NotCharacter`] if `id` is a live non-character
+    /// body; [`PhysicsError::InvalidDesc`] if any `desired`
+    /// component is non-finite or `controller_dt` is non-finite or
+    /// `<= 0`.
+    pub fn move_character(
+        &mut self,
+        id: BodyId,
+        desired: [f32; 3],
+        controller_dt: f32,
+    ) -> Result<CharacterMove, PhysicsError> {
+        if !desired.iter().all(|component| component.is_finite()) {
+            return Err(PhysicsError::InvalidDesc(
+                "desired translation components must be finite",
+            ));
+        }
+        if !controller_dt.is_finite() || controller_dt <= 0.0 {
+            return Err(PhysicsError::InvalidDesc(
+                "controller_dt must be finite and > 0",
+            ));
+        }
+        let entry = *self.entry(id)?;
+        let state = self
+            .characters
+            .get(&id)
+            .copied()
+            .ok_or(PhysicsError::NotCharacter(id))?;
+        let desc = state.desc;
+
+        let controller = KinematicCharacterController {
+            up: Vector::Y,
+            offset: CharacterLength::Absolute(desc.skin_width),
+            slide: true,
+            autostep: None,
+            max_slope_climb_angle: desc.max_slope_climb.to_radians(),
+            min_slope_slide_angle: desc.min_slope_slide.to_radians(),
+            snap_to_ground: desc.snap_to_ground_distance.map(CharacterLength::Absolute),
+            normal_nudge_factor: 1.0e-4,
+        };
+        let shape_collider = ColliderBuilder::capsule_y(desc.half_height, desc.radius).build();
+        let max_slope_rad = controller.max_slope_climb_angle;
+
+        // Query + solve under immutable borrows; apply afterwards.
+        let (actual, grounded, hit_wall, hit_ceiling) = {
+            let pose = {
+                let body = self
+                    .bodies
+                    .get(entry.handle)
+                    .ok_or(PhysicsError::UnknownBody(id))?;
+                *body.position()
+            };
+            let filter = QueryFilter::new().exclude_rigid_body(entry.handle);
+            let queries = self.broad_phase.as_query_pipeline(
+                self.narrow_phase.query_dispatcher(),
+                &self.bodies,
+                &self.colliders,
+                filter,
+            );
+            let mut wall = false;
+            let mut ceiling = false;
+            let movement = controller.move_shape(
+                controller_dt,
+                &queries,
+                shape_collider.shape(),
+                &pose,
+                Vector::new(desired[0], desired[1], desired[2]),
+                |collision: rapier3d::control::CharacterCollision| {
+                    // `hit.normal1` is the hit collider's outward
+                    // normal in world space (QueryPipeline cast
+                    // convention; Rapier's own `compute_hit_info`
+                    // compares it directly against `up`): floor ≈
+                    // +up, ceiling ≈ -up, wall ≈ horizontal.
+                    let normal = collision.hit.normal1.to_array();
+                    if normal[1] < 0.0 {
+                        ceiling = true;
+                    } else if normal[1].clamp(-1.0, 1.0).acos() >= max_slope_rad {
+                        wall = true;
+                    }
+                },
+            );
+            (
+                movement.translation.to_array(),
+                movement.grounded,
+                wall,
+                ceiling,
+            )
+        };
+
+        let result = CharacterMove {
+            translation: desired,
+            grounded,
+            hit_wall,
+            hit_ceiling,
+            actual_translation: actual,
+        };
+        let body = self
+            .bodies
+            .get_mut(entry.handle)
+            .ok_or(PhysicsError::UnknownBody(id))?;
+        let current = body.translation().to_array();
+        let target = Vector::new(
+            current[0] + actual[0],
+            current[1] + actual[1],
+            current[2] + actual[2],
+        );
+        // Upstream mechanism (position-based kinematic target) plus
+        // an immediate pose sync: `set_translation` sets both the
+        // current and next positions in Rapier, so this call makes
+        // `body_position` reflect the move now and leaves the next
+        // `step_fixed` a no-op for this body.
+        body.set_next_kinematic_translation(target);
+        body.set_translation(target, true);
+        if let Some(record) = self.characters.get_mut(&id) {
+            record.last_move = Some(result);
+        }
+        Ok(result)
+    }
+
+    /// Whether the character was grounded after its last
+    /// [`PhysicsWorld::move_character`] call (cached
+    /// [`CharacterMove::grounded`]). A character that has never moved
+    /// reports `false`.
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::UnknownBody`] if `id` is not a live body;
+    /// [`PhysicsError::NotCharacter`] if `id` is a live non-character
+    /// body.
+    pub fn character_grounded(&self, id: BodyId) -> Result<bool, PhysicsError> {
+        self.entry(id)?;
+        let state = self
+            .characters
+            .get(&id)
+            .ok_or(PhysicsError::NotCharacter(id))?;
+        Ok(state.last_move.is_some_and(|last| last.grounded))
+    }
+
     /// Remove a body and its collider from the world. The id is never
     /// reused; later operations on it return
     /// [`PhysicsError::UnknownBody`].
@@ -377,6 +729,7 @@ impl PhysicsWorld {
             *slot = None;
         }
         self.live_count = self.live_count.saturating_sub(1);
+        self.characters.remove(&id);
         if entry.ccd {
             self.ccd_body_count = self.ccd_body_count.saturating_sub(1);
         }
@@ -556,26 +909,16 @@ impl PhysicsWorld {
     }
 }
 
-/// Validate a [`BodyDesc`], returning its normalized quaternion.
-/// Normalization scales by the largest component first so huge (but
-/// finite) quaternions cannot overflow the length computation.
-fn validate_desc(desc: &BodyDesc) -> Result<[f32; 4], PhysicsError> {
-    if !desc.position.iter().all(|component| component.is_finite()) {
-        return Err(PhysicsError::InvalidDesc(
-            "position components must be finite",
-        ));
-    }
-    if !desc
-        .rotation_xyzw
-        .iter()
-        .all(|component| component.is_finite())
-    {
+/// Normalize an `x, y, z, w` quaternion, scaling by the largest
+/// component first so huge (but finite) quaternions cannot overflow
+/// the length computation.
+fn normalized_quat(rotation_xyzw: [f32; 4]) -> Result<[f32; 4], PhysicsError> {
+    if !rotation_xyzw.iter().all(|component| component.is_finite()) {
         return Err(PhysicsError::InvalidDesc(
             "rotation_xyzw components must be finite",
         ));
     }
-    let max_component = desc
-        .rotation_xyzw
+    let max_component = rotation_xyzw
         .iter()
         .fold(0.0_f32, |acc, component| acc.max(component.abs()));
     if max_component == 0.0 {
@@ -584,22 +927,76 @@ fn validate_desc(desc: &BodyDesc) -> Result<[f32; 4], PhysicsError> {
         ));
     }
     let scaled = [
-        desc.rotation_xyzw[0] / max_component,
-        desc.rotation_xyzw[1] / max_component,
-        desc.rotation_xyzw[2] / max_component,
-        desc.rotation_xyzw[3] / max_component,
+        rotation_xyzw[0] / max_component,
+        rotation_xyzw[1] / max_component,
+        rotation_xyzw[2] / max_component,
+        rotation_xyzw[3] / max_component,
     ];
     let norm = (scaled[0] * scaled[0]
         + scaled[1] * scaled[1]
         + scaled[2] * scaled[2]
         + scaled[3] * scaled[3])
         .sqrt();
-    let quat = [
+    Ok([
         scaled[0] / norm,
         scaled[1] / norm,
         scaled[2] / norm,
         scaled[3] / norm,
-    ];
+    ])
+}
+
+/// Validate a [`CharacterDesc`], returning its normalized quaternion.
+fn validate_character_desc(desc: &CharacterDesc) -> Result<[f32; 4], PhysicsError> {
+    if !desc.position.iter().all(|component| component.is_finite()) {
+        return Err(PhysicsError::InvalidDesc(
+            "character position components must be finite",
+        ));
+    }
+    let quat = normalized_quat(desc.rotation_xyzw)?;
+    if !desc.half_height.is_finite() || desc.half_height < 0.0 {
+        return Err(PhysicsError::InvalidDesc(
+            "character half_height must be finite and >= 0",
+        ));
+    }
+    if !desc.radius.is_finite() || desc.radius <= 0.0 {
+        return Err(PhysicsError::InvalidDesc(
+            "character radius must be finite and > 0",
+        ));
+    }
+    if !desc.skin_width.is_finite() || desc.skin_width < 0.0 {
+        return Err(PhysicsError::InvalidDesc(
+            "character skin_width must be finite and >= 0",
+        ));
+    }
+    for (angle, name) in [
+        (desc.max_slope_climb, "max_slope_climb"),
+        (desc.min_slope_slide, "min_slope_slide"),
+    ] {
+        if !angle.is_finite() || !(0.0..=90.0).contains(&angle) {
+            return Err(PhysicsError::InvalidDesc(match name {
+                "max_slope_climb" => "character max_slope_climb (degrees) must be in 0..=90",
+                _ => "character min_slope_slide (degrees) must be in 0..=90",
+            }));
+        }
+    }
+    if let Some(snap) = desc.snap_to_ground_distance
+        && (!snap.is_finite() || snap < 0.0)
+    {
+        return Err(PhysicsError::InvalidDesc(
+            "character snap_to_ground_distance must be finite and >= 0",
+        ));
+    }
+    Ok(quat)
+}
+
+/// Validate a [`BodyDesc`], returning its normalized quaternion.
+fn validate_desc(desc: &BodyDesc) -> Result<[f32; 4], PhysicsError> {
+    if !desc.position.iter().all(|component| component.is_finite()) {
+        return Err(PhysicsError::InvalidDesc(
+            "position components must be finite",
+        ));
+    }
+    let quat = normalized_quat(desc.rotation_xyzw)?;
     if !desc
         .linear_velocity
         .iter()

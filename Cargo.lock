@@ -917,6 +917,7 @@ version = "0.1.0"
 dependencies = [
  "dabi_anim",
  "dabi_asset_types",
+ "dabi_commands",
  "dabi_ecs",
  "dabi_import",
  "dabi_input",

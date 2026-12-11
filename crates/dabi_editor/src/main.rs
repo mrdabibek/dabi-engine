@@ -200,15 +200,16 @@ struct EditorInner {
     /// Filled from the first frame's `DrawContext::report`.
     adapter_summary: String,
     viewport_info_initialized: bool,
-    /// Scene loaded before the window loop (`None` on load failure,
-    /// with `editor.load_error` set), replaced in place by Assets-tab
+    /// Scene document loaded before the window loop
+    /// (`document.loaded` is `None` on load failure, with
+    /// `editor.load_error` set), replaced in place by Assets-tab
     /// clicks. Windowed path only. Owned here, **separately** from
     /// `editor` state: each frame `draw_frame` splits the borrows of
-    /// the two fields (`editor` mutably for UI state, `loaded`
-    /// mutably for Hierarchy/Inspector/Assets) into
-    /// `draw_editor_ui` — disjoint fields of one struct, so the
-    /// closure can hold both at once with no clone.
-    loaded: Option<dabi_editor::LoadedScene>,
+    /// the two fields (`editor` mutably for UI state, `document`
+    /// mutably for Hierarchy/Inspector/Assets + journal commands)
+    /// into `draw_editor_ui` — disjoint fields of one struct, so
+    /// the closure can hold both at once with no clone.
+    document: dabi_editor::SceneDocument,
     /// Lazy viewport mesh renderer, created once on the first
     /// frame's shared device/queue (the platform serves one device
     /// for the window's lifetime, same assumption as the lazy egui
@@ -345,7 +346,7 @@ impl EditorInner {
             renderer: None,
             adapter_summary: String::new(),
             viewport_info_initialized: false,
-            loaded: None,
+            document: dabi_editor::SceneDocument::default(),
             mesh_renderer: None,
             viewport_texture_id: None,
             viewport_wgpu_texture: None,
@@ -430,7 +431,7 @@ impl EditorInner {
             self.editor.playback.time.to_bits(),
             self.editor.playback.clip_index,
         );
-        let snapshot = self.loaded.as_ref().map(mesh_node_snapshots);
+        let snapshot = self.document.loaded.as_ref().map(mesh_node_snapshots);
         let transform_unchanged = match (
             self.viewport_last_translation,
             self.viewport_last_world,
@@ -473,7 +474,7 @@ impl EditorInner {
         {
             return;
         }
-        if self.loaded.is_none() || self.mesh_renderer.is_none() {
+        if self.document.loaded.is_none() || self.mesh_renderer.is_none() {
             return;
         }
         self.viewport_last_bits = Some(bits);
@@ -488,7 +489,8 @@ impl EditorInner {
         // Scoped immutable borrows produce an owned texture; the
         // &mut registration below happens after they end.
         let rendered = {
-            let (Some(loaded), Some(mesh_renderer)) = (&self.loaded, &self.mesh_renderer) else {
+            let (Some(loaded), Some(mesh_renderer)) = (&self.document.loaded, &self.mesh_renderer)
+            else {
                 return;
             };
             let mesh = loaded.viewport_mesh();
@@ -753,10 +755,10 @@ fn draw_frame(
         let EditorInner {
             editor,
             pie,
-            loaded,
+            document,
             ..
         } = &mut *inner;
-        dabi_editor::handle_pie_requests(editor, pie, loaded);
+        dabi_editor::handle_pie_requests(editor, pie, &document.loaded);
     }
     // 2) PIE physics step, before the viewport refresh below so
     // this frame's texture already shows the stepped pose. dt
@@ -784,11 +786,11 @@ fn draw_frame(
     inner.refresh_viewport_texture(ctx.device);
     let viewport_texture = inner.viewport_texture_id;
 
-    // Disjoint field split: `editor` (UI state) and `loaded` (loaded
-    // document slot) are separate fields, so both can be borrowed
-    // mutably at once below — `loaded` into Hierarchy/Inspector
-    // editing and Assets load replacement via `draw_editor_ui`,
-    // `editor` for the rest of frame bookkeeping.
+    // Disjoint field split: `editor` (UI state) and `document`
+    // (loaded scene document) are separate fields, so both can be
+    // borrowed mutably at once below — `document` into
+    // Hierarchy/Inspector editing and Assets load replacement via
+    // `draw_editor_ui`, `editor` for the rest of frame bookkeeping.
     let EditorInner {
         editor,
         egui_ctx,
@@ -796,7 +798,7 @@ fn draw_frame(
         renderer,
         adapter_summary,
         viewport_info_initialized,
-        loaded,
+        document,
         ..
     } = &mut *inner;
 
@@ -819,7 +821,13 @@ fn draw_frame(
     };
 
     let output = egui_ctx.run_pass(raw_input, |inner_ctx| {
-        dabi_editor::draw_editor_ui(inner_ctx, editor, loaded, adapter_summary, viewport_texture);
+        dabi_editor::draw_editor_ui(
+            inner_ctx,
+            editor,
+            document,
+            adapter_summary,
+            viewport_texture,
+        );
     });
     editor.frame_count += 1;
     editor.clamp_clear_color();
@@ -888,7 +896,7 @@ fn run_window(model_path: &Path) -> Result<(), String> {
     // stays 0; the first viewport render is still triggered because
     // `viewport_last_generation` starts as `None`.
     match dabi_editor::load_scene_file(model_path) {
-        Ok(loaded) => initial.loaded = Some(loaded),
+        Ok(loaded) => initial.document.loaded = Some(loaded),
         Err(error) => initial.editor.load_error = Some(error),
     }
     run_window_inner(initial)
@@ -912,7 +920,7 @@ fn run_window_project(project_dir: &Path) -> Result<(), String> {
         Ok((_manifest, start_scene_path)) => {
             let mut initial = EditorInner::new(&start_scene_path);
             match dabi_editor::resolve_start_scene(project_dir) {
-                Ok(loaded) => initial.loaded = Some(loaded),
+                Ok(loaded) => initial.document.loaded = Some(loaded),
                 Err(error) => initial.editor.load_error = Some(error),
             }
             run_window_inner(initial)

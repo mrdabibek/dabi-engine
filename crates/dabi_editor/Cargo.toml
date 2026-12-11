@@ -24,6 +24,9 @@ dabi_asset_types = { path = "../dabi_asset_types" }
 # Tier 6 -> Tier 3 (`dabi_anim`): animation sampler/pose/skin-matrix
 # math extracted from this crate's lib (editor viewport consumes it).
 dabi_anim = { path = "../dabi_anim" }
+# Tier 6 -> Tier 2 (`dabi_commands`): editor undo journal migration
+# (`EditorState.journal` is a `dabi_commands::CommandJournal`).
+dabi_commands = { path = "../dabi_commands" }
 dabi_math = { path = "../dabi_math" }
 # Tier 6 -> Tier 1 (`dabi_ecs`) + Tier 3 (`dabi_physics`): isolated PIE
 # physics play builds a cloned ECS+physics runtime world (see the PIE
