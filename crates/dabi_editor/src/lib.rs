@@ -40,7 +40,17 @@
 //!   name/mesh labels plus translation sliders, YXZ Euler-degree
 //!   rotation sliders, and scale sliders that edit the scene node's
 //!   TRS directly (each drag is one journal transaction, see the
-//!   journal bullet below), and a
+//!   journal bullet below); when the selected node is a prefab
+//!   instance root the Inspector also lists its stored overrides
+//!   (path + kind + per-kind value sliders bound to a temporary
+//!   draft in [`EditorState::override_edit_session`], live-applied
+//!   to the addressed descendant during the drag and journaled as
+//!   one `editor.set_prefab_override` on finish, plus an `X`
+//!   remove button), and when the selected node sits inside a
+//!   prefab instance a "+ Translation override (selected node)"
+//!   button captures its current translation as a new override on
+//!   the instance root (see the journal bullet for the
+//!   remove-does-not-revert limitation), and a
 //!   "Save scene (.dabiscene)" button that persists the edited scene
 //!   to the sibling file derived by [`scene_save_path_for`] from the
 //!   loaded model's [`LoadedScene::source_path`] via
@@ -153,7 +163,24 @@
 //!   document on apply/revert — the documented v1 clone cost), and
 //!   `editor.instantiate_prefab` (prefab instantiation via
 //!   [`try_instantiate_prefab`], append-only apply undone by
-//!   truncating every scene vector to its pre-instantiation length).
+//!   truncating every scene vector to its pre-instantiation length),
+//!   `editor.set_prefab_override` (one prefab-instance override slot
+//!   on an instance root: apply/revert rewrite **both** the stored
+//!   `prefab_overrides[index]` entry and the addressed descendant
+//!   node's TRS field (see `editor.set_prefab_override` in the code
+//!   below; an unresolved
+//!   descendant path is a documented no-op for the node write while
+//!   the stored entry still updates),
+//!   `editor.add_prefab_override` (append one override to an
+//!   instance root; the value is captured from the node's current
+//!   TRS, so apply changes no node), and
+//!   `editor.remove_prefab_override` (remove one override slot;
+//!   **loud v1 limitation:** removing an override does **not**
+//!   revert the descendant to its template value — the template
+//!   value is not retained anywhere once overridden, so only a
+//!   re-instantiation restores it; the descendant keeps its current
+//!   values). All three are tolerant no-op successes on a missing
+//!   scene/root/index, exactly like the TRS commands.
 //!   Translation slider/drag mutations still commit directly to
 //!   the scene first; recording then executes the command against
 //!   the document (its `apply` rewrites the same `after` value),
@@ -393,8 +420,8 @@ pub use dabi_ai_protocol::{
     default_catalog,
 };
 use dabi_asset_types::{
-    AnimClip, CanonicalScene, MeshData, NodeData, PrefabData, PrefabOverride, SkinData,
-    TextureSource,
+    AnimClip, CanonicalScene, MeshData, NodeData, PrefabData, PrefabOverride, PrefabOverrideValue,
+    SkinData, TextureSource,
 };
 use dabi_commands::{
     CommandContext, CommandJournal, DynCommand, Permission, Transaction, TransactionReceipt,
@@ -410,13 +437,15 @@ use serde::{Deserialize, Serialize};
 // and the binary (`main.rs` uses `find_mesh_node` /
 // `node_world_matrix`) keep working unchanged. `world_from_locals`
 // was private in the editor, so it stays a private import here (the
-// viewport posed/skin helpers below use it); `parent_map` is not
-// needed editor-side.
-use dabi_anim::world_from_locals;
+// viewport posed/skin helpers below use it); `parent_map` (first
+// parent in node-index order wins) is used editor-side by the
+// prefab-override path search ([`find_path_from_root`]) so its
+// multi-parent semantics match the animation ancestor walks exactly.
 pub use dabi_anim::{
     clip_duration, find_mesh_node, node_local_matrix, node_world_matrix, posed_local_matrices,
     sample_rotation, sample_scale, sample_translation, sample_weights, skin_matrices, trs_matrix,
 };
+use dabi_anim::{parent_map, world_from_locals};
 
 /// Default viewport orbit yaw (radians), matching the sample fit
 /// rotation's Y angle (`samples/asset_gallery` `fit_mvp`).
@@ -666,6 +695,21 @@ pub struct EditorState {
     /// `None` between edits. Discard rules mirror
     /// [`Self::rotation_edit_session`].
     pub scale_edit_session: Option<ScaleEditSession>,
+    /// In-progress Inspector prefab-override drag session: the
+    /// instance root, the override slot index, the stored override
+    /// when the drag began (`before`), and the **draft** value the
+    /// sliders edit (a temporary copy — the stored
+    /// `prefab_overrides[index]` entry is only rewritten when the
+    /// session finishes and executes one
+    /// `editor.set_prefab_override`; the draft is live-applied to
+    /// the addressed descendant node during the drag, see
+    /// [`update_override_edit_session`]). `None` between edits.
+    /// Discard rules mirror the other sessions: cleared without
+    /// recording on scene replacement, undo/redo, any AI apply,
+    /// PIE activation (host-side start and the read-only Inspector
+    /// branch), and when the selected node/row changes mid-session
+    /// (detected by the per-frame update/draw for that row).
+    pub override_edit_session: Option<OverrideEditSession>,
     /// In-progress viewport Alt+drag / gizmo-axis session (see
     /// [`ViewportDragSession`] / [`apply_viewport_drag`]): the mesh
     /// node, its pre-drag translation, and — by
@@ -777,6 +821,7 @@ impl EditorState {
             color_edit_session: None,
             rotation_edit_session: None,
             scale_edit_session: None,
+            override_edit_session: None,
             viewport_drag: None,
             script_log_lines: Vec::new(),
             script_status: None,
@@ -842,6 +887,7 @@ impl EditorState {
         self.color_edit_session = None;
         self.rotation_edit_session = None;
         self.scale_edit_session = None;
+        self.override_edit_session = None;
         self.viewport_drag = None;
         match self.journal.undo(doc) {
             Ok(Some(receipt)) => {
@@ -866,6 +912,7 @@ impl EditorState {
         self.color_edit_session = None;
         self.rotation_edit_session = None;
         self.scale_edit_session = None;
+        self.override_edit_session = None;
         self.viewport_drag = None;
         match self.journal.redo(doc) {
             Ok(Some(receipt)) => {
@@ -909,6 +956,7 @@ impl EditorState {
             self.color_edit_session = None;
             self.rotation_edit_session = None;
             self.scale_edit_session = None;
+            self.override_edit_session = None;
             self.viewport_drag = None;
             // The frozen fit centre described the swapped-away
             // scene too: clear it so auto-fit resumes on the
@@ -3168,6 +3216,7 @@ pub fn handle_pie_requests(
                         state.color_edit_session = None;
                         state.rotation_edit_session = None;
                         state.scale_edit_session = None;
+                        state.override_edit_session = None;
                     }
                     Err(error) => {
                         state.pie_error = Some(error);
@@ -3616,6 +3665,12 @@ pub const SET_ROTATION_COMMAND_NAME: &str = "editor.set_rotation";
 pub const SET_SCALE_COMMAND_NAME: &str = "editor.set_scale";
 /// `DynCommand::name()` of the prefab-instantiation command.
 pub const INSTANTIATE_PREFAB_COMMAND_NAME: &str = "editor.instantiate_prefab";
+/// `DynCommand::name()` of the prefab-override value edit command.
+pub const SET_PREFAB_OVERRIDE_COMMAND_NAME: &str = "editor.set_prefab_override";
+/// `DynCommand::name()` of the prefab-override append command.
+pub const ADD_PREFAB_OVERRIDE_COMMAND_NAME: &str = "editor.add_prefab_override";
+/// `DynCommand::name()` of the prefab-override removal command.
+pub const REMOVE_PREFAB_OVERRIDE_COMMAND_NAME: &str = "editor.remove_prefab_override";
 
 /// Minimum component the Inspector scale sliders *edit* to (v1
 /// chosen bound: edits clamp to `0.01..=5.0`, avoiding a degenerate
@@ -4024,6 +4079,370 @@ impl DynCommand for InstantiatePrefabCommand {
     }
 }
 
+/// Resolve a prefab-override child-index `path` from instance root
+/// `root` to the addressed node index: walk `children` lists by
+/// position (the same addressing [`dabi_scene::instantiate_prefab`]
+/// validates against the template — an empty path addresses the
+/// root itself). `None` when the root or any step (child position
+/// out of range, or a child index out of range in a malformed
+/// scene) leaves the scene; callers treat that as a documented
+/// no-op for the node write (the stored override entry still
+/// updates — see [`set_prefab_override_in_scene`]).
+#[must_use]
+pub fn resolve_prefab_override_target(
+    scene: &CanonicalScene,
+    root: usize,
+    path: &[usize],
+) -> Option<usize> {
+    let mut current = root;
+    scene.nodes.get(current)?;
+    for &step in path {
+        let child = *scene.nodes.get(current)?.children.get(step)?;
+        scene.nodes.get(child)?;
+        current = child;
+    }
+    Some(current)
+}
+
+/// Child-index path from instance root `root` down to `node`
+/// (positions in each parent's `children` list; empty when
+/// `root == node`), or `None` when `node` is not reachable from
+/// `root`, the root/node index is out of range, or the ancestor
+/// walk cycles. The walk follows the **first-parent** map
+/// ([`parent_map`]: the lowest-indexed parent listing a child
+/// wins), consistent with the animation ancestor semantics, so a
+/// child shared by several parents resolves only through its
+/// first parent — `find_path_from_root(second_parent, shared)` is
+/// `None` even though the second parent lists it. Pure; used by
+/// the Inspector's "+ Translation override (selected node)" capture
+/// and by [`find_prefab_instance_root`].
+#[must_use]
+pub fn find_path_from_root(scene: &CanonicalScene, root: usize, node: usize) -> Option<Vec<usize>> {
+    if scene.nodes.get(root).is_none() || scene.nodes.get(node).is_none() {
+        return None;
+    }
+    if root == node {
+        return Some(Vec::new());
+    }
+    let parent_of = parent_map(scene);
+    let mut reversed_steps: Vec<usize> = Vec::new();
+    let mut visited: Vec<usize> = vec![node];
+    let mut current = node;
+    loop {
+        let parent = parent_of.get(current).copied().flatten()?;
+        let parent_node = scene.nodes.get(parent)?;
+        let step = parent_node
+            .children
+            .iter()
+            .position(|&child| child == current)?;
+        reversed_steps.push(step);
+        if parent == root {
+            reversed_steps.reverse();
+            return Some(reversed_steps);
+        }
+        if visited.contains(&parent) {
+            return None;
+        }
+        visited.push(parent);
+        current = parent;
+    }
+}
+
+/// The prefab instance root governing `node`: the closest
+/// ancestor-or-self with `prefab_source.is_some()` (closest =
+/// shortest [`find_path_from_root`] path; ties go to the lowest
+/// node index), returned with that path. `None` when `node` is out
+/// of range or no instance root's first-parent subtree contains
+/// it. Used by the Inspector's add-override capture so a selected
+/// descendant attaches its override to the instance it visibly
+/// belongs to.
+#[must_use]
+pub fn find_prefab_instance_root(
+    scene: &CanonicalScene,
+    node: usize,
+) -> Option<(usize, Vec<usize>)> {
+    scene.nodes.get(node)?;
+    let mut best: Option<(usize, Vec<usize>)> = None;
+    for (candidate, candidate_node) in scene.nodes.iter().enumerate() {
+        if candidate_node.prefab_source.is_none() {
+            continue;
+        }
+        if let Some(path) = find_path_from_root(scene, candidate, node) {
+            let closer = match &best {
+                None => true,
+                Some((_, best_path)) => path.len() < best_path.len(),
+            };
+            if closer {
+                best = Some((candidate, path));
+            }
+        }
+    }
+    best
+}
+
+/// Display label for an override `path`: `"(root)"` for the empty
+/// path (the instance root itself), otherwise the child indices
+/// joined with dots (`"1.0"`).
+#[must_use]
+pub fn prefab_override_path_label(path: &[usize]) -> String {
+    if path.is_empty() {
+        return "(root)".to_owned();
+    }
+    path.iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Display label for an override value's kind.
+#[must_use]
+pub fn prefab_override_kind_label(value: &PrefabOverrideValue) -> &'static str {
+    match value {
+        PrefabOverrideValue::Translation(_) => "Translation",
+        PrefabOverrideValue::Rotation(_) => "Rotation",
+        PrefabOverrideValue::Scale(_) => "Scale",
+    }
+}
+
+/// Write one override `value` onto `node` by kind (the live-node
+/// half of an override edit — mirrors the apply-layers step of
+/// `dabi_scene::instantiate_prefab`).
+fn apply_override_value_to_node(node: &mut NodeData, value: &PrefabOverrideValue) {
+    match value {
+        PrefabOverrideValue::Translation(translation) => node.translation = *translation,
+        PrefabOverrideValue::Rotation(rotation) => node.rotation_xyzw = *rotation,
+        PrefabOverrideValue::Scale(scale) => node.scale = *scale,
+    }
+}
+
+/// Set `scene.nodes[root].prefab_overrides[index]` to `replacement`
+/// **and** re-apply the replacement value to the descendant its
+/// path resolves to, tolerantly: a missing scene node or an
+/// out-of-range `index` is a whole no-op; an unresolved path still
+/// updates the stored entry (so the override persists for
+/// save/re-instantiate) but writes no node. The path is resolved
+/// before either write, so a root-addressing override (`path ==
+/// []`) updates the root's own field after its list entry.
+fn set_prefab_override_in_scene(
+    scene: &mut CanonicalScene,
+    root: usize,
+    index: usize,
+    replacement: &PrefabOverride,
+) {
+    let target = resolve_prefab_override_target(scene, root, &replacement.path);
+    let Some(root_node) = scene.nodes.get_mut(root) else {
+        return;
+    };
+    if index >= root_node.prefab_overrides.len() {
+        return;
+    }
+    root_node.prefab_overrides[index] = replacement.clone();
+    if let Some(target) = target
+        && let Some(target_node) = scene.nodes.get_mut(target)
+    {
+        apply_override_value_to_node(target_node, &replacement.value);
+    }
+}
+
+/// Live-apply a prefab-override `draft` value to its addressed
+/// descendant during an Inspector drag (the temporary-copy half of
+/// an override edit: the stored list entry is untouched until the
+/// session finishes and journals [`SetPrefabOverrideCommand`], but
+/// the descendant node moves immediately, like the direct TRS
+/// slider writes). Unresolved path / missing scene is a no-op.
+fn live_apply_prefab_override_value(
+    doc: &mut SceneDocument,
+    root: usize,
+    path: &[usize],
+    value: PrefabOverrideValue,
+) {
+    let Some(loaded) = doc.loaded.as_mut() else {
+        return;
+    };
+    let Some(target) = resolve_prefab_override_target(&loaded.scene, root, path) else {
+        return;
+    };
+    if let Some(target_node) = loaded.scene.nodes.get_mut(target) {
+        apply_override_value_to_node(target_node, &value);
+    }
+}
+
+/// Exact-bit equality of two override values (kind must match);
+/// the net-zero test for override edit sessions, mirroring the
+/// TRS sessions' `f32::to_bits` comparisons.
+fn prefab_override_values_bit_equal(a: &PrefabOverrideValue, b: &PrefabOverrideValue) -> bool {
+    match (a, b) {
+        // Translation and Scale are both `[f32; 3]` payloads.
+        (PrefabOverrideValue::Translation(x), PrefabOverrideValue::Translation(y))
+        | (PrefabOverrideValue::Scale(x), PrefabOverrideValue::Scale(y)) => {
+            x.map(f32::to_bits) == y.map(f32::to_bits)
+        }
+        (PrefabOverrideValue::Rotation(x), PrefabOverrideValue::Rotation(y)) => {
+            x.map(f32::to_bits) == y.map(f32::to_bits)
+        }
+        _ => false,
+    }
+}
+
+/// Whether two override values are the same kind (an edit session
+/// must never change a slot's kind — the Inspector editors are
+/// generated per stored kind, so a mismatch is a stale-session bug
+/// the finish step refuses to record).
+fn prefab_override_kinds_match(a: &PrefabOverrideValue, b: &PrefabOverrideValue) -> bool {
+    matches!(
+        (a, b),
+        (
+            PrefabOverrideValue::Translation(_),
+            PrefabOverrideValue::Translation(_)
+        ) | (
+            PrefabOverrideValue::Rotation(_),
+            PrefabOverrideValue::Rotation(_)
+        ) | (PrefabOverrideValue::Scale(_), PrefabOverrideValue::Scale(_))
+    )
+}
+
+/// One prefab-override slot edit (`editor.set_prefab_override`):
+/// `apply` installs `after` (stored entry **and** descendant node
+/// field), `revert` installs `before` the same way — both
+/// tolerantly (missing scene/root/index is a no-op success, an
+/// unresolved descendant path updates only the stored entry; see
+/// [`set_prefab_override_in_scene`]). `before`/`after` are expected
+/// to share one `path` (the Inspector never rewrites a path); the
+/// value being installed is applied to *its* path.
+#[derive(Debug, Clone)]
+struct SetPrefabOverrideCommand {
+    root: usize,
+    index: usize,
+    before: PrefabOverride,
+    after: PrefabOverride,
+}
+
+impl DynCommand for SetPrefabOverrideCommand {
+    fn name(&self) -> &str {
+        SET_PREFAB_OVERRIDE_COMMAND_NAME
+    }
+
+    fn apply(&mut self, doc: &mut dyn std::any::Any, ctx: &CommandContext) -> Result<(), String> {
+        ctx.ensure_write().map_err(|error| error.to_string())?;
+        let doc = doc_mut::<SceneDocument>(doc)?;
+        if let Some(loaded) = doc.loaded.as_mut() {
+            set_prefab_override_in_scene(&mut loaded.scene, self.root, self.index, &self.after);
+        }
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut dyn std::any::Any, ctx: &CommandContext) -> Result<(), String> {
+        ctx.ensure_write().map_err(|error| error.to_string())?;
+        let doc = doc_mut::<SceneDocument>(doc)?;
+        if let Some(loaded) = doc.loaded.as_mut() {
+            set_prefab_override_in_scene(&mut loaded.scene, self.root, self.index, &self.before);
+        }
+        Ok(())
+    }
+}
+
+/// One prefab-override append (`editor.add_prefab_override`):
+/// `apply` pushes `override` onto the instance root's list (the
+/// value was captured from the addressed node's current TRS, so
+/// apply changes no node field), `revert` truncates the list back
+/// to `before_len`. Tolerantly a no-op when the scene/root is
+/// missing (redo after a scene swap cannot resurrect a root).
+#[derive(Debug, Clone)]
+struct AddPrefabOverrideCommand {
+    root: usize,
+    before_len: usize,
+    added: PrefabOverride,
+}
+
+impl DynCommand for AddPrefabOverrideCommand {
+    fn name(&self) -> &str {
+        ADD_PREFAB_OVERRIDE_COMMAND_NAME
+    }
+
+    fn apply(&mut self, doc: &mut dyn std::any::Any, ctx: &CommandContext) -> Result<(), String> {
+        ctx.ensure_write().map_err(|error| error.to_string())?;
+        let doc = doc_mut::<SceneDocument>(doc)?;
+        if let Some(root_node) = doc
+            .loaded
+            .as_mut()
+            .and_then(|loaded| loaded.scene.nodes.get_mut(self.root))
+        {
+            root_node.prefab_overrides.push(self.added.clone());
+        }
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut dyn std::any::Any, ctx: &CommandContext) -> Result<(), String> {
+        ctx.ensure_write().map_err(|error| error.to_string())?;
+        let doc = doc_mut::<SceneDocument>(doc)?;
+        if let Some(root_node) = doc
+            .loaded
+            .as_mut()
+            .and_then(|loaded| loaded.scene.nodes.get_mut(self.root))
+            && root_node.prefab_overrides.len() > self.before_len
+        {
+            root_node.prefab_overrides.truncate(self.before_len);
+        }
+        Ok(())
+    }
+}
+
+/// One prefab-override removal (`editor.remove_prefab_override`):
+/// `apply` removes slot `index` from the instance root's list,
+/// `revert` re-inserts `removed` at `index`. **Removing an
+/// override does not revert the addressed descendant to its
+/// template value in v1** (documented loudly in the crate docs and
+/// the Inspector): the descendant keeps whatever values the
+/// override had live-applied; only undoing the removal (or a
+/// re-instantiation) brings the stored entry back. Tolerantly a
+/// no-op (apply) / clamped re-insert (revert) on a missing
+/// scene/root/index.
+#[derive(Debug, Clone)]
+struct RemovePrefabOverrideCommand {
+    root: usize,
+    index: usize,
+    removed: PrefabOverride,
+}
+
+impl DynCommand for RemovePrefabOverrideCommand {
+    fn name(&self) -> &str {
+        REMOVE_PREFAB_OVERRIDE_COMMAND_NAME
+    }
+
+    fn apply(&mut self, doc: &mut dyn std::any::Any, ctx: &CommandContext) -> Result<(), String> {
+        ctx.ensure_write().map_err(|error| error.to_string())?;
+        let doc = doc_mut::<SceneDocument>(doc)?;
+        if let Some(root_node) = doc
+            .loaded
+            .as_mut()
+            .and_then(|loaded| loaded.scene.nodes.get_mut(self.root))
+            && self.index < root_node.prefab_overrides.len()
+        {
+            root_node.prefab_overrides.remove(self.index);
+        }
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut dyn std::any::Any, ctx: &CommandContext) -> Result<(), String> {
+        ctx.ensure_write().map_err(|error| error.to_string())?;
+        let doc = doc_mut::<SceneDocument>(doc)?;
+        if let Some(root_node) = doc
+            .loaded
+            .as_mut()
+            .and_then(|loaded| loaded.scene.nodes.get_mut(self.root))
+        {
+            if self.index <= root_node.prefab_overrides.len() {
+                root_node
+                    .prefab_overrides
+                    .insert(self.index, self.removed.clone());
+            } else {
+                root_node.prefab_overrides.push(self.removed.clone());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Shared single-command transaction execute: build a one-command
 /// transaction with `label` at the journal's current revision and
 /// execute it under [`Permission::Write`]. Single-threaded UI
@@ -4125,6 +4544,74 @@ fn execute_set_material_color(
             material,
             before,
             after,
+        }),
+    )
+}
+
+/// Execute one `editor.set_prefab_override` transaction (label
+/// `"edit prefab override"`). Mirror of [`execute_set_translation`];
+/// see [`execute_editor_transaction`].
+fn execute_set_prefab_override(
+    journal: &mut CommandJournal,
+    doc: &mut SceneDocument,
+    root: usize,
+    index: usize,
+    before: PrefabOverride,
+    after: PrefabOverride,
+) -> Result<TransactionReceipt, dabi_commands::CommandError> {
+    execute_editor_transaction(
+        journal,
+        doc,
+        "edit prefab override",
+        Box::new(SetPrefabOverrideCommand {
+            root,
+            index,
+            before,
+            after,
+        }),
+    )
+}
+
+/// Execute one `editor.add_prefab_override` transaction (label
+/// `"add prefab override"`). Mirror of [`execute_set_translation`];
+/// see [`execute_editor_transaction`].
+fn execute_add_prefab_override(
+    journal: &mut CommandJournal,
+    doc: &mut SceneDocument,
+    root: usize,
+    before_len: usize,
+    added: PrefabOverride,
+) -> Result<TransactionReceipt, dabi_commands::CommandError> {
+    execute_editor_transaction(
+        journal,
+        doc,
+        "add prefab override",
+        Box::new(AddPrefabOverrideCommand {
+            root,
+            before_len,
+            added,
+        }),
+    )
+}
+
+/// Execute one `editor.remove_prefab_override` transaction (label
+/// `"remove prefab override"`). Mirror of [`execute_set_translation`];
+/// see [`execute_editor_transaction`].
+fn execute_remove_prefab_override(
+    journal: &mut CommandJournal,
+    doc: &mut SceneDocument,
+    root: usize,
+    index: usize,
+    removed: PrefabOverride,
+) -> Result<TransactionReceipt, dabi_commands::CommandError> {
+    execute_editor_transaction(
+        journal,
+        doc,
+        "remove prefab override",
+        Box::new(RemovePrefabOverrideCommand {
+            root,
+            index,
+            removed,
         }),
     )
 }
@@ -4702,6 +5189,168 @@ pub fn update_scale_edit_session(
         return false;
     }
     finish_scale_session(session, journal, doc, current_scale, load_error)
+}
+
+/// One in-progress Inspector prefab-override edit session: the
+/// instance `root`, the override slot `index`, the stored override
+/// at drag start (`before`, the journal entry's `before` when the
+/// session finishes with a net change), and `draft` — the
+/// temporary copy the row's sliders bind to. Stored in
+/// [`EditorState::override_edit_session`] between frames; see
+/// [`update_override_edit_session`] for the lifecycle. This is a
+/// parallel struct to the per-field TRS/color sessions (not a
+/// generalization of them) because an override edit differs
+/// structurally: the sliders edit a **draft** (the stored list
+/// entry is rewritten only on finish), while the addressed
+/// descendant node is live-written during the drag.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverrideEditSession {
+    /// Index into the loaded scene's `nodes` of the instance root
+    /// being edited.
+    pub root: usize,
+    /// Index into the root's `prefab_overrides` being edited.
+    pub index: usize,
+    /// The stored override at session start.
+    pub before: PrefabOverride,
+    /// The draft value the sliders currently edit (live-applied to
+    /// the addressed descendant during the drag; becomes the
+    /// journal entry's `after` value on finish).
+    pub draft: PrefabOverrideValue,
+}
+
+/// Shared finish step for override sessions: take the session and,
+/// iff `draft` is the same kind as `before.value` and differs from
+/// it by exact bit pattern, execute one
+/// `editor.set_prefab_override` transaction (path from `before`;
+/// the Inspector never rewrites a path).
+fn finish_override_session(
+    session: &mut Option<OverrideEditSession>,
+    journal: &mut CommandJournal,
+    doc: &mut SceneDocument,
+    load_error: &mut Option<String>,
+) -> bool {
+    let Some(active) = session.take() else {
+        return false;
+    };
+    if !prefab_override_kinds_match(&active.before.value, &active.draft)
+        || prefab_override_values_bit_equal(&active.before.value, &active.draft)
+    {
+        return false;
+    }
+    let after = PrefabOverride {
+        path: active.before.path.clone(),
+        value: active.draft,
+    };
+    match execute_set_prefab_override(
+        journal,
+        doc,
+        active.root,
+        active.index,
+        active.before,
+        after,
+    ) {
+        Ok(_) => true,
+        Err(error) => {
+            *load_error = Some(format!("edit prefab override failed: {error}"));
+            false
+        }
+    }
+}
+
+/// Finish the in-progress Inspector prefab-override session in
+/// `state` against `doc`: the session `draft` is authoritative
+/// (the stored list entry still holds `before` until the execute
+/// rewrites it), so iff the root/slot still exists and the draft
+/// differs from `before` by exact bit pattern (same kind),
+/// executes one `editor.set_prefab_override` transaction (label
+/// `"edit prefab override"`, journal = `state.journal`). No
+/// session, a missing root/slot, or a net-zero edit records
+/// nothing and returns `false` (a present session is always
+/// taken/cleared). Mirror of [`finish_color_edit`]; the per-frame
+/// slider path is [`update_override_edit_session`], which funnels
+/// its finish through the same core.
+pub fn finish_override_edit(state: &mut EditorState, doc: &mut SceneDocument) -> bool {
+    let Some((root, index)) = state
+        .override_edit_session
+        .as_ref()
+        .map(|active| (active.root, active.index))
+    else {
+        return false;
+    };
+    let slot_exists = doc
+        .loaded
+        .as_ref()
+        .and_then(|loaded| loaded.scene.nodes.get(root))
+        .is_some_and(|node| index < node.prefab_overrides.len());
+    if !slot_exists {
+        state.override_edit_session = None;
+        return false;
+    }
+    let mut session = state.override_edit_session.take();
+    finish_override_session(&mut session, &mut state.journal, doc, &mut state.load_error)
+}
+
+/// Advance the prefab-override edit session by one Inspector row
+/// frame and execute an `editor.set_prefab_override` transaction
+/// when an edit finishes. Returns `true` iff a transaction was
+/// executed this call. Mirror of [`update_color_edit_session`]
+/// without a camera-target freeze (v1 documented limitation: an
+/// override edit may address any descendant, and the viewport fit
+/// is not frozen for it — the descendant's live write still shows
+/// through the host's world-snapshot refresh):
+///
+/// - No session yet: a session starts when any of the row's
+///   sliders drag-starts or changes, capturing
+///   `frame_start_override` — the stored override **before this
+///   frame's sliders ran** — as `before`, with `current_draft` as
+///   the initial draft. The caller live-applies the draft to the
+///   addressed descendant during the drag (direct write, like the
+///   TRS sliders); the stored list entry is untouched until the
+///   finish execute rewrites it through the command.
+/// - Session active for a different root/index: discarded without
+///   recording (selection/row changed mid-edit), then the
+///   no-session rule applies to the current row.
+/// - Session active for this row: its `draft` temp copy is synced
+///   to `current_draft` every frame (the sliders bind to that
+///   copy — seeded from the session draft by the draw on later
+///   frames — so the in-flight value persists between frames
+///   without touching the stored entry).
+/// - Finished: [`inspector_edit_finished`] (`drag_stopped`,
+///   `lost_focus`, or a same-frame discrete change). On finish
+///   the session clears; an entry is recorded iff the draft is the
+///   same kind as `before.value` and differs by exact bit pattern.
+#[allow(clippy::too_many_arguments)]
+pub fn update_override_edit_session(
+    session: &mut Option<OverrideEditSession>,
+    journal: &mut CommandJournal,
+    doc: &mut SceneDocument,
+    root: usize,
+    index: usize,
+    frame_start_override: &PrefabOverride,
+    current_draft: PrefabOverrideValue,
+    signals: InspectorEditSignals,
+    load_error: &mut Option<String>,
+) -> bool {
+    if session
+        .as_ref()
+        .is_some_and(|active| active.root != root || active.index != index)
+    {
+        *session = None;
+    }
+    if session.is_none() && inspector_edit_started(signals) {
+        *session = Some(OverrideEditSession {
+            root,
+            index,
+            before: frame_start_override.clone(),
+            draft: current_draft,
+        });
+    } else if let Some(active) = session.as_mut() {
+        active.draft = current_draft;
+    }
+    if session.is_none() || !inspector_edit_finished(signals) {
+        return false;
+    }
+    finish_override_session(session, journal, doc, load_error)
 }
 
 /// One frame's undo-shortcut key state, read from egui by
@@ -6809,6 +7458,7 @@ pub fn execute_apply_request(
                     state.color_edit_session = None;
                     state.rotation_edit_session = None;
                     state.scale_edit_session = None;
+                    state.override_edit_session = None;
                     state.viewport_drag = None;
                     ApplyResult {
                         call_id,
@@ -6946,6 +7596,7 @@ pub fn try_replace_model(
                     state.color_edit_session = None;
                     state.rotation_edit_session = None;
                     state.scale_edit_session = None;
+                    state.override_edit_session = None;
                     state.viewport_drag = None;
                     // The frozen fit centre described the old scene:
                     // clear it so the new scene auto-fits.
@@ -7392,6 +8043,202 @@ fn draw_material_inspector(
     );
 }
 
+/// Draw the Inspector's prefab-override section for `selected`
+/// (called after the TRS/material sections with the node borrow
+/// dead, so `doc` can be re-borrowed freely):
+///
+/// - Selected node is a prefab instance root
+///   (`prefab_source.is_some()`): one row per stored override —
+///   path label ([`prefab_override_path_label`]), kind label, an
+///   `X` remove button, and per-kind value sliders. The sliders
+///   edit a **draft** seeded from the active
+///   [`OverrideEditSession`] draft for this row (or the stored
+///   value when no session is active), live-applied to the
+///   addressed descendant on change, and synced back into the
+///   session by [`update_override_edit_session`] — the stored
+///   `prefab_overrides[index]` entry changes only when the session
+///   finishes and executes `editor.set_prefab_override`. Rotation
+///   sliders edit YXZ Euler degrees converted from/into the draft
+///   quaternion (same v1 Euler limitations as the node rotation
+///   section); scale sliders clamp edits to
+///   [`SCALE_EDIT_MIN`]..=[`SCALE_EDIT_MAX`]; translation sliders
+///   extend their ±10 range to include the current component
+///   (never-clamp-on-view, like the node sliders). Removing an
+///   override (the `X` button) executes
+///   `editor.remove_prefab_override` and discards any override
+///   session (slot indices shift): the descendant keeps its
+///   current values — **removing does not revert it to the
+///   template value in v1** (labelled in the UI).
+/// - The selected node sits inside a prefab instance
+///   ([`find_prefab_instance_root`] resolves, including the root
+///   itself): a "+ Translation override (selected node)" button
+///   appending `Translation(current node translation)` at the
+///   computed path via `editor.add_prefab_override`.
+/// - Otherwise nothing renders; a stale session for another root
+///   is discarded (selection changed, mirror of the other
+///   sessions' discard rules).
+///
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn draw_prefab_overrides_inspector(
+    ui: &mut egui::Ui,
+    doc: &mut SceneDocument,
+    selected: usize,
+    journal: &mut CommandJournal,
+    override_session: &mut Option<OverrideEditSession>,
+    load_error: &mut Option<String>,
+) {
+    // Owned snapshot (the mutable rows below re-borrow `doc`):
+    // instance-root flag + stored overrides for `selected`, and
+    // the add-override candidate for the selected node.
+    let snapshot = doc.loaded.as_ref().and_then(|loaded| {
+        let node = loaded.scene.nodes.get(selected)?;
+        Some((
+            node.prefab_source.is_some(),
+            node.prefab_overrides.clone(),
+            find_prefab_instance_root(&loaded.scene, selected),
+        ))
+    });
+    let Some((is_instance_root, overrides, add_candidate)) = snapshot else {
+        *override_session = None;
+        return;
+    };
+    // Selection changed to a node this session does not belong to
+    // (its rows are not drawn here): discard without recording.
+    if override_session
+        .as_ref()
+        .is_some_and(|active| active.root != selected)
+    {
+        *override_session = None;
+    }
+    if is_instance_root {
+        ui.label("Prefab overrides (editable):");
+        if overrides.is_empty() {
+            ui.label("Prefab overrides: (none)");
+        }
+        let mut remove_request: Option<(usize, PrefabOverride)> = None;
+        for (index, stored) in overrides.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "override {index}: path {} ({})",
+                    prefab_override_path_label(&stored.path),
+                    prefab_override_kind_label(&stored.value)
+                ));
+                if ui.button("X").clicked() {
+                    remove_request = Some((index, stored.clone()));
+                }
+            });
+            // Draft seed: the session temp copy when this row's
+            // session is active (mid-drag frames), else the stored
+            // value. The widgets edit this frame-local copy; the
+            // session sync + descendant live-write happen below.
+            let seeded = match override_session.as_ref() {
+                Some(active) if active.root == selected && active.index == index => active.draft,
+                _ => stored.value,
+            };
+            let mut signals = InspectorEditSignals::default();
+            let draft = match seeded {
+                PrefabOverrideValue::Translation(mut value) => {
+                    for (axis, component) in ["X", "Y", "Z"].into_iter().zip(&mut value) {
+                        // Extends ±10 to include the current value
+                        // (never clamp-on-view, like node translation).
+                        let lo = (-10.0f32).min(*component);
+                        let hi = 10.0f32.max(*component);
+                        let response = ui.add(
+                            egui::Slider::new(component, lo..=hi)
+                                .text(format!("override {index} T{axis}")),
+                        );
+                        aggregate_inspector_signals(&mut signals, &response);
+                    }
+                    PrefabOverrideValue::Translation(value)
+                }
+                PrefabOverrideValue::Rotation(quat) => {
+                    let mut euler_degrees = quat_to_euler_degrees(quat);
+                    for (axis, component) in ["X", "Y", "Z"].into_iter().zip(&mut euler_degrees) {
+                        let response = ui.add(
+                            egui::Slider::new(component, -180.0..=180.0)
+                                .text(format!("override {index} R{axis}")),
+                        );
+                        aggregate_inspector_signals(&mut signals, &response);
+                    }
+                    if signals.changed {
+                        PrefabOverrideValue::Rotation(euler_degrees_to_quat(euler_degrees))
+                    } else {
+                        PrefabOverrideValue::Rotation(quat)
+                    }
+                }
+                PrefabOverrideValue::Scale(mut value) => {
+                    for (axis, component) in ["X", "Y", "Z"].into_iter().zip(&mut value) {
+                        let response = ui.add(
+                            egui::Slider::new(component, SCALE_EDIT_MIN..=SCALE_EDIT_MAX)
+                                .clamping(egui::SliderClamping::Edits)
+                                .text(format!("override {index} S{axis}")),
+                        );
+                        aggregate_inspector_signals(&mut signals, &response);
+                    }
+                    PrefabOverrideValue::Scale(value)
+                }
+            };
+            if signals.changed {
+                live_apply_prefab_override_value(doc, selected, &stored.path, draft);
+            }
+            let _recorded = update_override_edit_session(
+                override_session,
+                journal,
+                doc,
+                selected,
+                index,
+                stored,
+                draft,
+                signals,
+                load_error,
+            );
+        }
+        if let Some((removed_index, removed)) = remove_request {
+            // Slot indices shift under any active session: discard
+            // it wholesale (mirror of the other discard sites).
+            *override_session = None;
+            if let Err(error) =
+                execute_remove_prefab_override(journal, doc, selected, removed_index, removed)
+            {
+                *load_error = Some(format!("remove prefab override failed: {error}"));
+            }
+        }
+        if !overrides.is_empty() {
+            ui.label(
+                "Removing an override (X) does NOT revert the descendant to its \
+                 template value in v1: it keeps its current values (re-instantiate \
+                 the prefab to restore template values).",
+            );
+        }
+    }
+    if let Some((instance_root, path)) = add_candidate {
+        ui.label("Prefab override for selected node:");
+        if ui
+            .button("+ Translation override (selected node)")
+            .clicked()
+        {
+            // Fresh lengths/values at click time (an edit may have
+            // executed earlier this same frame).
+            let capture = doc.loaded.as_ref().and_then(|loaded| {
+                let root_node = loaded.scene.nodes.get(instance_root)?;
+                let selected_node = loaded.scene.nodes.get(selected)?;
+                Some((root_node.prefab_overrides.len(), selected_node.translation))
+            });
+            if let Some((before_len, current_translation)) = capture {
+                let added = PrefabOverride {
+                    path,
+                    value: PrefabOverrideValue::Translation(current_translation),
+                };
+                if let Err(error) =
+                    execute_add_prefab_override(journal, doc, instance_root, before_len, added)
+                {
+                    *load_error = Some(format!("add prefab override failed: {error}"));
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn draw_selected_node_inspector(
     ui: &mut egui::Ui,
@@ -7403,6 +8250,7 @@ fn draw_selected_node_inspector(
     color_session: &mut Option<ColorEditSession>,
     rotation_session: &mut Option<RotationEditSession>,
     scale_session: &mut Option<ScaleEditSession>,
+    override_session: &mut Option<OverrideEditSession>,
     camera_target: &mut Option<[f32; 3]>,
     fit_centre_before_edit: Option<[f32; 3]>,
     load_error: &mut Option<String>,
@@ -7465,6 +8313,7 @@ fn draw_selected_node_inspector(
         *color_session = None;
         *rotation_session = None;
         *scale_session = None;
+        *override_session = None;
         ui.label("translation (PIE running, read-only):");
         for (label, component) in ["translation X", "translation Y", "translation Z"]
             .into_iter()
@@ -7483,6 +8332,20 @@ fn draw_selected_node_inspector(
             node.rotation_xyzw
         ));
         ui.label(format!("scale (PIE running, read-only): {:?}", node.scale));
+        if node.prefab_source.is_some() {
+            ui.label("Prefab overrides (PIE running, read-only):");
+            if node.prefab_overrides.is_empty() {
+                ui.label("Prefab overrides: (none)");
+            }
+            for (override_index, stored) in node.prefab_overrides.iter().enumerate() {
+                ui.label(format!(
+                    "override {override_index}: path {} ({}) {:?}",
+                    prefab_override_path_label(&stored.path),
+                    prefab_override_kind_label(&stored.value),
+                    stored.value
+                ));
+            }
+        }
         if let Some((name, color, texture)) = &material_snapshot {
             if name.is_empty() {
                 ui.label(format!(
@@ -7626,6 +8489,11 @@ fn draw_selected_node_inspector(
         color_session,
         load_error,
     );
+    // Prefab-override section (instance roots list/edit/remove;
+    // descendants get the add-override capture) — see
+    // `draw_prefab_overrides_inspector`; `node` is long dead, so
+    // the helper re-borrows `doc` freely.
+    draw_prefab_overrides_inspector(ui, doc, index, journal, override_session, load_error);
     ui.label(
         "rotation uses YXZ Euler degrees (-180..=180; jumps at the \
          ±180 seam and at 90° pitch are known Euler limitations; \
@@ -8069,6 +8937,7 @@ impl EditorViewer<'_> {
             state.color_edit_session = None;
             state.rotation_edit_session = None;
             state.scale_edit_session = None;
+            state.override_edit_session = None;
         }
         if let Some(error) = &state.load_error {
             ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
@@ -8250,6 +9119,7 @@ impl EditorViewer<'_> {
                     &mut state.color_edit_session,
                     &mut state.rotation_edit_session,
                     &mut state.scale_edit_session,
+                    &mut state.override_edit_session,
                     &mut state.camera_target,
                     fit_centre_before_edit,
                     &mut state.load_error,
@@ -17707,6 +18577,747 @@ mod tests {
             nodes_before,
             "draw alone must not instantiate (no click)"
         );
+        assert_eq!(state.load_error, None);
+    }
+
+    /// Box scene + the synthetic two-node crate prefab instantiated
+    /// through the journal: returns `(state, doc, root, child)`
+    /// where the instance root and its `lid` child were appended
+    /// after Box's two nodes (root 2, child 3 for the real Box).
+    fn instantiated_crate_doc() -> (EditorState, SceneDocument, usize, usize) {
+        let mut state = EditorState::new();
+        let mut doc = SceneDocument {
+            loaded: Some(load_scene(&box_glb_path()).expect("real Box.glb must load")),
+        };
+        try_instantiate_prefab(&mut state, &mut doc, Ok(synthetic_prefab()));
+        let root = state.selected_node.expect("instantiate selects its root");
+        let child = doc.loaded.as_ref().expect("doc").scene.nodes[root].children[0];
+        (state, doc, root, child)
+    }
+
+    #[test]
+    fn prefab_override_set_command_roundtrip_live_and_stored() {
+        let (mut state, mut doc, root, child) = instantiated_crate_doc();
+        let scene = &doc.loaded.as_ref().expect("doc").scene;
+        assert_eq!(scene.nodes[root].prefab_source, Some(0));
+        assert_eq!(scene.nodes[root].prefab_overrides.len(), 0);
+        assert_eq!(scene.nodes[child].translation, [0.0; 3]);
+
+        let before = PrefabOverride {
+            path: vec![0],
+            value: PrefabOverrideValue::Translation([0.0, 0.0, 0.0]),
+        };
+        let receipt =
+            execute_add_prefab_override(&mut state.journal, &mut doc, root, 0, before.clone())
+                .expect("add override");
+        assert_eq!(receipt.label, "add prefab override");
+        assert_eq!(
+            receipt.command_names,
+            vec!["editor.add_prefab_override".to_owned()]
+        );
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[root]
+                .prefab_overrides
+                .len(),
+            1
+        );
+
+        let after = PrefabOverride {
+            path: vec![0],
+            value: PrefabOverrideValue::Translation([9.0, 1.0, 0.0]),
+        };
+        let receipt = execute_set_prefab_override(
+            &mut state.journal,
+            &mut doc,
+            root,
+            0,
+            before.clone(),
+            after.clone(),
+        )
+        .expect("set override");
+        assert_eq!(receipt.label, "edit prefab override");
+        assert_eq!(
+            receipt.command_names,
+            vec!["editor.set_prefab_override".to_owned()]
+        );
+        let scene = &doc.loaded.as_ref().expect("doc").scene;
+        assert_eq!(
+            scene.nodes[child].translation,
+            [9.0, 1.0, 0.0],
+            "descendant node live value follows the override"
+        );
+        assert_eq!(
+            scene.nodes[root].prefab_overrides[0], after,
+            "stored override entry follows too"
+        );
+
+        assert!(state.apply_undo(&mut doc));
+        let scene = &doc.loaded.as_ref().expect("doc").scene;
+        assert_eq!(
+            scene.nodes[child].translation, [0.0; 3],
+            "undo restores node"
+        );
+        assert_eq!(
+            scene.nodes[root].prefab_overrides[0], before,
+            "undo restores the stored entry"
+        );
+        assert!(state.apply_redo(&mut doc));
+        let scene = &doc.loaded.as_ref().expect("doc").scene;
+        assert_eq!(scene.nodes[child].translation, [9.0, 1.0, 0.0]);
+        assert_eq!(scene.nodes[root].prefab_overrides[0], after);
+    }
+
+    #[test]
+    fn prefab_override_add_remove_roundtrip_len_and_no_revert() {
+        let (mut state, mut doc, root, child) = instantiated_crate_doc();
+        let base = PrefabOverride {
+            path: vec![0],
+            value: PrefabOverrideValue::Translation([0.0; 3]),
+        };
+        execute_add_prefab_override(&mut state.journal, &mut doc, root, 0, base.clone())
+            .expect("add");
+        let moved = PrefabOverride {
+            path: vec![0],
+            value: PrefabOverrideValue::Translation([5.0, 0.0, 0.0]),
+        };
+        execute_set_prefab_override(&mut state.journal, &mut doc, root, 0, base, moved.clone())
+            .expect("set");
+
+        let receipt =
+            execute_remove_prefab_override(&mut state.journal, &mut doc, root, 0, moved.clone())
+                .expect("remove");
+        assert_eq!(receipt.label, "remove prefab override");
+        assert_eq!(
+            receipt.command_names,
+            vec!["editor.remove_prefab_override".to_owned()]
+        );
+        let scene = &doc.loaded.as_ref().expect("doc").scene;
+        assert_eq!(scene.nodes[root].prefab_overrides.len(), 0, "slot removed");
+        assert_eq!(
+            scene.nodes[child].translation,
+            [5.0, 0.0, 0.0],
+            "documented v1: removing an override does NOT revert the descendant"
+        );
+
+        assert!(state.apply_undo(&mut doc), "undo the removal");
+        let scene = &doc.loaded.as_ref().expect("doc").scene;
+        assert_eq!(
+            scene.nodes[root].prefab_overrides.len(),
+            1,
+            "entry re-inserted"
+        );
+        assert_eq!(scene.nodes[root].prefab_overrides[0], moved);
+        assert_eq!(scene.nodes[child].translation, [5.0, 0.0, 0.0]);
+
+        assert!(state.apply_redo(&mut doc), "redo the removal");
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[root]
+                .prefab_overrides
+                .len(),
+            0
+        );
+        assert!(state.apply_undo(&mut doc), "undo removal again");
+        assert!(state.apply_undo(&mut doc), "undo the set");
+        let scene = &doc.loaded.as_ref().expect("doc").scene;
+        assert_eq!(scene.nodes[child].translation, [0.0; 3]);
+        assert!(state.apply_undo(&mut doc), "undo the add");
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[root]
+                .prefab_overrides
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn prefab_override_commands_tolerant_oob_and_unresolved_path() {
+        let (mut state, mut doc, root, child) = instantiated_crate_doc();
+        let some_override = PrefabOverride {
+            path: vec![0],
+            value: PrefabOverrideValue::Translation([1.0, 0.0, 0.0]),
+        };
+        // Missing root / bad slot index: every command is an Ok no-op.
+        execute_set_prefab_override(
+            &mut state.journal,
+            &mut doc,
+            99,
+            0,
+            some_override.clone(),
+            some_override.clone(),
+        )
+        .expect("set on missing root is tolerant");
+        execute_set_prefab_override(
+            &mut state.journal,
+            &mut doc,
+            root,
+            9,
+            some_override.clone(),
+            some_override.clone(),
+        )
+        .expect("set on bad slot is tolerant");
+        execute_add_prefab_override(&mut state.journal, &mut doc, 99, 0, some_override.clone())
+            .expect("add on missing root is tolerant");
+        execute_remove_prefab_override(&mut state.journal, &mut doc, 99, 0, some_override.clone())
+            .expect("remove on missing root is tolerant");
+        execute_remove_prefab_override(&mut state.journal, &mut doc, root, 9, some_override)
+            .expect("remove on bad slot is tolerant");
+        let scene = &doc.loaded.as_ref().expect("doc").scene;
+        assert_eq!(scene.nodes[root].prefab_overrides.len(), 0);
+        assert_eq!(scene.nodes[child].translation, [0.0; 3]);
+        // Undo/redo replays of the tolerant entries are also Ok.
+        for _ in 0..5 {
+            assert!(state.apply_undo(&mut doc));
+        }
+        for _ in 0..5 {
+            assert!(state.apply_redo(&mut doc));
+        }
+
+        // Unresolved descendant path: the stored entry still
+        // updates, no node is written (documented).
+        let unresolved_before = PrefabOverride {
+            path: vec![7],
+            value: PrefabOverrideValue::Translation([3.0, 0.0, 0.0]),
+        };
+        execute_add_prefab_override(
+            &mut state.journal,
+            &mut doc,
+            root,
+            0,
+            unresolved_before.clone(),
+        )
+        .expect("add unresolved-path override");
+        let unresolved_after = PrefabOverride {
+            path: vec![7],
+            value: PrefabOverrideValue::Translation([4.0, 0.0, 0.0]),
+        };
+        execute_set_prefab_override(
+            &mut state.journal,
+            &mut doc,
+            root,
+            0,
+            unresolved_before.clone(),
+            unresolved_after.clone(),
+        )
+        .expect("set unresolved-path override");
+        let scene = &doc.loaded.as_ref().expect("doc").scene;
+        assert_eq!(scene.nodes[root].prefab_overrides[0], unresolved_after);
+        assert_eq!(
+            scene.nodes[child].translation, [0.0; 3],
+            "no node written for an unresolved path"
+        );
+        assert!(state.apply_undo(&mut doc));
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[root].prefab_overrides[0],
+            unresolved_before
+        );
+
+        // No scene loaded at all: tolerant no-op successes.
+        let mut empty = SceneDocument::default();
+        let mut journal = CommandJournal::new(DEFAULT_JOURNAL_LIMIT);
+        let tolerant = PrefabOverride {
+            path: vec![],
+            value: PrefabOverrideValue::Scale([2.0; 3]),
+        };
+        execute_set_prefab_override(
+            &mut journal,
+            &mut empty,
+            0,
+            0,
+            tolerant.clone(),
+            tolerant.clone(),
+        )
+        .expect("set with no scene");
+        execute_add_prefab_override(&mut journal, &mut empty, 0, 0, tolerant.clone())
+            .expect("add with no scene");
+        execute_remove_prefab_override(&mut journal, &mut empty, 0, 0, tolerant)
+            .expect("remove with no scene");
+        assert!(empty.loaded.is_none());
+    }
+
+    #[test]
+    fn prefab_override_kinds_apply_by_kind() {
+        let (mut state, mut doc, root, child) = instantiated_crate_doc();
+        let identity = [0.0, 0.0, 0.0, 1.0];
+        let yaw45 = euler_degrees_to_quat([0.0, 45.0, 0.0]);
+        let rotation_before = PrefabOverride {
+            path: vec![],
+            value: PrefabOverrideValue::Rotation(identity),
+        };
+        let scale_before = PrefabOverride {
+            path: vec![0],
+            value: PrefabOverrideValue::Scale([1.0; 3]),
+        };
+        execute_add_prefab_override(
+            &mut state.journal,
+            &mut doc,
+            root,
+            0,
+            rotation_before.clone(),
+        )
+        .expect("add rotation");
+        execute_add_prefab_override(&mut state.journal, &mut doc, root, 1, scale_before.clone())
+            .expect("add scale");
+
+        let rotation_after = PrefabOverride {
+            path: vec![],
+            value: PrefabOverrideValue::Rotation(yaw45),
+        };
+        execute_set_prefab_override(
+            &mut state.journal,
+            &mut doc,
+            root,
+            0,
+            rotation_before.clone(),
+            rotation_after.clone(),
+        )
+        .expect("set rotation");
+        let scale_after = PrefabOverride {
+            path: vec![0],
+            value: PrefabOverrideValue::Scale([2.0, 0.5, 3.0]),
+        };
+        execute_set_prefab_override(
+            &mut state.journal,
+            &mut doc,
+            root,
+            1,
+            scale_before.clone(),
+            scale_after.clone(),
+        )
+        .expect("set scale");
+
+        let scene = &doc.loaded.as_ref().expect("doc").scene;
+        assert_eq!(scene.nodes[root].rotation_xyzw, yaw45, "root-path rotation");
+        assert_eq!(scene.nodes[root].prefab_overrides[0], rotation_after);
+        assert_eq!(
+            scene.nodes[child].scale,
+            [2.0, 0.5, 3.0],
+            "child-path scale"
+        );
+        assert_eq!(scene.nodes[child].prefab_overrides.len(), 0);
+        assert_eq!(scene.nodes[root].prefab_overrides[1], scale_after);
+
+        assert!(state.apply_undo(&mut doc));
+        assert!(state.apply_undo(&mut doc));
+        let scene = &doc.loaded.as_ref().expect("doc").scene;
+        assert_eq!(scene.nodes[root].rotation_xyzw, identity);
+        assert_eq!(scene.nodes[child].scale, [1.0; 3]);
+        assert_eq!(scene.nodes[root].prefab_overrides[0], rotation_before);
+        assert_eq!(scene.nodes[root].prefab_overrides[1], scale_before);
+    }
+
+    #[test]
+    fn find_path_from_root_cases_and_instance_root() {
+        // 0 (instance root) -> [1, 4]; 1 -> [2]; 4 -> [5]; 3 unrelated.
+        let mut root_node = node_helper("root", vec![1, 4]);
+        root_node.prefab_source = Some(0);
+        let scene = CanonicalScene {
+            nodes: vec![
+                root_node,
+                node_helper("a", vec![2]),
+                node_helper("b", vec![]),
+                node_helper("stray", vec![]),
+                node_helper("c", vec![5]),
+                node_helper("d", vec![]),
+            ],
+            ..CanonicalScene::default()
+        };
+        assert_eq!(
+            find_path_from_root(&scene, 0, 0),
+            Some(vec![]),
+            "root itself"
+        );
+        assert_eq!(
+            find_path_from_root(&scene, 0, 1),
+            Some(vec![0]),
+            "direct child"
+        );
+        assert_eq!(
+            find_path_from_root(&scene, 0, 2),
+            Some(vec![0, 0]),
+            "deep left"
+        );
+        assert_eq!(
+            find_path_from_root(&scene, 0, 5),
+            Some(vec![1, 0]),
+            "deep right"
+        );
+        assert_eq!(find_path_from_root(&scene, 0, 3), None, "non-descendant");
+        assert_eq!(find_path_from_root(&scene, 3, 2), None, "wrong root");
+        assert_eq!(
+            find_path_from_root(&scene, 99, 2),
+            None,
+            "root out of range"
+        );
+        assert_eq!(
+            find_path_from_root(&scene, 0, 99),
+            None,
+            "node out of range"
+        );
+        assert_eq!(
+            find_prefab_instance_root(&scene, 5),
+            Some((0, vec![1, 0])),
+            "descendant resolves to its instance root + path"
+        );
+        assert_eq!(find_prefab_instance_root(&scene, 0), Some((0, vec![])));
+        assert_eq!(find_prefab_instance_root(&scene, 3), None);
+        assert_eq!(find_prefab_instance_root(&scene, 99), None);
+        assert_eq!(prefab_override_path_label(&[]), "(root)");
+        assert_eq!(prefab_override_path_label(&[1, 0]), "1.0");
+        assert_eq!(
+            prefab_override_kind_label(&PrefabOverrideValue::Translation([0.0; 3])),
+            "Translation"
+        );
+        assert_eq!(
+            prefab_override_kind_label(&PrefabOverrideValue::Rotation([0.0; 4])),
+            "Rotation"
+        );
+        assert_eq!(
+            prefab_override_kind_label(&PrefabOverrideValue::Scale([1.0; 3])),
+            "Scale"
+        );
+
+        // Shared child: first parent (lowest index) wins, like
+        // `parent_map` — the second parent cannot resolve it.
+        let shared = CanonicalScene {
+            nodes: vec![
+                node_helper("p0", vec![2]),
+                node_helper("p1", vec![2]),
+                node_helper("shared", vec![]),
+            ],
+            ..CanonicalScene::default()
+        };
+        assert_eq!(find_path_from_root(&shared, 0, 2), Some(vec![0]));
+        assert_eq!(find_path_from_root(&shared, 1, 2), None);
+
+        // Cycle: the ancestor walk terminates with None.
+        let cyclic = CanonicalScene {
+            nodes: vec![
+                node_helper("x", vec![1]),
+                node_helper("y", vec![0]),
+                node_helper("z", vec![]),
+            ],
+            ..CanonicalScene::default()
+        };
+        assert_eq!(find_path_from_root(&cyclic, 0, 1), Some(vec![0]));
+        assert_eq!(find_path_from_root(&cyclic, 2, 0), None);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn override_edit_session_finish_records_once() {
+        // Direct instantiation (fresh journal) with one stored
+        // translation override on the child, then the pure
+        // session lifecycle mirroring the Inspector draw: sliders
+        // edit a draft, the caller live-applies it to the child,
+        // the stored entry changes only on finish.
+        let mut loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let stored_zero = PrefabOverride {
+            path: vec![0],
+            value: PrefabOverrideValue::Translation([0.0; 3]),
+        };
+        let root = dabi_scene::instantiate_prefab(
+            &mut loaded.scene,
+            &synthetic_prefab(),
+            std::slice::from_ref(&stored_zero),
+        )
+        .expect("instantiate with override");
+        let child = loaded.scene.nodes[root].children[0];
+        let mut doc = SceneDocument {
+            loaded: Some(loaded),
+        };
+        let mut journal = CommandJournal::new(DEFAULT_JOURNAL_LIMIT);
+        let mut load_error: Option<String> = None;
+        let mut session: Option<OverrideEditSession> = None;
+        let frame_start = stored_zero.clone();
+
+        // Idle frame: no session, nothing recorded.
+        assert!(!update_override_edit_session(
+            &mut session,
+            &mut journal,
+            &mut doc,
+            root,
+            0,
+            &frame_start,
+            stored_zero.value,
+            InspectorEditSignals::default(),
+            &mut load_error,
+        ));
+        assert_eq!(session, None);
+
+        // Drag start (same-frame jump to [1,0,0]): the session
+        // captures the frame-start override as `before` and the
+        // edited draft; the stored entry is untouched while the
+        // descendant already shows the live draft.
+        let draft1 = PrefabOverrideValue::Translation([1.0, 0.0, 0.0]);
+        live_apply_prefab_override_value(&mut doc, root, &[0], draft1);
+        assert!(!update_override_edit_session(
+            &mut session,
+            &mut journal,
+            &mut doc,
+            root,
+            0,
+            &frame_start,
+            draft1,
+            InspectorEditSignals {
+                drag_started: true,
+                dragging: true,
+                changed: true,
+                has_focus: true,
+                ..Default::default()
+            },
+            &mut load_error,
+        ));
+        assert_eq!(
+            session,
+            Some(OverrideEditSession {
+                root,
+                index: 0,
+                before: frame_start.clone(),
+                draft: draft1,
+            })
+        );
+        assert_eq!(journal.undo_depth(), 0);
+        let scene = &doc.loaded.as_ref().expect("doc").scene;
+        assert_eq!(
+            scene.nodes[child].translation,
+            [1.0, 0.0, 0.0],
+            "live-applied"
+        );
+        assert_eq!(
+            scene.nodes[root].prefab_overrides[0], stored_zero,
+            "stored entry untouched mid-drag"
+        );
+
+        // Mid-drag to [2,0,0]: draft syncs, still nothing recorded.
+        let draft2 = PrefabOverrideValue::Translation([2.0, 0.0, 0.0]);
+        live_apply_prefab_override_value(&mut doc, root, &[0], draft2);
+        assert!(!update_override_edit_session(
+            &mut session,
+            &mut journal,
+            &mut doc,
+            root,
+            0,
+            &frame_start,
+            draft2,
+            InspectorEditSignals {
+                dragging: true,
+                changed: true,
+                has_focus: true,
+                ..Default::default()
+            },
+            &mut load_error,
+        ));
+        assert_eq!(journal.undo_depth(), 0);
+        assert_eq!(session.as_ref().expect("active").draft, draft2);
+
+        // Stop: exactly one journal entry; stored + descendant agree.
+        assert!(update_override_edit_session(
+            &mut session,
+            &mut journal,
+            &mut doc,
+            root,
+            0,
+            &frame_start,
+            draft2,
+            InspectorEditSignals {
+                drag_stopped: true,
+                ..Default::default()
+            },
+            &mut load_error,
+        ));
+        assert_eq!(session, None);
+        assert_eq!(journal.undo_depth(), 1, "one entry per drag");
+        let scene = &doc.loaded.as_ref().expect("doc").scene;
+        assert_eq!(
+            scene.nodes[root].prefab_overrides[0].value,
+            PrefabOverrideValue::Translation([2.0, 0.0, 0.0])
+        );
+        assert_eq!(scene.nodes[child].translation, [2.0, 0.0, 0.0]);
+
+        // A repeated stop records nothing more (finish-once).
+        assert!(!update_override_edit_session(
+            &mut session,
+            &mut journal,
+            &mut doc,
+            root,
+            0,
+            &frame_start,
+            draft2,
+            InspectorEditSignals {
+                drag_stopped: true,
+                ..Default::default()
+            },
+            &mut load_error,
+        ));
+        assert_eq!(journal.undo_depth(), 1);
+
+        // No-net-change drag: starts and stops, records nothing.
+        let frame_start2 =
+            doc.loaded.as_ref().expect("doc").scene.nodes[root].prefab_overrides[0].clone();
+        assert!(!update_override_edit_session(
+            &mut session,
+            &mut journal,
+            &mut doc,
+            root,
+            0,
+            &frame_start2,
+            frame_start2.value,
+            InspectorEditSignals {
+                drag_started: true,
+                dragging: true,
+                changed: true,
+                has_focus: true,
+                ..Default::default()
+            },
+            &mut load_error,
+        ));
+        assert!(session.is_some());
+        assert!(!update_override_edit_session(
+            &mut session,
+            &mut journal,
+            &mut doc,
+            root,
+            0,
+            &frame_start2,
+            frame_start2.value,
+            InspectorEditSignals {
+                drag_stopped: true,
+                ..Default::default()
+            },
+            &mut load_error,
+        ));
+        assert_eq!(session, None);
+        assert_eq!(journal.undo_depth(), 1, "net-zero drag records nothing");
+
+        // Session for a different slot: discarded, nothing recorded.
+        session = Some(OverrideEditSession {
+            root,
+            index: 9,
+            before: frame_start.clone(),
+            draft: draft1,
+        });
+        assert!(!update_override_edit_session(
+            &mut session,
+            &mut journal,
+            &mut doc,
+            root,
+            0,
+            &frame_start,
+            frame_start.value,
+            InspectorEditSignals {
+                drag_stopped: true,
+                ..Default::default()
+            },
+            &mut load_error,
+        ));
+        assert_eq!(session, None);
+        assert_eq!(journal.undo_depth(), 1);
+        assert_eq!(load_error, None);
+
+        // The one recorded entry spans stored-zero -> draft2.
+        assert!(journal.undo(&mut doc).expect("undo").is_some());
+        let scene = &doc.loaded.as_ref().expect("doc").scene;
+        assert_eq!(scene.nodes[root].prefab_overrides[0], stored_zero);
+        assert_eq!(scene.nodes[child].translation, [0.0; 3]);
+        assert!(journal.redo(&mut doc).expect("redo").is_some());
+        let scene = &doc.loaded.as_ref().expect("doc").scene;
+        assert_eq!(scene.nodes[child].translation, [2.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn override_session_discarded_on_undo_redo_and_replace() {
+        let (mut state, mut doc, root, _child) = instantiated_crate_doc();
+        let fixture_session = OverrideEditSession {
+            root,
+            index: 0,
+            before: PrefabOverride {
+                path: vec![0],
+                value: PrefabOverrideValue::Translation([0.0; 3]),
+            },
+            draft: PrefabOverrideValue::Translation([1.0, 0.0, 0.0]),
+        };
+
+        state.override_edit_session = Some(fixture_session.clone());
+        assert!(state.apply_undo(&mut doc), "undoes the instantiation");
+        assert_eq!(
+            state.override_edit_session, None,
+            "undo discards the session"
+        );
+
+        state.override_edit_session = Some(fixture_session.clone());
+        assert!(state.apply_redo(&mut doc), "redo re-instantiates");
+        assert_eq!(
+            state.override_edit_session, None,
+            "redo discards the session"
+        );
+
+        state.override_edit_session = Some(fixture_session);
+        try_replace_model(
+            &mut state,
+            &mut doc,
+            Ok(load_scene(&box_glb_path()).expect("real Box.glb must load")),
+        );
+        assert_eq!(
+            state.override_edit_session, None,
+            "scene replacement discards the session"
+        );
+    }
+
+    #[test]
+    fn inspector_draws_instance_root_overrides_and_pie_discards_session() {
+        // Draw-only proof (no click simulation, same convention as
+        // the other Inspector draw tests): with the instance root
+        // selected the override section renders (stored row +
+        // sliders + add capture) and records nothing; a descendant
+        // selection renders the add capture only; PIE discards a
+        // stale override session like the other sessions.
+        let (mut state, mut doc, root, child) = instantiated_crate_doc();
+        let zero = PrefabOverride {
+            path: vec![0],
+            value: PrefabOverrideValue::Translation([0.0; 3]),
+        };
+        execute_add_prefab_override(&mut state.journal, &mut doc, root, 0, zero.clone())
+            .expect("add");
+        let moved = PrefabOverride {
+            path: vec![0],
+            value: PrefabOverrideValue::Translation([1.0, 0.0, 0.0]),
+        };
+        execute_set_prefab_override(&mut state.journal, &mut doc, root, 0, zero, moved.clone())
+            .expect("set");
+        let depth_before = state.journal.undo_depth();
+        assert_eq!(depth_before, 3, "instantiate + add + set");
+
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
+        state.selected_node = Some(root);
+        let mut slot = doc.loaded.take();
+        draw_one_frame(&mut state, &mut slot);
+        draw_one_frame(&mut state, &mut slot);
+        state.selected_node = Some(child);
+        draw_one_frame(&mut state, &mut slot);
+        state.selected_node = Some(root);
+        state.override_edit_session = Some(OverrideEditSession {
+            root,
+            index: 0,
+            before: moved.clone(),
+            draft: moved.value,
+        });
+        state.pie_active = true;
+        draw_one_frame(&mut state, &mut slot);
+        doc.loaded = slot;
+
+        assert_eq!(
+            state.override_edit_session, None,
+            "PIE discards the override session"
+        );
+        assert_eq!(
+            state.journal.undo_depth(),
+            depth_before,
+            "draws journal nothing"
+        );
+        let scene = &doc.loaded.as_ref().expect("doc").scene;
+        assert_eq!(scene.nodes[root].prefab_overrides.len(), 1);
+        assert_eq!(scene.nodes[root].prefab_overrides[0], moved);
+        assert_eq!(scene.nodes[child].translation, [1.0, 0.0, 0.0]);
         assert_eq!(state.load_error, None);
     }
 

@@ -31,7 +31,8 @@
 //! ([`apply_pointer_to_tree`] / [`UiRenderer::handle_pointer`]) via
 //! [`apply_wheel_scroll`]; there is no scrollbar widget and rows are
 //! not focusable/clickable in v1 (documented limitations).
-//! Still deferred: IME, localization, themes.
+//! Themes (v1) cover colors only — see [`Theme`]. Still deferred:
+//! IME, localization, font/spacing theme axes.
 //! Pointer buttons are left-button only in v1 (see [`PointerEvent`] /
 //! [`UiKey`]); wheel events carry a caller-defined `delta_y` unit.
 //!
@@ -58,21 +59,6 @@ use taffy::prelude::{AvailableSpace, auto, length};
 /// (`Element::Button` carries no font size of its own).
 pub const BUTTON_FONT_SIZE: f32 = 16.0;
 
-/// Base `Button` background color (linear RGBA sprite-tint space),
-/// drawn as a [`UiDraw::SolidRect`] behind the label glyphs.
-pub const BUTTON_BG_COLOR: [f32; 4] = [0.25, 0.25, 0.30, 1.0];
-
-/// RGB multiplier for a hovered button's background (clamped to
-/// `1.0`; alpha unchanged). Pressed takes precedence over hovered.
-pub const BUTTON_BG_HOVER_FACTOR: f32 = 1.3;
-
-/// RGB multiplier for a pressed button's background (alpha
-/// unchanged).
-pub const BUTTON_BG_PRESSED_FACTOR: f32 = 0.7;
-
-/// Focus outline color (linear RGBA) for the focused button.
-pub const BUTTON_FOCUS_OUTLINE_COLOR: [f32; 4] = [0.4, 0.6, 1.0, 1.0];
-
 /// Focus outline thickness in px, drawn *inside* the button rect
 /// edges (after the background, before the label glyphs).
 pub const BUTTON_FOCUS_OUTLINE_THICKNESS: f32 = 2.0;
@@ -82,22 +68,6 @@ pub const BUTTON_FOCUS_OUTLINE_THICKNESS: f32 = 2.0;
 /// [`BUTTON_FONT_SIZE`]).
 pub const TEXT_INPUT_FONT_SIZE: f32 = 16.0;
 
-/// Base `TextInput` background color (linear RGBA sprite-tint
-/// space), drawn as a [`UiDraw::SolidRect`] behind the text.
-/// Focus only adds the accent outline (same color/thickness as
-/// buttons — see [`BUTTON_FOCUS_OUTLINE_COLOR`]).
-pub const TEXT_INPUT_BG_COLOR: [f32; 4] = [0.15, 0.15, 0.18, 1.0];
-
-/// Color of a `TextInput`'s value glyphs (linear RGBA).
-pub const TEXT_INPUT_TEXT_COLOR: [f32; 4] = [0.9, 0.9, 0.9, 1.0];
-
-/// Color of a `TextInput`'s placeholder glyphs, shown only while
-/// the value is empty (linear RGBA; dimmer than the value color).
-pub const TEXT_INPUT_PLACEHOLDER_COLOR: [f32; 4] = [0.5, 0.5, 0.55, 1.0];
-
-/// Color of the focused `TextInput` caret (linear RGBA).
-pub const TEXT_INPUT_CARET_COLOR: [f32; 4] = [0.9, 0.9, 0.9, 1.0];
-
 /// Caret width in px for a focused `TextInput`. Caret height is
 /// one line (`TEXT_INPUT_FONT_SIZE * 1.25`).
 pub const TEXT_INPUT_CARET_WIDTH: f32 = 2.0;
@@ -105,15 +75,6 @@ pub const TEXT_INPUT_CARET_WIDTH: f32 = 2.0;
 /// Font size (px) used to draw `Element::List` row text in v1
 /// (the variant carries no font size of its own).
 pub const LIST_FONT_SIZE: f32 = 16.0;
-
-/// Background color (linear RGBA) of even-indexed list rows.
-pub const LIST_ROW_BG_EVEN: [f32; 4] = [0.16, 0.16, 0.19, 1.0];
-
-/// Background color (linear RGBA) of odd-indexed list rows.
-pub const LIST_ROW_BG_ODD: [f32; 4] = [0.13, 0.13, 0.16, 1.0];
-
-/// Color of list row glyphs (linear RGBA).
-pub const LIST_ROW_TEXT_COLOR: [f32; 4] = [0.9, 0.9, 0.9, 1.0];
 
 /// Inset in px applied on all sides of a list row before its text
 /// is shaped/drawn (row rect shrunk by this on every side).
@@ -125,6 +86,79 @@ pub const LIST_ROW_INSET: f32 = 4.0;
 /// `delta_y` itself is caller-defined (documented v1 limitation:
 /// winit/egui producers translate their native deltas).
 pub const LIST_WHEEL_ROWS_PER_DELTA: f32 = 3.0;
+
+/// Colors used by `dabi_ui` draw preparation (linear RGBA
+/// sprite-tint space, as in [`UiDraw::SolidRect`] / glyph tints).
+///
+/// V1 scope (documented limitation): colors only — there are no
+/// font, spacing, or sizing theme axes yet. [`Theme::default()`]
+/// reproduces the exact pre-theme hardcoded palette: the button
+/// hover/pressed colors are *derived* in `Default` from the base
+/// button color by the old runtime factors (hover x1.3 clamped to
+/// 1.0, pressed x0.7; alpha unchanged), computed with the same
+/// `f32` multiplication the old draw-time code used, so default
+/// rendering is pixel-identical to the const-based code. Custom
+/// themes may set every field directly (no factor is applied at
+/// draw time).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Theme {
+    /// Button background ([`UiDraw::SolidRect`] behind the label).
+    pub button_bg: [f32; 4],
+    /// Button background while hovered (not pressed).
+    pub button_bg_hover: [f32; 4],
+    /// Button background while pressed (wins over hover).
+    pub button_bg_pressed: [f32; 4],
+    /// Focus outline for focused buttons and text inputs.
+    pub focus_outline: [f32; 4],
+    /// Text-input background.
+    pub text_input_bg: [f32; 4],
+    /// Text-input value glyph color.
+    pub text_input_text: [f32; 4],
+    /// Text-input placeholder glyph color (empty value only).
+    pub text_input_placeholder: [f32; 4],
+    /// Focused text-input caret color.
+    pub caret: [f32; 4],
+    /// Background of even-indexed list rows.
+    pub list_row_even: [f32; 4],
+    /// Background of odd-indexed list rows.
+    pub list_row_odd: [f32; 4],
+    /// List row glyph color.
+    pub list_row_text: [f32; 4],
+    /// Button label glyph color.
+    pub label_text: [f32; 4],
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        // Pre-theme derivation (see struct docs): hover = base x
+        // 1.3 clamped per RGB channel, pressed = base x 0.7, alpha
+        // unchanged — the arithmetic the old constants-based code
+        // ran at draw time, now precomputed once.
+        fn scaled(base: [f32; 4], factor: f32) -> [f32; 4] {
+            [
+                (base[0] * factor).clamp(0.0, 1.0),
+                (base[1] * factor).clamp(0.0, 1.0),
+                (base[2] * factor).clamp(0.0, 1.0),
+                base[3],
+            ]
+        }
+        let button_bg = [0.25, 0.25, 0.30, 1.0];
+        Self {
+            button_bg_hover: scaled(button_bg, 1.3),
+            button_bg_pressed: scaled(button_bg, 0.7),
+            button_bg,
+            focus_outline: [0.4, 0.6, 1.0, 1.0],
+            text_input_bg: [0.15, 0.15, 0.18, 1.0],
+            text_input_text: [0.9, 0.9, 0.9, 1.0],
+            text_input_placeholder: [0.5, 0.5, 0.55, 1.0],
+            caret: [0.9, 0.9, 0.9, 1.0],
+            list_row_even: [0.16, 0.16, 0.19, 1.0],
+            list_row_odd: [0.13, 0.13, 0.16, 1.0],
+            list_row_text: [0.9, 0.9, 0.9, 1.0],
+            label_text: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+}
 
 /// Line-height factor for shaped text: `line_height = font_size * 1.25`
 /// (the probe's 24px/30px metrics ratio).
@@ -273,8 +307,9 @@ pub enum Element {
         /// Index into the caller's `textures` slice.
         texture_index: usize,
     },
-    /// A button: a solid background ([`BUTTON_BG_COLOR`], hover /
-    /// press shaded per [`UiState`]) with its label drawn in white
+    /// A button: a solid background ([`Theme::button_bg`], hover /
+    /// press shaded per [`UiState`]) with its label drawn in
+    /// [`Theme::label_text`] white
     /// at [`BUTTON_FONT_SIZE`], plus an optional focus outline.
     /// Pointer/keyboard interaction is slice 2: see [`UiState`]
     /// (`handle_pointer` / `handle_key` emit [`UiEvent::Clicked`]).
@@ -287,12 +322,12 @@ pub enum Element {
         id: u32,
     },
     /// A single-line text input: a solid background
-    /// ([`TEXT_INPUT_BG_COLOR`], plus the button focus outline
-    /// while focused) with its `value` glyphs drawn in
-    /// [`TEXT_INPUT_TEXT_COLOR`] at [`TEXT_INPUT_FONT_SIZE`] — or,
+    /// ([`Theme::text_input_bg`], plus the [`Theme::focus_outline`]
+    /// outline while focused) with its `value` glyphs drawn in
+    /// [`Theme::text_input_text`] at [`TEXT_INPUT_FONT_SIZE`] — or,
     /// while `value` is empty, its `placeholder` in
-    /// [`TEXT_INPUT_PLACEHOLDER_COLOR`]. A focused input draws a
-    /// caret ([`TEXT_INPUT_CARET_COLOR`]) at the cursor (see
+    /// [`Theme::text_input_placeholder`]. A focused input draws a
+    /// caret ([`Theme::caret`]) at the cursor (see
     /// [`UiState::cursor`]; `None` = end of text).
     ///
     /// Editing (documented v1): characters insert at the cursor,
@@ -2128,32 +2163,27 @@ fn emit_text_draws(
     Ok(())
 }
 
-/// Background color for one button: pressed (x0.7) takes
-/// precedence over hovered (x1.3, clamped); RGB only, alpha kept.
-fn button_bg_color(state: &UiState, rect_index: usize, id: u32) -> [f32; 4] {
-    let factor = if state.pressed_button == Some(id) {
-        BUTTON_BG_PRESSED_FACTOR
+/// Background color for one button, selected directly from the
+/// theme (no factor applied at draw time): pressed takes
+/// precedence over hovered.
+fn button_bg_color(state: &UiState, rect_index: usize, id: u32, theme: &Theme) -> [f32; 4] {
+    if state.pressed_button == Some(id) {
+        theme.button_bg_pressed
     } else if state.hovered == Some(rect_index) {
-        BUTTON_BG_HOVER_FACTOR
+        theme.button_bg_hover
     } else {
-        1.0
-    };
-    [
-        (BUTTON_BG_COLOR[0] * factor).clamp(0.0, 1.0),
-        (BUTTON_BG_COLOR[1] * factor).clamp(0.0, 1.0),
-        (BUTTON_BG_COLOR[2] * factor).clamp(0.0, 1.0),
-        BUTTON_BG_COLOR[3],
-    ]
+        theme.button_bg
+    }
 }
 
 /// Emits the four inside-edge focus outline rects for `rect`
 /// (shared by buttons and text inputs; corners overlap
 /// intentionally — they are the same opaque color).
-fn emit_focus_outline(draws: &mut Vec<UiDraw>, rect: &ComputedRect) {
+fn emit_focus_outline(draws: &mut Vec<UiDraw>, rect: &ComputedRect, theme: &Theme) {
     let t = BUTTON_FOCUS_OUTLINE_THICKNESS;
     let edge = |dst: [f32; 4]| UiDraw::SolidRect {
         dst,
-        color: BUTTON_FOCUS_OUTLINE_COLOR,
+        color: theme.focus_outline,
     };
     draws.push(edge([rect.x, rect.y, rect.width, t]));
     draws.push(edge([rect.x, rect.y + rect.height - t, rect.width, t]));
@@ -2173,6 +2203,7 @@ fn emit_text_input_draws(
     value: &str,
     placeholder: &str,
     state: &UiState,
+    theme: &Theme,
     rect_index: usize,
     rect: &ComputedRect,
     fonts: &mut FontSystem,
@@ -2183,16 +2214,16 @@ fn emit_text_input_draws(
     if rect.width > 0.0 && rect.height > 0.0 {
         draws.push(UiDraw::SolidRect {
             dst: [rect.x, rect.y, rect.width, rect.height],
-            color: TEXT_INPUT_BG_COLOR,
+            color: theme.text_input_bg,
         });
         if state.focused == Some(rect_index) {
-            emit_focus_outline(draws, rect);
+            emit_focus_outline(draws, rect, theme);
         }
     }
     let (displayed, color) = if value.is_empty() {
-        (placeholder, TEXT_INPUT_PLACEHOLDER_COLOR)
+        (placeholder, theme.text_input_placeholder)
     } else {
-        (value, TEXT_INPUT_TEXT_COLOR)
+        (value, theme.text_input_text)
     };
     emit_text_draws(
         fonts,
@@ -2230,7 +2261,7 @@ fn emit_text_input_draws(
                 TEXT_INPUT_CARET_WIDTH,
                 caret_height,
             ],
-            color: TEXT_INPUT_CARET_COLOR,
+            color: theme.caret,
         });
     }
     Ok(())
@@ -2241,7 +2272,7 @@ fn emit_text_input_draws(
 /// `state`), an alternating background [`UiDraw::SolidRect`]
 /// clipped to the list rect, then the row's text glyphs shaped
 /// through the shared [`emit_text_draws`] path (font
-/// [`LIST_FONT_SIZE`], color [`LIST_ROW_TEXT_COLOR`], row rect
+/// [`LIST_FONT_SIZE`], color [`Theme::list_row_text`], row rect
 /// inset by [`LIST_ROW_INSET`] on all sides).
 ///
 /// `row_text(id, index)` supplies the label and is called **only
@@ -2258,6 +2289,7 @@ fn emit_list_draws(
     item_height: f32,
     item_count: usize,
     state: &UiState,
+    theme: &Theme,
     rect: &ComputedRect,
     fonts: &mut FontSystem,
     swash: &mut SwashCache,
@@ -2279,9 +2311,9 @@ fn emit_list_draws(
             continue;
         }
         let color = if index % 2 == 0 {
-            LIST_ROW_BG_EVEN
+            theme.list_row_even
         } else {
-            LIST_ROW_BG_ODD
+            theme.list_row_odd
         };
         draws.push(UiDraw::SolidRect {
             dst: [
@@ -2310,7 +2342,7 @@ fn emit_list_draws(
             atlas,
             &text,
             LIST_FONT_SIZE,
-            LIST_ROW_TEXT_COLOR,
+            theme.list_row_text,
             &text_rect,
             &mut row_draws,
         )?;
@@ -2341,6 +2373,7 @@ fn walk_for_draws(
     element: &Element,
     layout: &ComputedLayout,
     state: &UiState,
+    theme: &Theme,
     index: &mut usize,
     fonts: &mut FontSystem,
     swash: &mut SwashCache,
@@ -2365,7 +2398,7 @@ fn walk_for_draws(
         Element::Container { children, .. } => {
             for child in children {
                 walk_for_draws(
-                    child, layout, state, index, fonts, swash, atlas, draws, row_text,
+                    child, layout, state, theme, index, fonts, swash, atlas, draws, row_text,
                 )?;
             }
         }
@@ -2391,10 +2424,10 @@ fn walk_for_draws(
             if rect.width > 0.0 && rect.height > 0.0 {
                 draws.push(UiDraw::SolidRect {
                     dst: [rect.x, rect.y, rect.width, rect.height],
-                    color: button_bg_color(state, rect_index, *id),
+                    color: button_bg_color(state, rect_index, *id, theme),
                 });
                 if state.focused == Some(rect_index) {
-                    emit_focus_outline(draws, &rect);
+                    emit_focus_outline(draws, &rect, theme);
                 }
             }
             emit_text_draws(
@@ -2403,7 +2436,7 @@ fn walk_for_draws(
                 atlas,
                 label,
                 BUTTON_FONT_SIZE,
-                [1.0, 1.0, 1.0, 1.0],
+                theme.label_text,
                 &rect,
                 draws,
             )?;
@@ -2414,6 +2447,7 @@ fn walk_for_draws(
             value,
             placeholder,
             state,
+            theme,
             rect_index,
             &rect,
             fonts,
@@ -2431,6 +2465,7 @@ fn walk_for_draws(
             *item_height,
             *item_count,
             state,
+            theme,
             &rect,
             fonts,
             swash,
@@ -2444,10 +2479,12 @@ fn walk_for_draws(
 
 /// Prepares draws using existing font/swash state (the
 /// [`UiRenderer`] path).
+#[allow(clippy::too_many_arguments)]
 fn prepare_draws_with_fonts(
     root: &Element,
     layout: &ComputedLayout,
     state: &UiState,
+    theme: &Theme,
     atlas: &mut GlyphAtlas,
     fonts: &mut FontSystem,
     swash: &mut SwashCache,
@@ -2464,7 +2501,7 @@ fn prepare_draws_with_fonts(
     let mut draws = Vec::new();
     let mut index = 0_usize;
     walk_for_draws(
-        root, layout, state, &mut index, fonts, swash, atlas, &mut draws, row_text,
+        root, layout, state, theme, &mut index, fonts, swash, atlas, &mut draws, row_text,
     )?;
     Ok(draws)
 }
@@ -2494,9 +2531,10 @@ pub fn prepare_draws(
     root: &Element,
     layout: &ComputedLayout,
     state: &UiState,
+    theme: &Theme,
     atlas: &mut GlyphAtlas,
 ) -> Result<Vec<UiDraw>, UiError> {
-    prepare_draws_with_lists(root, layout, state, atlas, &blank_row_text)
+    prepare_draws_with_lists(root, layout, state, theme, atlas, &blank_row_text)
 }
 
 /// Like [`prepare_draws`], but `row_text(id, index)` supplies the
@@ -2512,12 +2550,15 @@ pub fn prepare_draws_with_lists(
     root: &Element,
     layout: &ComputedLayout,
     state: &UiState,
+    theme: &Theme,
     atlas: &mut GlyphAtlas,
     row_text: &dyn Fn(u32, usize) -> String,
 ) -> Result<Vec<UiDraw>, UiError> {
     let mut fonts = FontSystem::new();
     let mut swash = SwashCache::new();
-    prepare_draws_with_fonts(root, layout, state, atlas, &mut fonts, &mut swash, row_text)
+    prepare_draws_with_fonts(
+        root, layout, state, theme, atlas, &mut fonts, &mut swash, row_text,
+    )
 }
 
 /// Converts a UI-pixel destination rect `[x, y, w, h]` (top-left
@@ -2556,6 +2597,7 @@ fn render_to_image_with_fonts(
     available_width: f32,
     available_height: f32,
     state: &UiState,
+    theme: &Theme,
     textures: &[SpriteTexture],
     renderer: &SpriteRenderer,
     device: &wgpu::Device,
@@ -2591,7 +2633,8 @@ fn render_to_image_with_fonts(
     let height_u32 = target_height as u32;
 
     let layout = compute_layout_with_fonts(root, available_width, available_height, fonts)?;
-    let draws = prepare_draws_with_fonts(root, &layout, state, atlas, fonts, swash, row_text)?;
+    let draws =
+        prepare_draws_with_fonts(root, &layout, state, theme, atlas, fonts, swash, row_text)?;
 
     // Upload the atlas page once per render call (documented v1
     // inefficiency; the page itself is caller-owned CPU data).
@@ -2688,6 +2731,7 @@ pub fn render_to_image(
     available_width: f32,
     available_height: f32,
     state: &UiState,
+    theme: &Theme,
     textures: &[SpriteTexture],
     renderer: &SpriteRenderer,
     device: &wgpu::Device,
@@ -2698,6 +2742,7 @@ pub fn render_to_image(
         available_width,
         available_height,
         state,
+        theme,
         textures,
         renderer,
         device,
@@ -2715,6 +2760,7 @@ pub fn render_to_image_with_lists(
     available_width: f32,
     available_height: f32,
     state: &UiState,
+    theme: &Theme,
     textures: &[SpriteTexture],
     renderer: &SpriteRenderer,
     device: &wgpu::Device,
@@ -2730,6 +2776,7 @@ pub fn render_to_image_with_lists(
         available_width,
         available_height,
         state,
+        theme,
         textures,
         renderer,
         device,
@@ -2753,6 +2800,11 @@ pub struct UiRenderer {
     fonts: FontSystem,
     swash: SwashCache,
     atlas: GlyphAtlas,
+    /// Colors for draw preparation (v1 theme axes: colors only —
+    /// see [`Theme`]). Mutate it directly (e.g.
+    /// `ui.theme.button_bg_hover = ..`); `prepare_draws` /
+    /// `render_to_image` read it on every call.
+    pub theme: Theme,
     /// Interactive hover/focus/pressed state (slice 2). Mutate it
     /// directly or via [`handle_pointer`](Self::handle_pointer) /
     /// [`handle_key`](Self::handle_key); `prepare_draws` /
@@ -2780,6 +2832,7 @@ impl UiRenderer {
             swash: SwashCache::new(),
             atlas: GlyphAtlas::new(),
             state: UiState::default(),
+            theme: Theme::default(),
             last_layout: None,
             white_texture: None,
         }
@@ -2889,6 +2942,7 @@ impl UiRenderer {
             root,
             layout,
             &self.state,
+            &self.theme,
             &mut self.atlas,
             &mut self.fonts,
             &mut self.swash,
@@ -2953,6 +3007,7 @@ impl UiRenderer {
             available_width,
             available_height,
             &self.state,
+            &self.theme,
             textures,
             renderer,
             device,
@@ -3169,8 +3224,14 @@ mod tests {
         };
         let layout = compute_layout(&root, 400.0, 200.0).expect("rtl layout");
         let mut atlas = GlyphAtlas::new();
-        let draws =
-            prepare_draws(&root, &layout, &UiState::default(), &mut atlas).expect("rtl draws");
+        let draws = prepare_draws(
+            &root,
+            &layout,
+            &UiState::default(),
+            &Theme::default(),
+            &mut atlas,
+        )
+        .expect("rtl draws");
         eprintln!(
             "rtl: rect={:?} draws={} atlas_entries={}",
             layout.rects[0],
@@ -3233,7 +3294,13 @@ mod tests {
         };
         let layout = compute_layout(&root, 400.0, 200.0).expect("text layout");
         let mut tiny = GlyphAtlas::with_page_size(4, 4);
-        let result = prepare_draws(&root, &layout, &UiState::default(), &mut tiny);
+        let result = prepare_draws(
+            &root,
+            &layout,
+            &UiState::default(),
+            &Theme::default(),
+            &mut tiny,
+        );
         assert!(
             matches!(result, Err(UiError::AtlasFull)),
             "4x4 atlas for 32px text must fail AtlasFull, got {result:?}"
@@ -3433,6 +3500,14 @@ mod tests {
                 "{what}: actual {actual:?} expected {expected:?}"
             );
         }
+    }
+
+    /// Exact color equality for colors copied verbatim from a
+    /// [`Theme`] into draws (no arithmetic is applied to them at
+    /// draw time, so bit-exact comparison is the intent here).
+    #[allow(clippy::float_cmp)]
+    fn color_eq(actual: [f32; 4], expected: [f32; 4]) -> bool {
+        actual == expected
     }
 
     fn assert_dst_near(actual: [f32; 4], expected: [f32; 4], what: &str) {
@@ -3778,7 +3853,7 @@ mod tests {
             [rect.x, rect.y, rect.width, rect.height],
             "default bg dst",
         );
-        assert_color_near(solids[0].2, BUTTON_BG_COLOR, "default bg color");
+        assert_color_near(solids[0].2, Theme::default().button_bg, "default bg color");
         let first_glyph = draws
             .iter()
             .position(|draw| matches!(draw, UiDraw::TextGlyph { .. }))
@@ -3818,7 +3893,11 @@ mod tests {
         ];
         for (solid, expected_dst) in solids[1..].iter().zip(expected_edges.iter()) {
             assert_dst_near(solid.1, *expected_dst, "focus outline dst");
-            assert_color_near(solid.2, BUTTON_FOCUS_OUTLINE_COLOR, "focus outline color");
+            assert_color_near(
+                solid.2,
+                Theme::default().focus_outline,
+                "focus outline color",
+            );
         }
         let first_glyph = draws
             .iter()
@@ -3830,7 +3909,7 @@ mod tests {
         );
 
         let mut atlas = GlyphAtlas::new();
-        let free_draws = prepare_draws(&root, &layout, &ui.state, &mut atlas)
+        let free_draws = prepare_draws(&root, &layout, &ui.state, &Theme::default(), &mut atlas)
             .expect("free prepare_draws with state");
         let free_solids = solid_rects(&free_draws);
         assert_eq!(free_solids.len(), 5);
@@ -4621,10 +4700,11 @@ mod tests {
                 cursor,
                 ..UiState::default()
             };
-            let draws = prepare_draws(&root, &layout, &state, &mut atlas).expect("input draws");
+            let draws = prepare_draws(&root, &layout, &state, &Theme::default(), &mut atlas)
+                .expect("input draws");
             let caret = solid_rects(&draws)
                 .into_iter()
-                .find(|(_, _, color)| *color == TEXT_INPUT_CARET_COLOR)
+                .find(|(_, _, color)| color_eq(*color, Theme::default().caret))
                 .expect("focused input must draw a caret");
             caret_xs.push(caret.1[0]);
         }
@@ -4662,8 +4742,14 @@ mod tests {
         // Unfocused + empty value: bg + dim placeholder glyphs only
         // (no outline, no caret).
         let mut atlas = GlyphAtlas::new();
-        let draws = prepare_draws(&root, &layout, &UiState::default(), &mut atlas)
-            .expect("unfocused draws");
+        let draws = prepare_draws(
+            &root,
+            &layout,
+            &UiState::default(),
+            &Theme::default(),
+            &mut atlas,
+        )
+        .expect("unfocused draws");
         let solids = solid_rects(&draws);
         assert_eq!(solids.len(), 1, "unfocused input emits only its bg");
         assert_dst_near(
@@ -4671,7 +4757,11 @@ mod tests {
             [rect.x, rect.y, rect.width, rect.height],
             "input bg dst",
         );
-        assert_color_near(solids[0].2, TEXT_INPUT_BG_COLOR, "input bg color");
+        assert_color_near(
+            solids[0].2,
+            Theme::default().text_input_bg,
+            "input bg color",
+        );
         let glyph_colors: Vec<[f32; 4]> = draws
             .iter()
             .filter_map(|draw| match *draw {
@@ -4686,7 +4776,7 @@ mod tests {
         assert!(
             glyph_colors
                 .iter()
-                .all(|color| *color == TEXT_INPUT_PLACEHOLDER_COLOR),
+                .all(|color| color_eq(*color, Theme::default().text_input_placeholder)),
             "empty value glyphs must use the placeholder color, got {glyph_colors:?}"
         );
 
@@ -4695,15 +4785,25 @@ mod tests {
             focused: Some(0),
             ..UiState::default()
         };
-        let draws =
-            prepare_draws(&root, &layout, &focused_state, &mut atlas).expect("focused draws");
+        let draws = prepare_draws(
+            &root,
+            &layout,
+            &focused_state,
+            &Theme::default(),
+            &mut atlas,
+        )
+        .expect("focused draws");
         let solids = solid_rects(&draws);
         assert_eq!(
             solids.len(),
             6,
             "focused empty input emits bg + 4 outline + caret"
         );
-        assert_color_near(solids[0].2, TEXT_INPUT_BG_COLOR, "focused bg color");
+        assert_color_near(
+            solids[0].2,
+            Theme::default().text_input_bg,
+            "focused bg color",
+        );
         let t = BUTTON_FOCUS_OUTLINE_THICKNESS;
         for (solid, expected_dst) in solids[1..5].iter().zip([
             [rect.x, rect.y, rect.width, t],
@@ -4714,13 +4814,13 @@ mod tests {
             assert_dst_near(solid.1, expected_dst, "input focus outline dst");
             assert_color_near(
                 solid.2,
-                BUTTON_FOCUS_OUTLINE_COLOR,
+                Theme::default().focus_outline,
                 "input focus outline color",
             );
         }
         let caret = solids
             .iter()
-            .find(|(_, _, color)| *color == TEXT_INPUT_CARET_COLOR)
+            .find(|(_, _, color)| color_eq(*color, Theme::default().caret))
             .expect("focused input must draw a caret");
         eprintln!("empty-value caret dst: {:?}", caret.1);
         assert!(
@@ -4739,7 +4839,14 @@ mod tests {
         let root = text_input_root(style, "Hi", "Type here");
         let layout = compute_layout(&root, 400.0, 200.0).expect("value layout");
         let rect = layout.rects[0];
-        let draws = prepare_draws(&root, &layout, &focused_state, &mut atlas).expect("value draws");
+        let draws = prepare_draws(
+            &root,
+            &layout,
+            &focused_state,
+            &Theme::default(),
+            &mut atlas,
+        )
+        .expect("value draws");
         let glyph_colors: Vec<[f32; 4]> = draws
             .iter()
             .filter_map(|draw| match *draw {
@@ -4751,13 +4858,13 @@ mod tests {
             !glyph_colors.is_empty()
                 && glyph_colors
                     .iter()
-                    .all(|color| *color == TEXT_INPUT_TEXT_COLOR),
+                    .all(|color| color_eq(*color, Theme::default().text_input_text)),
             "value glyphs must use the text color, got {glyph_colors:?}"
         );
         let solids = solid_rects(&draws);
         let caret = solids
             .iter()
-            .find(|(_, _, color)| *color == TEXT_INPUT_CARET_COLOR)
+            .find(|(_, _, color)| color_eq(*color, Theme::default().caret))
             .expect("focused value input must draw a caret");
         eprintln!("value caret dst: {:?} (rect {rect:?})", caret.1);
         assert!(
@@ -5117,6 +5224,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn prepare_list_draws_virtualizes_rows() {
         // 1000 rows of 20px in a 200x100 viewport, scrolled 55px:
         // visible rows are 2..8 (see visible_range_table_and_clamps).
@@ -5133,8 +5241,15 @@ mod tests {
         };
         let row_text: &dyn Fn(u32, usize) -> String = &row_text;
         let mut atlas = GlyphAtlas::new();
-        let draws = prepare_draws_with_lists(&root, &layout, &state, &mut atlas, row_text)
-            .expect("list draws");
+        let draws = prepare_draws_with_lists(
+            &root,
+            &layout,
+            &state,
+            &Theme::default(),
+            &mut atlas,
+            row_text,
+        )
+        .expect("list draws");
         eprintln!(
             "list draws: {} solids/glyphs, atlas entries {}",
             draws.len(),
@@ -5164,12 +5279,27 @@ mod tests {
             "one background per visible row, got {rows:?}"
         );
         let expected: Vec<([f32; 4], [f32; 4])> = vec![
-            ([rect.x, rect.y, 200.0, 5.0], LIST_ROW_BG_EVEN),
-            ([rect.x, rect.y + 5.0, 200.0, 20.0], LIST_ROW_BG_ODD),
-            ([rect.x, rect.y + 25.0, 200.0, 20.0], LIST_ROW_BG_EVEN),
-            ([rect.x, rect.y + 45.0, 200.0, 20.0], LIST_ROW_BG_ODD),
-            ([rect.x, rect.y + 65.0, 200.0, 20.0], LIST_ROW_BG_EVEN),
-            ([rect.x, rect.y + 85.0, 200.0, 15.0], LIST_ROW_BG_ODD),
+            ([rect.x, rect.y, 200.0, 5.0], Theme::default().list_row_even),
+            (
+                [rect.x, rect.y + 5.0, 200.0, 20.0],
+                Theme::default().list_row_odd,
+            ),
+            (
+                [rect.x, rect.y + 25.0, 200.0, 20.0],
+                Theme::default().list_row_even,
+            ),
+            (
+                [rect.x, rect.y + 45.0, 200.0, 20.0],
+                Theme::default().list_row_odd,
+            ),
+            (
+                [rect.x, rect.y + 65.0, 200.0, 20.0],
+                Theme::default().list_row_even,
+            ),
+            (
+                [rect.x, rect.y + 85.0, 200.0, 15.0],
+                Theme::default().list_row_odd,
+            ),
         ];
         for (actual, wanted) in rows.iter().zip(expected.iter()) {
             assert_dst_near(actual.0, wanted.0, "row bg dst");
@@ -5182,7 +5312,7 @@ mod tests {
             .iter()
             .filter_map(|draw| match *draw {
                 UiDraw::TextGlyph { dst, color, .. } => {
-                    assert_color_near(color, LIST_ROW_TEXT_COLOR, "row glyph color");
+                    assert_color_near(color, Theme::default().list_row_text, "row glyph color");
                     Some(dst)
                 }
                 _ => None,
@@ -5203,7 +5333,8 @@ mod tests {
         // The closure-less entry point draws the same 6
         // backgrounds with no glyphs (documented blank rows).
         let mut blank_atlas = GlyphAtlas::new();
-        let blank = prepare_draws(&root, &layout, &state, &mut blank_atlas).expect("blank draws");
+        let blank = prepare_draws(&root, &layout, &state, &Theme::default(), &mut blank_atlas)
+            .expect("blank draws");
         assert_eq!(
             solid_rects(&blank).len(),
             6,
@@ -5391,5 +5522,280 @@ mod tests {
             clear,
             "row backgrounds must end at the list right edge"
         );
+    }
+    #[test]
+    fn theme_default_matches_legacy_const_values() {
+        // Pinned exact pre-theme hardcoded palette (values copied
+        // from the removed BUTTON_BG_COLOR /
+        // BUTTON_FOCUS_OUTLINE_COLOR / TEXT_INPUT_* / LIST_ROW_*
+        // consts and the inline white button-label color).
+        let theme = Theme::default();
+        assert_eq!(theme.button_bg, [0.25, 0.25, 0.30, 1.0]);
+        // Hover/pressed are derived in Default by the old runtime
+        // arithmetic (base x1.3 / x0.7, clamped; alpha kept), so
+        // pin them with that same computation for bit-exactness
+        // (literal 0.39/0.21 differ by 1 ulp from 0.30*factor),
+        // and pin the human-readable decimals approximately.
+        assert_eq!(
+            theme.button_bg_hover,
+            [
+                (0.25_f32 * 1.3).clamp(0.0, 1.0),
+                (0.25_f32 * 1.3).clamp(0.0, 1.0),
+                (0.30_f32 * 1.3).clamp(0.0, 1.0),
+                1.0,
+            ]
+        );
+        assert_color_near(
+            theme.button_bg_hover,
+            [0.325, 0.325, 0.39, 1.0],
+            "default hover (base x1.3)",
+        );
+        assert_eq!(
+            theme.button_bg_pressed,
+            [
+                (0.25_f32 * 0.7).clamp(0.0, 1.0),
+                (0.25_f32 * 0.7).clamp(0.0, 1.0),
+                (0.30_f32 * 0.7).clamp(0.0, 1.0),
+                1.0,
+            ]
+        );
+        assert_color_near(
+            theme.button_bg_pressed,
+            [0.175, 0.175, 0.21, 1.0],
+            "default pressed (base x0.7)",
+        );
+        assert_eq!(theme.focus_outline, [0.4, 0.6, 1.0, 1.0]);
+        assert_eq!(theme.text_input_bg, [0.15, 0.15, 0.18, 1.0]);
+        assert_eq!(theme.text_input_text, [0.9, 0.9, 0.9, 1.0]);
+        assert_eq!(theme.text_input_placeholder, [0.5, 0.5, 0.55, 1.0]);
+        assert_eq!(theme.caret, [0.9, 0.9, 0.9, 1.0]);
+        assert_eq!(theme.list_row_even, [0.16, 0.16, 0.19, 1.0]);
+        assert_eq!(theme.list_row_odd, [0.13, 0.13, 0.16, 1.0]);
+        assert_eq!(theme.list_row_text, [0.9, 0.9, 0.9, 1.0]);
+        assert_eq!(theme.label_text, [1.0, 1.0, 1.0, 1.0]);
+        // UiRenderer::new carries the same default theme.
+        assert_eq!(UiRenderer::new().theme, theme);
+    }
+
+    #[test]
+    fn custom_theme_flows_to_button_draws() {
+        // Button: custom hover bg (distinct red), focus outline,
+        // and label glyph color flow through UiRenderer.theme and
+        // through the free prepare_draws theme parameter.
+        let root = button_tree();
+        let mut ui = UiRenderer::new();
+        let layout = ui
+            .compute_layout(&root, 400.0, 200.0)
+            .expect("button layout");
+        let custom = Theme {
+            button_bg_hover: [1.0, 0.0, 0.0, 1.0],
+            focus_outline: [0.11, 0.22, 0.33, 1.0],
+            label_text: [0.44, 0.55, 0.66, 1.0],
+            ..Theme::default()
+        };
+        ui.theme = custom.clone();
+        ui.state.hovered = Some(1);
+        ui.state.focused = Some(1);
+        let draws = ui
+            .prepare_draws(&root, &layout)
+            .expect("custom button draws");
+        let solids = solid_rects(&draws);
+        assert_eq!(solids.len(), 5, "hovered+focused: bg + 4 outline edges");
+        assert_eq!(
+            solids[0].2, custom.button_bg_hover,
+            "hovered bg must be the custom theme color verbatim"
+        );
+        for outline in &solids[1..] {
+            assert_eq!(
+                outline.2, custom.focus_outline,
+                "focus outline must come from the theme"
+            );
+        }
+        let glyph_colors: Vec<[f32; 4]> = draws
+            .iter()
+            .filter_map(|draw| match *draw {
+                UiDraw::TextGlyph { color, .. } => Some(color),
+                _ => None,
+            })
+            .collect();
+        assert!(!glyph_colors.is_empty(), "label glyphs must be drawn");
+        assert!(
+            glyph_colors.iter().all(|c| color_eq(*c, custom.label_text)),
+            "label glyphs must use theme.label_text, got {glyph_colors:?}"
+        );
+
+        let mut atlas = GlyphAtlas::new();
+        let free_draws = prepare_draws(&root, &layout, &ui.state, &custom, &mut atlas)
+            .expect("free custom draws");
+        assert_eq!(
+            solid_rects(&free_draws)[0].2,
+            custom.button_bg_hover,
+            "free prepare_draws must honor its theme parameter"
+        );
+    }
+
+    #[test]
+    fn custom_theme_flows_to_text_input_draws() {
+        // Text input: custom bg, placeholder, caret (and focus
+        // outline) all come from the theme.
+        let input = text_input_root(
+            LayoutStyle {
+                width: Some(160.0),
+                height: Some(32.0),
+                ..LayoutStyle::default()
+            },
+            "",
+            "Type here",
+        );
+        let input_layout = compute_layout(&input, 400.0, 200.0).expect("input layout");
+        let input_theme = Theme {
+            text_input_bg: [0.21, 0.43, 0.65, 1.0],
+            text_input_placeholder: [0.12, 0.34, 0.56, 1.0],
+            caret: [0.87, 0.76, 0.54, 1.0],
+            focus_outline: [0.31, 0.41, 0.59, 1.0],
+            ..Theme::default()
+        };
+        let focused = UiState {
+            focused: Some(0),
+            ..UiState::default()
+        };
+        let mut input_atlas = GlyphAtlas::new();
+        let input_draws = prepare_draws(
+            &input,
+            &input_layout,
+            &focused,
+            &input_theme,
+            &mut input_atlas,
+        )
+        .expect("input draws");
+        let input_solids = solid_rects(&input_draws);
+        assert_eq!(
+            input_solids[0].2, input_theme.text_input_bg,
+            "text input bg must come from the theme"
+        );
+        assert!(
+            input_solids[1..5]
+                .iter()
+                .all(|solid| color_eq(solid.2, input_theme.focus_outline)),
+            "focused text input outline must come from the theme"
+        );
+        assert!(
+            input_solids
+                .iter()
+                .any(|solid| color_eq(solid.2, input_theme.caret)),
+            "focused caret must use theme.caret, got {:?}",
+            input_solids.iter().map(|s| s.2).collect::<Vec<_>>()
+        );
+        let placeholder_colors: Vec<[f32; 4]> = input_draws
+            .iter()
+            .filter_map(|draw| match *draw {
+                UiDraw::TextGlyph { color, .. } => Some(color),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !placeholder_colors.is_empty()
+                && placeholder_colors
+                    .iter()
+                    .all(|c| color_eq(*c, input_theme.text_input_placeholder)),
+            "empty value must draw placeholder in theme.text_input_placeholder"
+        );
+    }
+
+    #[test]
+    fn custom_theme_flows_to_list_draws() {
+        // List: custom even/odd row backgrounds and row text color.
+        let list = list_root(styled(Some(200.0), Some(100.0)), 3, 20.0, 10);
+        let list_layout = compute_layout(&list, 400.0, 300.0).expect("list layout");
+        let list_theme = Theme {
+            list_row_even: [0.91, 0.12, 0.34, 1.0],
+            list_row_odd: [0.56, 0.78, 0.23, 1.0],
+            list_row_text: [0.67, 0.45, 0.89, 1.0],
+            ..Theme::default()
+        };
+        let row_text = |_id: u32, index: usize| format!("Row {index}");
+        let mut list_atlas = GlyphAtlas::new();
+        let list_draws = prepare_draws_with_lists(
+            &list,
+            &list_layout,
+            &UiState::default(),
+            &list_theme,
+            &mut list_atlas,
+            &row_text,
+        )
+        .expect("list draws");
+        let rows = solid_rects(&list_draws);
+        assert!(rows.len() >= 2, "visible rows must draw backgrounds");
+        assert_eq!(rows[0].2, list_theme.list_row_even, "row 0 is even");
+        assert_eq!(rows[1].2, list_theme.list_row_odd, "row 1 is odd");
+        let row_glyph_colors: Vec<[f32; 4]> = list_draws
+            .iter()
+            .filter_map(|draw| match *draw {
+                UiDraw::TextGlyph { color, .. } => Some(color),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !row_glyph_colors.is_empty()
+                && row_glyph_colors
+                    .iter()
+                    .all(|c| color_eq(*c, list_theme.list_row_text)),
+            "row glyphs must use theme.list_row_text"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn gpu_custom_theme_hover_pixel_matches() {
+        let Some(gpu) = request_gpu() else {
+            return;
+        };
+        let renderer = SpriteRenderer::new_with_blend(
+            gpu.device(),
+            gpu.queue(),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            SpriteBlend::Alpha,
+        );
+        assert!(
+            !renderer.shader_fallback_active(),
+            "sprite WGSL must not fall back"
+        );
+        let root = button_tree();
+        let mut ui = UiRenderer::new();
+        ui.theme.button_bg_hover = [1.0, 0.0, 0.0, 1.0];
+        ui.state.hovered = Some(1);
+        let layout = ui
+            .compute_layout(&root, 400.0, 200.0)
+            .expect("button layout");
+        let rect = layout.rects[1];
+        let image = ui
+            .render_to_image(
+                &root,
+                400.0,
+                200.0,
+                &[],
+                &renderer,
+                gpu.device(),
+                gpu.queue(),
+            )
+            .expect("custom hover render");
+        // Same interior probe as gpu_button_hover_and_focus_pixels:
+        // opaque linear [1,0,0] alpha-blended over the clear color
+        // is pure red; on the sRGB target that reads ~[255,0,0].
+        // Ranges (not exact bytes) allow encoding/filter slack,
+        // matching the existing GPU tests' style.
+        let probe_x = (rect.x + rect.width - 10.0) as u32;
+        let probe_y = (rect.y + rect.height - 8.0) as u32;
+        let pixel = image.pixel(probe_x, probe_y).expect("hover bg pixel");
+        eprintln!("custom hover pixel at ({probe_x},{probe_y}): {pixel:?}");
+        assert!(
+            pixel[0] >= 240,
+            "custom hover red must be near 255, got {pixel:?}"
+        );
+        assert!(
+            pixel[1] <= 15 && pixel[2] <= 15,
+            "custom hover green/blue must be near 0, got {pixel:?}"
+        );
+        assert_eq!(pixel[3], 255);
     }
 }

@@ -24,9 +24,14 @@
 //!   [`RTO_MS`], in-order delivery with reorder buffering, duplicate/stale
 //!   accounting) plus newest-wins unreliable delivery, over any transport
 //!   honouring explicit seq/ack fields.
-//! * [`snapshot`] — full (non-delta) transform snapshot codec: tick + bounded
-//!   entity count + packed id + translation/rotation/scale per entity
-//!   (48 bytes/entity), strict bounded decode.
+//! * [`snapshot`] — transform snapshot codecs: v1 full (tick + bounded
+//!   entity count + packed id + translation/rotation/scale per entity,
+//!   48 bytes/entity, strict bounded decode, unchanged for arena
+//!   back-compat) plus delta-against-baseline encoding (16-byte header +
+//!   changed 48B records + removed ids, entities matched by packed id),
+//!   a kind-prefixed `*_any` migration pair, and the one-baseline
+//!   [`SnapshotDeltas`] tracker with forced-full resync every
+//!   [`FULL_RESYNC_INTERVAL`] ticks/encodes.
 //! * [`test_support::FakeTransport`] — in-memory point-to-point transport
 //!   for tests/simulations (paired queues behind the same seam).
 //!
@@ -59,8 +64,11 @@ pub use codec::{
 pub use reliable::{RTO_MS, ReliableChannel, ReliableStats};
 pub use sim::{PacketSim, SimConfig, SimStats, XorShift32};
 pub use snapshot::{
-    EntitySnapshot, MAX_SNAPSHOT_ENTITIES, SNAPSHOT_ENTITY_LEN, SNAPSHOT_HEADER_LEN, Snapshot,
-    decode_snapshot, encode_snapshot,
+    DeltaEncoded, EntitySnapshot, FULL_RESYNC_INTERVAL, MAX_SNAPSHOT_ENTITIES,
+    SNAPSHOT_DELTA_HEADER_LEN, SNAPSHOT_ENTITY_LEN, SNAPSHOT_HEADER_LEN, SNAPSHOT_KIND_DELTA,
+    SNAPSHOT_KIND_FULL, SNAPSHOT_REMOVED_ID_LEN, Snapshot, SnapshotDeltas, decode_delta,
+    decode_snapshot, decode_snapshot_any, encode_delta, encode_snapshot, encode_snapshot_any,
+    is_delta, snapshot_kind_of,
 };
 pub use test_support::FakeTransport;
 pub use transport::{DEFAULT_SESSION, Transport, TransportStats, UdpTransport};

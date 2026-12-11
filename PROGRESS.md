@@ -235,7 +235,13 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | Prefab system v1 (types/scene/editor instantiate+extract) | VERIFIED (headless) | remap-exact instantiate tests; skin extraction all-or-nothing documented |
 | Runtime manifest-guided pak load | VERIFIED (headless Chromium) | decoy-beating guided load + strict corrupt-manifest tests |
 
-Workspace gate: 1161 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Snapshot delta compression (`dabi_net`) | VERIFIED (scoped) | arena-size win asserted (392B full vs 64B delta); baseline-mismatch strictness + 60-tick resync |
+| Terrain synthesis (`dabi_render::terrain`) | VERIFIED (scoped) | deterministic value-noise heightfield; winding/normals/UV pinned; GPU smoke 35k px |
+| Runtime spatial audio (camera-relative pan/gain) | VERIFIED (offline) | gain post-scale documented; pan inert for prepared mono/stereo in v1 (mixer-rate design) |
+| UI themes (colors-only `Theme`) | VERIFIED (scoped) | default theme bit-identical to legacy consts (computed hover/pressed) |
+| Prefab override editing (Inspector) | VERIFIED (headless) | add/remove/set override commands journaled; remove-does-not-revert documented loud |
+
+Workspace gate: 1206 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -244,8 +250,8 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Prefab override editing UI (inspector), snapshot delta compression in
-`dabi_net`, terrain mesh generation in `dabi_render`, runtime spatial audio
-(camera-relative pan/gain) — four parallel slices. GPU ASTC upload remains
-blocked (no ARM device; emulator translation only). Windowed runtime still
-needs user-desktop confirmation.
+Arena delta adoption (snapshot_any in arena_mp transport), terrain physics
+heightfield collider + editor terrain preview, and reflection foundation
+design (`dabi_reflect` Tier-1) — parallel candidates next. GPU ASTC upload
+remains blocked (no ARM device; emulator translation only). Windowed runtime
+still needs user-desktop confirmation.

@@ -55,11 +55,17 @@
 //!   cpal sink opened once at player start, with a silent
 //!   `NullSink` fallback (no device, open failure, or device/clip
 //!   sample-rate or channel mismatch — there is no resampler in
-//!   v1, see [`audio_rate_compatible`]). Running the windowed
-//!   player on a scene with audio therefore starts real audible
-//!   playback — that is the intended product behaviour. The
+//!   v1, see [`audio_rate_compatible`]). Before each chunk the draw
+//!   spatializes the single loop voice against the orbit camera
+//!   ([`update_spatial`], [`spatial_pan_gain`]): a camera-relative
+//!   pan (applied through the mixer, which honours it only for a
+//!   mono voice in a stereo mixer) plus a distance gain staged by
+//!   scaling the rendered chunk at this runtime layer. Running the
+//!   windowed player on a scene with audio therefore starts real
+//!   audible playback — that is the intended product behaviour. The
 //!   headless smoke never opens a sink: it renders 0.5 s offline
-//!   and reports `audio_frames`/`audio_nonzero` counts.
+//!   (identity spatial gain — no `update_spatial` call) and reports
+//!   `audio_frames`/`audio_nonzero` counts.
 //!
 //! Explicitly deferred (documented, not stubbed): no `egui`/UI in
 //! the runtime loop v1 — playback is animation plus orbit plus
@@ -67,8 +73,11 @@
 //! or character controller in the runtime loop) plus the
 //! first-audio loop, through the same fixed 45-degree bounds-fit
 //! camera the editor viewport uses.
-//! Audio limits: first clip only, no volume/mute UI, no buses or
-//! spatial audio, no resampling (clip rate/channels must match the
+//! Audio limits: first clip only, no volume/mute UI, no buses,
+//! spatialization is the single voice's camera-relative pan/gain
+//! only (no HRTF/convolution/reverb; gain is staged post-mix at the
+//! runtime layer, not a true bus/voice gain — see
+//! [`update_spatial`]), no resampling (clip rate/channels must match the
 //! output device or playback falls back to silence), looping
 //! restarts at chunk boundaries (a clip ending mid-chunk leaves
 //! silence until the next chunk), and audio advancement is
@@ -793,6 +802,27 @@ pub struct RuntimeAudio {
     /// restartable-voice mixer API would remove the copy later,
     /// but `dabi_audio` is not edited by this slice.
     pub loop_pcm: dabi_audio::PcmData,
+    /// Current loop-voice id in `mixer`, as returned by the most
+    /// recent `add_voice` (at prepare time or at a loop restart
+    /// inside [`render_audio_chunk`]). `dabi_audio::VoiceId`s are
+    /// plain indices, unstable across voice removals: between the
+    /// chunk that finishes the clip and the next chunk this may
+    /// name a removed (stale) voice — `set_voice_pan` on it then
+    /// harmlessly returns `false`, and the restart re-applies the
+    /// stored pan to the fresh voice.
+    pub voice_id: Option<dabi_audio::VoiceId>,
+    /// Latest camera-relative pan in `[-1.0, 1.0]` (`-1` hard left,
+    /// `+1` hard right), set by [`update_spatial`] (default `0.0`).
+    /// Applied to the mixer only for a mono voice in a stereo mixer
+    /// (the mixer's pan law — see [`update_spatial`]).
+    pub spatial_pan: f32,
+    /// Latest spatial distance gain in `[0.0, 1.0]`, set by
+    /// [`update_spatial`] (default `1.0`, the identity the headless
+    /// smoke uses). Staged at render time by scaling the mixed
+    /// chunk in [`render_audio_chunk`] — there is no mixer
+    /// voice-gain setter, so this is a runtime-layer post-scale,
+    /// not a true bus/voice gain.
+    pub spatial_gain: f32,
 }
 
 /// Prepare runtime audio for `scene` (first-audio-only v1):
@@ -854,7 +884,7 @@ pub fn prepare_audio(
     let source_channels = pcm.channels;
     let loop_pcm = pcm.clone();
     let mut mixer = dabi_audio::Mixer::new(source_rate, source_channels);
-    mixer.add_voice(pcm, 1.0);
+    let voice_id = mixer.add_voice(pcm, 1.0);
     Ok(Some(RuntimeAudio {
         mixer,
         source_rate,
@@ -862,7 +892,129 @@ pub fn prepare_audio(
         pushed_frames: 0,
         decoded_frames,
         loop_pcm,
+        voice_id: Some(voice_id),
+        spatial_pan: 0.0,
+        spatial_gain: 1.0,
     }))
+}
+
+/// Distance falloff coefficient of [`spatial_pan_gain`], per metre:
+/// `gain = 1.0 / (1.0 + SPATIAL_GAIN_FALLOFF_PER_METRE * dist)`
+/// (dist `0` → `1.0`; `10` m → `0.4`).
+pub const SPATIAL_GAIN_FALLOFF_PER_METRE: f32 = 0.15;
+
+/// Pure camera-relative spatialization for the single looping
+/// voice: `(pan, gain)` for a source at `source_pos` heard by a
+/// listener at `listener_pos` facing along the orbit camera's
+/// forward (listener at `centre + R*(0,0,2.4)`, so the view
+/// direction is perpendicular to `listener_right` — see
+/// [`orbit_camera`]).
+///
+/// - `pan = clamp(dot(normalize(source - listener), listener_right),
+///   -1, 1)`: a source dead ahead pans `0`, hard right `+1`, hard
+///   left `-1` (`listener_right` is expected unit-length, as
+///   [`orbit_camera`] returns; the clamp keeps a longer vector
+///   from panicking).
+/// - `gain = 1.0 / (1.0 + 0.15 * dist)` (see
+///   [`SPATIAL_GAIN_FALLOFF_PER_METRE`]).
+/// - Coincident source (`dist < 1e-6`) → `(0.0, 1.0)`.
+/// - Any non-finite input component (or a non-finite distance from
+///   overflowing finite inputs) → `(0.0, 0.0)`: silence rather than
+///   a poisoned mix. A zero `listener_right` is finite and pans `0`
+///   at the distance gain.
+#[must_use]
+pub fn spatial_pan_gain(
+    listener_pos: [f32; 3],
+    listener_right: [f32; 3],
+    source_pos: [f32; 3],
+) -> (f32, f32) {
+    let finite = listener_pos
+        .iter()
+        .chain(listener_right.iter())
+        .chain(source_pos.iter())
+        .all(|value| value.is_finite());
+    if !finite {
+        return (0.0, 0.0);
+    }
+    let to_source = Vec3::from(source_pos) - Vec3::from(listener_pos);
+    let dist = to_source.length();
+    if !dist.is_finite() {
+        return (0.0, 0.0);
+    }
+    if dist < 1e-6 {
+        return (0.0, 1.0);
+    }
+    let pan = (to_source / dist)
+        .dot(Vec3::from(listener_right))
+        .clamp(-1.0, 1.0);
+    let gain = 1.0 / (1.0 + SPATIAL_GAIN_FALLOFF_PER_METRE * dist);
+    (pan, gain)
+}
+
+/// Apply `audio.spatial_pan` to the current loop voice through the
+/// mixer — but only where the mixer's pan law applies: a mono
+/// voice (`source_channels == 1`) rendered into a stereo mixer
+/// (`mixer.channels == 2`). Everywhere else the mixer ignores pan
+/// anyway (stereo voices are passed through, mono/mono renders
+/// mono), so the setter is skipped and the computed pan stays
+/// bookkeeping in `audio.spatial_pan`. A stale `voice_id` (the
+/// clip finished and was removed; see [`RuntimeAudio::voice_id`])
+/// makes the setter return `false` — harmless: the loop restart
+/// in [`render_audio_chunk`] re-applies the stored pan.
+fn apply_spatial_pan(audio: &mut RuntimeAudio) {
+    if audio.source_channels == 1
+        && audio.mixer.channels == 2
+        && let Some(voice_id) = audio.voice_id
+    {
+        let _ = audio.mixer.set_voice_pan(voice_id, audio.spatial_pan);
+    }
+}
+
+/// Spatialize `audio`'s single looping voice for this frame:
+/// compute `(pan, gain)` with [`spatial_pan_gain`], store them on
+/// `audio` (`spatial_pan` / `spatial_gain`), and push the pan into
+/// the mixer where its pan law applies (see [`apply_spatial_pan`]).
+///
+/// The gain is *not* pushed into the mixer — `dabi_audio` has no
+/// voice-gain setter — it is staged at this runtime layer:
+/// [`render_audio_chunk`] scales every rendered sample by
+/// `audio.spatial_gain` after mixing. That post-scale works for
+/// every channel layout (mono, stereo, …), so a stereo source —
+/// whose pan the mixer ignores — still gets the distance gain.
+///
+/// Honest current-pipeline note: [`prepare_audio`] builds the
+/// mixer at the clip's own channels, so for prepared audio the
+/// pan *setter* is presently inert (mono clip → mono mixer, pan
+/// law needs stereo; stereo clip → stereo mixer, pan ignored).
+/// The stored pan becomes audible when a stereo mixer hosts a
+/// mono voice (a manually built [`RuntimeAudio`], or a future
+/// device-format mixer). The windowed draw calls this once per
+/// frame before pushing its chunk; the headless smoke never
+/// calls it (identity gain `1.0`).
+pub fn update_spatial(
+    audio: &mut RuntimeAudio,
+    listener_pos: [f32; 3],
+    listener_right: [f32; 3],
+    source_pos: [f32; 3],
+) {
+    let (pan, gain) = spatial_pan_gain(listener_pos, listener_right, source_pos);
+    audio.spatial_pan = pan;
+    audio.spatial_gain = gain;
+    apply_spatial_pan(audio);
+}
+
+/// World position of the spatial-audio source for one frame: the
+/// translation column (`world * origin`) of the primary mesh
+/// node's current (posed, physics-overridden) draw world, falling
+/// back to the first draw when no draw carries the primary mesh.
+/// `None` only for an empty draw batch (the windowed draw errors
+/// on empty draws before reaching audio).
+fn spatial_source_pos(loaded: &LoadedRuntimeScene, draws: &[MeshDraw]) -> Option<[f32; 3]> {
+    let draw = draws
+        .iter()
+        .find(|draw| draw.mesh_index == loaded.mesh_index)
+        .or_else(|| draws.first())?;
+    Some(draw.world.transform_point3(Vec3::ZERO).to_array())
 }
 
 /// Render one chunk of looped audio from `audio`'s mixer into
@@ -876,15 +1028,33 @@ pub fn prepare_audio(
 /// see [`prepare_audio`]: the voice's rate/channels equal the
 /// mixer's by construction, so it cannot be stuck in the
 /// never-finishing mismatched state), a fresh voice is added from
-/// the retained `loop_pcm` clone. A clip ending *mid-chunk*
-/// therefore leaves silence until the next chunk; exact loop
-/// points are future work. A zero-frame clip re-voices every chunk
-/// and renders silence.
+/// the retained `loop_pcm` clone, `audio.voice_id` is refreshed to
+/// the returned id, and the stored `spatial_pan` is re-applied to
+/// the fresh voice (a new voice starts at pan `0.0`). A clip ending
+/// *mid-chunk* therefore leaves silence until the next chunk;
+/// exact loop points are future work. A zero-frame clip re-voices
+/// every chunk and renders silence.
+///
+/// Spatial gain staging: after the mix, every rendered sample is
+/// scaled by `audio.spatial_gain` (see [`update_spatial`]; the
+/// default `1.0` leaves the mix bit-identical and is skipped).
+/// Only the returned frames' samples are scaled — a trailing
+/// partial frame keeps the mixer's untouched-tail value.
 pub fn render_audio_chunk(audio: &mut RuntimeAudio, out: &mut [f32]) -> usize {
     if audio.mixer.active_voices() == 0 {
-        audio.mixer.add_voice(audio.loop_pcm.clone(), 1.0);
+        audio.voice_id = Some(audio.mixer.add_voice(audio.loop_pcm.clone(), 1.0));
+        apply_spatial_pan(audio);
     }
     let frames = audio.mixer.render_into(out);
+    // Bit comparison: skip the scale only for the exact identity
+    // gain (the default), keeping the default path bit-identical.
+    if audio.spatial_gain.to_bits() != 1.0_f32.to_bits() {
+        let channels = usize::from(audio.mixer.channels.max(1));
+        let rendered_samples = frames.saturating_mul(channels);
+        for sample in &mut out[..rendered_samples] {
+            *sample *= audio.spatial_gain;
+        }
+    }
     audio.pushed_frames = audio.pushed_frames.saturating_add(frames as u64);
     frames
 }
@@ -1346,11 +1516,12 @@ fn push_audio_chunk(
 /// playback FIRST (this frame shows the new pose — no lag), step
 /// canonical-body physics by the same `dt` when present (before
 /// draws are computed, so this frame shows the new simulated
-/// poses), push
-/// one `dt`-sized audio chunk to the sink when the scene has audio
-/// (rendered by [`render_audio_chunk`] into the reusable scratch),
-/// auto-orbit when enabled, consume one frame of keyboard input,
-/// compute the posed/skinned MVP at the surface aspect, draw
+/// poses), auto-orbit when enabled, consume one frame of keyboard
+/// input, compute the posed/skinned draws at the surface aspect,
+/// spatialize the loop voice from this frame's camera/source
+/// ([`update_spatial`]) and push one `dt`-sized audio chunk to the
+/// sink when the scene has audio (rendered by
+/// [`render_audio_chunk`] into the reusable scratch), draw
 /// (skinned when skin matrices exist), submit, busy-repaint while
 /// playing, auto-orbiting, physics is active, or audio is present
 /// (physics/audio need continuous frames — audio needs
@@ -1443,7 +1614,6 @@ fn player_callbacks(
             if let Some(rp) = physics.as_mut() {
                 step_runtime_physics(rp, dt);
             }
-            push_audio_chunk(audio, sink.as_mut(), audio_scratch, dt);
             if auto_orbit {
                 auto_orbit_advance(orbit, dt);
             }
@@ -1464,6 +1634,23 @@ fn player_callbacks(
                     "runtime scene mesh missing".to_owned(),
                 ));
             }
+            // Spatialize this frame's single loop voice from the
+            // CURRENT frame's camera (post-input orbit, over the
+            // draws' union centre — the same centre `runtime_mvp`
+            // fits) and source (the primary mesh node's posed
+            // world this frame), then push the chunk (the post-mix
+            // gain staging happens inside `render_audio_chunk`).
+            if let Some(audio_state) = audio.as_mut()
+                && let Some(source_pos) = spatial_source_pos(loaded, &draws)
+            {
+                let (listener_pos, listener_right) = orbit_camera(
+                    draws_union_centre(&loaded.scene, &draws),
+                    orbit.yaw,
+                    orbit.pitch,
+                );
+                update_spatial(audio_state, listener_pos, listener_right, source_pos);
+            }
+            push_audio_chunk(audio, sink.as_mut(), audio_scratch, dt);
             let mut encoder = ctx
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2147,18 +2334,39 @@ pub fn use_pbr(scene: &CanonicalScene, draws: &[MeshDraw]) -> bool {
     })
 }
 
+/// World-space orbit camera `(position, right)` for a listener
+/// centred on `centre`: the position is
+/// `centre + R_yxz(yaw, pitch, 0) * (0, 0, 2.4)` and the right
+/// vector is `R_yxz(yaw, pitch, 0) * (1, 0, 0)` — together the
+/// listener pose the spatial-audio slice ([`spatial_pan_gain`] /
+/// [`update_spatial`]) hears from, factored out of
+/// [`orbit_camera_position`] so the camera maths lives in exactly
+/// one place. `2.4` matches the view-translation distance in
+/// [`orbit_mvp_bounds`]; the fit scale is not divided back out
+/// (documented v1 simplification, same as the editor: specular view
+/// vectors are approximate for very large/small models). Pure;
+/// unit-tested (`yaw = pitch = 0` → position `centre + (0, 0, 2.4)`,
+/// right `(1, 0, 0)`; `yaw = π/2` → right `≈ (0, 0, -1)`).
+#[must_use]
+pub fn orbit_camera(listener_centre: [f32; 3], yaw: f32, pitch: f32) -> ([f32; 3], [f32; 3]) {
+    let rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+    let position = Vec3::from(listener_centre) + rotation * Vec3::new(0.0, 0.0, 2.4);
+    let right = rotation * Vec3::new(1.0, 0.0, 0.0);
+    (position.to_array(), right.to_array())
+}
+
 /// World-space camera position for the runtime orbit camera:
 /// `centre + R_yxz(yaw, pitch, 0) * (0, 0, 2.4)` — the runtime-owned
 /// copy of the editor's helper (this crate must not depend on
-/// `dabi_editor`). `2.4` matches the view-translation distance in
+/// `dabi_editor`), delegating to [`orbit_camera`] so both share one
+/// rotation. `2.4` matches the view-translation distance in
 /// [`orbit_mvp_bounds`]; the fit scale is not divided back out
 /// (documented v1 simplification, same as the editor: specular view
 /// vectors are approximate for very large/small models). Pure;
 /// unit-tested (`yaw = pitch = 0` → `centre + (0, 0, 2.4)`).
 #[must_use]
 pub fn orbit_camera_position(centre: [f32; 3], yaw: f32, pitch: f32) -> [f32; 3] {
-    let rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
-    (Vec3::from(centre) + rotation * Vec3::new(0.0, 0.0, 2.4)).to_array()
+    orbit_camera(centre, yaw, pitch).0
 }
 
 /// In-session GPU cache of decoded base-color textures, keyed by
@@ -2662,7 +2870,9 @@ pub fn apply_runtime_input(state: &mut PlaybackState, orbit: &mut OrbitState, in
 /// audio clip ([`prepare_audio`] — `audio: …` error prefix on
 /// failure) and render 0.5 s of it *offline* through the mixer
 /// (never a device sink — headless smoke must stay silent and
-/// deterministic), counting rendered frames and nonzero samples
+/// deterministic; identity spatial gain — no `update_spatial`
+/// call — so the counts stay format-stable), counting rendered
+/// frames and nonzero samples
 /// (`audio_frames`/`audio_nonzero`, both `0` when the scene has no
 /// audio; the fields are always printed for format stability);
 /// then all-real-GPU work: request a headless device via
@@ -4258,6 +4468,243 @@ mod tests {
         assert_eq!(render_audio_chunk(&mut audio, &mut third), 2);
         assert_eq!(bits(&third), bits(&[0.5, 0.25]));
         assert_eq!(audio.pushed_frames, 6);
+    }
+
+    #[test]
+    fn spatial_pan_gain_table() {
+        let listener = [0.0, 0.0, 0.0];
+        let right = [1.0, 0.0, 0.0];
+        // Dead ahead (-Z view): pan 0, dist 10 -> 1 / (1 + 0.15*10) = 0.4.
+        let (pan, gain) = spatial_pan_gain(listener, right, [0.0, 0.0, -10.0]);
+        assert_eq!(pan, 0.0);
+        assert_f32_near(gain, 0.4, 1e-6, "ahead gain");
+        // Hard right / hard left at the same distance.
+        let (pan, gain) = spatial_pan_gain(listener, right, [10.0, 0.0, 0.0]);
+        assert_eq!(pan, 1.0);
+        assert_f32_near(gain, 0.4, 1e-6, "right gain");
+        let (pan, gain) = spatial_pan_gain(listener, right, [-10.0, 0.0, 0.0]);
+        assert_eq!(pan, -1.0);
+        assert_f32_near(gain, 0.4, 1e-6, "left gain");
+        // Behind the listener: still pan 0 (right is perpendicular
+        // to the view axis), distance gain only.
+        let (pan, gain) = spatial_pan_gain(listener, right, [0.0, 0.0, 10.0]);
+        assert_eq!(pan, 0.0);
+        assert_f32_near(gain, 0.4, 1e-6, "behind gain");
+        // Diagonal ahead-right: dist sqrt(200), pan 1/sqrt(2).
+        let (pan, gain) = spatial_pan_gain(listener, right, [10.0, 0.0, -10.0]);
+        assert_f32_near(pan, std::f32::consts::FRAC_1_SQRT_2, 1e-6, "diag pan");
+        assert_f32_near(gain, 0.320_377, 1e-5, "diag gain");
+        // Coincident and near-coincident source: centre, full gain.
+        assert_eq!(spatial_pan_gain(listener, right, listener), (0.0, 1.0));
+        assert_eq!(
+            spatial_pan_gain(listener, right, [1e-7, 0.0, 0.0]),
+            (0.0, 1.0)
+        );
+        // Any non-finite input -> the documented (0, 0) silence guard.
+        assert_eq!(
+            spatial_pan_gain(listener, right, [f32::NAN, 0.0, 0.0]),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            spatial_pan_gain([f32::INFINITY, 0.0, 0.0], right, [0.0, 0.0, -1.0]),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            spatial_pan_gain(listener, [0.0, f32::NAN, 0.0], [1.0, 0.0, 0.0]),
+            (0.0, 0.0)
+        );
+        // A zero right vector is finite: pan 0 at the distance gain.
+        let (pan, gain) = spatial_pan_gain(listener, [0.0; 3], [10.0, 0.0, 0.0]);
+        assert_eq!(pan, 0.0);
+        assert_f32_near(gain, 0.4, 1e-6, "zero-right gain");
+    }
+
+    #[test]
+    fn orbit_camera_position_and_right() {
+        // Identity angles: pos = centre + (0, 0, 2.4), right = +X.
+        let (pos, right) = orbit_camera([1.0, 2.0, 3.0], 0.0, 0.0);
+        assert_eq!(pos, [1.0, 2.0, 5.4]);
+        assert_eq!(right, [1.0, 0.0, 0.0]);
+        assert_eq!(orbit_camera_position([1.0, 2.0, 3.0], 0.0, 0.0), pos);
+        // Yaw quarter-turn: camera swings to +X of the centre and
+        // the right vector points along -Z.
+        let (pos, right) = orbit_camera([1.0, 2.0, 3.0], core::f32::consts::FRAC_PI_2, 0.0);
+        assert_f32_near(pos[0], 3.4, 1e-5, "yaw90 pos x");
+        assert_f32_near(pos[1], 2.0, 1e-5, "yaw90 pos y");
+        assert_f32_near(pos[2], 3.0, 1e-5, "yaw90 pos z");
+        assert_f32_near(right[0], 0.0, 1e-5, "yaw90 right x");
+        assert_f32_near(right[1], 0.0, 1e-5, "yaw90 right y");
+        assert_f32_near(right[2], -1.0, 1e-5, "yaw90 right z");
+        // Pitch quarter-turn (yaw 0): camera below the centre,
+        // right vector unchanged.
+        let (pos, right) = orbit_camera([0.0, 0.0, 0.0], 0.0, core::f32::consts::FRAC_PI_2);
+        assert_f32_near(pos[0], 0.0, 1e-5, "pitch90 pos x");
+        assert_f32_near(pos[1], -2.4, 1e-5, "pitch90 pos y");
+        assert_f32_near(pos[2], 0.0, 1e-5, "pitch90 pos z");
+        assert_f32_near(right[0], 1.0, 1e-5, "pitch90 right x");
+        assert_f32_near(right[1], 0.0, 1e-5, "pitch90 right y");
+        assert_f32_near(right[2], 0.0, 1e-5, "pitch90 right z");
+    }
+
+    #[test]
+    fn update_spatial_scales_prepared_chunk_by_distance_gain() {
+        // 0.5 s of constant 0.5 (s16 16384) mono at 8000 Hz.
+        let scene = scene_with_audio(dabi_asset_types::AudioSource::Embedded {
+            bytes: test_wav_mono_s16(8000, &[16384; 4000]),
+            mime: Some("audio/wav".to_owned()),
+        });
+        let prepare = || {
+            prepare_audio(&scene, Path::new("scene.dabiscene"))
+                .expect("embedded wav prepares")
+                .expect("audio present")
+        };
+        let bits = |v: &[f32]| v.iter().map(|s| s.to_bits()).collect::<Vec<u32>>();
+
+        // Identity defaults (the headless-smoke path): voice id
+        // tracked from prepare, pan 0 / gain 1, exact 0.5 samples.
+        let mut plain = prepare();
+        assert_eq!(plain.voice_id, Some(dabi_audio::VoiceId(0)));
+        assert_eq!(plain.spatial_pan, 0.0);
+        assert_eq!(plain.spatial_gain, 1.0);
+        let mut plain_out = [0.0_f32; 4];
+        assert_eq!(render_audio_chunk(&mut plain, &mut plain_out), 4);
+        assert_eq!(bits(&plain_out), bits(&[0.5, 0.5, 0.5, 0.5]));
+
+        // Source hard right at dist 10: pan stored 1.0 and gain
+        // ~0.4. The mixer is mono (built at clip channels), so the
+        // pan setter is skipped — the voice pan stays at its 0.0
+        // default — but the post-scale still applies exactly.
+        let mut spatial = prepare();
+        update_spatial(
+            &mut spatial,
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+        );
+        assert_eq!(spatial.spatial_pan, 1.0);
+        assert_f32_near(spatial.spatial_gain, 0.4, 1e-6, "dist10 gain");
+        assert_eq!(
+            spatial.mixer.voice_pan(spatial.voice_id.expect("tracked")),
+            Some(0.0)
+        );
+        let gain = spatial.spatial_gain;
+        let mut scaled_out = [0.0_f32; 4];
+        assert_eq!(render_audio_chunk(&mut spatial, &mut scaled_out), 4);
+        assert_eq!(
+            bits(&scaled_out),
+            bits(&[0.5 * gain, 0.5 * gain, 0.5 * gain, 0.5 * gain])
+        );
+
+        // Literal halving: gain field 0.5 renders exact 0.25s.
+        spatial.spatial_gain = 0.5;
+        let mut halved = [0.0_f32; 2];
+        assert_eq!(render_audio_chunk(&mut spatial, &mut halved), 2);
+        assert_eq!(bits(&halved), bits(&[0.25, 0.25]));
+    }
+
+    #[test]
+    fn loop_restart_reapplies_spatial_pan_to_fresh_voice() {
+        // Manually built stereo mixer hosting a mono voice: the
+        // one layout where the mixer pan law applies
+        // (`prepare_audio` builds its mixer at the clip's channels,
+        // so this layout is manual/future only — see
+        // `update_spatial` docs).
+        let pcm = dabi_audio::PcmData {
+            sample_rate: 8000,
+            channels: 1,
+            samples: vec![0.5, 0.25],
+        };
+        let mut mixer = dabi_audio::Mixer::new(8000, 2);
+        let voice_id = mixer.add_voice(pcm.clone(), 1.0);
+        let mut audio = RuntimeAudio {
+            mixer,
+            source_rate: 8000,
+            source_channels: 1,
+            pushed_frames: 0,
+            decoded_frames: 2,
+            loop_pcm: pcm,
+            voice_id: Some(voice_id),
+            spatial_pan: 0.0,
+            spatial_gain: 1.0,
+        };
+        let bits = |v: &[f32]| v.iter().map(|s| s.to_bits()).collect::<Vec<u32>>();
+
+        // Source hard right at dist 10: pan +1 must reach the mixer
+        // voice (mono voice in a stereo mixer).
+        update_spatial(
+            &mut audio,
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+        );
+        assert_eq!(audio.spatial_pan, 1.0);
+        assert_f32_near(audio.spatial_gain, 0.4, 1e-6, "dist10 gain");
+        assert_eq!(audio.mixer.voice_pan(voice_id), Some(1.0));
+        let gain = audio.spatial_gain;
+
+        // Hard right: L is silenced, R carries sample * gain.
+        let mut first = [0.0_f32; 4];
+        assert_eq!(render_audio_chunk(&mut audio, &mut first), 2);
+        assert_eq!(bits(&first), bits(&[0.0, 0.5 * gain, 0.0, 0.25 * gain]));
+        // The clip finished and its voice was removed; the stored
+        // id is stale until the next chunk re-voices.
+        assert_eq!(audio.mixer.active_voices(), 0);
+        assert_eq!(audio.mixer.voice_pan(voice_id), None);
+
+        // Next chunk: loop restart refreshes `voice_id` (the sole
+        // voice again takes index 0 — `VoiceId`s are unstable
+        // indices, so the *value* need not change) and re-applies
+        // the stored pan + gain to the fresh voice. Render only
+        // one frame here so the fresh voice is still live (and
+        // its pan inspectable) when the chunk returns.
+        let mut second = [0.0_f32; 2];
+        assert_eq!(render_audio_chunk(&mut audio, &mut second), 1);
+        assert_eq!(bits(&second), bits(&[0.0, 0.5 * gain]));
+        assert_eq!(audio.voice_id, Some(voice_id));
+        assert_eq!(audio.mixer.voice_pan(voice_id), Some(1.0));
+        assert_eq!(audio.pushed_frames, 3);
+    }
+
+    #[test]
+    fn stereo_source_ignores_pan_but_gain_postscale_applies() {
+        // Stereo clip in a stereo mixer: the mixer ignores pan for
+        // stereo voices (and `update_spatial` skips the setter),
+        // but the distance gain post-scale still applies.
+        let pcm = dabi_audio::PcmData {
+            sample_rate: 8000,
+            channels: 2,
+            samples: vec![0.5, -0.5, 0.25, -0.25],
+        };
+        let mut mixer = dabi_audio::Mixer::new(8000, 2);
+        let voice_id = mixer.add_voice(pcm.clone(), 1.0);
+        let mut audio = RuntimeAudio {
+            mixer,
+            source_rate: 8000,
+            source_channels: 2,
+            pushed_frames: 0,
+            decoded_frames: 2,
+            loop_pcm: pcm,
+            voice_id: Some(voice_id),
+            spatial_pan: 0.0,
+            spatial_gain: 1.0,
+        };
+        let bits = |v: &[f32]| v.iter().map(|s| s.to_bits()).collect::<Vec<u32>>();
+
+        update_spatial(
+            &mut audio,
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+        );
+        assert_eq!(audio.spatial_pan, 1.0);
+        assert_eq!(audio.mixer.voice_pan(voice_id), Some(0.0));
+        let gain = audio.spatial_gain;
+        let mut out = [0.0_f32; 4];
+        assert_eq!(render_audio_chunk(&mut audio, &mut out), 2);
+        assert_eq!(
+            bits(&out),
+            bits(&[0.5 * gain, -0.5 * gain, 0.25 * gain, -0.25 * gain])
+        );
     }
 
     #[test]

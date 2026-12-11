@@ -199,6 +199,17 @@ pub use dabi_math::Transform2;
 pub mod particles;
 pub use particles::{Particle, ParticleSystem, render_particles_offscreen};
 
+/// Procedural heightfield terrain mesh generation (v1, single
+/// mesh): deterministic seeded value-noise heights, upward-wound
+/// indices, computed normals, planar UVs — see the `terrain`
+/// module for the exact formula and scope limits (no chunks /
+/// LOD / sculpt-paint / collision export yet).
+pub mod terrain;
+pub use terrain::{
+    MAX_TERRAIN_OCTAVES, MAX_TERRAIN_RESOLUTION, TerrainConfig, generate_terrain, height_at,
+    terrain_uv,
+};
+
 /// Dark-blue clear color, matching the `dabi_platform` clear-window demo.
 ///
 /// The exact bytes this produces in an `Rgba8UnormSrgb` target are the

@@ -16,7 +16,9 @@
 //!   (started at player setup; a missing/unusable/mismatched
 //!   device falls back to silence with a stderr warning — audio
 //!   never blocks or crashes the player, and `Space` does not
-//!   pause the sound in v1).
+//!   pause the sound in v1), spatialized per frame against the
+//!   orbit camera and the primary mesh node (camera-relative
+//!   pan/gain — see `dabi_runtime::update_spatial`).
 //! - `<scene-path> --headless-smoke`: one static offscreen render
 //!   plus (when applicable) one posed-skinned render on a headless
 //!   GPU device, plus a 0.5 s *offline* (no device, silent) render
