@@ -329,17 +329,21 @@ a physical ARM64 device run remains the next proof step.
 
 ```sh
 tools/build_android_apk.sh [arm64|x86_64|all]     # default: all
-# env: ANDROID_SDK_HOME (~/Android/Sdk), ANDROID_NDK_HOME
-# (<sdk>/ndk/28.2.13676358), API_LEVEL (28), TARGET_SDK (34),
-# PROFILE (debug), OUT_DIR (dist/android), KEYSTORE
-# (~/.android/debug.keystore), KEYSTORE_PASS (android)
+# env: ANDROID_SDK_HOME or ANDROID_HOME (~/Android/Sdk),
+# ANDROID_NDK_HOME (newest dir under <sdk>/ndk), API_LEVEL (28),
+# TARGET_SDK (34), PROFILE (debug),
+# OUT_DIR (/tmp/opencode/android-apk — artifacts stay out of the
+# repo tree), KEYSTORE (~/.android/debug.keystore, created with
+# keytool if missing), KEYSTORE_PASS (android)
 OUT_DIR=/tmp/opencode/android-apk tools/build_android_apk.sh all
 ```
 
 Prereqs it checks (fails loud, no silent wrong-arch): NDK clang
 wrappers for the chosen API, `android-<TARGET_SDK>/android.jar`,
-build-tools (`aapt2`/`zipalign`/`d8`/`apksigner`), debug keystore,
-installed rust target, `javac`/`python3`. Per ABI it exports
+build-tools (`aapt2`/`zipalign`/`d8`/`apksigner`), `javac`/
+`python3`. The debug keystore is created via `keytool` if missing
+and a missing rust target is installed via `rustup target add`
+(both added in the retry pass, 2026-12-11). Per ABI it exports
 `CC_/CXX_/AR_<triple>` + `CARGO_TARGET_<TRIPLE>_LINKER` (the
 per-invocation equivalent of a `.cargo/config.toml` linker entry —
 deliberately no absolute-path config committed to the repo),
