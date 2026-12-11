@@ -24,6 +24,7 @@ members = [
     "crates/dabi_runtime",
     "samples/asset_gallery",
     "samples/action_3d",
+    "samples/platformer_2d",
 ]
 
 [workspace.package]

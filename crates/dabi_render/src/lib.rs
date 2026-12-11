@@ -33,6 +33,24 @@
 //! (`array<vec4<f32>>` example in the same file), and
 //! `VertexFormat::Uint32x4` (used in `wgpu/src/backend/webgpu.rs`).
 //!
+//! 2D sprite slice (additive, v1 single-quad draws): a textured quad
+//! drawn through [`SpriteRenderer`] / [`SpriteTexture`]. The quad is
+//! **generated in the vertex shader** from `@builtin(vertex_index)`
+//! (unit quad centred on the origin, `-0.5..=0.5` positions, `0..=1`
+//! UVs, two triangles = 6 vertices), so sprite draws need no vertex
+//! or index buffers at all in v1; the caller supplies the model-view-
+//! projection (see [`sprite_mvp`] for a `Transform2` → `Mat4`
+//! conversion), a tint, and a UV rectangle (offset + size in `0..=1`
+//! texture space, for atlas sub-rects). The pipeline has the same
+//! checked-compilation + magenta-fallback contract as the mesh
+//! pipelines ([`SPRITE_WGSL`] / [`SPRITE_FALLBACK_WGSL`], whose I/O
+//! matches the shader-generated quad). Known v1 limitations: no
+//! batching (one uniform buffer + bind group is created per draw),
+//! no mipmaps (single-level `Rgba8UnormSrgb` textures, linear
+//! filtering without mip sampling), `REPLACE` blending (tint alpha
+//! is written, not alpha-blended), and each [`SpriteRenderer::draw_sprite`]
+//! begins its own `Clear(CLEAR_COLOR)` pass like [`draw_mesh`].
+//!
 //! Shader validation / fallback (spec §7, Phase 1 gate slice): every
 //! pipeline is built from a shader module compiled through
 //! `compile_shader_checked`, which merges **both** wgpu diagnostic
@@ -109,6 +127,9 @@ use dabi_platform::GpuDevice;
 
 /// Re-exported `glam` matrix type (via `dabi_math`), used for the `MVP`.
 pub use dabi_math::Mat4;
+/// Re-exported 2D transform (via `dabi_math`), converted to a sprite
+/// `MVP` by [`sprite_mvp`].
+pub use dabi_math::Transform2;
 
 /// Dark-blue clear color, matching the `dabi_platform` clear-window demo.
 ///
@@ -146,6 +167,11 @@ pub enum RenderError {
     /// GPU readback (submit / poll / map / unpack) failed.
     #[error("readback failed: {0}")]
     ReadbackFailed(String),
+    /// A sprite texture cannot be created from the given inputs
+    /// (zero dimensions, a size that overflows, or an RGBA byte
+    /// length that is not exactly `width * height * 4`).
+    #[error("invalid texture: {0}")]
+    InvalidTexture(&'static str),
 }
 
 /// A tightly packed RGBA8 image produced by
@@ -539,6 +565,129 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 }
 ";
 
+/// The sprite uniform block: `mvp` (column-major, as WGSL
+/// `mat4x4<f32>` expects) followed by `tint` and `uv_rect`
+/// (`offset_xy`, `size_xy` in `0..=1` texture space). 96 bytes total.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct SpriteUniforms {
+    mvp: [f32; 16],
+    tint: [f32; 4],
+    uv_rect: [f32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<SpriteUniforms>() == 96);
+
+/// `min_binding_size` for the sprite uniform entry (96 bytes,
+/// asserted above).
+const SPRITE_UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(96) {
+    Some(size) => size,
+    None => NonZeroU64::MIN,
+};
+
+/// Embedded `WGSL` for the 2D sprite pipeline.
+///
+/// The quad is generated in the vertex stage from
+/// `@builtin(vertex_index)`: six vertices (two triangles) with
+/// positions in `-0.5..=0.5` (centred on the origin, unit size) and
+/// UVs in `0..=1`, where UV `(0, 0)` is the texture's first uploaded
+/// row (top-left of the image) mapped to the quad's `+Y` edge, so an
+/// axis-aligned sprite appears upright. There are deliberately **no
+/// vertex inputs** (`@location` attributes): sprite draws need no
+/// vertex/index buffers in v1. Bindings: `@group(0) @binding(0)`
+/// uniforms (`mvp`/`tint`/`uv_rect`), `@binding(1)` sampled texture,
+/// `@binding(2)` filtering sampler. The fragment stage samples
+/// `uv_rect.xy + uv * uv_rect.zw` and multiplies by `tint` (both
+/// operands are in linear space: the `Rgba8UnormSrgb` texture
+/// decodes on sample and an `Rgba8UnormSrgb` target re-encodes, so a
+/// `0.5` tint factor lands at sRGB `~0.735`, not byte `0.5`).
+/// Validated by `compile_shader_checked` via
+/// [`create_sprite_pipeline_from`]; on error the magenta
+/// [`SPRITE_FALLBACK_WGSL`] pipeline is used instead.
+pub const SPRITE_WGSL: &str = r"
+struct Uniforms {
+    mvp: mat4x4<f32>,
+    tint: vec4<f32>,
+    uv_rect: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+    let positions = array<vec2<f32>, 6>(
+        vec2<f32>(-0.5, 0.5), vec2<f32>(0.5, 0.5), vec2<f32>(-0.5, -0.5),
+        vec2<f32>(0.5, 0.5), vec2<f32>(0.5, -0.5), vec2<f32>(-0.5, -0.5),
+    );
+    let uvs = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
+    );
+    var out: VertexOutput;
+    out.position = uniforms.mvp * vec4<f32>(positions[vertex_index], 0.0, 1.0);
+    out.uv = uvs[vertex_index];
+    return out;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let uv = uniforms.uv_rect.xy + input.uv * uniforms.uv_rect.zw;
+    return textureSample(tex, samp, uv) * uniforms.tint;
+}
+";
+
+/// Magenta fallback for the sprite pipeline: same shader-generated
+/// quad and same `@group(0)` bindings as [`SPRITE_WGSL`] (the
+/// texture/sampler are declared but unused, so the fallback can be
+/// fed the sprite bind groups without a layout mismatch); the
+/// fragment stage outputs opaque magenta. Used only when the sprite
+/// candidate failed validation (see
+/// `build_sprite_pipeline_with_fallback`).
+pub const SPRITE_FALLBACK_WGSL: &str = r"
+struct Uniforms {
+    mvp: mat4x4<f32>,
+    tint: vec4<f32>,
+    uv_rect: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+    let positions = array<vec2<f32>, 6>(
+        vec2<f32>(-0.5, 0.5), vec2<f32>(0.5, 0.5), vec2<f32>(-0.5, -0.5),
+        vec2<f32>(0.5, 0.5), vec2<f32>(0.5, -0.5), vec2<f32>(-0.5, -0.5),
+    );
+    let uvs = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
+    );
+    var out: VertexOutput;
+    out.position = uniforms.mvp * vec4<f32>(positions[vertex_index], 0.0, 1.0);
+    out.uv = uvs[vertex_index];
+    return out;
+}
+
+@fragment
+fn fs_main(_input: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 1.0, 1.0);
+}
+";
+
 /// Aligns `width * 4` up to a multiple of
 /// `COPY_BYTES_PER_ROW_ALIGNMENT` (256 bytes), the required
 /// `bytes_per_row` granularity for texture-to-buffer copies.
@@ -722,6 +871,15 @@ struct DrawData {
 /// embedded [`SHADER_WGSL`] (or [`FALLBACK_WGSL`] on validation
 /// failure) and the one [`Uniforms`] layout.
 struct MeshPipeline {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+}
+
+/// The shared sprite pipeline plus its three-entry bind-group layout
+/// (mirrors [`MeshPipeline`]): built once by [`SpriteRenderer`] and
+/// reused by every sprite draw (only the uniform buffer and bind
+/// group are per-draw in v1, and the quad needs no vertex buffers).
+struct SpritePipeline {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
 }
@@ -1006,6 +1164,142 @@ pub(crate) fn build_skinned_pipeline_with_fallback(
     (fallback_pipeline, diagnostics, true)
 }
 
+/// Builds the sprite pipeline for `format` from `wgsl`, without any
+/// fallback substitution (sprite counterpart of
+/// [`create_mesh_pipeline_from`]): same checked-compilation contract
+/// (shader compilation info + validation scope around module and
+/// pipeline creation), a three-entry bind-group layout
+/// (`@binding(0)` uniforms vertex+fragment, `@binding(1)` sampled
+/// float texture filterable, `@binding(2)` filtering sampler, both
+/// fragment-only), and **no vertex buffers** — the vertex stage
+/// generates the quad from `@builtin(vertex_index)`.
+pub(crate) fn create_sprite_pipeline_from(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    wgsl: &str,
+) -> (SpritePipeline, ShaderDiagnostics) {
+    let (shader, mut diagnostics) = compile_shader_checked(device, wgsl);
+
+    let entries = [
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: Some(SPRITE_UNIFORM_BUFFER_SIZE),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+    ];
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("dabi sprite layout"),
+        entries: &entries,
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("dabi sprite layout"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+
+    let pipeline_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("dabi sprite pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        // Triangle list; cull_mode None like the mesh pipelines so
+        // the shader-generated quad cannot be wound away by a
+        // mirrored caller MVP. No depth attachment/stencil.
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                // v1: REPLACE (no alpha blending yet); the tint
+                // alpha is written to the target as-is.
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    match poll_future_blocking(device, pipeline_scope.pop()) {
+        Some(Some(error)) => {
+            diagnostics
+                .errors
+                .push(format!("pipeline validation error: {error}"));
+        }
+        Some(None) => {}
+        None => diagnostics.errors.push(
+            "pipeline validation error scope could not be resolved on this backend".to_owned(),
+        ),
+    }
+
+    (
+        SpritePipeline {
+            pipeline,
+            bind_group_layout,
+        },
+        diagnostics,
+    )
+}
+
+/// Builds the sprite pipeline for `wgsl`, substituting the magenta
+/// [`SPRITE_FALLBACK_WGSL`] pipeline when the candidate fails
+/// validation. Same contract as [`build_pipeline_with_fallback`],
+/// except the fallback declares the same shader-generated quad and
+/// texture/sampler bindings (declared but unused), so it can be fed
+/// the sprite bind groups without a layout mismatch. `pub(crate)`
+/// so the fallback path stays testable with injected bad `WGSL`
+/// (the mesh builders' pattern).
+pub(crate) fn build_sprite_pipeline_with_fallback(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    wgsl: &str,
+) -> (SpritePipeline, ShaderDiagnostics, bool) {
+    let (pipeline, diagnostics) = create_sprite_pipeline_from(device, format, wgsl);
+    if !diagnostics.has_errors() {
+        return (pipeline, diagnostics, false);
+    }
+    let (fallback_pipeline, fallback_diagnostics) =
+        create_sprite_pipeline_from(device, format, SPRITE_FALLBACK_WGSL);
+    let mut diagnostics = diagnostics;
+    diagnostics.errors.extend(fallback_diagnostics.errors);
+    diagnostics.warnings.extend(fallback_diagnostics.warnings);
+    (fallback_pipeline, diagnostics, true)
+}
+
 fn upload_buffer(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1170,6 +1464,182 @@ fn prepare_skinned_draw(
     })
 }
 
+/// Validates an offscreen target size against the device limits
+/// (non-zero, within `max_texture_dimension_2d`, padded readback
+/// size must not overflow). Shared by [`OffscreenRenderer`] and
+/// [`SpriteRenderer`] so both reject exactly the same sizes.
+fn validate_image_size(device: &wgpu::Device, width: u32, height: u32) -> Result<(), RenderError> {
+    let invalid = || RenderError::InvalidSize { width, height };
+    if width == 0 || height == 0 {
+        return Err(invalid());
+    }
+    let limits = device.limits();
+    if width > limits.max_texture_dimension_2d || height > limits.max_texture_dimension_2d {
+        return Err(invalid());
+    }
+    // The padded readback size must not overflow either.
+    let padded = aligned_bytes_per_row(width)
+        .and_then(|bytes| u64::from(bytes).checked_mul(u64::from(height)));
+    if padded.is_none() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Maps `buffer` synchronously and unpacks it into tight-packed
+/// RGBA rows of `width * height * 4` bytes (row padding from the
+/// GPU copy removed). The shared readback tail of the offscreen
+/// mesh path and the sprite path; extracted verbatim from the
+/// original `OffscreenRenderer::readback` body so the mesh renders
+/// (and the golden baseline) are byte-identical.
+fn readback_buffer(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, RenderError> {
+    let (sender, receiver) = mpsc::channel::<Result<(), wgpu::BufferAsyncError>>();
+    buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+        let _ = sender.send(result);
+    });
+    loop {
+        match receiver.try_recv() {
+            Ok(Ok(())) => break,
+            Ok(Err(error)) => {
+                return Err(RenderError::ReadbackFailed(format!(
+                    "buffer mapping failed: {error}"
+                )));
+            }
+            Err(TryRecvError::Empty) => {
+                device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .map_err(|error| {
+                        RenderError::ReadbackFailed(format!(
+                            "device poll failed while waiting for readback: {error}"
+                        ))
+                    })?;
+            }
+            Err(TryRecvError::Disconnected) => {
+                return Err(RenderError::ReadbackFailed(
+                    "readback callback channel disconnected".to_owned(),
+                ));
+            }
+        }
+    }
+
+    let width_usize = usize::try_from(width)
+        .map_err(|_| RenderError::ReadbackFailed("image width overflow".to_owned()))?;
+    let height_usize = usize::try_from(height)
+        .map_err(|_| RenderError::ReadbackFailed("image height overflow".to_owned()))?;
+    let bytes_per_row = aligned_bytes_per_row(width)
+        .ok_or_else(|| RenderError::ReadbackFailed("aligned bytes-per-row overflow".to_owned()))?;
+    let padded_row = usize::try_from(bytes_per_row)
+        .map_err(|_| RenderError::ReadbackFailed("aligned bytes-per-row overflow".to_owned()))?;
+    let row_bytes = width_usize
+        .checked_mul(4)
+        .ok_or_else(|| RenderError::ReadbackFailed("row size overflow".to_owned()))?;
+
+    let view = buffer.get_mapped_range(..).map_err(|error| {
+        RenderError::ReadbackFailed(format!("mapped range unavailable: {error:?}"))
+    })?;
+    let capacity = row_bytes
+        .checked_mul(height_usize)
+        .ok_or_else(|| RenderError::ReadbackFailed("image size overflow".to_owned()));
+    let capacity = match capacity {
+        Ok(capacity) => capacity,
+        Err(error) => {
+            drop(view);
+            buffer.unmap();
+            return Err(error);
+        }
+    };
+    let mut rgba = Vec::with_capacity(capacity);
+    let rows = view
+        .chunks(padded_row)
+        .take(height_usize)
+        .map(|row| row.get(..row_bytes))
+        .collect::<Option<Vec<&[u8]>>>();
+    let rows = match rows {
+        Some(rows) if rows.len() == height_usize => rows,
+        _ => {
+            drop(view);
+            buffer.unmap();
+            return Err(RenderError::ReadbackFailed(
+                "mapped readback shorter than padded image".to_owned(),
+            ));
+        }
+    };
+    for row in rows {
+        rgba.extend_from_slice(row);
+    }
+    drop(view);
+    buffer.unmap();
+    Ok(rgba)
+}
+
+/// Shared offscreen readback tail: appends the texture-to-buffer
+/// copy for `texture` (`width`x`height`) to `encoder`, submits it
+/// on `queue`, maps the readback buffer and returns the
+/// tight-packed image. Used by the mesh offscreen path
+/// (`render_draw_to_image`) and by [`SpriteRenderer::render_sprite`]
+/// so both produce their bytes through the exact same copy
+/// parameters (256-byte-aligned rows, tight unpack above).
+///
+/// Callers must have validated the size ([`validate_image_size`])
+/// and finished recording their render pass into `encoder` before
+/// calling; this helper submits the finished command buffer.
+fn readback_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mut encoder: wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> Result<RenderedImage, RenderError> {
+    let bytes_per_row =
+        aligned_bytes_per_row(width).ok_or(RenderError::InvalidSize { width, height })?;
+    let padded_size = u64::from(bytes_per_row)
+        .checked_mul(u64::from(height))
+        .ok_or(RenderError::InvalidSize { width, height })?;
+
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("dabi readback"),
+        size: padded_size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(std::iter::once(encoder.finish()));
+
+    let rgba = readback_buffer(device, &readback, width, height)?;
+    Ok(RenderedImage {
+        width,
+        height,
+        rgba,
+    })
+}
+
 /// Offscreen renderer holding one lambert-lite pipeline.
 ///
 /// Created from a [`GpuDevice`]; the `wgpu` device/queue handles are
@@ -1264,21 +1734,7 @@ impl OffscreenRenderer {
     }
 
     fn validate_size(&self, width: u32, height: u32) -> Result<(), RenderError> {
-        let invalid = || RenderError::InvalidSize { width, height };
-        if width == 0 || height == 0 {
-            return Err(invalid());
-        }
-        let limits = self.device.limits();
-        if width > limits.max_texture_dimension_2d || height > limits.max_texture_dimension_2d {
-            return Err(invalid());
-        }
-        // The padded readback size must not overflow either.
-        let padded = aligned_bytes_per_row(width)
-            .and_then(|bytes| u64::from(bytes).checked_mul(u64::from(height)));
-        if padded.is_none() {
-            return Err(invalid());
-        }
-        Ok(())
+        validate_image_size(&self.device, width, height)
     }
 
     fn prepare_draw(
@@ -1320,18 +1776,39 @@ impl OffscreenRenderer {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn encode_and_submit(
+    /// Shared offscreen tail of [`Self::render_mesh`] and
+    /// [`Self::render_mesh_skinned`]: renders `draw` (or a clear-only
+    /// pass when `None`) with `pipeline` into a fresh target, copies
+    /// it back, and returns the tight-packed image. Callers validate
+    /// size (and mesh) before calling.
+    fn render_draw_to_image(
         &self,
         pipeline: &wgpu::RenderPipeline,
-        view: &wgpu::TextureView,
         draw: Option<&DrawData>,
-        output: &wgpu::Texture,
-        readback: &wgpu::Buffer,
-        bytes_per_row: u32,
         width: u32,
         height: u32,
-    ) {
+    ) -> Result<RenderedImage, RenderError> {
+        let output = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dabi offscreen target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TARGET_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = output.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Same recording order as before the `readback_texture`
+        // extraction (render pass, then texture-to-buffer copy in
+        // the same encoder, then submit), so mesh renders are
+        // byte-identical; only the readback-buffer creation moved
+        // into the shared helper.
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1341,7 +1818,7 @@ impl OffscreenRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("dabi offscreen pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
+                    view: &view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1362,175 +1839,8 @@ impl OffscreenRenderer {
                 pass.draw_indexed(0..draw.index_count, 0, 0..1);
             }
         }
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: output,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.queue.submit(std::iter::once(encoder.finish()));
-    }
 
-    fn readback(
-        &self,
-        buffer: &wgpu::Buffer,
-        width: u32,
-        height: u32,
-    ) -> Result<Vec<u8>, RenderError> {
-        let (sender, receiver) = mpsc::channel::<Result<(), wgpu::BufferAsyncError>>();
-        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
-            let _ = sender.send(result);
-        });
-        loop {
-            match receiver.try_recv() {
-                Ok(Ok(())) => break,
-                Ok(Err(error)) => {
-                    return Err(RenderError::ReadbackFailed(format!(
-                        "buffer mapping failed: {error}"
-                    )));
-                }
-                Err(TryRecvError::Empty) => {
-                    self.device
-                        .poll(wgpu::PollType::wait_indefinitely())
-                        .map_err(|error| {
-                            RenderError::ReadbackFailed(format!(
-                                "device poll failed while waiting for readback: {error}"
-                            ))
-                        })?;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    return Err(RenderError::ReadbackFailed(
-                        "readback callback channel disconnected".to_owned(),
-                    ));
-                }
-            }
-        }
-
-        let width_usize = usize::try_from(width)
-            .map_err(|_| RenderError::ReadbackFailed("image width overflow".to_owned()))?;
-        let height_usize = usize::try_from(height)
-            .map_err(|_| RenderError::ReadbackFailed("image height overflow".to_owned()))?;
-        let bytes_per_row = aligned_bytes_per_row(width).ok_or_else(|| {
-            RenderError::ReadbackFailed("aligned bytes-per-row overflow".to_owned())
-        })?;
-        let padded_row = usize::try_from(bytes_per_row).map_err(|_| {
-            RenderError::ReadbackFailed("aligned bytes-per-row overflow".to_owned())
-        })?;
-        let row_bytes = width_usize
-            .checked_mul(4)
-            .ok_or_else(|| RenderError::ReadbackFailed("row size overflow".to_owned()))?;
-
-        let view = buffer.get_mapped_range(..).map_err(|error| {
-            RenderError::ReadbackFailed(format!("mapped range unavailable: {error:?}"))
-        })?;
-        let capacity = row_bytes
-            .checked_mul(height_usize)
-            .ok_or_else(|| RenderError::ReadbackFailed("image size overflow".to_owned()));
-        let capacity = match capacity {
-            Ok(capacity) => capacity,
-            Err(error) => {
-                drop(view);
-                buffer.unmap();
-                return Err(error);
-            }
-        };
-        let mut rgba = Vec::with_capacity(capacity);
-        let rows = view
-            .chunks(padded_row)
-            .take(height_usize)
-            .map(|row| row.get(..row_bytes))
-            .collect::<Option<Vec<&[u8]>>>();
-        let rows = match rows {
-            Some(rows) if rows.len() == height_usize => rows,
-            _ => {
-                drop(view);
-                buffer.unmap();
-                return Err(RenderError::ReadbackFailed(
-                    "mapped readback shorter than padded image".to_owned(),
-                ));
-            }
-        };
-        for row in rows {
-            rgba.extend_from_slice(row);
-        }
-        drop(view);
-        buffer.unmap();
-        Ok(rgba)
-    }
-
-    /// Shared offscreen tail of [`Self::render_mesh`] and
-    /// [`Self::render_mesh_skinned`]: renders `draw` (or a clear-only
-    /// pass when `None`) with `pipeline` into a fresh target, copies
-    /// it back, and returns the tight-packed image. Callers validate
-    /// size (and mesh) before calling.
-    fn render_draw_to_image(
-        &self,
-        pipeline: &wgpu::RenderPipeline,
-        draw: Option<&DrawData>,
-        width: u32,
-        height: u32,
-    ) -> Result<RenderedImage, RenderError> {
-        let bytes_per_row =
-            aligned_bytes_per_row(width).ok_or(RenderError::InvalidSize { width, height })?;
-        let padded_size = u64::from(bytes_per_row)
-            .checked_mul(u64::from(height))
-            .ok_or(RenderError::InvalidSize { width, height })?;
-
-        let output = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("dabi offscreen target"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: TARGET_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = output.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("dabi readback"),
-            size: padded_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        self.encode_and_submit(
-            pipeline,
-            &view,
-            draw,
-            &output,
-            &readback,
-            bytes_per_row,
-            width,
-            height,
-        );
-
-        let rgba = self.readback(&readback, width, height)?;
-        Ok(RenderedImage {
-            width,
-            height,
-            rgba,
-        })
+        readback_texture(&self.device, &self.queue, encoder, &output, width, height)
     }
 
     /// Renders `mesh` offscreen and reads the result back on the CPU.
@@ -1740,6 +2050,398 @@ impl OffscreenRenderer {
         self.queue.submit(std::iter::once(encoder.finish()));
 
         Ok(texture)
+    }
+}
+
+/// A single-level RGBA8 sprite texture uploaded to the GPU.
+///
+/// Created by [`SpriteTexture::from_rgba8`]: an `Rgba8UnormSrgb`
+/// texture (single mip level in v1 — no mip chain is uploaded, so
+/// the linear-filtering sampler minifies by bilinear filtering of
+/// level 0 only) with a default texture view and a filtering
+/// sampler (`Linear` mag/min, `ClampToEdge` on all axes). Row 0 of
+/// `rgba` is the top row of the image (texture `v = 0`), matching
+/// the sprite quad's UV assignment in [`SPRITE_WGSL`].
+#[derive(Debug)]
+pub struct SpriteTexture {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    /// Texture width in pixels.
+    pub width: u32,
+    /// Texture height in pixels.
+    pub height: u32,
+}
+
+impl SpriteTexture {
+    /// Uploads tight-packed RGBA8 `rgba` (`width * height * 4`
+    /// bytes, row 0 = top row) into a new GPU texture on `device`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderError::InvalidTexture`] when `width` or
+    /// `height` is zero, when the expected byte length overflows,
+    /// or when `rgba.len() != width * height * 4` — all validated
+    /// on the CPU before any GPU resource is created. The texture
+    /// has exactly one mip level; `queue.write_texture` uploads
+    /// the single level at the origin.
+    pub fn from_rgba8(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<Self, RenderError> {
+        if width == 0 || height == 0 {
+            return Err(RenderError::InvalidTexture(
+                "texture dimensions must be non-zero",
+            ));
+        }
+        let expected = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(RenderError::InvalidTexture(
+                "texture size overflows addressable memory",
+            ))?;
+        if rgba.len() != expected {
+            return Err(RenderError::InvalidTexture(
+                "rgba length must equal width * height * 4",
+            ));
+        }
+        let row_bytes = width.checked_mul(4).ok_or(RenderError::InvalidTexture(
+            "texture row size overflows u32",
+        ))?;
+
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dabi sprite texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("dabi sprite sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        // wgpu 30.0.2 names (registry source `queue.rs` /
+        // `wgpu-types/src/texture.rs`): `TexelCopyTextureInfo` /
+        // `TexelCopyBufferLayout`; `write_texture` has no
+        // 256-byte row alignment requirement (unlike
+        // `copy_texture_to_buffer`), so tight rows are fine.
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(Self {
+            texture,
+            view,
+            sampler,
+            width,
+            height,
+        })
+    }
+
+    /// The texture view bound at `@group(0) @binding(1)` when the
+    /// texture is drawn.
+    #[must_use]
+    pub fn view(&self) -> &wgpu::TextureView {
+        &self.view
+    }
+
+    /// The filtering sampler bound at `@group(0) @binding(2)`.
+    #[must_use]
+    pub fn sampler(&self) -> &wgpu::Sampler {
+        &self.sampler
+    }
+
+    /// The underlying GPU texture.
+    #[must_use]
+    pub fn texture(&self) -> &wgpu::Texture {
+        &self.texture
+    }
+}
+
+/// Converts a 2D [`Transform2`] into the `Mat4` `MVP` a sprite draw
+/// expects: the `Transform2` affine `Mat3` embedded in 4D with
+/// `z = 0` and `w = 1` rows/columns (the sprite quad lives in the
+/// `z = 0` plane, positions `-0.5..=0.5`; any projection the caller
+/// needs is composed into the result by the caller, e.g.
+/// `projection * sprite_mvp(&transform)`).
+///
+/// For a homogeneous point `p`, `sprite_mvp(t) * (p, 0, 1)` has
+/// `(x, y) == t.transform_point(p)` and `z == 0`, `w == 1`.
+#[must_use]
+pub fn sprite_mvp(transform2: &Transform2) -> Mat4 {
+    let cols = transform2.to_matrix().to_cols_array();
+    Mat4::from_cols_array(&[
+        cols[0], cols[1], 0.0, 0.0, cols[3], cols[4], 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, cols[6],
+        cols[7], 0.0, 1.0,
+    ])
+}
+
+/// 2D sprite renderer holding one sprite pipeline.
+///
+/// The `wgpu` device/queue handles are cloned at construction
+/// (like [`OffscreenRenderer::new_from_handles`]), so the
+/// originating handles may be dropped afterwards; the pipeline is
+/// built once with checked compilation + magenta fallback, and
+/// only the uniform buffer and bind group are created per draw in
+/// v1 (no batching yet — see the crate-level sprite notes). The
+/// quad itself is shader-generated, so draws need no vertex
+/// buffers.
+pub struct SpriteRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    format: wgpu::TextureFormat,
+    pipeline: SpritePipeline,
+    used_fallback_shader: bool,
+    shader_diagnostics: ShaderDiagnostics,
+}
+
+impl SpriteRenderer {
+    /// Creates the renderer for the offscreen [`TARGET_FORMAT`]
+    /// (`Rgba8UnormSrgb`) from raw `wgpu` handles (cloned), for
+    /// hosts that own a `Device`/`Queue` pair directly. Use
+    /// [`Self::new_for_format`] for a window surface format.
+    #[must_use]
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        Self::new_for_format(device, queue, TARGET_FORMAT)
+    }
+
+    /// Creates the renderer and its sprite pipeline for target
+    /// `format` (must match the views passed to
+    /// [`Self::draw_sprite`]; a mismatch is a `wgpu` validation
+    /// error at submit time, not a returned error). The pipeline
+    /// comes from `build_sprite_pipeline_with_fallback` over the
+    /// embedded [`SPRITE_WGSL`]; if it ever failed validation the
+    /// magenta [`SPRITE_FALLBACK_WGSL`] pipeline would be used and
+    /// observable via [`Self::shader_fallback_active`] /
+    /// [`Self::shader_diagnostics`].
+    #[must_use]
+    pub fn new_for_format(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        let device = device.clone();
+        let queue = queue.clone();
+        let (pipeline, shader_diagnostics, used_fallback_shader) =
+            build_sprite_pipeline_with_fallback(&device, format, SPRITE_WGSL);
+        Self {
+            device,
+            queue,
+            format,
+            pipeline,
+            used_fallback_shader,
+            shader_diagnostics,
+        }
+    }
+
+    /// `true` when this renderer's pipeline is the magenta
+    /// fallback because the real sprite shader failed validation
+    /// at creation time.
+    #[must_use]
+    pub fn shader_fallback_active(&self) -> bool {
+        self.used_fallback_shader
+    }
+
+    /// Alias of [`Self::shader_fallback_active`].
+    #[must_use]
+    pub fn fallback_active(&self) -> bool {
+        self.shader_fallback_active()
+    }
+
+    /// Diagnostics from compiling this renderer's sprite shader.
+    /// Never hidden by fallback: when magenta is active these
+    /// carry the candidate's errors/warnings.
+    #[must_use]
+    pub fn shader_diagnostics(&self) -> &ShaderDiagnostics {
+        &self.shader_diagnostics
+    }
+
+    /// Alias of [`Self::shader_diagnostics`].
+    #[must_use]
+    pub fn diagnostics(&self) -> &ShaderDiagnostics {
+        self.shader_diagnostics()
+    }
+
+    /// The render-target format this renderer's pipeline was
+    /// built for.
+    #[must_use]
+    pub fn target_format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    /// Records one textured sprite draw into the caller-supplied
+    /// `encoder` for the target `view` (does not submit).
+    ///
+    /// The pass begins with `LoadOp::Clear(CLEAR_COLOR)` /
+    /// `StoreOp::Store` (like [`draw_mesh`]), so repeated calls
+    /// into one encoder clear between sprites — multi-sprite
+    /// passes without clearing are later batching work. There is
+    /// no depth attachment; draw order alone resolves overlap.
+    ///
+    /// * `view`'s format must equal [`Self::target_format`].
+    /// * `texture` must have been created on the same device as
+    ///   this renderer (binding a foreign-device texture is a
+    ///   `wgpu` validation error at submit time).
+    /// * `mvp` transforms the unit quad (`-0.5..=0.5`, centred on
+    ///   the origin) into clip space — compose projections
+    ///   yourself, e.g. via [`sprite_mvp`]. `tint` multiplies the
+    ///   sampled texels (linear space). `uv_rect` is
+    ///   `[offset_x, offset_y, size_x, size_y]` in `0..=1` texture
+    ///   space. Non-finite components are the caller's
+    ///   responsibility (like `mvp`/`base_color` in [`draw_mesh`]).
+    /// * Cost: one uniform buffer upload and one bind group are
+    ///   created per call (the pipeline is reused); no vertex
+    ///   buffers exist to upload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_sprite(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        texture: &SpriteTexture,
+        mvp: Mat4,
+        tint: [f32; 4],
+        uv_rect: [f32; 4],
+    ) -> Result<(), RenderError> {
+        let uniforms = SpriteUniforms {
+            mvp: mvp.to_cols_array(),
+            tint,
+            uv_rect,
+        };
+        let uniform_buffer = upload_buffer(
+            &self.device,
+            &self.queue,
+            "dabi sprite uniforms",
+            bytemuck::bytes_of(&uniforms),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("dabi sprite bind group"),
+            layout: &self.pipeline.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &uniform_buffer,
+                        offset: 0,
+                        size: Some(SPRITE_UNIFORM_BUFFER_SIZE),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(texture.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(texture.sampler()),
+                },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dabi sprite pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            // Shader-generated quad: 6 vertices, 1 instance, no
+            // vertex buffers bound (the pipeline declares none).
+            pass.draw(0..6, 0..1);
+        }
+        Ok(())
+    }
+
+    /// Renders one sprite offscreen and reads the result back on
+    /// the CPU (synchronous convenience over [`Self::draw_sprite`]
+    /// plus the shared [`readback_texture`] tail — the same tail
+    /// `render_mesh` uses).
+    ///
+    /// `width`/`height` are target pixels (validated as in
+    /// `render_mesh`: non-zero and within device limits, else
+    /// [`RenderError::InvalidSize`]). The offscreen target uses
+    /// this renderer's [`Self::target_format`]; readback assumes a
+    /// 4-byte-per-pixel format like the default `Rgba8UnormSrgb`.
+    /// A degenerate `mvp` (e.g. all zeros) draws nothing and
+    /// yields a pure [`CLEAR_COLOR`] image.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_sprite(
+        &self,
+        texture: &SpriteTexture,
+        mvp: Mat4,
+        tint: [f32; 4],
+        uv_rect: [f32; 4],
+        width: u32,
+        height: u32,
+    ) -> Result<RenderedImage, RenderError> {
+        validate_image_size(&self.device, width, height)?;
+
+        let output = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dabi sprite offscreen target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = output.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("dabi sprite offscreen encoder"),
+            });
+        self.draw_sprite(&mut encoder, &view, texture, mvp, tint, uv_rect)?;
+
+        readback_texture(&self.device, &self.queue, encoder, &output, width, height)
     }
 }
 
@@ -2238,8 +2940,7 @@ mod tests {
             },
         );
         queue.submit(std::iter::once(encoder.finish()));
-        let renderer = OffscreenRenderer::new(gpu);
-        let rgba = renderer.readback(&readback, 64, 64).expect("readback");
+        let rgba = readback_buffer(gpu.device(), &readback, 64, 64).expect("readback");
         RenderedImage {
             width: 64,
             height: 64,
@@ -2469,8 +3170,7 @@ mod tests {
             },
         );
         queue.submit(std::iter::once(encoder.finish()));
-        let renderer = OffscreenRenderer::new(gpu);
-        let rgba = renderer.readback(&readback, 64, 64).expect("readback");
+        let rgba = readback_buffer(gpu.device(), &readback, 64, 64).expect("readback");
         RenderedImage {
             width: 64,
             height: 64,
@@ -2691,6 +3391,129 @@ mod tests {
     }
 
     #[test]
+    fn sprite_wgsl_generates_quad_without_vertex_inputs() {
+        for wgsl in [SPRITE_WGSL, SPRITE_FALLBACK_WGSL] {
+            assert!(wgsl.contains("@builtin(vertex_index)"), "{wgsl}");
+            assert!(wgsl.contains("array<vec2<f32>, 6>"), "{wgsl}");
+            assert!(
+                wgsl.contains("var tex: texture_2d<f32>"),
+                "sprite WGSL must declare the sampled texture: {wgsl}"
+            );
+            assert!(
+                wgsl.contains("var samp: sampler"),
+                "sprite WGSL must declare the sampler: {wgsl}"
+            );
+            // No mesh-style vertex attributes: the quad is
+            // shader-generated, so no vertex buffers are bound.
+            assert!(!wgsl.contains("@location(0) position"), "{wgsl}");
+        }
+        assert!(SPRITE_WGSL.contains("textureSample(tex, samp, uv)"));
+        assert!(SPRITE_FALLBACK_WGSL.contains("vec4<f32>(1.0, 0.0, 1.0, 1.0)"));
+    }
+
+    #[test]
+    fn sprite_mvp_matches_transform2_points() {
+        use dabi_math::{Vec2, Vec3};
+        let transform = Transform2 {
+            translation: Vec2::new(10.0, -3.0),
+            rotation: core::f32::consts::FRAC_PI_2,
+            scale: Vec2::new(2.0, 0.5),
+        };
+        let mvp = sprite_mvp(&transform);
+        for point in [
+            Vec2::ZERO,
+            Vec2::ONE,
+            Vec2::new(-0.5, 0.5),
+            Vec2::new(3.0, -2.0),
+        ] {
+            let expected = transform.transform_point(point);
+            let actual = mvp.transform_point3(Vec3::new(point.x, point.y, 0.0));
+            assert!(
+                (actual.x - expected.x).abs() <= 1e-5 && (actual.y - expected.y).abs() <= 1e-5,
+                "sprite_mvp point {point:?}: actual ({}, {}), expected {expected:?}",
+                actual.x,
+                actual.y
+            );
+            assert_eq!(actual.z, 0.0);
+        }
+        assert_eq!(sprite_mvp(&Transform2::IDENTITY), Mat4::IDENTITY);
+    }
+
+    #[test]
+    fn sprite_good_wgsl_builds_without_fallback() {
+        let Some(gpu) = request_test_gpu() else {
+            return;
+        };
+        let (_pipeline, diagnostics, used_fallback) =
+            build_sprite_pipeline_with_fallback(gpu.device(), TARGET_FORMAT, SPRITE_WGSL);
+        eprintln!("good sprite WGSL diagnostics: {diagnostics:?}");
+        assert!(
+            !used_fallback,
+            "valid sprite WGSL must not use the fallback"
+        );
+        assert!(
+            !diagnostics.has_errors(),
+            "valid sprite WGSL reported errors: {:?}",
+            diagnostics.errors
+        );
+    }
+
+    #[test]
+    fn sprite_bad_wgsl_builds_fallback_and_renders_magenta() {
+        let Some(gpu) = request_test_gpu() else {
+            return;
+        };
+        let (pipeline, diagnostics, used_fallback) =
+            build_sprite_pipeline_with_fallback(gpu.device(), TARGET_FORMAT, BAD_WGSL);
+        eprintln!(
+            "injected bad sprite WGSL diagnostics — errors={:?} warnings={:?}",
+            diagnostics.errors, diagnostics.warnings
+        );
+        assert!(used_fallback, "invalid sprite WGSL must use the fallback");
+        assert!(
+            diagnostics.has_errors(),
+            "invalid sprite WGSL must produce error diagnostics"
+        );
+        // Render through the fallback pipeline (constructed
+        // directly: same-module test can set the private fields)
+        // to prove it draws the shader-generated quad in magenta.
+        let renderer = SpriteRenderer {
+            device: gpu.device().clone(),
+            queue: gpu.queue().clone(),
+            format: TARGET_FORMAT,
+            pipeline,
+            used_fallback_shader: used_fallback,
+            shader_diagnostics: diagnostics,
+        };
+        assert!(renderer.fallback_active());
+        let texture = SpriteTexture::from_rgba8(
+            gpu.device(),
+            gpu.queue(),
+            2,
+            2,
+            &[
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        )
+        .expect("fallback test texture");
+        let image = renderer
+            .render_sprite(
+                &texture,
+                Mat4::IDENTITY,
+                [1.0, 1.0, 1.0, 1.0],
+                [0.0, 0.0, 1.0, 1.0],
+                64,
+                64,
+            )
+            .expect("fallback sprite render");
+        assert_eq!(
+            image.pixel(32, 32),
+            Some([255, 0, 255, 255]),
+            "sprite fallback centre pixel must be opaque magenta"
+        );
+    }
+
+    #[test]
     fn error_display_is_non_empty() {
         let errors = [
             RenderError::InvalidMesh("bad mesh"),
@@ -2699,6 +3522,7 @@ mod tests {
                 height: 64,
             },
             RenderError::ReadbackFailed("boom".to_owned()),
+            RenderError::InvalidTexture("bad texture"),
         ];
         for error in &errors {
             let text = error.to_string();

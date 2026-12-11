@@ -150,7 +150,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | Editor PIE physics play (isolated, discard-on-stop) | VERIFIED (headless) | Box settle y=-6.9e-5 measured; KNOWN deviation: skinned PIE normalization cancels rigid delta (bind-pose joints) — fix queued |
 | Android APK (runtime cdylib, NativeActivity) | VERIFIED (emulator) | both ABIs signed/installed/launched on x86_64 AVD (-gpu host): rotating Box screencap diff 637,015 px/5s; arm64 via translation; swiftshader_indirect BLOCKED (host segfault on WGSL SPIR-V) |
 
-Workspace gate: 631 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Editor undo journal (translation + scene-replace, Ctrl+Z/Y) | VERIFIED (headless) | drag-session capture via egui drag_started/stopped; PIE interplay documented |
+| 2D sprite renderer (`SpriteTexture`/`SpriteRenderer` in dabi_render) | VERIFIED | 43 render tests, golden still byte-exact; tint is linear-space (187 not 127 — corrected with math in tests) |
+
+Workspace gate: 652 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -159,7 +162,7 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Editor undo journal (translation edits + scene replace, Undo/Redo UI) and
-2D sprite renderer in `dabi_render` (textured quads + texture upload) —
-parallel. GPU ASTC upload remains blocked (no ARM device; emulator
-translation only). Windowed runtime still needs user-desktop confirmation.
+`platformer_2d` sample (headless tile-physics sim + sprite window view) and
+editor project open (`.dabiproject` manifest → start scene) — parallel.
+GPU ASTC upload remains blocked (no ARM device; emulator translation only).
+Windowed runtime still needs user-desktop confirmation.

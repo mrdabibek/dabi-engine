@@ -18,7 +18,11 @@
 //!   roots from [`hierarchy_roots`], recursive collapsing rows, click
 //!   to select into [`EditorState::selected_node`]), **Inspector**
 //!   (the heading, the real adapter summary passed in from
-//!   `dabi_platform`, RGB sliders bound to
+//!   `dabi_platform`, an Undo/Redo button row bound to the bounded
+//!   undo journal in [`EditorState::journal`] (see the journal bullet
+//!   below; `Ctrl`/`Cmd`+`Z`, `Ctrl`/`Cmd`+`Shift`+`Z` and
+//!   `Ctrl`/`Cmd`+`Y` drive the same journal from
+//!   [`draw_editor_ui`]), RGB sliders bound to
 //!   [`EditorState::clear_color`], the frame counter, a working
 //!   "Reset clear color" button, and — for the selected node — its
 //!   name/mesh/rotation/scale read-only labels plus translation
@@ -43,6 +47,19 @@
 //!   (load-back of a saved scene, completing the editor save/load
 //!   loop), any other extension (including `.gltf` in this slice)
 //!   an `unsupported scene file extension` error.
+//! - [`UndoJournal`]: the v1 bounded undo/redo journal (spec §5's
+//!   "Undo/Redo is a user-facing journal … bounded history", sliced
+//!   to the two mutation kinds the editor has today — see
+//!   [`JournalEntry`]): Inspector translation drags (one entry per
+//!   drag session, captured by [`update_translation_edit_session`])
+//!   and whole-scene replacements via [`try_replace_model`] (full
+//!   before/after [`LoadedScene`] snapshots). The full typed
+//!   `CommandRegistry`/`CommandEnvelope`/`ValidationReport` model is
+//!   future work: v1 records each entry only after its mutation has
+//!   already committed (translation assignment / slot swap), so there
+//!   is no validate→stage→commit registry yet — the single
+//!   assignment/slot swap is the atomic commit at this granularity.
+//!   Saving does **not** clear the journal.
 //! - [`run_headless_smoke`]: one real egui frame on a real headless GPU
 //!   device (`Renderer::new` → `run_pass` → tessellate → texture upload →
 //!   render into an offscreen texture → submitted-work completion).
@@ -105,6 +122,16 @@
 //!   shown as disabled "(missing child #n)" labels, cycles as
 //!   "(cycle)", depth capped at [`HIERARCHY_MAX_DEPTH`]) even though
 //!   importers validate their output.
+//! - **Undo journal (v1 limits)**: only translation edits and whole
+//!   scene replacements are journaled (see [`JournalEntry`]); snapshot
+//!   memory is two full [`LoadedScene`] clones per replacement entry
+//!   retained up to [`DEFAULT_JOURNAL_LIMIT`] entries. A new record
+//!   clears the redo stack. An entry whose target vanished (no scene
+//!   loaded, node index out of range after a scene swap) is popped
+//!   and moved to the opposite stack as
+//!   [`JournalApplyResult::Skipped`] without changing anything.
+//!   There is no dirty-state tracking: undoing past a save does not
+//!   mark the scene modified, and saving does not clear the journal.
 //! - **Docking (real, in-memory only)**: [`EditorState::dock_state`]
 //!   starts as [`initial_dock_state`] — Viewport, Hierarchy, Inspector
 //!   and Assets as tabs of one leaf (Viewport active first); users can drag/split/undock
@@ -334,6 +361,21 @@ pub struct EditorState {
     /// tab. Cleared on a successful start, on Stop, and when the
     /// user clicks Play again.
     pub pie_error: Option<String>,
+    /// Bounded undo/redo journal (v1: translation edits + whole-scene
+    /// replacements, see [`JournalEntry`]). Lives here so every
+    /// mutation site (`try_replace_model`, Inspector sliders, the
+    /// Inspector Undo/Redo row, the keyboard shortcuts) shares one
+    /// journal without extra parameters; [`UndoJournal::record`]
+    /// clears the redo stack and evicts the oldest entry past the
+    /// limit. Saving does not clear it (documented v1 behavior).
+    pub journal: UndoJournal,
+    /// In-progress Inspector translation-drag session: the node and
+    /// its pre-drag translation captured when the drag began (see
+    /// [`update_translation_edit_session`] for the capture rules).
+    /// `None` between edits. Cleared (without recording) on scene
+    /// replacement, on undo/redo, when PIE disables the sliders, and
+    /// when the selected node changes mid-session.
+    pub translation_edit_session: Option<TranslationEditSession>,
 }
 
 /// Animation playback transport state. Pure data (seconds + indices);
@@ -392,6 +434,8 @@ impl EditorState {
             pie_wants_start: false,
             pie_wants_stop: false,
             pie_error: None,
+            journal: UndoJournal::new(),
+            translation_edit_session: None,
         }
     }
 
@@ -418,6 +462,59 @@ impl EditorState {
             g: f64::from(clamped_component(self.clear_color[1])),
             b: f64::from(clamped_component(self.clear_color[2])),
             a: 1.0,
+        }
+    }
+
+    /// Undo the newest journal entry against the loaded slot (the
+    /// Inspector Undo button and `Ctrl`/`Cmd`+`Z` call exactly this).
+    /// Any in-progress translation-drag session is discarded first,
+    /// so a drag already in flight cannot record a stale entry over
+    /// the undo. When the entry replaced the whole scene
+    /// ([`JournalApplyResult::AppliedSceneReplaced`]),
+    /// [`Self::model_generation`] bumps (wrapping) so the host
+    /// re-renders the viewport, the selection and save bookkeeping
+    /// clear (they described the other scene), and a running PIE
+    /// session requests its stop (it was built from the replaced
+    /// scene; the host drops it via [`handle_pie_requests`]). A
+    /// translation undo deliberately does **not** bump the
+    /// generation: the host's world-matrix snapshot comparison
+    /// already detects the translation change.
+    pub fn apply_undo(&mut self, loaded: &mut Option<LoadedScene>) -> JournalApplyResult {
+        self.translation_edit_session = None;
+        let result = self.journal.undo(loaded);
+        self.after_journal_apply(result);
+        result
+    }
+
+    /// Redo the newest undone journal entry (the Inspector Redo
+    /// button and `Ctrl`/`Cmd`+`Shift`+`Z` / `Ctrl`/`Cmd`+`Y` call
+    /// exactly this). Same session-discard and scene-replaced
+    /// bookkeeping as [`Self::apply_undo`].
+    pub fn apply_redo(&mut self, loaded: &mut Option<LoadedScene>) -> JournalApplyResult {
+        self.translation_edit_session = None;
+        let result = self.journal.redo(loaded);
+        self.after_journal_apply(result);
+        result
+    }
+
+    /// Post-apply bookkeeping for a whole-scene journal apply
+    /// (mirrors the successful-[`try_replace_model`] clears, plus the
+    /// generation bump): translation applies, skips, and empty
+    /// results leave generation/selection/bookkeeping untouched.
+    fn after_journal_apply(&mut self, result: JournalApplyResult) {
+        if result.replaced_scene() {
+            self.model_generation = self.model_generation.wrapping_add(1);
+            self.selected_node = None;
+            self.load_error = None;
+            self.save_error = None;
+            self.last_saved_path = None;
+            // PIE was built from the scene being swapped away:
+            // request its stop (the host drops the world after this
+            // UI pass, discarding it).
+            self.pie_wants_stop = self.pie_active;
+            self.pie_wants_start = false;
+            self.pie_active = false;
+            self.pie_error = None;
         }
     }
 }
@@ -1087,6 +1184,395 @@ impl LoadedScene {
     }
 }
 
+/// Default undo/redo history bound (total entries retained across
+/// both stacks — see [`UndoJournal`]): recording past it evicts the
+/// oldest undo entry. Spec §5 requires bounded history; 50 is the
+/// v1 bound.
+pub const DEFAULT_JOURNAL_LIMIT: usize = 50;
+
+/// One recorded editor mutation in the v1 undo journal (spec §5's
+/// user-facing journal, sliced to the two mutation kinds the editor
+/// has today; the full typed `CommandRegistry` is future work — see
+/// the crate docs). Entries are recorded only **after** the mutation
+/// committed (a finished slider drag, a successful slot swap), so
+/// undo/redo replay stored before/after values directly.
+#[derive(Debug, Clone)]
+pub enum JournalEntry {
+    /// One Inspector translation-drag session on `nodes[node]`:
+    /// `before` is the node's translation at drag start, `after` at
+    /// drag end (see [`update_translation_edit_session`]).
+    TranslationEdited {
+        /// Index into the loaded scene's `nodes`.
+        node: usize,
+        /// Translation before the edit.
+        before: [f32; 3],
+        /// Translation after the edit.
+        after: [f32; 3],
+    },
+    /// A whole-scene replacement ([`try_replace_model`] success):
+    /// full snapshots so undo restores the previous [`LoadedScene`]
+    /// and redo reapplies the replacement. `before` is `None` when
+    /// the slot was empty (undo then empties the slot). Memory (v1,
+    /// documented): two full scene clones per entry.
+    SceneReplaced {
+        /// Scene in the slot before the replacement (`None` = empty).
+        before: Option<Box<LoadedScene>>,
+        /// Scene the replacement installed.
+        after: Box<LoadedScene>,
+    },
+}
+
+/// Outcome of one [`UndoJournal::undo`] / [`UndoJournal::redo`] (or
+/// [`EditorState::apply_undo`] / [`EditorState::apply_redo`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalApplyResult {
+    /// Nothing to undo/redo (stack empty); nothing changed.
+    Empty,
+    /// A translation entry was applied; no generation bump needed
+    /// (the host's world-matrix snapshot detects the change).
+    Applied,
+    /// A scene-replacement entry was applied (whole slot swapped);
+    /// [`EditorState::apply_undo`]/[`EditorState::apply_redo`] bump
+    /// `model_generation` and clear per-scene bookkeeping.
+    AppliedSceneReplaced,
+    /// The entry was popped (and moved to the opposite stack) but
+    /// its target is unavailable — no scene loaded, or the node
+    /// index is out of range for the current scene. Nothing changed.
+    Skipped,
+}
+
+impl JournalApplyResult {
+    /// Whether the apply actually changed the scene (translation or
+    /// whole-scene), as opposed to [`Self::Empty`]/[`Self::Skipped`].
+    #[must_use]
+    pub fn acted(self) -> bool {
+        matches!(self, Self::Applied | Self::AppliedSceneReplaced)
+    }
+
+    /// Whether the apply swapped the whole loaded scene.
+    #[must_use]
+    pub fn replaced_scene(self) -> bool {
+        matches!(self, Self::AppliedSceneReplaced)
+    }
+}
+
+/// Bounded undo/redo journal (spec §5: "Undo/Redo is a user-facing
+/// journal, with … bounded history"). Two stacks of
+/// [`JournalEntry`]: [`record`](Self::record) pushes onto the undo
+/// stack, **clears the redo stack**, and evicts the oldest undo
+/// entries past `limit` (bounded at [`DEFAULT_JOURNAL_LIMIT`] by
+/// default; a limit of `0` retains nothing). Undo/redo move the
+/// popped entry to the opposite stack even when the apply is
+/// [`JournalApplyResult::Skipped`], keeping the stacks symmetric:
+/// `undo_depth + redo_depth` never exceeds the limit.
+#[derive(Debug, Clone)]
+pub struct UndoJournal {
+    /// Newest entry last (pop/push end).
+    undo_stack: Vec<JournalEntry>,
+    /// Undone entries available for redo, newest last.
+    redo_stack: Vec<JournalEntry>,
+    /// Maximum entries retained (see type docs).
+    limit: usize,
+}
+
+impl Default for UndoJournal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UndoJournal {
+    /// Fresh journal bounded at [`DEFAULT_JOURNAL_LIMIT`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_limit(DEFAULT_JOURNAL_LIMIT)
+    }
+
+    /// Fresh journal bounded at `limit` entries (`0` retains
+    /// nothing: every record is immediately evicted, though recording
+    /// still clears the redo stack).
+    #[must_use]
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            limit,
+        }
+    }
+
+    /// The retention bound this journal was created with.
+    #[must_use]
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Whether an undo is available.
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// Whether a redo is available.
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Number of entries on the undo stack (Inspector history label).
+    #[must_use]
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// Number of entries on the redo stack (Inspector history label).
+    #[must_use]
+    pub fn redo_depth(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    /// Record a freshly committed mutation: push it on the undo
+    /// stack, clear the redo stack (the undone future is invalidated
+    /// by a new edit), and evict the oldest undo entries beyond the
+    /// limit. Eviction is `remove(0)` — O(limit) with the v1 bound
+    /// of 50, acceptable and documented.
+    pub fn record(&mut self, entry: JournalEntry) {
+        self.redo_stack.clear();
+        self.undo_stack.push(entry);
+        while self.undo_stack.len() > self.limit {
+            self.undo_stack.remove(0);
+        }
+    }
+
+    /// Undo the newest entry against the loaded slot: a translation
+    /// entry writes its `before` value into
+    /// `loaded.scene.nodes[node]`; a scene-replacement entry swaps
+    /// the whole slot back to its `before` snapshot (emptying it
+    /// when `before` is `None`). The entry moves to the redo stack
+    /// even when skipped (no scene / node out of range →
+    /// [`JournalApplyResult::Skipped`]). Generation/bookkeeping for
+    /// a scene swap is the caller's job — see
+    /// [`EditorState::apply_undo`], which the UI and shortcuts use.
+    pub fn undo(&mut self, loaded: &mut Option<LoadedScene>) -> JournalApplyResult {
+        let Some(entry) = self.undo_stack.pop() else {
+            return JournalApplyResult::Empty;
+        };
+        let result = apply_journal_entry(&entry, loaded, true);
+        self.redo_stack.push(entry);
+        result
+    }
+
+    /// Redo the newest undone entry (mirror of
+    /// [`Self::undo`]: translation writes `after`; a replacement
+    /// reinstalls its `after` snapshot).
+    pub fn redo(&mut self, loaded: &mut Option<LoadedScene>) -> JournalApplyResult {
+        let Some(entry) = self.redo_stack.pop() else {
+            return JournalApplyResult::Empty;
+        };
+        let result = apply_journal_entry(&entry, loaded, false);
+        self.undo_stack.push(entry);
+        result
+    }
+}
+
+/// Apply one entry in the undo (`undoing == true`, writes the
+/// `before` side) or redo direction against the loaded slot.
+/// Pure slot manipulation: no generation/bookkeeping here (see
+/// [`EditorState::apply_undo`]).
+fn apply_journal_entry(
+    entry: &JournalEntry,
+    loaded: &mut Option<LoadedScene>,
+    undoing: bool,
+) -> JournalApplyResult {
+    match entry {
+        JournalEntry::TranslationEdited {
+            node,
+            before,
+            after,
+        } => {
+            let value = if undoing { *before } else { *after };
+            match loaded
+                .as_mut()
+                .and_then(|scene| scene.scene.nodes.get_mut(*node))
+            {
+                Some(node_data) => {
+                    node_data.translation = value;
+                    JournalApplyResult::Applied
+                }
+                None => JournalApplyResult::Skipped,
+            }
+        }
+        JournalEntry::SceneReplaced { before, after } => {
+            if undoing {
+                *loaded = before.as_deref().cloned();
+            } else {
+                *loaded = Some((**after).clone());
+            }
+            JournalApplyResult::AppliedSceneReplaced
+        }
+    }
+}
+
+/// One in-progress Inspector translation edit session: which node
+/// is being dragged and its translation when the drag started.
+/// Stored in [`EditorState::translation_edit_session`] between
+/// frames; see [`update_translation_edit_session`] for the lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TranslationEditSession {
+    /// Index into the loaded scene's `nodes` being edited.
+    pub node: usize,
+    /// The node's translation at session start (the journal entry's
+    /// `before` when the session finishes with a net change).
+    pub before: [f32; 3],
+}
+
+/// Per-frame interaction signals from the three translation sliders,
+/// aggregated by the Inspector draw into
+/// [`update_translation_edit_session`]. All fields are "any of the
+/// three sliders this frame" (egui 0.38 `Response` methods:
+/// `drag_started`/`drag_stopped`/`dragged`/`changed`/`has_focus`/
+/// `lost_focus`).
+// Six signal bools: the allow mirrors `EditorState`'s bool allow.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TranslationEditSignals {
+    /// Any slider reported `drag_started()` this frame.
+    pub drag_started: bool,
+    /// Any slider reported `drag_stopped()` this frame.
+    pub drag_stopped: bool,
+    /// Any slider reported `changed()` this frame.
+    pub changed: bool,
+    /// Any slider reported `dragged()` this frame.
+    pub dragging: bool,
+    /// Any slider reported `has_focus()` this frame (rail or the
+    /// `DragValue` text field): value commits are deferred until
+    /// focus is lost.
+    pub has_focus: bool,
+    /// Any slider reported `lost_focus()` this frame.
+    pub lost_focus: bool,
+}
+
+/// Advance the translation-edit session by one Inspector frame and
+/// record a [`JournalEntry::TranslationEdited`] when an edit
+/// finishes. Returns `true` iff an entry was recorded this call.
+/// Pure logic over the session/journal state (the egui widget calls
+/// live in the Inspector draw, which aggregates
+/// [`TranslationEditSignals`] from the slider responses).
+///
+/// Rules (v1 capture mechanism, chosen from the egui 0.38 API —
+/// `Response::drag_started`/`drag_stopped` exist at
+/// `response.rs:471/523` and the slider allocates `Sense::drag()`
+/// at `slider.rs:594`, with `Response::union` OR-ing the drag flags
+/// into the widget's returned response):
+/// - No session yet: a session starts when any slider drag-starts
+///   or changes, capturing `frame_start_translation` — the node's
+///   translation **before this frame's sliders ran**, passed in by
+///   the caller. This matters because a click on the slider rail
+///   both starts the drag and jumps the value in the same frame;
+///   snapshotting at the `drag_started` response would capture the
+///   post-jump value as `before`.
+/// - Session active for a different node: discarded without
+///   recording (selection changed mid-edit), then the no-session
+///   rule applies to the current node.
+/// - Finished: `drag_stopped`, `lost_focus`, or a same-frame
+///   discrete change (`changed` while neither dragging nor focused
+///   — e.g. an accessibility/keyboard set that commits in one
+///   frame). While dragging, or while the value field merely has
+///   focus, the session persists (one entry per drag / per
+///   text-edit commit, never per frame).
+/// - On finish the session clears; an entry is recorded iff
+///   `current_translation != session.before`, with `after` =
+///   `current_translation`.
+pub fn update_translation_edit_session(
+    session: &mut Option<TranslationEditSession>,
+    journal: &mut UndoJournal,
+    node: usize,
+    frame_start_translation: [f32; 3],
+    current_translation: [f32; 3],
+    signals: TranslationEditSignals,
+) -> bool {
+    // Selection changed mid-session: the captured `before` belongs
+    // to another node; discard instead of recording a wrong entry.
+    if session.is_some_and(|active| active.node != node) {
+        *session = None;
+    }
+    if session.is_none() && (signals.drag_started || signals.changed) {
+        *session = Some(TranslationEditSession {
+            node,
+            before: frame_start_translation,
+        });
+    }
+    let Some(active) = *session else {
+        return false;
+    };
+    let finished = signals.drag_stopped
+        || signals.lost_focus
+        || (signals.changed && !signals.dragging && !signals.has_focus);
+    if !finished {
+        return false;
+    }
+    *session = None;
+    // Exact-bit equality: the net-zero check is "the slider wrote
+    // back the precise value it started from", not approximate
+    // float equality (and bit-equal NaNs count as unchanged).
+    if active.before.map(f32::to_bits) == current_translation.map(f32::to_bits) {
+        return false;
+    }
+    journal.record(JournalEntry::TranslationEdited {
+        node: active.node,
+        before: active.before,
+        after: current_translation,
+    });
+    true
+}
+
+/// One frame's undo-shortcut key state, read from egui by
+/// [`draw_editor_ui`] and dispatched by [`handle_undo_shortcuts`].
+/// `command` is egui's cross-platform command modifier (`Ctrl` on
+/// Windows/Linux, `Cmd` on macOS — `Modifiers::command`).
+// Four signal bools: the allow mirrors `EditorState`'s bool allow.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UndoShortcutKeys {
+    /// Command modifier held (`Ctrl`/`Cmd`).
+    pub command: bool,
+    /// Shift modifier held.
+    pub shift: bool,
+    /// `Z` was pressed this frame (`key_pressed` edge).
+    pub z_pressed: bool,
+    /// `Y` was pressed this frame (`key_pressed` edge).
+    pub y_pressed: bool,
+}
+
+/// Keyboard undo/redo dispatch (pure — the egui read lives in
+/// [`draw_editor_ui`]). Table: `command`+`Z` → undo,
+/// `command`+`shift`+`Z` → redo, `command`+`Y` → redo; anything
+/// without `command`, or with neither key, does nothing. Returns
+/// `true` iff a journal entry was actually applied
+/// ([`JournalApplyResult::acted`]; an empty/skipped apply returns
+/// `false`, though a skipped entry still moves stacks). Both
+/// directions go through [`EditorState::apply_undo`] /
+/// [`EditorState::apply_redo`], so generation bump and bookkeeping
+/// match the Inspector buttons exactly.
+pub fn handle_undo_shortcuts(
+    state: &mut EditorState,
+    loaded: &mut Option<LoadedScene>,
+    keys: UndoShortcutKeys,
+) -> bool {
+    if !keys.command {
+        return false;
+    }
+    if keys.z_pressed && keys.shift {
+        return state.apply_redo(loaded).acted();
+    }
+    if keys.z_pressed {
+        return state.apply_undo(loaded).acted();
+    }
+    if keys.y_pressed {
+        return state.apply_redo(loaded).acted();
+    }
+    false
+}
+
 /// Build a [`LoadedScene`] from an already-imported canonical
 /// `scene` and its `source_path`: the rule shared by the GLB
 /// ([`load_scene`]) and `.dabiscene` ([`load_scene_file`]) paths so
@@ -1249,7 +1735,9 @@ pub fn save_loaded_scene(loaded: &LoadedScene, path: &Path) -> Result<(), String
 /// Saving does not change the scene, so `model_generation` is
 /// deliberately **not** bumped: the windowed host re-renders the
 /// viewport keyed on that counter, and a save must not churn the
-/// viewport texture. This is the exact logic the Inspector button
+/// viewport texture. Saving also does **not** clear
+/// `state.journal` (documented v1 behavior: there is no dirty-state
+/// tracking, so undo history survives a save). This is the exact logic the Inspector button
 /// runs, factored out for headless unit tests (the button click
 /// itself is egui behavior).
 pub fn apply_save_action(state: &mut EditorState, loaded: &LoadedScene) -> Result<PathBuf, String> {
@@ -1376,9 +1864,21 @@ pub fn refresh_assets(state: &mut EditorState) {
 /// via [`handle_pie_requests`], discarding it rather than letting it
 /// pose the new scene.
 ///
+/// On success a [`JournalEntry::SceneReplaced`] is recorded in
+/// `state.journal` (the journal lives in [`EditorState`], so no
+/// separate parameter is needed — passing `&mut state.journal`
+/// alongside `&mut state` would be a double borrow): `before` is a
+/// clone of the slot's previous contents (`None` when the slot was
+/// empty, so undoing a first load empties the slot again) and
+/// `after` a clone of the replacement — two full snapshots per
+/// entry, the documented v1 memory cost. Any in-progress
+/// translation-edit session is discarded (it belonged to the old
+/// scene). Undo/redo of the entry goes through
+/// [`EditorState::apply_undo`]/[`EditorState::apply_redo`].
+///
 /// On `Err(error)`: the previous scene in the slot is **retained**
-/// untouched (and `selected_node`/`model_generation` stay as they
-/// were); only `load_error` is set to the error text, which the
+/// untouched (and `selected_node`/`model_generation`/journal stay as
+/// they were); only `load_error` is set to the error text, which the
 /// Viewport and Assets tabs both show. Pure logic over the slot +
 /// state, factored out of the tab so it is unit-testable headlessly.
 pub fn try_replace_model(
@@ -1388,6 +1888,8 @@ pub fn try_replace_model(
 ) {
     match result {
         Ok(new_loaded) => {
+            let before = slot.clone().map(Box::new);
+            let after = Box::new(new_loaded.clone());
             *slot = Some(new_loaded);
             state.selected_node = None;
             state.model_generation = state.model_generation.wrapping_add(1);
@@ -1400,6 +1902,12 @@ pub fn try_replace_model(
             state.pie_wants_start = false;
             state.pie_active = false;
             state.pie_error = None;
+            // A translation session captured the old scene's node:
+            // discard it, then journal the swap post-commit.
+            state.translation_edit_session = None;
+            state
+                .journal
+                .record(JournalEntry::SceneReplaced { before, after });
         }
         Err(error) => {
             state.load_error = Some(error);
@@ -1615,14 +2123,25 @@ fn render_hierarchy_node(
 /// real scene data; showing another frame reads the new values back).
 /// While PIE runs (`pie_active`) the translation sliders render
 /// disabled (`ui.add_enabled(false, …)`) with read-only labels (v1:
-/// the PIE world is an isolated clone — see [`build_pie`]). A stale
-/// `index` (scene replaced since selection) falls back to the
-/// "select a node" label instead of panicking.
+/// the PIE world is an isolated clone — see [`build_pie`]) and any
+/// in-progress edit session is discarded, leaving the journal
+/// untouched. A stale `index` (scene replaced since selection)
+/// falls back to the "select a node" label instead of panicking.
+///
+/// Journal capture (editable branch): the node's translation is
+/// snapshotted **before** this frame's sliders run
+/// (`frame_start`), each slider's egui response is aggregated into
+/// [`TranslationEditSignals`], and
+/// [`update_translation_edit_session`] records exactly one
+/// [`JournalEntry::TranslationEdited`] when the drag/commit finishes
+/// — frames mid-drag record nothing.
 fn draw_selected_node_inspector(
     ui: &mut egui::Ui,
     scene: &mut CanonicalScene,
     index: usize,
     pie_active: bool,
+    journal: &mut UndoJournal,
+    session: &mut Option<TranslationEditSession>,
 ) {
     let Some(node) = scene.nodes.get_mut(index) else {
         ui.label("Select a node in Hierarchy");
@@ -1648,7 +2167,9 @@ fn draw_selected_node_inspector(
         // PIE runs an isolated clone (spec §5): editing the scene
         // here would mutate a document the PIE viewport no longer
         // shows, so the sliders render disabled (read-only) until
-        // Stop discards the PIE world.
+        // Stop discards the PIE world. Any edit session in flight
+        // is discarded without recording (journal untouched).
+        *session = None;
         ui.label("translation (PIE running, read-only):");
         for (label, component) in ["translation X", "translation Y", "translation Z"]
             .into_iter()
@@ -1665,6 +2186,11 @@ fn draw_selected_node_inspector(
         return;
     }
     ui.label("translation (editable):");
+    // Pre-slider snapshot: a click on the rail jumps the value in
+    // the same frame the drag starts, so the session's `before`
+    // must come from before any slider ran this frame.
+    let frame_start = node.translation;
+    let mut signals = TranslationEditSignals::default();
     for (label, component) in ["translation X", "translation Y", "translation Z"]
         .into_iter()
         .zip(&mut node.translation)
@@ -1674,8 +2200,24 @@ fn draw_selected_node_inspector(
         // (e.g. Fox bone offsets ~42) never clamps real data.
         let lo = (-10.0f32).min(*component);
         let hi = 10.0f32.max(*component);
-        ui.add(egui::Slider::new(component, lo..=hi).text(label));
+        let response = ui.add(egui::Slider::new(component, lo..=hi).text(label));
+        signals.drag_started |= response.drag_started();
+        signals.drag_stopped |= response.drag_stopped();
+        signals.changed |= response.changed();
+        signals.dragging |= response.dragged();
+        signals.has_focus |= response.has_focus();
+        signals.lost_focus |= response.lost_focus();
     }
+    // One journal entry per finished drag/commit (nothing while a
+    // drag is still in flight); see the pure fn for the rules.
+    let _recorded = update_translation_edit_session(
+        session,
+        journal,
+        index,
+        frame_start,
+        node.translation,
+        signals,
+    );
     ui.label(
         "rotation/scale editing deferred (quaternion UI); \
          translation edits apply in the viewport via the mesh node's \
@@ -1816,7 +2358,8 @@ impl EditorViewer<'_> {
         }
     }
 
-    /// Draw the Inspector tab: heading, adapter summary, clear-color
+    /// Draw the Inspector tab: heading, the Undo/Redo journal row
+    /// ([`UndoJournal`] depths + buttons), adapter summary, clear-color
     /// sliders + reset, frame counter, the save-scene section
     /// (target label + "Save scene (.dabiscene)" button via
     /// [`apply_save_action`], last-saved label, red save-error label;
@@ -1824,6 +2367,31 @@ impl EditorViewer<'_> {
     /// the selected node's editable translation section.
     fn draw_inspector_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Dabi Studio — Phase 3 shell");
+        // Undo/redo row (top of the Inspector): the buttons call the
+        // same `EditorState` journal applies as the keyboard
+        // shortcuts, so generation/selection bookkeeping cannot
+        // diverge between the two paths.
+        ui.horizontal(|ui| {
+            let can_undo = self.state.journal.can_undo();
+            if ui
+                .add_enabled(can_undo, egui::Button::new("Undo"))
+                .clicked()
+            {
+                let _result = self.state.apply_undo(self.loaded);
+            }
+            let can_redo = self.state.journal.can_redo();
+            if ui
+                .add_enabled(can_redo, egui::Button::new("Redo"))
+                .clicked()
+            {
+                let _result = self.state.apply_redo(self.loaded);
+            }
+            ui.label(format!(
+                "history: undo {} · redo {}",
+                self.state.journal.undo_depth(),
+                self.state.journal.redo_depth()
+            ));
+        });
         if self.state.show_adapter_info {
             ui.label(self.adapter_summary.as_str());
         }
@@ -1870,14 +2438,23 @@ impl EditorViewer<'_> {
             }
         }
         ui.separator();
-        // `selected_node` is a Copy index: copy it out first, then
-        // borrow the loaded slot mutably for the edit below (no
-        // simultaneous state+loaded borrow needed).
-        let selected = self.state.selected_node;
-        let pie_active = self.state.pie_active;
-        match (selected, self.loaded.as_mut()) {
-            (Some(index), Some(loaded)) => {
-                draw_selected_node_inspector(ui, &mut loaded.scene, index, pie_active);
+        // Disjoint field split: the selected-node section edits the
+        // loaded scene while journaling into `state` — the two
+        // viewer fields are disjoint, so both borrows coexist (the
+        // Copy index/`pie_active` are read out first).
+        let Self { state, loaded, .. } = self;
+        let selected = state.selected_node;
+        let pie_active = state.pie_active;
+        match (selected, loaded.as_mut()) {
+            (Some(index), Some(loaded_scene)) => {
+                draw_selected_node_inspector(
+                    ui,
+                    &mut loaded_scene.scene,
+                    index,
+                    pie_active,
+                    &mut state.journal,
+                    &mut state.translation_edit_session,
+                );
             }
             _ => {
                 ui.label("Select a node in Hierarchy");
@@ -1995,7 +2572,10 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
 /// across frames — rather than relying on `DockArea::new`'s default
 /// `Id::unique("egui_dock::DockArea")`, keeping this area's identity
 /// distinct if a second dock area ever appears.
-/// Calls `ctx.request_repaint()` (busy-repaint v1, see crate docs) and
+/// Also dispatches the undo/redo keyboard shortcuts
+/// ([`handle_undo_shortcuts`], skipped while egui has a text-entry
+/// widget focused) before rendering. Calls
+/// `ctx.request_repaint()` (busy-repaint v1, see crate docs) and
 /// clamps `state.clear_color` before returning — the clamp runs
 /// whether or not the Inspector tab is the active one this frame, so
 /// slider sanitization is never skipped for a hidden Inspector.
@@ -2032,6 +2612,24 @@ pub fn draw_editor_ui(
     // here. Clearing at draw *start* would erase those edges
     // (e.g. `reset_view`) before they are ever read.
     state.input.begin_frame();
+    // Undo/redo shortcuts (`Ctrl`/`Cmd`+`Z`, `Ctrl`/`Cmd`+`Shift`+`Z`,
+    // `Ctrl`/`Cmd`+`Y` — egui's cross-platform `command` modifier).
+    // Skipped while egui reports a focused text-entry widget
+    // (`egui_wants_keyboard_input`: the Assets directory field, a
+    // slider's DragValue text), so those keep their own text undo;
+    // the pure dispatch is [`handle_undo_shortcuts`]. Runs before
+    // the dock renders so the Inspector history label reflects the
+    // apply this frame (the host's viewport snapshot still lags one
+    // frame, as with drag orbit).
+    if !ctx.egui_wants_keyboard_input() {
+        let keys = ctx.input(|input| UndoShortcutKeys {
+            command: input.modifiers.command,
+            shift: input.modifiers.shift,
+            z_pressed: input.key_pressed(egui::Key::Z),
+            y_pressed: input.key_pressed(egui::Key::Y),
+        });
+        let _acted = handle_undo_shortcuts(state, loaded, keys);
+    }
     ctx.request_repaint();
     ctx.root_ui(|ui| {
         // The viewer holds `&mut EditorState` while `DockArea` holds
@@ -2364,6 +2962,14 @@ mod tests {
         assert!(!state.pie_wants_start);
         assert!(!state.pie_wants_stop);
         assert_eq!(state.pie_error, None);
+        // Fresh journal: bounded at the default, empty, no session.
+        assert_eq!(state.journal.limit(), DEFAULT_JOURNAL_LIMIT);
+        assert_eq!(state.journal.limit(), 50);
+        assert_eq!(state.journal.undo_depth(), 0);
+        assert_eq!(state.journal.redo_depth(), 0);
+        assert!(!state.journal.can_undo());
+        assert!(!state.journal.can_redo());
+        assert_eq!(state.translation_edit_session, None);
     }
 
     #[test]
@@ -2976,6 +3582,12 @@ mod tests {
         assert_eq!(state.save_error, None);
         assert_eq!(state.last_saved_path, None);
         assert_eq!(state.model_generation, 1);
+        // The successful swap is journaled for undo (one entry, no
+        // redo) — undo/redo roundtrip is pinned by
+        // `try_replace_records_scene_replaced_and_undo_redo_restores`.
+        assert_eq!(state.journal.undo_depth(), 1);
+        assert_eq!(state.journal.redo_depth(), 0);
+        assert!(state.journal.can_undo());
     }
 
     #[test]
@@ -3000,6 +3612,9 @@ mod tests {
             state.load_error.as_deref(),
             Some("read X.glb: fake failure")
         );
+        // A failed load records nothing.
+        assert_eq!(state.journal.undo_depth(), 0);
+        assert!(!state.journal.can_undo() && !state.journal.can_redo());
     }
 
     #[test]
@@ -3108,8 +3723,15 @@ mod tests {
         let mut state = EditorState::new();
         state.model_generation = 7;
         state.save_error = Some("stale failure".to_owned());
+        // Pre-existing journal entry: saving must not clear it.
+        state.journal.record(JournalEntry::TranslationEdited {
+            node: 1,
+            before: [0.0; 3],
+            after: [9.0, 9.0, 9.0],
+        });
 
         let target = apply_save_action(&mut state, &loaded).expect("temp-dir save must succeed");
+        assert_eq!(state.journal.undo_depth(), 1, "save keeps the journal");
         let expected = dir.path.join("Box.dabiscene");
         assert_eq!(target, expected);
         assert!(expected.is_file(), "sibling .dabiscene must exist");
@@ -4685,6 +5307,7 @@ mod tests {
         assert!(!state.pie_active, "replacement must deactivate PIE state");
         assert!(state.pie_wants_stop, "replacement must request PIE stop");
         assert!(!state.pie_wants_start);
+        assert_eq!(state.journal.undo_depth(), 1, "swap is journaled");
 
         // The host then drops the world on its next handle call.
         let mut pie: Option<PieWorld> = None;
@@ -4774,6 +5397,525 @@ mod tests {
         assert_eq!(
             loaded_slot.as_ref().expect("just loaded").scene.nodes[1].translation,
             [0.25, -0.5, 2.0]
+        );
+    }
+
+    fn synthetic_loaded(translation: [f32; 3]) -> LoadedScene {
+        loaded_with(
+            vec![trs_node(
+                "only-node",
+                translation,
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                Some(0),
+                Vec::new(),
+            )],
+            cube_mesh_with_bounds([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]),
+        )
+    }
+
+    #[test]
+    fn journal_translation_undo_redo_roundtrip() {
+        let mut slot = Some(synthetic_loaded([1.0, 2.0, 3.0]));
+        let mut journal = UndoJournal::new();
+        journal.record(JournalEntry::TranslationEdited {
+            node: 0,
+            before: [0.0, 0.0, 0.0],
+            after: [1.0, 2.0, 3.0],
+        });
+        assert!(journal.can_undo() && !journal.can_redo());
+        assert_eq!((journal.undo_depth(), journal.redo_depth()), (1, 0));
+
+        let result = journal.undo(&mut slot);
+        assert_eq!(result, JournalApplyResult::Applied);
+        assert!(result.acted() && !result.replaced_scene());
+        assert_eq!(
+            slot.as_ref().expect("slot").scene.nodes[0].translation,
+            [0.0, 0.0, 0.0]
+        );
+        assert_eq!((journal.undo_depth(), journal.redo_depth()), (0, 1));
+
+        let result = journal.redo(&mut slot);
+        assert_eq!(result, JournalApplyResult::Applied);
+        assert_eq!(
+            slot.as_ref().expect("slot").scene.nodes[0].translation,
+            [1.0, 2.0, 3.0]
+        );
+        assert_eq!((journal.undo_depth(), journal.redo_depth()), (1, 0));
+    }
+
+    #[test]
+    fn journal_new_record_clears_redo() {
+        let mut slot = Some(synthetic_loaded([1.0, 0.0, 0.0]));
+        let mut journal = UndoJournal::new();
+        journal.record(JournalEntry::TranslationEdited {
+            node: 0,
+            before: [0.0; 3],
+            after: [1.0, 0.0, 0.0],
+        });
+        assert_eq!(journal.undo(&mut slot), JournalApplyResult::Applied);
+        assert_eq!(journal.redo_depth(), 1);
+
+        // A new edit invalidates the undone future.
+        journal.record(JournalEntry::TranslationEdited {
+            node: 0,
+            before: [0.0; 3],
+            after: [9.0, 0.0, 0.0],
+        });
+        assert_eq!(journal.redo_depth(), 0);
+        assert!(!journal.can_redo());
+        assert_eq!(journal.undo_depth(), 1);
+    }
+
+    #[test]
+    fn journal_limit_evicts_oldest_custom_limit() {
+        let mut journal = UndoJournal::with_limit(3);
+        assert_eq!(journal.limit(), 3);
+        for (before, after) in [
+            ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ([1.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
+            ([2.0, 0.0, 0.0], [3.0, 0.0, 0.0]),
+            ([3.0, 0.0, 0.0], [4.0, 0.0, 0.0]),
+        ] {
+            journal.record(JournalEntry::TranslationEdited {
+                node: 0,
+                before,
+                after,
+            });
+        }
+        assert_eq!(journal.undo_depth(), 3, "oldest entry evicted at limit 3");
+
+        // Undoing the retained three lands on the second entry's
+        // `before` (the first entry, which would restore 0, is gone).
+        let mut slot = Some(synthetic_loaded([4.0, 0.0, 0.0]));
+        for _ in 0..3 {
+            assert_eq!(journal.undo(&mut slot), JournalApplyResult::Applied);
+        }
+        assert_eq!(
+            slot.as_ref().expect("slot").scene.nodes[0].translation,
+            [1.0, 0.0, 0.0]
+        );
+        assert_eq!(journal.undo(&mut slot), JournalApplyResult::Empty);
+    }
+
+    #[test]
+    fn journal_empty_and_skipped_applies() {
+        // Empty stacks: Empty, no panic, even with no scene.
+        let mut journal = UndoJournal::new();
+        let mut none_slot: Option<LoadedScene> = None;
+        assert_eq!(journal.undo(&mut none_slot), JournalApplyResult::Empty);
+        assert_eq!(journal.redo(&mut none_slot), JournalApplyResult::Empty);
+
+        // Node out of range: popped + moved to redo as Skipped,
+        // scene untouched.
+        let mut slot = Some(synthetic_loaded([7.0, 7.0, 7.0]));
+        journal.record(JournalEntry::TranslationEdited {
+            node: 99,
+            before: [0.0; 3],
+            after: [1.0, 1.0, 1.0],
+        });
+        let result = journal.undo(&mut slot);
+        assert_eq!(result, JournalApplyResult::Skipped);
+        assert!(!result.acted());
+        assert_eq!(
+            slot.as_ref().expect("slot").scene.nodes[0].translation,
+            [7.0, 7.0, 7.0]
+        );
+        assert_eq!((journal.undo_depth(), journal.redo_depth()), (0, 1));
+        assert_eq!(journal.redo(&mut slot), JournalApplyResult::Skipped);
+        assert_eq!((journal.undo_depth(), journal.redo_depth()), (1, 0));
+
+        // No scene loaded at all: also Skipped (entry still moves).
+        let mut journal = UndoJournal::new();
+        journal.record(JournalEntry::TranslationEdited {
+            node: 0,
+            before: [0.0; 3],
+            after: [1.0, 1.0, 1.0],
+        });
+        assert_eq!(journal.undo(&mut none_slot), JournalApplyResult::Skipped);
+        assert_eq!(journal.redo_depth(), 1);
+    }
+
+    #[test]
+    fn try_replace_records_scene_replaced_and_undo_redo_restores() {
+        // Real fixtures: Box (2 nodes, box path) -> Fox (26 nodes).
+        let mut slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        let mut state = EditorState::new();
+        let fox = load_scene(&fox_glb_path()).expect("real Fox.glb must load");
+        try_replace_model(&mut state, &mut slot, Ok(fox));
+        assert_eq!(
+            slot.as_ref().expect("slot").scene.nodes.len(),
+            26,
+            "Fox installed"
+        );
+        assert_eq!(state.model_generation, 1);
+        state.selected_node = Some(5);
+
+        // Undo restores the Box scene identity and bumps generation.
+        let result = state.apply_undo(&mut slot);
+        assert_eq!(result, JournalApplyResult::AppliedSceneReplaced);
+        let restored = slot.as_ref().expect("slot after undo");
+        assert_eq!(restored.scene.nodes.len(), 2);
+        assert_eq!(restored.source_path, box_glb_path());
+        assert_eq!(restored.viewport_mesh().name, "Mesh");
+        assert_eq!(state.selected_node, None, "selection belonged to Fox");
+        assert_eq!(state.model_generation, 2);
+        assert_eq!(
+            (state.journal.undo_depth(), state.journal.redo_depth()),
+            (0, 1)
+        );
+
+        // Redo reapplies Fox and bumps generation again.
+        let result = state.apply_redo(&mut slot);
+        assert_eq!(result, JournalApplyResult::AppliedSceneReplaced);
+        let redone = slot.as_ref().expect("slot after redo");
+        assert_eq!(redone.scene.nodes.len(), 26);
+        assert_eq!(redone.source_path, fox_glb_path());
+        assert_eq!(state.model_generation, 3);
+        assert_eq!(
+            (state.journal.undo_depth(), state.journal.redo_depth()),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn scene_replaced_from_empty_undo_empties_slot() {
+        // First load into an empty slot: `before` is None, so undo
+        // returns to the empty slot and redo reinstalls the scene.
+        let mut slot: Option<LoadedScene> = None;
+        let mut state = EditorState::new();
+        let loaded = synthetic_loaded([0.0; 3]);
+        try_replace_model(&mut state, &mut slot, Ok(loaded));
+        assert!(slot.is_some());
+        assert_eq!(state.model_generation, 1);
+
+        assert_eq!(
+            state.apply_undo(&mut slot),
+            JournalApplyResult::AppliedSceneReplaced
+        );
+        assert!(slot.is_none(), "undo of a first load empties the slot");
+        assert_eq!(state.model_generation, 2);
+
+        assert_eq!(
+            state.apply_redo(&mut slot),
+            JournalApplyResult::AppliedSceneReplaced
+        );
+        assert_eq!(slot.as_ref().expect("slot after redo").scene.nodes.len(), 1);
+        assert_eq!(state.model_generation, 3);
+    }
+
+    #[test]
+    fn translation_edit_session_drag_lifecycle() {
+        // Drag lifecycle: start (with a same-frame click-jump)
+        // records nothing, mid-drag records nothing, stop records
+        // exactly one entry spanning frame-start -> final value.
+        let mut journal = UndoJournal::new();
+        let mut session: Option<TranslationEditSession> = None;
+        let idle = TranslationEditSignals::default();
+        assert!(!update_translation_edit_session(
+            &mut session,
+            &mut journal,
+            0,
+            [0.0; 3],
+            [0.0; 3],
+            idle,
+        ));
+        assert_eq!(session, None);
+
+        let started = TranslationEditSignals {
+            drag_started: true,
+            dragging: true,
+            changed: true,
+            has_focus: true,
+            ..Default::default()
+        };
+        assert!(!update_translation_edit_session(
+            &mut session,
+            &mut journal,
+            0,
+            [0.0; 3],
+            [5.0, 0.0, 0.0],
+            started,
+        ));
+        assert_eq!(
+            session,
+            Some(TranslationEditSession {
+                node: 0,
+                before: [0.0; 3]
+            }),
+            "before is the pre-frame value, not the post-jump value"
+        );
+        let dragging = TranslationEditSignals {
+            dragging: true,
+            changed: true,
+            has_focus: true,
+            ..Default::default()
+        };
+        assert!(!update_translation_edit_session(
+            &mut session,
+            &mut journal,
+            0,
+            [5.0, 0.0, 0.0],
+            [7.0, 0.0, 0.0],
+            dragging,
+        ));
+        assert_eq!(journal.undo_depth(), 0, "no per-frame flooding");
+        let stopped = TranslationEditSignals {
+            drag_stopped: true,
+            ..Default::default()
+        };
+        assert!(update_translation_edit_session(
+            &mut session,
+            &mut journal,
+            0,
+            [7.0, 0.0, 0.0],
+            [7.0, 0.0, 0.0],
+            stopped,
+        ));
+        assert_eq!(session, None);
+        assert_eq!(journal.undo_depth(), 1);
+        match &journal.undo_stack[0] {
+            JournalEntry::TranslationEdited {
+                node,
+                before,
+                after,
+            } => {
+                assert_eq!(*node, 0);
+                assert_eq!(*before, [0.0; 3]);
+                assert_eq!(*after, [7.0, 0.0, 0.0]);
+            }
+            other @ JournalEntry::SceneReplaced { .. } => {
+                panic!("expected TranslationEdited, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn translation_edit_session_no_change_and_text_commit() {
+        let stopped = TranslationEditSignals {
+            drag_stopped: true,
+            ..Default::default()
+        };
+
+        // No-net-change drag: stops without recording.
+        let mut journal = UndoJournal::new();
+        let mut session: Option<TranslationEditSession> = None;
+        assert!(!update_translation_edit_session(
+            &mut session,
+            &mut journal,
+            0,
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            TranslationEditSignals {
+                drag_started: true,
+                dragging: true,
+                has_focus: true,
+                ..Default::default()
+            },
+        ));
+        assert!(!update_translation_edit_session(
+            &mut session,
+            &mut journal,
+            0,
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            stopped,
+        ));
+        assert_eq!(session, None);
+        assert_eq!(journal.undo_depth(), 0);
+
+        // Text-field commit: typing while focused holds the
+        // session; losing focus records one entry.
+        let mut journal = UndoJournal::new();
+        let mut session: Option<TranslationEditSession> = None;
+        assert!(!update_translation_edit_session(
+            &mut session,
+            &mut journal,
+            0,
+            [0.0; 3],
+            [3.0, 0.0, 0.0],
+            TranslationEditSignals {
+                changed: true,
+                has_focus: true,
+                ..Default::default()
+            },
+        ));
+        assert!(session.is_some());
+        assert!(update_translation_edit_session(
+            &mut session,
+            &mut journal,
+            0,
+            [3.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            TranslationEditSignals {
+                lost_focus: true,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(journal.undo_depth(), 1);
+    }
+
+    #[test]
+    fn translation_edit_session_discrete_and_mismatch() {
+        let stopped = TranslationEditSignals {
+            drag_stopped: true,
+            ..Default::default()
+        };
+
+        // Discrete single-frame change (neither dragging nor
+        // focused): records immediately.
+        let mut journal = UndoJournal::new();
+        let mut session: Option<TranslationEditSession> = None;
+        assert!(update_translation_edit_session(
+            &mut session,
+            &mut journal,
+            0,
+            [0.0; 3],
+            [4.0, 0.0, 0.0],
+            TranslationEditSignals {
+                changed: true,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(journal.undo_depth(), 1);
+
+        // Session for another node: discarded, nothing recorded.
+        let mut journal = UndoJournal::new();
+        let mut session = Some(TranslationEditSession {
+            node: 1,
+            before: [9.0; 3],
+        });
+        assert!(!update_translation_edit_session(
+            &mut session,
+            &mut journal,
+            0,
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            stopped,
+        ));
+        assert_eq!(session, None);
+        assert_eq!(journal.undo_depth(), 0);
+    }
+
+    #[test]
+    fn handle_undo_shortcuts_table() {
+        let mut slot = Some(synthetic_loaded([1.0, 2.0, 3.0]));
+        let mut state = EditorState::new();
+        state.model_generation = 7;
+        state.selected_node = Some(0);
+        state.journal.record(JournalEntry::TranslationEdited {
+            node: 0,
+            before: [0.0; 3],
+            after: [1.0, 2.0, 3.0],
+        });
+        let translation =
+            |slot: &Option<LoadedScene>| slot.as_ref().expect("slot").scene.nodes[0].translation;
+
+        let keys = |command: bool, shift: bool, z: bool, y: bool| UndoShortcutKeys {
+            command,
+            shift,
+            z_pressed: z,
+            y_pressed: y,
+        };
+
+        // Plain Z (no command modifier): nothing.
+        assert!(!handle_undo_shortcuts(
+            &mut state,
+            &mut slot,
+            keys(false, false, true, false)
+        ));
+        assert_eq!(translation(&slot), [1.0, 2.0, 3.0]);
+        // Command with no key: nothing.
+        assert!(!handle_undo_shortcuts(
+            &mut state,
+            &mut slot,
+            keys(true, false, false, false)
+        ));
+        // Ctrl+Z: undo; translation apply keeps generation/selection.
+        assert!(handle_undo_shortcuts(
+            &mut state,
+            &mut slot,
+            keys(true, false, true, false)
+        ));
+        assert_eq!(translation(&slot), [0.0; 3]);
+        assert_eq!(state.model_generation, 7);
+        assert_eq!(state.selected_node, Some(0));
+        // Ctrl+Shift+Z: redo.
+        assert!(handle_undo_shortcuts(
+            &mut state,
+            &mut slot,
+            keys(true, true, true, false)
+        ));
+        assert_eq!(translation(&slot), [1.0, 2.0, 3.0]);
+        // Ctrl+Z again, then Ctrl+Y: undo then redo.
+        assert!(handle_undo_shortcuts(
+            &mut state,
+            &mut slot,
+            keys(true, false, true, false)
+        ));
+        assert!(handle_undo_shortcuts(
+            &mut state,
+            &mut slot,
+            keys(true, false, false, true)
+        ));
+        assert_eq!(translation(&slot), [1.0, 2.0, 3.0]);
+        // Drain the undo stack; the next Ctrl+Z reports not-acted.
+        assert!(handle_undo_shortcuts(
+            &mut state,
+            &mut slot,
+            keys(true, false, true, false)
+        ));
+        assert!(!handle_undo_shortcuts(
+            &mut state,
+            &mut slot,
+            keys(true, false, true, false)
+        ));
+    }
+
+    #[test]
+    fn inspector_draw_with_journal_records_nothing_without_input() {
+        // The Undo/Redo row draws with an existing entry; plain
+        // frames (no drag/change signals) record nothing and leave
+        // the scene untouched (button clicks are egui behavior,
+        // covered at the apply level above). PIE discards a stale
+        // session without touching the journal.
+        let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        loaded_slot.as_mut().expect("just loaded").scene.nodes[1].translation = [1.0, 1.0, 1.0];
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
+        state.selected_node = Some(1);
+        state.journal.record(JournalEntry::TranslationEdited {
+            node: 1,
+            before: [0.0; 3],
+            after: [1.0, 1.0, 1.0],
+        });
+        draw_one_frame(&mut state, &mut loaded_slot);
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert_eq!(
+            loaded_slot.as_ref().expect("just loaded").scene.nodes[1].translation,
+            [1.0, 1.0, 1.0]
+        );
+        assert_eq!(
+            (state.journal.undo_depth(), state.journal.redo_depth()),
+            (1, 0)
+        );
+        assert_eq!(state.translation_edit_session, None);
+
+        state.translation_edit_session = Some(TranslationEditSession {
+            node: 1,
+            before: [0.0; 3],
+        });
+        state.pie_active = true;
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert_eq!(state.translation_edit_session, None, "PIE discards session");
+        assert_eq!(
+            state.journal.undo_depth(),
+            1,
+            "PIE leaves journal untouched"
+        );
+        assert_eq!(
+            loaded_slot.as_ref().expect("just loaded").scene.nodes[1].translation,
+            [1.0, 1.0, 1.0]
         );
     }
 

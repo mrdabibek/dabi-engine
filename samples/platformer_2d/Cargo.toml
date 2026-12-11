@@ -1,0 +1,19 @@
+[package]
+name = "platformer_2d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi sample (Tier 6 app): 2D platformer tile physics + sprites"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_render = { path = "../../crates/dabi_render" }
+dabi_platform = { path = "../../crates/dabi_platform" }
+dabi_math = { path = "../../crates/dabi_math" }
+dabi_input = { path = "../../crates/dabi_input", features = ["winit"] }
+wgpu.workspace = true
+pollster.workspace = true
