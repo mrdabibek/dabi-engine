@@ -28,7 +28,12 @@
 //! and an `export.json` manifest entry records the keys — the same
 //! bytes are also written as a plaintext `export.json` next to the
 //! pack for inspectability. The runtime loads such packs back through
-//! `dabi_runtime::load_scene_from_pak`.
+//! `dabi_runtime::load_scene_from_pak`. With `--bundle`, the located
+//! `dabi_runtime` binary is also copied next to the pack (see
+//! [`locate_runtime_binary`]); this v1 bundle copies the runtime
+//! binary as built (debug or release) and is **not** a stripped
+//! release-player build yet — stripping editor/AI/importers and
+//! signing per master spec section 11 are future work.
 
 #![forbid(unsafe_code)]
 
@@ -45,7 +50,7 @@ pub const USAGE: &str = "\
 Usage: dabi doctor [--json] [--strict] [--project <path>]
        dabi inspect <path> [--json]
        dabi new <dir>
-       dabi export <project> [--target desktop|mobile] [--out <dir>]
+       dabi export <project> [--target desktop|mobile] [--out <dir>] [--bundle] [--runtime-bin <path>]
        dabi --help
        dabi --version
 
@@ -81,6 +86,13 @@ Options (export):
                      or mobile (ASTC 4x4 textures)
   --out <dir>        Output directory for assets.dabipak and
                      export.json (default: <project>/dist)
+  --bundle           Also copy the located dabi_runtime player
+                     binary next to the pack (as built; not a
+                     stripped release player yet; no signing)
+  --runtime-bin <p>  Runtime binary to copy with --bundle
+                     (default: $DABI_RUNTIME_BIN, then
+                     <workspace>/target/release/dabi_runtime, then
+                     <workspace>/target/debug/dabi_runtime)
 
 Common:
   -h, --help         Show this help and exit 0
@@ -678,12 +690,20 @@ fn check_java() -> Check {
 
 /// Walks up from `start` (the start directory plus up to 8 parents)
 /// looking for a Dabi workspace root: a directory containing
-/// `crates/dabi_editor`. Pure given the filesystem.
-fn find_workspace_root(start: &Path) -> Option<PathBuf> {
+/// `crates/dabi_editor` (the doctor marker), or a directory
+/// containing `Cargo.toml` plus `crates/dabi_cli` (the export-bundle
+/// workspace hint). Either marker identifies the same engine
+/// checkout. Pure given the filesystem.
+#[must_use]
+pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
     start
         .ancestors()
         .take(9)
-        .find(|candidate| candidate.join("crates/dabi_editor").is_dir())
+        .find(|candidate| {
+            candidate.join("crates/dabi_editor").is_dir()
+                || (candidate.join("Cargo.toml").is_file()
+                    && candidate.join("crates/dabi_cli").is_dir())
+        })
         .map(Path::to_path_buf)
 }
 
@@ -1260,6 +1280,177 @@ fn export_audio_passthrough_entries(
     Ok(AudioPassthrough { entries, records })
 }
 
+/// File name of the runtime player binary (`dabi_runtime`, the
+/// binary built by `crates/dabi_runtime`).
+pub const RUNTIME_BINARY_NAME: &str = "dabi_runtime";
+
+/// Candidate runtime-binary paths for a bundle export, in the order
+/// they are tried after the explicit `--runtime-bin` path and
+/// `$DABI_RUNTIME_BIN`:
+///
+/// 1. `<hint>/target/release/dabi_runtime` (plus the
+///    `dabi_runtime.exe` variant of the same path under
+///    `#[cfg(windows)]`),
+/// 2. `<hint>/target/debug/dabi_runtime` (plus its `.exe` variant
+///    under `#[cfg(windows)]`),
+/// 3. the bare name `dabi_runtime` (plus `dabi_runtime.exe` under
+///    `#[cfg(windows)]`). The bare name is a cwd-relative candidate
+///    only: it is selected only when the injected/production exists
+///    check (`is_file` in [`locate_runtime_binary`]) succeeds for
+///    that relative path. No `$PATH` search is performed in this
+///    slice, because a bare name cannot be reliably exists-checked
+///    without resolving it against `$PATH`.
+///
+/// With no workspace hint, only the bare-name candidate(s) remain.
+#[must_use]
+pub fn runtime_binary_candidates(workspace_root_hint: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(hint) = workspace_root_hint {
+        candidates.push(hint.join("target/release").join(RUNTIME_BINARY_NAME));
+        #[cfg(windows)]
+        candidates.push(hint.join("target/release/dabi_runtime.exe"));
+        candidates.push(hint.join("target/debug").join(RUNTIME_BINARY_NAME));
+        #[cfg(windows)]
+        candidates.push(hint.join("target/debug/dabi_runtime.exe"));
+    }
+    candidates.push(PathBuf::from(RUNTIME_BINARY_NAME));
+    #[cfg(windows)]
+    candidates.push(PathBuf::from("dabi_runtime.exe"));
+    candidates
+}
+
+/// File name of the copied runtime binary inside a bundle output
+/// directory: `dabi_runtime.exe` on Windows, `dabi_runtime`
+/// elsewhere.
+fn bundled_runtime_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "dabi_runtime.exe"
+    } else {
+        RUNTIME_BINARY_NAME
+    }
+}
+
+/// Locates the runtime binary to copy for a `--bundle` export,
+/// given an injected existence checker (for hermetic tests).
+///
+/// Precedence:
+///
+/// 1. `explicit` (`--runtime-bin`): returned when it exists; an
+///    explicit path that does not exist is an `Err` naming it (it
+///    does **not** fall through to the environment or candidates).
+/// 2. `env_bin` (`$DABI_RUNTIME_BIN`): same must-exist rule, with
+///    an `Err` naming the variable and path.
+/// 3. `candidates` in order (see [`runtime_binary_candidates`]):
+///    the first existing candidate wins.
+///
+/// When nothing exists, the error says to build it first with
+/// `cargo build -p dabi_runtime --release`, or to pass
+/// `--runtime-bin <path>`.
+pub fn locate_runtime_binary_with(
+    explicit: Option<&Path>,
+    env_bin: Option<&Path>,
+    candidates: &[PathBuf],
+    exists: impl Fn(&Path) -> bool,
+) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        if exists(path) {
+            return Ok(path.to_path_buf());
+        }
+        return Err(format!(
+            "runtime binary not found: --runtime-bin {} does not exist",
+            path.display()
+        ));
+    }
+    if let Some(path) = env_bin {
+        if exists(path) {
+            return Ok(path.to_path_buf());
+        }
+        return Err(format!(
+            "runtime binary not found: $DABI_RUNTIME_BIN {} does not exist",
+            path.display()
+        ));
+    }
+    if let Some(found) = candidates
+        .iter()
+        .find(|candidate| exists(candidate.as_path()))
+    {
+        return Ok(found.clone());
+    }
+    Err(
+        "runtime binary not found: build it first with `cargo build -p dabi_runtime --release`, or pass --runtime-bin <path>"
+            .to_owned(),
+    )
+}
+
+/// Locates the runtime binary to copy for a `--bundle` export.
+///
+/// Reads `DABI_RUNTIME_BIN` from the environment (empty values are
+/// ignored, mirroring the other env probes in this module) and
+/// builds the candidate list from `workspace_root_hint` (see
+/// [`runtime_binary_candidates`]). The production existence check
+/// is `is_file`, so a directory named `dabi_runtime` never counts
+/// as a usable binary.
+///
+/// # Errors
+///
+/// See [`locate_runtime_binary_with`] for precedence and messages.
+pub fn locate_runtime_binary(
+    explicit: Option<&Path>,
+    workspace_root_hint: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let env_bin = non_empty_var("DABI_RUNTIME_BIN");
+    let candidates = runtime_binary_candidates(workspace_root_hint);
+    locate_runtime_binary_with(explicit, env_bin.as_deref(), &candidates, |path| {
+        path.is_file()
+    })
+}
+
+/// Locates the bundle runtime source when `bundle` is true (see
+/// [`locate_runtime_binary`]); `None` when not bundling. The
+/// workspace hint comes from [`find_workspace_root`] on
+/// `project_dir`.
+fn locate_bundle_source(
+    bundle: bool,
+    runtime_bin: Option<&Path>,
+    project_dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    if !bundle {
+        return Ok(None);
+    }
+    let workspace_hint = find_workspace_root(project_dir);
+    Ok(Some(locate_runtime_binary(
+        runtime_bin,
+        workspace_hint.as_deref(),
+    )?))
+}
+
+/// Copies the located runtime binary `source` into `out_dir` under
+/// [`bundled_runtime_binary_name`], marking it executable (`0o755`)
+/// on Unix, and returns `(dest, bytes_copied)`.
+fn copy_runtime_binary_to_bundle(source: &Path, out_dir: &Path) -> Result<(PathBuf, u64), String> {
+    let dest = out_dir.join(bundled_runtime_binary_name());
+    let copied = std::fs::copy(source, &dest).map_err(|error| {
+        format!(
+            "failed to copy runtime binary {} to {}: {error}",
+            source.display(),
+            dest.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).map_err(
+            |error| {
+                format!(
+                    "failed to mark runtime binary {} executable: {error}",
+                    dest.display()
+                )
+            },
+        )?;
+    }
+    Ok((dest, copied))
+}
+
 /// Summary of one [`run_export`] bundle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportSummary {
@@ -1276,21 +1467,35 @@ pub struct ExportSummary {
     /// On-disk size in bytes of the built `.dabipak` file
     /// (header + index + payloads, i.e. the `build_pack` length).
     pub total_bytes: u64,
+    /// Path of the copied runtime binary
+    /// (`<out_dir>/dabi_runtime`, `.exe` on Windows) when the export
+    /// used `bundle = true`; `None` otherwise.
+    pub bundle_binary: Option<PathBuf>,
+    /// Size in bytes of the copied runtime binary (`0` when no
+    /// binary was copied).
+    pub bundle_bytes: u64,
 }
 
 /// Human-readable rendering of an [`ExportSummary`]: one
 /// `key: value` line per field (mirrors [`render_inspect_human`]).
 #[must_use]
 pub fn render_export_human(summary: &ExportSummary) -> String {
-    [
+    let mut lines = vec![
         format!("project: {}", summary.project),
         format!("target: {}", summary.target),
         format!("out_dir: {}", summary.out_dir.display()),
         format!("pak: {}", summary.pak_path.display()),
         format!("entries: {}", summary.entry_count),
         format!("total_bytes: {}", summary.total_bytes),
-    ]
-    .join("\n")
+    ];
+    if let Some(binary) = &summary.bundle_binary {
+        lines.push(format!(
+            "binary: {} ({} bytes)",
+            binary.display(),
+            summary.bundle_bytes
+        ));
+    }
+    lines.join("\n")
 }
 
 /// Exports the project in `project_dir` into a cooked `.dabipak`
@@ -1333,23 +1538,42 @@ pub fn render_export_human(summary: &ExportSummary) -> String {
 ///   `<project_dir>/dist` and is created when missing. The exact
 ///   manifest-entry bytes are also written as plaintext
 ///   `<out_dir>/export.json` for inspectability.
+/// - With `bundle = true`, the runtime binary is located with
+///   [`locate_runtime_binary`] **before** any texture cooking or
+///   writing (workspace hint: [`find_workspace_root`] from
+///   `project_dir` — a root containing `Cargo.toml` plus
+///   `crates/dabi_cli`, or the `crates/dabi_editor` doctor marker),
+///   so a locate failure writes nothing (no partial dist). After
+///   the pack and `export.json` are written, the located binary is
+///   copied to `<out_dir>/dabi_runtime` (`.exe` on Windows) and,
+///   on Unix, marked executable (`0o755`); the summary records
+///   `bundle_binary`/`bundle_bytes`. `runtime_bin` is only consulted
+///   when `bundle` is true.
 ///
-/// Limitations (v1, documented): no binary copying or signing —
-/// the pack is a plain v1 bundle (checksums detect corruption, do
-/// not authenticate); external textures and external audio block
-/// the export (above); the runtime finds the scene by scanning
-/// entries (see `dabi_runtime::load_scene_from_pak`), not by the
-/// manifest key.
+/// Limitations (v1, documented): `--bundle` copies the located
+/// runtime binary **as built** (whichever debug/release build the
+/// locate step finds) — it is **not** a stripped release-player
+/// build yet: stripping editor/AI/external importers and dev tools
+/// from the release player (master spec section 11) and signing
+/// are future work, and no signing is performed here. The pack is
+/// a plain v1 bundle (checksums detect corruption, do not
+/// authenticate); external textures and external audio block the
+/// export (above); the runtime finds the scene by scanning entries
+/// (see `dabi_runtime::load_scene_from_pak`), not by the manifest
+/// key.
 ///
 /// # Errors
 ///
 /// `Err` strings naming the failing stage: manifest load, start
-/// scene load, per-texture cook failure, pack build/write, or the
+/// scene load, runtime-binary locate/copy (bundle exports),
+/// per-texture cook failure, pack build/write, or the
 /// `export.json` write.
 pub fn run_export(
     project_dir: &Path,
     target: ExportTarget,
     out: Option<&Path>,
+    bundle: bool,
+    runtime_bin: Option<&Path>,
 ) -> Result<ExportSummary, String> {
     let (manifest, start_path) =
         dabi_scene::load_project_manifest(project_dir).map_err(|error| {
@@ -1360,6 +1584,12 @@ pub fn run_export(
         })?;
     let scene = dabi_scene::load_scene(&start_path)
         .map_err(|error| format!("load {}: {error}", start_path.display()))?;
+
+    // Bundle: locate the runtime binary BEFORE cooking or writing
+    // anything, so a missing binary fails fast with no partial
+    // dist (no out dir, no pak). The copy itself happens after the
+    // pak write below.
+    let bundle_source = locate_bundle_source(bundle, runtime_bin, project_dir)?;
 
     let cook_target = target.cook_target();
     let settings = export_cook_settings(target);
@@ -1446,6 +1676,16 @@ pub fn run_export(
     std::fs::write(&export_json_path, &manifest_bytes)
         .map_err(|error| format!("failed to write {}: {error}", export_json_path.display()))?;
 
+    // Bundle copy (after the successful pak write): place the
+    // located runtime binary next to the pack and mark it
+    // executable on Unix so the bundle runs in place.
+    let (bundle_binary, bundle_bytes) = if let Some(source) = &bundle_source {
+        let (dest, copied) = copy_runtime_binary_to_bundle(source, &out_dir)?;
+        (Some(dest), copied)
+    } else {
+        (None, 0)
+    };
+
     Ok(ExportSummary {
         project: manifest.name,
         target,
@@ -1453,6 +1693,8 @@ pub fn run_export(
         pak_path,
         entry_count,
         total_bytes,
+        bundle_binary,
+        bundle_bytes,
     })
 }
 
@@ -1480,7 +1722,7 @@ pub enum CliCommand {
         /// Target project directory.
         dir: PathBuf,
     },
-    /// `dabi export <project> [--target desktop|mobile] [--out <dir>]`.
+    /// `dabi export <project> [--target desktop|mobile] [--out <dir>] [--bundle] [--runtime-bin <path>]`.
     Export {
         /// Project directory to export.
         project: PathBuf,
@@ -1488,6 +1730,13 @@ pub enum CliCommand {
         target: ExportTarget,
         /// Output directory, or `None` for `<project>/dist`.
         out: Option<PathBuf>,
+        /// Also copy the located runtime binary next to the pack.
+        bundle: bool,
+        /// Explicit runtime binary to copy with `--bundle`, or
+        /// `None` to locate via `$DABI_RUNTIME_BIN`/workspace
+        /// candidates (see [`locate_runtime_binary`]). Only
+        /// consulted when `bundle` is true.
+        runtime_bin: Option<PathBuf>,
     },
     /// `dabi --help` / `dabi -h` / `dabi doctor --help`.
     Help,
@@ -1550,8 +1799,9 @@ impl std::error::Error for UsageError {}
 /// `inspect` accepts one positional `<path>` plus `--json` and
 /// `--help`/`-h`; `new` accepts one positional `<dir>` plus
 /// `--help`/`-h`; `export` accepts one positional `<project>` plus
-/// `--target desktop|mobile` (default desktop) and `--out <dir>`
-/// (space or `=` forms) and `--help`/`-h`. Anything else is a
+/// `--target desktop|mobile` (default desktop), `--out <dir>`,
+/// `--bundle`, and `--runtime-bin <path>` (space or `=` forms for
+/// the value flags) and `--help`/`-h`. Anything else is a
 /// [`UsageError`]. Duplicate flags: the last one wins.
 pub fn parse_args(args: &[String]) -> Result<CliCommand, UsageError> {
     let Some((first, rest)) = args.split_first() else {
@@ -1642,12 +1892,16 @@ fn parse_new_args(args: &[String]) -> Result<CliCommand, UsageError> {
 
 /// Parses the arguments after the `export` subcommand: one
 /// positional `<project>` (required) plus `--target desktop|mobile`
-/// (default desktop) and `--out <dir>`, in space or `=` form,
-/// before or after the positional. Duplicate flags: last wins.
+/// (default desktop), `--out <dir>`, `--bundle`, and
+/// `--runtime-bin <path>`, in space or `=` form (for the value
+/// flags), before or after the positional. Duplicate flags: last
+/// wins (matching the existing `--target`/`--out` handling).
 fn parse_export_args(args: &[String]) -> Result<CliCommand, UsageError> {
     let mut project: Option<PathBuf> = None;
     let mut target = ExportTarget::Desktop;
     let mut out: Option<PathBuf> = None;
+    let mut bundle = false;
+    let mut runtime_bin: Option<PathBuf> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -1663,6 +1917,13 @@ fn parse_export_args(args: &[String]) -> Result<CliCommand, UsageError> {
                 let value = iter.next().ok_or(UsageError::MissingFlagValue("--out"))?;
                 out = Some(PathBuf::from(value));
             }
+            "--bundle" => bundle = true,
+            "--runtime-bin" => {
+                let value = iter
+                    .next()
+                    .ok_or(UsageError::MissingFlagValue("--runtime-bin"))?;
+                runtime_bin = Some(PathBuf::from(value));
+            }
             _ if arg.starts_with("--target=") => {
                 let value = &arg["--target=".len()..];
                 target = ExportTarget::parse(value)
@@ -1670,6 +1931,9 @@ fn parse_export_args(args: &[String]) -> Result<CliCommand, UsageError> {
             }
             _ if arg.starts_with("--out=") => {
                 out = Some(PathBuf::from(&arg["--out=".len()..]));
+            }
+            _ if arg.starts_with("--runtime-bin=") => {
+                runtime_bin = Some(PathBuf::from(&arg["--runtime-bin=".len()..]));
             }
             _ if arg.starts_with('-') && arg.len() > 1 => {
                 return Err(UsageError::UnknownFlag(arg.clone()));
@@ -1683,6 +1947,8 @@ fn parse_export_args(args: &[String]) -> Result<CliCommand, UsageError> {
         project,
         target,
         out,
+        bundle,
+        runtime_bin,
     })
 }
 
@@ -1935,6 +2201,18 @@ mod tests {
             project: PathBuf::from(project),
             target,
             out: out.map(PathBuf::from),
+            bundle: false,
+            runtime_bin: None,
+        }
+    }
+
+    fn export_bundle(project: &str, bundle: bool, runtime_bin: Option<&str>) -> CliCommand {
+        CliCommand::Export {
+            project: PathBuf::from(project),
+            target: ExportTarget::Desktop,
+            out: None,
+            bundle,
+            runtime_bin: runtime_bin.map(PathBuf::from),
         }
     }
 
@@ -1980,6 +2258,85 @@ mod tests {
     }
 
     #[test]
+    fn parse_export_bundle_and_runtime_bin_forms() {
+        // --bundle flag alone (runtime-bin defaults to None).
+        assert_eq!(
+            parse_args(&strings(&["export", "my-game", "--bundle"])),
+            Ok(export_bundle("my-game", true, None))
+        );
+        // Space form for --runtime-bin, before/after the positional.
+        assert_eq!(
+            parse_args(&strings(&[
+                "export",
+                "--bundle",
+                "my-game",
+                "--runtime-bin",
+                "target/debug/dabi_runtime"
+            ])),
+            Ok(export_bundle(
+                "my-game",
+                true,
+                Some("target/debug/dabi_runtime")
+            ))
+        );
+        // Equals form for --runtime-bin.
+        assert_eq!(
+            parse_args(&strings(&[
+                "export",
+                "my-game",
+                "--bundle",
+                "--runtime-bin=/opt/dabi/dabi_runtime"
+            ])),
+            Ok(export_bundle(
+                "my-game",
+                true,
+                Some("/opt/dabi/dabi_runtime")
+            ))
+        );
+        // --runtime-bin without --bundle still parses (it is only
+        // consulted by run_export when bundle is true).
+        assert_eq!(
+            parse_args(&strings(&[
+                "export",
+                "my-game",
+                "--runtime-bin",
+                "/opt/dabi/dabi_runtime"
+            ])),
+            Ok(export_bundle(
+                "my-game",
+                false,
+                Some("/opt/dabi/dabi_runtime")
+            ))
+        );
+        // Duplicate --runtime-bin: last one wins (existing style).
+        assert_eq!(
+            parse_args(&strings(&[
+                "export",
+                "my-game",
+                "--bundle",
+                "--runtime-bin",
+                "/first/dabi_runtime",
+                "--runtime-bin=/second/dabi_runtime"
+            ])),
+            Ok(export_bundle("my-game", true, Some("/second/dabi_runtime")))
+        );
+        // Missing --runtime-bin value is a usage error.
+        assert_eq!(
+            parse_args(&strings(&[
+                "export",
+                "my-game",
+                "--bundle",
+                "--runtime-bin"
+            ])),
+            Err(UsageError::MissingFlagValue("--runtime-bin"))
+        );
+        assert_eq!(
+            parse_args(&strings(&["export", "my-game", "--runtime-bin"])),
+            Err(UsageError::MissingFlagValue("--runtime-bin"))
+        );
+    }
+
+    #[test]
     fn parse_export_usage_errors() {
         assert_eq!(
             parse_args(&strings(&["export"])),
@@ -2018,6 +2375,118 @@ mod tests {
         assert!(
             message.contains("--target") && message.contains("bogus"),
             "{message}"
+        );
+    }
+
+    // -- Runtime-binary locate precedence (injected exists checker) --
+
+    #[test]
+    fn locate_runtime_precedence_explicit_then_env_then_candidates() {
+        let explicit = Path::new("/explicit/dabi_runtime");
+        let env_bin = Path::new("/env/dabi_runtime");
+        let release = PathBuf::from("/ws/target/release/dabi_runtime");
+        let debug = PathBuf::from("/ws/target/debug/dabi_runtime");
+        let candidates = vec![
+            release.clone(),
+            debug.clone(),
+            PathBuf::from("dabi_runtime"),
+        ];
+
+        // Explicit hit wins over env and candidates.
+        assert_eq!(
+            locate_runtime_binary_with(Some(explicit), Some(env_bin), &candidates, |_| true),
+            Ok(explicit.to_path_buf())
+        );
+        // Env hit wins over candidates when no explicit path given.
+        assert_eq!(
+            locate_runtime_binary_with(None, Some(env_bin), &candidates, |_| true),
+            Ok(env_bin.to_path_buf())
+        );
+        // Candidate order: release before debug before bare name.
+        assert_eq!(
+            locate_runtime_binary_with(None, None, &candidates, |_| true),
+            Ok(release.clone())
+        );
+        assert_eq!(
+            locate_runtime_binary_with(None, None, &candidates, |path| path == debug),
+            Ok(debug.clone())
+        );
+        assert_eq!(
+            locate_runtime_binary_with(None, None, &candidates, |path| path
+                == Path::new("dabi_runtime")),
+            Ok(PathBuf::from("dabi_runtime"))
+        );
+    }
+
+    #[test]
+    fn locate_runtime_explicit_missing_errs_before_env_hit() {
+        let explicit = Path::new("/explicit/missing_runtime");
+        let env_bin = Path::new("/env/dabi_runtime");
+        let candidates = vec![PathBuf::from("/ws/target/release/dabi_runtime")];
+        // Everything except the explicit path "exists".
+        let error =
+            locate_runtime_binary_with(Some(explicit), Some(env_bin), &candidates, |path| {
+                path != explicit
+            })
+            .expect_err("missing explicit must err before env fallback");
+        assert!(error.contains("/explicit/missing_runtime"), "{error}");
+        assert!(error.contains("--runtime-bin"), "{error}");
+    }
+
+    #[test]
+    fn locate_runtime_env_missing_errs_naming_variable() {
+        let env_bin = Path::new("/env/missing_runtime");
+        let candidates = vec![PathBuf::from("/ws/target/release/dabi_runtime")];
+        let error =
+            locate_runtime_binary_with(None, Some(env_bin), &candidates, |path| path != env_bin)
+                .expect_err("missing env binary must err before candidates");
+        assert!(error.contains("DABI_RUNTIME_BIN"), "{error}");
+        assert!(error.contains("/env/missing_runtime"), "{error}");
+    }
+
+    #[test]
+    fn locate_runtime_none_existing_err_names_build_command() {
+        let candidates = vec![
+            PathBuf::from("/ws/target/release/dabi_runtime"),
+            PathBuf::from("/ws/target/debug/dabi_runtime"),
+            PathBuf::from("dabi_runtime"),
+        ];
+        let error = locate_runtime_binary_with(None, None, &candidates, |_| false)
+            .expect_err("no existing candidate must err");
+        assert!(error.contains("cargo build -p dabi_runtime"), "{error}");
+        assert!(error.contains("--runtime-bin"), "{error}");
+        assert_eq!(
+            error,
+            "runtime binary not found: build it first with `cargo build -p dabi_runtime --release`, or pass --runtime-bin <path>"
+        );
+    }
+
+    #[test]
+    fn runtime_binary_candidates_order_release_debug_bare() {
+        let hint = Path::new("/ws");
+        let candidates = runtime_binary_candidates(Some(hint));
+        let release = hint.join("target/release/dabi_runtime");
+        let debug = hint.join("target/debug/dabi_runtime");
+        let pos = |needle: &Path| {
+            candidates
+                .iter()
+                .position(|candidate| candidate == needle)
+                .expect("candidate present")
+        };
+        assert!(pos(&release) < pos(&debug), "{candidates:?}");
+        assert!(
+            pos(&debug) < pos(Path::new("dabi_runtime")),
+            "{candidates:?}"
+        );
+        // No hint: only the bare-name candidate(s) remain.
+        let bare_only = runtime_binary_candidates(None);
+        assert!(
+            bare_only.contains(&PathBuf::from("dabi_runtime")),
+            "{bare_only:?}"
+        );
+        assert!(
+            !bare_only.iter().any(|candidate| candidate.is_absolute()),
+            "{bare_only:?}"
         );
     }
 
@@ -2416,6 +2885,20 @@ mod tests {
         let root = temp_dir("ws_root");
         std::fs::create_dir_all(root.join("crates/dabi_editor")).expect("editor dir");
         let nested = root.join("crates/dabi_cli/src");
+        std::fs::create_dir_all(&nested).expect("nested dir");
+        assert_eq!(find_workspace_root(&nested), Some(root.clone()));
+        assert_eq!(find_workspace_root(&root), Some(root.clone()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_workspace_root_via_cargo_and_cli_marker_walks_up() {
+        // Bundle-hint marker: Cargo.toml + crates/dabi_cli (no
+        // crates/dabi_editor directory in this fixture).
+        let root = temp_dir("ws_root_cargo_cli");
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").expect("workspace manifest");
+        std::fs::create_dir_all(root.join("crates/dabi_cli")).expect("cli dir");
+        let nested = root.join("some/deep/project");
         std::fs::create_dir_all(&nested).expect("nested dir");
         assert_eq!(find_workspace_root(&nested), Some(root.clone()));
         assert_eq!(find_workspace_root(&root), Some(root.clone()));

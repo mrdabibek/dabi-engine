@@ -1021,6 +1021,7 @@ dependencies = [
  "dabi_anim",
  "dabi_asset_types",
  "dabi_assets",
+ "dabi_audio",
  "dabi_import",
  "dabi_input",
  "dabi_math",

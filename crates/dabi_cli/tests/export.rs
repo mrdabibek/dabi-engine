@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dabi_asset_types::{AudioData, AudioSource, ColorSpace, TextureData, TextureSource};
 use dabi_assets::{CookKey, PackReader};
-use dabi_cli::{CliCommand, ExportTarget, parse_args, run_export, run_new, starter_scene};
+use dabi_cli::{
+    CliCommand, ExportTarget, parse_args, render_export_human, run_export, run_new, starter_scene,
+};
 
 /// Hand-built minimal 2x2 solid-red PNG (RGB, 8-bit): the standard
 /// PNG signature + IHDR + zlib IDAT + IEND chunks, generated once so
@@ -104,7 +106,9 @@ fn parse_export_binary_usage_errors_exit2() {
         Ok(CliCommand::Export {
             project: PathBuf::from("p"),
             target: ExportTarget::Mobile,
-            out: None
+            out: None,
+            bundle: false,
+            runtime_bin: None
         })
     );
     for args in [
@@ -125,10 +129,15 @@ fn export_starter_project_desktop_writes_scene_and_manifest() {
     let project = base.join("game1");
     run_new(&project).expect("run_new scaffolds");
 
-    let summary = run_export(&project, ExportTarget::Desktop, None).expect("desktop export");
+    let summary =
+        run_export(&project, ExportTarget::Desktop, None, false, None).expect("desktop export");
     assert_eq!(summary.project, "game1");
     assert_eq!(summary.target, ExportTarget::Desktop);
     assert_eq!(summary.entry_count, 2);
+    // Non-bundle exports copy no runtime binary.
+    assert_eq!(summary.bundle_binary, None);
+    assert_eq!(summary.bundle_bytes, 0);
+    assert!(!render_export_human(&summary).contains("binary:"));
     let pak_path = project.join("dist").join("assets.dabipak");
     assert_eq!(summary.out_dir, project.join("dist"));
     assert_eq!(summary.pak_path, pak_path);
@@ -207,8 +216,8 @@ fn export_project_with_embedded_texture_mobile_writes_ktx2() {
     dabi_scene::save_scene(&scene_path, &scene).expect("scene with texture saves");
 
     let out_dir = base.join("bundle");
-    let summary =
-        run_export(&project, ExportTarget::Mobile, Some(&out_dir)).expect("mobile export");
+    let summary = run_export(&project, ExportTarget::Mobile, Some(&out_dir), false, None)
+        .expect("mobile export");
     assert_eq!(summary.target, ExportTarget::Mobile);
     assert_eq!(summary.out_dir, out_dir);
     assert!(summary.entry_count >= 3, "scene + texture + manifest");
@@ -266,7 +275,7 @@ fn export_external_texture_is_rejected() {
     let scene_path = project.join("scenes/main.dabiscene");
     dabi_scene::save_scene(&scene_path, &scene).expect("scene with external texture saves");
 
-    let error = run_export(&project, ExportTarget::Desktop, None)
+    let error = run_export(&project, ExportTarget::Desktop, None, false, None)
         .expect_err("external texture must block export");
     assert_eq!(
         error,
@@ -302,8 +311,8 @@ fn export_project_with_embedded_audio_passthrough_verbatim() {
     dabi_scene::save_scene(&scene_path, &scene).expect("scene with audio saves");
 
     let out_dir = base.join("bundle");
-    let summary =
-        run_export(&project, ExportTarget::Desktop, Some(&out_dir)).expect("audio export");
+    let summary = run_export(&project, ExportTarget::Desktop, Some(&out_dir), false, None)
+        .expect("audio export");
     assert_eq!(summary.entry_count, 3, "scene + audio + manifest");
 
     let pak_path = out_dir.join("assets.dabipak");
@@ -371,7 +380,7 @@ fn export_external_audio_is_rejected_before_writing() {
     dabi_scene::save_scene(&scene_path, &scene).expect("scene with external audio saves");
 
     let out_dir = base.join("bundle");
-    let error = run_export(&project, ExportTarget::Desktop, Some(&out_dir))
+    let error = run_export(&project, ExportTarget::Desktop, Some(&out_dir), false, None)
         .expect_err("external audio must block export");
     assert_eq!(
         error,
@@ -429,6 +438,112 @@ fn binary_export_starter_project_exit0_and_missing_project_exit1() {
     let missing = run_bin(&["export", "/nonexistent/dabi_missing_project"]);
     assert_eq!(missing.status.code(), Some(1));
     assert!(stderr(&missing).contains("dabi:"), "{}", stderr(&missing));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Bundled binary file name for the host platform (`dabi_runtime`,
+/// `.exe` on Windows).
+fn bundled_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "dabi_runtime.exe"
+    } else {
+        "dabi_runtime"
+    }
+}
+
+#[test]
+fn export_bundle_copies_fake_runtime_binary_next_to_pak() {
+    let base = temp_dir("bundle_fake_runtime");
+    let project = base.join("bundleproj");
+    run_new(&project).expect("run_new scaffolds");
+
+    // Fake runtime binary: arbitrary bytes standing in for the real
+    // `dabi_runtime` executable (explicitly a test double file; the
+    // copy/bytes/summary behaviour is what is under test here).
+    let fake_bytes: &[u8] = b"FAKE-DABI-RUNTIME-BYTES\x00\x01\x02";
+    let fake_bin = base.join("fake_dabi_runtime");
+    std::fs::write(&fake_bin, fake_bytes).expect("fake runtime writes");
+
+    let out_dir = base.join("dist_bundle");
+    let summary = run_export(
+        &project,
+        ExportTarget::Desktop,
+        Some(&out_dir),
+        true,
+        Some(&fake_bin),
+    )
+    .expect("bundle export with fake runtime");
+
+    let expected_binary = out_dir.join(bundled_binary_name());
+    assert_eq!(summary.bundle_binary, Some(expected_binary.clone()));
+    assert_eq!(
+        summary.bundle_bytes,
+        u64::try_from(fake_bytes.len()).expect("fake length fits u64")
+    );
+    assert!(expected_binary.is_file(), "copied binary must exist");
+    assert_eq!(
+        std::fs::read(&expected_binary).expect("copied binary reads"),
+        fake_bytes,
+        "copied binary bytes must equal the source bytes"
+    );
+    assert!(out_dir.join("assets.dabipak").is_file(), "pak must exist");
+    assert!(
+        out_dir.join("export.json").is_file(),
+        "export.json must exist"
+    );
+    let human = render_export_human(&summary);
+    assert!(
+        human.contains(&format!(
+            "binary: {} ({} bytes)",
+            expected_binary.display(),
+            fake_bytes.len()
+        )),
+        "{human}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&expected_binary)
+            .expect("copied binary metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755, "copied binary must be 0o755");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn export_bundle_locate_failure_writes_nothing() {
+    let base = temp_dir("bundle_locate_fail");
+    let project = base.join("bundlefailproj");
+    run_new(&project).expect("run_new scaffolds");
+
+    let missing_bin = base.join("nope").join("dabi_runtime");
+    let out_dir = base.join("dist_missing");
+    let error = run_export(
+        &project,
+        ExportTarget::Desktop,
+        Some(&out_dir),
+        true,
+        Some(&missing_bin),
+    )
+    .expect_err("missing explicit runtime binary must block bundle export");
+    assert!(error.contains("dabi_runtime"), "{error}");
+    assert!(!missing_bin.exists(), "fixture sanity: bin really missing");
+    assert!(
+        !out_dir.join("assets.dabipak").exists(),
+        "no pak may be written when runtime locate fails"
+    );
+    assert!(
+        !out_dir.join("export.json").exists(),
+        "no export.json may be written when runtime locate fails"
+    );
+    assert!(
+        !out_dir.exists(),
+        "out dir must not be created when runtime locate fails (fail fast)"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }

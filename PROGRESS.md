@@ -181,7 +181,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | `dabi_ui` slice 2 (hit-test/focus/button events) | VERIFIED (headless) | GPU hover Δ+17 measured; Button id in ElementKind (adaptation documented) |
 | Canonical audio (AudioData + WAV import + export passthrough) | VERIFIED (scoped) | strict header validation; inspect/export lead-tested by agent manual runs |
 
-Workspace gate: 806 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Runtime audio playback (mixer→ring→cpal sink) | VERIFIED (offline) / sink UNVERIFIED | smoke audio fields 0/0 on Box; rate-mismatch → NullSink fallback documented; never played a sound in tests |
+| `dabi export --bundle` (runtime binary copy) | VERIFIED | bundled binary smoke on pak 52549 (agent manual runs); locate-fail writes nothing; not a stripped release |
+
+Workspace gate: 829 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,

@@ -64,7 +64,15 @@ fn main() -> ExitCode {
             project,
             target,
             out,
-        }) => match run_export(&project, target, out.as_deref()) {
+            bundle,
+            runtime_bin,
+        }) => match run_export(
+            &project,
+            target,
+            out.as_deref(),
+            bundle,
+            runtime_bin.as_deref(),
+        ) {
             Ok(summary) => {
                 println!("{}", render_export_human(&summary));
                 ExitCode::SUCCESS

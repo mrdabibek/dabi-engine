@@ -44,6 +44,12 @@ dabi_scene_types = { path = "../dabi_scene_types" }
 dabi_import = { path = "../dabi_import" }
 dabi_math = { path = "../dabi_math" }
 dabi_input = { path = "../dabi_input", features = ["winit"] }
+# Tier 6 -> Tier 3 (ADR-0011 audio stack). The `cpal` feature is
+# opt-in in `dabi_audio` itself; enabling it here means the windowed
+# player can open a real output sink. Headless smoke/tests never open
+# one (offline mixer only); the sink-open failure/rate-mismatch
+# fallback is a silent `NullSink` (see `open_audio_sink` in lib.rs).
+dabi_audio = { path = "../dabi_audio", features = ["cpal"] }
 serde_json.workspace = true
 wgpu.workspace = true
 winit.workspace = true

@@ -7,13 +7,21 @@
 //!   orbit, `Space` pauses/resumes, `R` resets the view, drawing
 //!   that frame's posed (and, for skinned meshes, GPU-skinned)
 //!   mesh directly into the surface via `dabi_render::draw_mesh` /
-//!   `draw_mesh_skinned`.
+//!   `draw_mesh_skinned`. When the scene carries audio, its first
+//!   clip loops audibly through the default output device
+//!   (started at player setup; a missing/unusable/mismatched
+//!   device falls back to silence with a stderr warning — audio
+//!   never blocks or crashes the player, and `Space` does not
+//!   pause the sound in v1).
 //! - `<scene-path> --headless-smoke`: one static offscreen render
 //!   plus (when applicable) one posed-skinned render on a headless
-//!   GPU device (see `dabi_runtime::run_headless_smoke`); prints
-//!   the summary line and exits 0 on success, 1 on failure. No
-//!   window is created. `--clip` is accepted but ignored here
-//!   (the smoke always poses clip 0).
+//!   GPU device, plus a 0.5 s *offline* (no device, silent) render
+//!   of the first audio clip reported as `audio_frames`/
+//!   `audio_nonzero` (see `dabi_runtime::run_headless_smoke`);
+//!   prints the summary line and exits 0 on success, 1 on
+//!   failure. No window is created and no audio device is opened.
+//!   `--clip` is accepted but ignored here (the smoke always poses
+//!   clip 0).
 //! - `--help`: usage, exit 0. A scene path is required (the
 //!   runtime player needs a scene); missing/unknown arguments
 //!   exit 2, a scene load failure exits 1 before any window opens.
@@ -24,9 +32,12 @@
 //! launched during development/testing (per task rule); a
 //! user-desktop run is the pending proof step.
 //!
-//! V1 limitations (documented, not stubbed): no UI panels, audio,
-//! or physics — animation playback plus keyboard orbit only,
-//! through the fixed 45-degree bounds-fit camera. `draw_mesh` /
+//! V1 limitations (documented, not stubbed): no UI panels or
+//! physics — animation playback plus keyboard orbit plus the
+//! looped first audio clip (windowed only; first clip only, no
+//! volume/mute UI, no resampling — a device whose rate/channels
+//! differ from the clip plays silent), through the fixed
+//! 45-degree bounds-fit camera. `draw_mesh` /
 //! `draw_mesh_skinned` recreate their pipeline and buffers on
 //! every call (a known `dabi_render` Phase-1 cost), so an
 //! `OffscreenRenderer` is deliberately not cached here: that type

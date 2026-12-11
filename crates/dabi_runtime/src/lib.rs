@@ -27,11 +27,32 @@
 //!   headless GPU device, counted against the clear bytes.
 //! - [`default_runtime_map`] / [`apply_runtime_input`]: WASD/arrow
 //!   orbit, `Space` play/pause, `R` reset view, over `dabi_input`.
+//! - Audio (windowed path): [`prepare_audio`] decodes the scene's
+//!   first audio (`scene.audios[0]`, looped at the runtime level —
+//!   the clip is re-voiced whenever the mixer runs empty at a chunk
+//!   boundary) into an offline `dabi_audio` mixer; the windowed
+//!   draw renders per-frame chunks ([`render_audio_chunk`]) into a
+//!   cpal sink opened once at player start, with a silent
+//!   `NullSink` fallback (no device, open failure, or device/clip
+//!   sample-rate or channel mismatch — there is no resampler in
+//!   v1, see [`audio_rate_compatible`]). Running the windowed
+//!   player on a scene with audio therefore starts real audible
+//!   playback — that is the intended product behaviour. The
+//!   headless smoke never opens a sink: it renders 0.5 s offline
+//!   and reports `audio_frames`/`audio_nonzero` counts.
 //!
-//! Explicitly deferred (documented, not stubbed): no `egui`/UI, no
-//! audio, no physics in the runtime loop v1 — playback is animation
-//! plus orbit only, through the same fixed 45-degree bounds-fit
-//! camera the editor viewport uses. Morph-weight evaluation is not
+//! Explicitly deferred (documented, not stubbed): no `egui`/UI and
+//! no physics in the runtime loop v1 — playback is animation plus
+//! orbit only (plus the first-audio loop above), through the same
+//! fixed 45-degree bounds-fit camera the editor viewport uses.
+//! Audio limits: first clip only, no volume/mute UI, no buses or
+//! spatial audio, no resampling (clip rate/channels must match the
+//! output device or playback falls back to silence), looping
+//! restarts at chunk boundaries (a clip ending mid-chunk leaves
+//! silence until the next chunk), and audio advancement is
+//! independent of animation pause (`Space` does not pause sound —
+//! while audio is present the windowed player also busy-repaints
+//! so chunks keep being pushed). Morph-weight evaluation is not
 //! applied (`dabi_anim` samples weights but pose application skips
 //! them). Only the first mesh and first skin are drawn. The windowed
 //! path is IMPLEMENTED-UNVERIFIED on desktop: it compiles and shares
@@ -66,7 +87,8 @@ use dabi_anim::{
     clip_duration, find_mesh_node, node_local_matrix, posed_local_matrices, skin_matrices,
     world_from_locals,
 };
-use dabi_asset_types::{AnimClip, CanonicalScene, MeshData};
+use dabi_asset_types::{AnimClip, AudioSource, CanonicalScene, MeshData};
+use dabi_audio::AudioSink;
 use dabi_input::{Control, InputMap, InputState, KeyCode};
 use dabi_math::{EulerRot, Mat4, Quat, Vec3};
 
@@ -273,6 +295,204 @@ pub fn load_scene_from_pak(bytes: &[u8]) -> Result<LoadedRuntimeScene, String> {
     Err("no scene entry found in pack".to_owned())
 }
 
+/// Runtime audio state for the scene's first audio clip
+/// (`scene.audios[0]`, the documented v1 first-audio rule): the
+/// offline mixer the windowed draw renders chunks from (and the
+/// headless smoke renders its 0.5 s proof from), plus the counters
+/// smoke/tests assert on.
+#[derive(Debug, Clone)]
+pub struct RuntimeAudio {
+    /// Offline mixer fixed at the clip's sample rate / channels
+    /// (constructed so in [`prepare_audio`]).
+    pub mixer: dabi_audio::Mixer,
+    /// Decoded clip sample rate in Hz (== `mixer.sample_rate`).
+    pub source_rate: u32,
+    /// Decoded clip channel count (== `mixer.channels`).
+    pub source_channels: u16,
+    /// Total frames rendered through this state (incremented by
+    /// [`render_audio_chunk`]).
+    pub pushed_frames: u64,
+    /// Total frames in the decoded clip (the loop length).
+    pub decoded_frames: usize,
+    /// Retained copy of the decoded clip used to re-voice the loop
+    /// when the mixer runs empty. Memory: the clip's decoded f32
+    /// samples are held twice in v1 (the sounding voice inside
+    /// `mixer` plus this copy) — accepted, documented cost; a
+    /// restartable-voice mixer API would remove the copy later,
+    /// but `dabi_audio` is not edited by this slice.
+    pub loop_pcm: dabi_audio::PcmData,
+}
+
+/// Prepare runtime audio for `scene` (first-audio-only v1):
+/// decode `scene.audios[0]` and return a [`RuntimeAudio`] holding
+/// one sounding voice at gain `1.0`.
+///
+/// Source resolution:
+///
+/// - No audios → `Ok(None)` (no audio state at all).
+/// - [`AudioSource::Embedded`] → `dabi_audio::decode_audio` over
+///   the stored encoded bytes.
+/// - [`AudioSource::External`] → the relative path is resolved
+///   against the parent directory of `source_path` (the loaded
+///   scene's real file path) and read from disk, then decoded the
+///   same way. When `source_path` is the synthetic `"<pak>"` tag
+///   (in-memory pak load — no sibling files exist to resolve
+///   against) this is an `Err`:
+///   `external audio cannot play without files in v1: <path>`.
+///   A `.dabipak` loaded from a real file keeps its real path, so
+///   its external clips resolve next to the pack file.
+///
+/// The mixer is created at the decoded clip's own rate/channels,
+/// so its voice can never hit the mixer's mismatched-rate skip
+/// rule (mismatched voices never finish — see `dabi_audio::Mixer`);
+/// that is what makes the loop-restart check in
+/// [`render_audio_chunk`] sound: `active_voices() == 0` genuinely
+/// means the clip ended. There is no resampling in v1: if the
+/// output device's rate/channels differ from the clip's, the
+/// windowed wiring falls back to a silent sink instead (see
+/// [`audio_rate_compatible`] / `open_audio_sink`).
+///
+/// Errors are strings: `decode audio: …` for embedded decode
+/// failures, `read audio <path>: …` for external read failures,
+/// and the `external audio cannot play …` line above.
+pub fn prepare_audio(
+    scene: &CanonicalScene,
+    source_path: &Path,
+) -> Result<Option<RuntimeAudio>, String> {
+    let Some(audio) = scene.audios.first() else {
+        return Ok(None);
+    };
+    let bytes = match &audio.source {
+        AudioSource::Embedded { bytes, .. } => bytes.clone(),
+        AudioSource::External { relative_path } => {
+            if source_path == Path::new("<pak>") {
+                return Err(format!(
+                    "external audio cannot play without files in v1: {relative_path}"
+                ));
+            }
+            let parent = source_path.parent().unwrap_or_else(|| Path::new(""));
+            let resolved = parent.join(relative_path);
+            std::fs::read(&resolved)
+                .map_err(|error| format!("read audio {}: {error}", resolved.display()))?
+        }
+    };
+    let pcm = dabi_audio::decode_audio(&bytes).map_err(|error| format!("decode audio: {error}"))?;
+    let decoded_frames = pcm.frames();
+    let source_rate = pcm.sample_rate;
+    let source_channels = pcm.channels;
+    let loop_pcm = pcm.clone();
+    let mut mixer = dabi_audio::Mixer::new(source_rate, source_channels);
+    mixer.add_voice(pcm, 1.0);
+    Ok(Some(RuntimeAudio {
+        mixer,
+        source_rate,
+        source_channels,
+        pushed_frames: 0,
+        decoded_frames,
+        loop_pcm,
+    }))
+}
+
+/// Render one chunk of looped audio from `audio`'s mixer into
+/// `out` (overwritten), advancing the voice(s); returns the number
+/// of whole frames rendered (`out.len() / channels`, floor — a
+/// trailing partial frame follows the mixer's untouched-tail rule)
+/// and adds it to `audio.pushed_frames`.
+///
+/// Looping is a runtime-level, chunk-boundary affair in v1: before
+/// rendering, if the mixer has no active voices (the clip ended —
+/// see [`prepare_audio`]: the voice's rate/channels equal the
+/// mixer's by construction, so it cannot be stuck in the
+/// never-finishing mismatched state), a fresh voice is added from
+/// the retained `loop_pcm` clone. A clip ending *mid-chunk*
+/// therefore leaves silence until the next chunk; exact loop
+/// points are future work. A zero-frame clip re-voices every chunk
+/// and renders silence.
+pub fn render_audio_chunk(audio: &mut RuntimeAudio, out: &mut [f32]) -> usize {
+    if audio.mixer.active_voices() == 0 {
+        audio.mixer.add_voice(audio.loop_pcm.clone(), 1.0);
+    }
+    let frames = audio.mixer.render_into(out);
+    audio.pushed_frames = audio.pushed_frames.saturating_add(frames as u64);
+    frames
+}
+
+/// Whether a clip at `source_rate` may play through a sink opened
+/// at `sink_rate` without resampling. V1 has no resampler (ADR-0011
+/// slice-1 scope): rates must match exactly, so the windowed
+/// wiring compares the decoded clip's rate against the opened
+/// device sink's rate and falls back to a silent sink on mismatch
+/// instead of silently pitch-shifting/garbling. Pure decision —
+/// unit-tested; the real sink open is manual-only (see the
+/// `#[ignore]`d test).
+#[must_use]
+pub const fn audio_rate_compatible(source_rate: u32, sink_rate: u32) -> bool {
+    source_rate == sink_rate
+}
+
+/// Open the output sink for `audio` (windowed path only — this is
+/// the *only* place a real device stream is started, and it runs
+/// at player setup, never in tests/headless smoke): a started
+/// `dabi_audio` cpal F32 sink when the device opens *and* its
+/// sample rate/channels exactly match the clip's
+/// ([`audio_rate_compatible`] + channel equality — the mixer
+/// renders at the source format and there is no resampler or
+/// channel remix in v1), else a silent
+/// `dabi_audio::NullSink` nominally running at the clip's format.
+/// Every failure path warns on stderr and falls back to silence —
+/// audio must never crash the player (ADR-0011 safe silent
+/// fallback).
+fn open_audio_sink(audio: &RuntimeAudio) -> Box<dyn AudioSink> {
+    let silent = || {
+        Box::new(dabi_audio::NullSink::new(
+            audio.source_rate,
+            audio.source_channels,
+        )) as Box<dyn AudioSink>
+    };
+    match dabi_audio::open_default_sink() {
+        Ok(sink) => {
+            if audio_rate_compatible(audio.source_rate, sink.sample_rate())
+                && sink.channels() == audio.source_channels
+            {
+                Box::new(sink)
+            } else {
+                eprintln!(
+                    "dabi_runtime: audio device format mismatch (clip {} Hz/{} ch, device {} Hz/{} ch); playing silent (no resampler in v1)",
+                    audio.source_rate,
+                    audio.source_channels,
+                    sink.sample_rate(),
+                    sink.channels()
+                );
+                silent()
+            }
+        }
+        Err(error) => {
+            eprintln!("dabi_runtime: audio output unavailable ({error}); playing silent");
+            silent()
+        }
+    }
+}
+
+/// Frames of audio to push for a `dt`-second draw step at
+/// `sample_rate` (the windowed per-frame push size). Non-finite or
+/// non-positive `dt` pushes nothing. Sample rates are far below
+/// 2^24, so the `f32` cast is exact for every real device rate.
+/// The cast truncates toward zero; a sub-frame remainder is simply
+/// not pushed this frame (no accumulator in v1 — at 60 fps the
+/// dropped fraction is < 1 frame per presented frame).
+// Sample rates are far below 2^24, so the f32 cast is exact here;
+// `dt` is checked finite/positive above, so the float->usize cast
+// can neither lose sign nor overflow a realistic rate.
+#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::cast_sign_loss)]
+fn audio_frames_for_dt(dt: f32, sample_rate: u32) -> usize {
+    if !dt.is_finite() || dt <= 0.0 {
+        return 0;
+    }
+    (dt * sample_rate as f32) as usize
+}
+
 /// Width/height aspect for the runtime MVP, guarding zero
 /// dimensions (the platform never draws zero-sized frames, but the
 /// fit must never divide by zero).
@@ -314,6 +534,21 @@ struct RuntimeInner {
     /// Timestamp of the previous presented frame, for the playback
     /// `dt` (clamped to [`MAX_FRAME_DT`] per frame).
     last_instant: Instant,
+    /// First-audio loop state, or `None` when the scene has no
+    /// audio (or preparing it failed — warned, never fatal).
+    audio: Option<RuntimeAudio>,
+    /// Output sink the draw renders audio chunks into: a started
+    /// cpal sink on the happy path, a silent `NullSink` on any
+    /// fallback (see `open_audio_sink`). Present even with no
+    /// audio (a zero-format-discarding null) so the draw's audio
+    /// step stays branch-light; nothing is ever written to it
+    /// when `audio` is `None`.
+    sink: Box<dyn AudioSink>,
+    /// Reusable per-frame render scratch for audio chunks; grown
+    /// once (on the first frames) to the largest `dt`-clamped
+    /// chunk (~`MAX_FRAME_DT` seconds of the clip's format) and
+    /// then reused — no steady-state allocation in the draw.
+    audio_scratch: Vec<f32>,
 }
 
 /// Boxed platform draw callback (one hosted draw per
@@ -322,25 +557,91 @@ type BoxedDraw =
     Box<dyn FnMut(&dabi_platform::DrawContext) -> Result<(), dabi_platform::PlatformError>>;
 type BoxedEvents = Box<dyn FnMut(&winit::event::WindowEvent, &winit::window::Window)>;
 
+/// Windowed-path audio setup (called once from
+/// [`player_callbacks`]): prepare the scene's first clip and open
+/// the output sink. These are the only device-touching actions in
+/// the crate — sink open *starts* playback — and they run only on
+/// the windowed path, never in headless smoke/tests. Prepare
+/// failure is non-fatal: warn on stderr and continue silent. A
+/// scene with no audio gets `None` plus a zero-format `NullSink`
+/// and no device is ever opened. The embedded Android demo scene
+/// carries no audio, so no device is touched there either.
+fn prepare_windowed_audio(
+    loaded: &LoadedRuntimeScene,
+) -> (Option<RuntimeAudio>, Box<dyn AudioSink>) {
+    let audio = match prepare_audio(&loaded.scene, &loaded.source_path) {
+        Ok(audio) => audio,
+        Err(error) => {
+            eprintln!("dabi_runtime: audio disabled: {error}");
+            None
+        }
+    };
+    let sink: Box<dyn AudioSink> = match &audio {
+        Some(audio) => open_audio_sink(audio),
+        None => Box::new(dabi_audio::NullSink::new(0, 0)),
+    };
+    (audio, sink)
+}
+
+/// Push one presented frame's worth of audio: render a
+/// `dt`-sized chunk of the looped first clip (rate == sink rate by
+/// construction — see `open_audio_sink`) into the reusable
+/// scratch (grown once to the largest `dt`-clamped chunk, then
+/// reused) and hand it to the sink (non-blocking; excess is
+/// dropped by the sink's ring). No-op when the scene has no
+/// audio. Independent of the animation play/pause state in v1
+/// (documented in the crate docs).
+fn push_audio_chunk(
+    audio: &mut Option<RuntimeAudio>,
+    sink: &mut dyn AudioSink,
+    scratch: &mut Vec<f32>,
+    dt: f32,
+) {
+    let Some(audio_state) = audio.as_mut() else {
+        return;
+    };
+    let frames = audio_frames_for_dt(dt, audio_state.source_rate);
+    let channels = usize::from(audio_state.source_channels);
+    let samples_needed = frames.saturating_mul(channels);
+    if scratch.len() < samples_needed {
+        scratch.resize(samples_needed, 0.0);
+    }
+    let rendered = render_audio_chunk(audio_state, &mut scratch[..samples_needed]);
+    sink.write(&scratch[..rendered.saturating_mul(channels)]);
+}
+
 /// Build the windowed player's draw/events callback pair plus its
 /// exit flag (moved here from the desktop binary's `main.rs` so the
 /// Android entry runs byte-identical closures; only the runner that
 /// hosts them differs).
 ///
 /// Per presented frame, in order: compute `dt` (clamped), advance
-/// playback FIRST (this frame shows the new pose — no lag), auto-
-/// orbit when enabled, consume one frame of keyboard input, compute
-/// the posed/skinned MVP at the surface aspect, draw (skinned when
-/// skin matrices exist), submit, busy-repaint while playing or
-/// auto-orbiting, and close the input frame at the END of the draw
-/// so edges fed between draws fire exactly once. The events closure
+/// playback FIRST (this frame shows the new pose — no lag), push
+/// one `dt`-sized audio chunk to the sink when the scene has audio
+/// (rendered by [`render_audio_chunk`] into the reusable scratch),
+/// auto-orbit when enabled, consume one frame of keyboard input,
+/// compute the posed/skinned MVP at the surface aspect, draw
+/// (skinned when skin matrices exist), submit, busy-repaint while
+/// playing, auto-orbiting, or audio is present (audio needs
+/// continuous pushes — a paused-but-sounding scene must keep
+/// drawing), and close the input frame at the END of the draw so
+/// edges fed between draws fire exactly once. The events closure
 /// feeds translated keyboard events into `input` and requests a
 /// redraw so consumed input presents promptly.
+///
+/// Audio setup happens here, once, at player start: the scene's
+/// first clip is prepared ([`prepare_audio`]; a failure warns on
+/// stderr and continues silent — audio never blocks the player)
+/// and, only when preparation succeeded, a real output sink is
+/// opened ([`open_audio_sink`], which starts the device stream:
+/// this is the windowed path, the only place audible playback may
+/// start). Scenes with no audio never touch a device.
 fn player_callbacks(
     loaded: LoadedRuntimeScene,
     clip_index: usize,
     auto_orbit: bool,
 ) -> (Rc<Cell<bool>>, BoxedDraw, BoxedEvents) {
+    let (audio, sink) = prepare_windowed_audio(&loaded);
     // Clamped to the clip range at every use site; an out-of-range
     // clip index therefore selects the last clip, not an error.
     let shared = Rc::new(RefCell::new(RuntimeInner {
@@ -352,6 +653,9 @@ fn player_callbacks(
         orbit: OrbitState::default(),
         input: InputState::new(default_runtime_map()),
         last_instant: Instant::now(),
+        audio,
+        sink,
+        audio_scratch: Vec::new(),
     }));
     let exit_flag = Rc::new(Cell::new(false));
     let draw_shared = Rc::clone(&shared);
@@ -368,10 +672,14 @@ fn player_callbacks(
                 orbit,
                 input,
                 last_instant,
+                audio,
+                sink,
+                audio_scratch,
             } = &mut *inner;
             let dt = last_instant.elapsed().as_secs_f32().min(MAX_FRAME_DT);
             *last_instant = Instant::now();
             playback.advance(&loaded.scene, dt);
+            push_audio_chunk(audio, sink.as_mut(), audio_scratch, dt);
             if auto_orbit {
                 auto_orbit_advance(orbit, dt);
             }
@@ -417,7 +725,11 @@ fn player_callbacks(
                 dabi_platform::PlatformError::SurfaceCreateFailed(format!("runtime draw: {error}"))
             })?;
             ctx.queue.submit(std::iter::once(encoder.finish()));
-            let busy_repaint = playback.playing || auto_orbit;
+            // Audio present also busy-repaints: its chunks are
+            // pushed per presented frame, so a paused-but-sounding
+            // scene must keep presenting or the sink ring drains
+            // to silence.
+            let busy_repaint = playback.playing || auto_orbit || audio.is_some();
             // Close the input frame at the END of the draw: the edges
             // consumed above fire exactly once per press.
             input.begin_frame();
@@ -856,10 +1168,16 @@ pub fn apply_runtime_input(state: &mut PlaybackState, orbit: &mut OrbitState, in
 
 /// Run the headless runtime smoke for `path` and return a one-line
 /// summary of the form:
-/// `runtime-smoke: meshes=N anim_clips=C skins=S viewport_nonclear=N skin_nonclear=M adapter=<name>`
+/// `runtime-smoke: meshes=N anim_clips=C skins=S viewport_nonclear=N skin_nonclear=M audio_frames=N audio_nonzero=M adapter=<name>`
 ///
-/// Steps, all real GPU work: load the scene via
-/// [`load_scene_any`]; request a headless device via
+/// Steps: load the scene via [`load_scene_any`]; prepare the first
+/// audio clip ([`prepare_audio`] — `audio: …` error prefix on
+/// failure) and render 0.5 s of it *offline* through the mixer
+/// (never a device sink — headless smoke must stay silent and
+/// deterministic), counting rendered frames and nonzero samples
+/// (`audio_frames`/`audio_nonzero`, both `0` when the scene has no
+/// audio; the fields are always printed for format stability);
+/// then all-real-GPU work: request a headless device via
 /// `dabi_platform`; render the drawn mesh offscreen at 256x256
 /// through [`dabi_render::OffscreenRenderer::render_mesh`] at the
 /// static pose (no clip) and default orbit, counting pixels
@@ -867,17 +1185,35 @@ pub fn apply_runtime_input(state: &mut PlaybackState, orbit: &mut OrbitState, in
 /// encoding of `dabi_render`'s clear color); when the mesh is
 /// skinned and the scene has skins + clips, additionally render
 /// it posed-skinned at half of clip 0's duration
-/// (`skin_nonclear`, `0` when not applicable — the field is
-/// always printed for format stability).
+/// (`skin_nonclear`, `0` when not applicable).
 ///
 /// Errors are strings prefixed with the failing stage
-/// (`load model: …`, `device: …`, `viewport render: …`,
+/// (`load model: …`, `audio: …`, `device: …`, `viewport render: …`,
 /// `skin render: …`) so callers can distinguish "no GPU on this
 /// host" (the `device` error carries the platform's device-error
-/// text) from a real failure. Load failure returns `Err` before
-/// any GPU work.
+/// text) from a real failure. Load/audio failure returns `Err`
+/// before any GPU work.
 pub fn run_headless_smoke(path: &Path) -> Result<String, String> {
     let loaded = load_scene_any(path).map_err(|error| format!("load model: {error}"))?;
+
+    // Offline audio proof (no sink, no device — deterministic):
+    // render 0.5 s of the looped first clip and count frames +
+    // nonzero samples. 0/0 when the scene carries no audio.
+    let (audio_frames, audio_nonzero) = match prepare_audio(&loaded.scene, &loaded.source_path) {
+        Ok(Some(mut audio_state)) => {
+            let frames = usize::try_from(audio_state.source_rate / 2).unwrap_or(usize::MAX);
+            let channels = usize::from(audio_state.source_channels);
+            let mut chunk = vec![0.0_f32; frames.saturating_mul(channels)];
+            let rendered = render_audio_chunk(&mut audio_state, &mut chunk);
+            let nonzero = chunk[..rendered.saturating_mul(channels)]
+                .iter()
+                .filter(|sample| **sample != 0.0)
+                .count();
+            (rendered, nonzero)
+        }
+        Ok(None) => (0, 0),
+        Err(error) => return Err(format!("audio: {error}")),
+    };
 
     let gpu = pollster::block_on(dabi_platform::request_headless_device())
         .map_err(|error| format!("device: {error}"))?;
@@ -913,12 +1249,14 @@ pub fn run_headless_smoke(path: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "runtime-smoke: meshes={} anim_clips={} skins={} viewport_nonclear={} skin_nonclear={} adapter={}",
+        "runtime-smoke: meshes={} anim_clips={} skins={} viewport_nonclear={} skin_nonclear={} audio_frames={} audio_nonzero={} adapter={}",
         loaded.scene.meshes.len(),
         loaded.scene.animations.len(),
         loaded.scene.skins.len(),
         viewport_nonclear,
         skin_nonclear,
+        audio_frames,
+        audio_nonzero,
         adapter_name
     ))
 }
@@ -1584,6 +1922,18 @@ mod tests {
                     0,
                     "summary: {summary}"
                 );
+                // Box carries no audio: the always-printed offline
+                // audio proof fields are exactly 0/0.
+                assert_eq!(
+                    count_after(&summary, "audio_frames="),
+                    0,
+                    "summary: {summary}"
+                );
+                assert_eq!(
+                    count_after(&summary, "audio_nonzero="),
+                    0,
+                    "summary: {summary}"
+                );
             }
             Err(error) => {
                 let lower = error.to_lowercase();
@@ -1607,5 +1957,203 @@ mod tests {
             .join("../../fixtures/glb/__missing_for_test__.glb");
         let error = run_headless_smoke(&missing).expect_err("missing model must be Err");
         assert!(error.contains("load model:"), "error: {error}");
+    }
+
+    /// Hand-rolled RIFF/WAVE mono-s16 encoder for the audio tests
+    /// (documented v1 duplication — the same tiny pattern exists in
+    /// the `dabi_import`/`dabi_audio` tests; a shared fixture crate
+    /// is future work. The decode under test is the real symphonia
+    /// path either way).
+    fn test_wav_mono_s16(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+        let data_len = u32::try_from(samples.len() * 2).expect("test wav fits u32");
+        let mut bytes = Vec::with_capacity(44 + samples.len() * 2);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes()); // PCM format tag
+        bytes.extend_from_slice(&1_u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.wrapping_mul(2).to_le_bytes());
+        bytes.extend_from_slice(&2_u16.to_le_bytes()); // block align
+        bytes.extend_from_slice(&16_u16.to_le_bytes()); // bits per sample
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn scene_with_audio(source: dabi_asset_types::AudioSource) -> CanonicalScene {
+        CanonicalScene {
+            audios: vec![dabi_asset_types::AudioData {
+                name: "tone".to_owned(),
+                source,
+                sample_rate: None,
+                channels: None,
+                duration_secs: None,
+            }],
+            ..CanonicalScene::default()
+        }
+    }
+
+    #[test]
+    fn prepare_audio_no_audios_is_none() {
+        let scene = CanonicalScene::default();
+        assert!(
+            prepare_audio(&scene, Path::new("scene.dabiscene"))
+                .expect("no-audio scene prepares")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn embedded_audio_prepares_and_renders_exact_nonzero_frames() {
+        // 0.5 s of constant 0.5 (s16 16384) mono at 8000 Hz.
+        let scene = scene_with_audio(dabi_asset_types::AudioSource::Embedded {
+            bytes: test_wav_mono_s16(8000, &[16384; 4000]),
+            mime: Some("audio/wav".to_owned()),
+        });
+        let mut audio = prepare_audio(&scene, Path::new("scene.dabiscene"))
+            .expect("embedded wav prepares")
+            .expect("audio present");
+        assert_eq!(audio.source_rate, 8000);
+        assert_eq!(audio.source_channels, 1);
+        assert_eq!(audio.decoded_frames, 4000);
+        assert_eq!(audio.pushed_frames, 0);
+
+        let mut out = vec![0.0_f32; 4000];
+        assert_eq!(render_audio_chunk(&mut audio, &mut out), 4000);
+        assert!(
+            out.iter().all(|s| s.to_bits() == 0.5_f32.to_bits()),
+            "constant clip must render exact 0.5 samples"
+        );
+        assert_eq!(audio.pushed_frames, 4000);
+        // Next chunk: the clip finished exactly at the boundary, so
+        // the loop re-voices it — first sample is 0.5 again.
+        let mut out2 = vec![0.0_f32; 2];
+        assert_eq!(render_audio_chunk(&mut audio, &mut out2), 2);
+        assert_eq!(out2[0].to_bits(), 0.5_f32.to_bits());
+        assert_eq!(audio.pushed_frames, 4002);
+    }
+
+    #[test]
+    fn audio_loop_restarts_at_chunk_boundary() {
+        // Distinct exact binary fractions so order is observable:
+        // s16 [16384, 8192, -8192, -16384] -> f32 [0.5, 0.25, -0.25, -0.5].
+        let scene = scene_with_audio(dabi_asset_types::AudioSource::Embedded {
+            bytes: test_wav_mono_s16(8000, &[16384, 8192, -8192, -16384]),
+            mime: Some("audio/wav".to_owned()),
+        });
+        let mut audio = prepare_audio(&scene, Path::new("scene.dabiscene"))
+            .expect("embedded wav prepares")
+            .expect("audio present");
+        let bits = |v: &[f32]| v.iter().map(|s| s.to_bits()).collect::<Vec<u32>>();
+
+        let mut first = [0.0_f32; 2];
+        assert_eq!(render_audio_chunk(&mut audio, &mut first), 2);
+        assert_eq!(bits(&first), bits(&[0.5, 0.25]));
+        let mut second = [0.0_f32; 2];
+        assert_eq!(render_audio_chunk(&mut audio, &mut second), 2);
+        assert_eq!(bits(&second), bits(&[-0.25, -0.5]));
+        // Voice finished at the boundary: next chunk re-voices the
+        // retained loop clip from its first frame.
+        let mut third = [0.0_f32; 2];
+        assert_eq!(render_audio_chunk(&mut audio, &mut third), 2);
+        assert_eq!(bits(&third), bits(&[0.5, 0.25]));
+        assert_eq!(audio.pushed_frames, 6);
+    }
+
+    #[test]
+    fn external_audio_resolves_next_to_scene_file() {
+        let temp = TempDir::new("audio_external");
+        std::fs::write(
+            temp.path.join("tone.wav"),
+            test_wav_mono_s16(8000, &[16384, 16384, 16384, 16384]),
+        )
+        .expect("write tone.wav");
+        let scene = scene_with_audio(dabi_asset_types::AudioSource::External {
+            relative_path: "tone.wav".to_owned(),
+        });
+        let source_path = temp.path.join("Scene.dabiscene");
+        let mut audio = prepare_audio(&scene, &source_path)
+            .expect("external wav resolves and decodes")
+            .expect("audio present");
+        assert_eq!(audio.decoded_frames, 4);
+        let mut out = [0.0_f32; 4];
+        assert_eq!(render_audio_chunk(&mut audio, &mut out), 4);
+        assert!(out.iter().all(|s| *s != 0.0), "rendered: {out:?}");
+    }
+
+    #[test]
+    fn external_audio_missing_file_is_read_err() {
+        let temp = TempDir::new("audio_external_missing");
+        let scene = scene_with_audio(dabi_asset_types::AudioSource::External {
+            relative_path: "missing.wav".to_owned(),
+        });
+        let source_path = temp.path.join("Scene.dabiscene");
+        let error = prepare_audio(&scene, &source_path).expect_err("missing file must Err");
+        assert!(error.contains("read audio"), "error: {error}");
+        assert!(error.contains("missing.wav"), "error: {error}");
+    }
+
+    #[test]
+    fn external_audio_pak_sourced_is_documented_err() {
+        let scene = scene_with_audio(dabi_asset_types::AudioSource::External {
+            relative_path: "tone.wav".to_owned(),
+        });
+        let error = prepare_audio(&scene, Path::new("<pak>"))
+            .expect_err("pak-sourced external audio must Err");
+        assert!(
+            error.contains("external audio cannot play without files in v1: tone.wav"),
+            "error: {error}"
+        );
+    }
+
+    #[test]
+    fn embedded_corrupt_audio_is_decode_err() {
+        let scene = scene_with_audio(dabi_asset_types::AudioSource::Embedded {
+            bytes: b"this is not an audio file at all".to_vec(),
+            mime: None,
+        });
+        let error =
+            prepare_audio(&scene, Path::new("scene.dabiscene")).expect_err("corrupt must Err");
+        assert!(error.contains("decode audio:"), "error: {error}");
+    }
+
+    #[test]
+    fn audio_rate_compatible_requires_exact_match() {
+        assert!(audio_rate_compatible(48_000, 48_000));
+        assert!(audio_rate_compatible(44_100, 44_100));
+        assert!(!audio_rate_compatible(44_100, 48_000));
+        assert!(!audio_rate_compatible(48_000, 44_100));
+        assert!(!audio_rate_compatible(8000, 0));
+    }
+
+    #[test]
+    fn audio_frames_for_dt_scales_and_guards() {
+        assert_eq!(audio_frames_for_dt(0.1, 48_000), 4800);
+        assert_eq!(audio_frames_for_dt(0.016, 8000), 128);
+        assert_eq!(audio_frames_for_dt(0.0, 48_000), 0);
+        assert_eq!(audio_frames_for_dt(-1.0, 48_000), 0);
+        assert_eq!(audio_frames_for_dt(f32::NAN, 48_000), 0);
+        assert_eq!(audio_frames_for_dt(f32::INFINITY, 48_000), 0);
+    }
+
+    /// Manual device test (never in default runs): opens the real
+    /// default sink — which *starts* the stream — and writes 100 ms
+    /// of zeros (silence; inaudible by construction), then drops it.
+    /// Run explicitly on a device host:
+    /// `cargo test -p dabi_runtime manual_sink -- --ignored`.
+    #[test]
+    #[ignore = "manual device test: opens the real audio device; run explicitly with --ignored on a device host"]
+    fn manual_sink_writes_silence() {
+        let mut sink = dabi_audio::open_default_sink().expect("manual: default sink opens");
+        assert!(sink.sample_rate() > 0, "device rate must be positive");
+        let frames = usize::try_from(sink.sample_rate() / 10).expect("rate fits usize");
+        let samples = vec![0.0_f32; frames * usize::from(sink.channels())];
+        sink.write(&samples);
     }
 }
