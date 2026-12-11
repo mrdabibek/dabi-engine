@@ -31,6 +31,12 @@
 //!   Stage+ tool proposals additionally block the worker on the
 //!   AI tab's approval card (`ChannelApprover` + the
 //!   `ai_decision_tx` channel); read-only proposals never ask.
+//!   Approved mutation tools (`transaction.apply` /
+//!   `transaction.undo`) additionally round-trip through the
+//!   apply bridge (`ai_apply_rx`/`ai_apply_tx`): the worker
+//!   executor blocks until this main thread executes the request
+//!   on the live scene via `dabi_editor::execute_apply_request`
+//!   and replies.
 //!   Frame order:
 //!   `handle_pie_requests` (applies the previous frame UI pass's
 //!   Play/Stop flags) → `handle_script_run_request` (same 1-frame
@@ -378,6 +384,20 @@ struct EditorInner {
     /// Set at spawn (see `handle_ai_spawn_request`), cleared with
     /// `ai_rx`/`ai_cancel` on `Done`/disconnect.
     ai_decision_tx: Option<std::sync::mpsc::Sender<dabi_editor::ApprovalDecision>>,
+    /// Receiving end of the mutation-apply channel for the
+    /// in-flight run (worker → main): the sending end lives in
+    /// the worker thread's `SceneReadExecutor`. Drained **first**
+    /// each frame by `poll_ai_apply_requests` (before the events
+    /// channel), executing each `ApplyRequest` on the live
+    /// document via `dabi_editor::execute_apply_request`. Set at
+    /// spawn, cleared with `ai_rx`/`ai_cancel`/`ai_decision_tx`
+    /// on `Done`/disconnect.
+    ai_apply_rx: Option<std::sync::mpsc::Receiver<dabi_editor::ApplyRequest>>,
+    /// Sending end of the apply-result channel for the in-flight
+    /// run (main → worker): the receiving end lives in the
+    /// worker executor, which blocks awaiting the reply. Set at
+    /// spawn, cleared alongside `ai_apply_rx`.
+    ai_apply_tx: Option<std::sync::mpsc::Sender<dabi_editor::ApplyResult>>,
 }
 
 /// Snapshot of what the viewport draw depends on besides orbit and
@@ -458,6 +478,8 @@ impl EditorInner {
             ai_rx: None,
             ai_cancel: None,
             ai_decision_tx: None,
+            ai_apply_rx: None,
+            ai_apply_tx: None,
         }
     }
 
@@ -975,17 +997,22 @@ impl dabi_editor::ProposalApprover for ChannelApprover {
 ///    (`SceneReadExecutor::from_loaded`, or an empty default scene
 ///    when nothing is loaded) plus the current script log lines.
 ///    The snapshot is frozen for the run; later scene edits do not
-///    leak into it (and the run can never mutate the live scene).
+///    leak into it. Reads/plans run against the snapshot only;
+///    approved mutations bridge back to this main thread (step 3)
+///    and execute on the live scene there, never worker-side.
 /// 3. Spawn `dabi-ai-ask`: an `AiRunner` over the default catalog
 ///    drives provider ⇄ executor via `run_with_approver` with a
 ///    [`ChannelApprover`] (read-only auto-approved in the worker;
 ///    stage+ proposals ask the AI tab's approval card and block
 ///    the worker until answered — see the struct docs) under a
 ///    fresh cancellation token (cloned into the panel state for
-///    its Cancel button and kept in `inner.ai_cancel`). The
-///    decision channel's sending end is kept in
-///    `inner.ai_decision_tx` for `draw_frame` to forward UI
-///    decisions into. Every runner event (an owned `AiEvent`
+///    its Cancel button, kept in `inner.ai_cancel`, and cloned
+///    into the executor's apply bridge). The decision channel's
+///    sending end is kept in `inner.ai_decision_tx` for
+///    `draw_frame` to forward UI decisions into, and the apply
+///    channel pair is kept in `inner.ai_apply_rx`/`ai_apply_tx`
+///    for `poll_ai_apply_requests`. Every runner event (an owned
+///    `AiEvent`
 ///    value) is moved into the channel as
 ///    [`dabi_editor::AiWorkerMsg::Event`]; the terminal outcome
 ///    follows as `Done` (`Err` stringified at the send site). The
@@ -1015,6 +1042,9 @@ fn handle_ai_spawn_request(inner: &mut EditorInner) {
             scene: dabi_asset_types::CanonicalScene::default(),
             source_file_name: String::new(),
             script_logs,
+            apply_tx: None,
+            apply_rx: None,
+            apply_cancel: None,
         },
     };
     let cancel = dabi_editor::CancellationToken::new();
@@ -1022,6 +1052,17 @@ fn handle_ai_spawn_request(inner: &mut EditorInner) {
     inner.ai_cancel = Some(cancel.clone());
     let (tx, rx) = std::sync::mpsc::channel::<dabi_editor::AiWorkerMsg>();
     inner.ai_rx = Some(rx);
+    // Mutation-apply bridge: requests flow worker → main over
+    // `apply_req_*`, results flow back over `apply_res_*`. The
+    // executor keeps the sending end + the result receiver (+ a
+    // cancel clone); this host keeps the other two ends and
+    // executes each request on the live document on the main
+    // thread (`poll_ai_apply_requests`).
+    let (apply_req_tx, apply_req_rx) = std::sync::mpsc::channel::<dabi_editor::ApplyRequest>();
+    let (apply_res_tx, apply_res_rx) = std::sync::mpsc::channel::<dabi_editor::ApplyResult>();
+    inner.ai_apply_rx = Some(apply_req_rx);
+    inner.ai_apply_tx = Some(apply_res_tx);
+    let executor = executor.with_apply_bridge(apply_req_tx, apply_res_rx, cancel.clone());
     // Approval-decision channel: the receiving end moves into the
     // worker's ChannelApprover; the sending end stays here for
     // draw_frame to forward the UI pass's recorded decision.
@@ -1065,9 +1106,47 @@ fn handle_ai_spawn_request(inner: &mut EditorInner) {
         inner.ai_rx = None;
         inner.ai_cancel = None;
         inner.ai_decision_tx = None;
+        inner.ai_apply_rx = None;
+        inner.ai_apply_tx = None;
         inner.editor.ai.cancel_token = None;
         inner.editor.ai.running = false;
         inner.editor.ai.status = Some(format!("failed: could not spawn AI worker: {error}"));
+    }
+}
+
+/// Drain every pending mutation-apply request each frame and
+/// execute it on the live document **on this (main) thread** via
+/// [`dabi_editor::execute_apply_request`], replying on
+/// `ai_apply_tx` and appending the transcript line via
+/// [`dabi_editor::note_ai_apply_applied`]. Called **before**
+/// [`poll_ai_completions`] so a blocked worker is unblocked (and
+/// its `ToolExecuted`/`Done` events fold in afterwards) in the
+/// same frame; requests are collected first so no channel borrow
+/// overlaps the `&mut editor`/`&mut document` execution. The
+/// bridge is strictly sequential (the worker blocks awaiting
+/// each reply), so at most one request is ever queued. A
+/// disconnected apply channel (worker thread gone) just stops
+/// the drain — `poll_ai_completions` owns the run teardown and
+/// clears both apply ends there. No worker: a no-op.
+fn poll_ai_apply_requests(inner: &mut EditorInner) {
+    let mut requests: Vec<dabi_editor::ApplyRequest> = Vec::new();
+    if let Some(rx) = inner.ai_apply_rx.as_ref() {
+        while let Ok(req) = rx.try_recv() {
+            requests.push(req);
+        }
+    }
+    for req in requests {
+        let result =
+            dabi_editor::execute_apply_request(&mut inner.editor, &mut inner.document, req);
+        dabi_editor::note_ai_apply_applied(
+            &mut inner.editor,
+            &result.call_id,
+            result.ok,
+            &result.message,
+        );
+        if let Some(tx) = inner.ai_apply_tx.as_ref() {
+            let _sent = tx.send(result);
+        }
     }
 }
 
@@ -1078,9 +1157,9 @@ fn handle_ai_spawn_request(inner: &mut EditorInner) {
 /// panel borrow never overlaps the channel borrow. On `Done` (or
 /// a worker disconnect without one — e.g. a panicked thread, which
 /// must not leave the panel `running` forever) the host drops the
-/// channel/token/decision-sender set (and any pending approval);
-/// a disconnect while running also marks the panel failed. No
-/// worker: a no-op.
+/// channel/token/decision-sender/apply-end set (and any pending
+/// approval); a disconnect while running also marks the panel
+/// failed. No worker: a no-op.
 fn poll_ai_completions(inner: &mut EditorInner) {
     let mut messages: Vec<dabi_editor::AiWorkerMsg> = Vec::new();
     let mut disconnected = false;
@@ -1105,10 +1184,14 @@ fn poll_ai_completions(inner: &mut EditorInner) {
         inner.ai_rx = None;
         inner.ai_cancel = None;
         inner.ai_decision_tx = None;
+        inner.ai_apply_rx = None;
+        inner.ai_apply_tx = None;
     } else if disconnected {
         inner.ai_rx = None;
         inner.ai_cancel = None;
         inner.ai_decision_tx = None;
+        inner.ai_apply_rx = None;
+        inner.ai_apply_tx = None;
         // No Done message arrives on disconnect, so the pending
         // approval bookkeeping is cleared here instead (the Done
         // branch of handle_ai_completion clears it otherwise).
@@ -1141,10 +1224,14 @@ fn draw_frame(
     inner.ensure_mesh_renderer(ctx.device, ctx.queue);
     // 0) AI ASK: consume the previous frame UI pass's Ask flag
     // (`handle_ai_spawn_request` spawns the worker thread with a
-    // scene snapshot), then drain every pending worker message
-    // into the panel state so this frame's AI tab shows the new
-    // events/status (busy repaint makes the lag one frame).
+    // scene snapshot), then execute any approved mutation the
+    // worker is blocked on (`poll_ai_apply_requests`, main
+    // thread, live document + journal), then drain every pending
+    // worker message into the panel state so this frame's AI tab
+    // shows the new events/status (busy repaint makes the lag
+    // one frame).
     handle_ai_spawn_request(&mut inner);
+    poll_ai_apply_requests(&mut inner);
     poll_ai_completions(&mut inner);
     // 1) Apply the previous frame UI pass's PIE Play/Stop flags
     // (the Viewport buttons only set flags on `editor`; the
@@ -1764,5 +1851,120 @@ mod tests {
             msg,
             dabi_editor::AiWorkerMsg::ApprovalRequested { .. }
         ));
+    }
+
+    /// Drive `worker` to completion by polling the apply bridge
+    /// from this (test-main) thread, bounded so a broken bridge
+    /// fails the test instead of hanging it.
+    fn drive_apply_poll_until_finished(
+        inner: &mut super::EditorInner,
+        worker: &std::thread::JoinHandle<dabi_editor::ToolResult>,
+    ) {
+        for _ in 0..200 {
+            super::poll_ai_apply_requests(inner);
+            if worker.is_finished() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("AI apply worker did not finish within the poll budget");
+    }
+
+    #[test]
+    fn ai_apply_bridge_executes_approved_transaction_on_main_thread() {
+        // Real channels + a real worker thread running the
+        // executor (the A9 bridge-test pattern): the executor
+        // blocks on the bridge while this thread plays the host
+        // poll, which must execute the approved
+        // `transaction.apply` on the live document through the
+        // journal and reply.
+        let box_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/glb/Box.glb");
+        let loaded = dabi_editor::load_scene(&box_path).expect("real Box.glb must load");
+        let before = loaded.scene.nodes[0].translation;
+        let mut inner = super::EditorInner::from_asset_dir(".".to_owned());
+        let snapshot = dabi_editor::SceneReadExecutor::from_loaded(&loaded, Vec::new());
+        inner.document.loaded = Some(loaded);
+        let (apply_req_tx, apply_req_rx) = std::sync::mpsc::channel::<dabi_editor::ApplyRequest>();
+        let (apply_res_tx, apply_res_rx) = std::sync::mpsc::channel::<dabi_editor::ApplyResult>();
+        inner.ai_apply_rx = Some(apply_req_rx);
+        inner.ai_apply_tx = Some(apply_res_tx);
+        let mut executor = snapshot.with_apply_bridge(
+            apply_req_tx,
+            apply_res_rx,
+            dabi_editor::CancellationToken::new(),
+        );
+        let worker = std::thread::spawn(move || {
+            let spec = dabi_editor::default_catalog()
+                .get("transaction.apply")
+                .expect("transaction.apply is in the default catalog")
+                .clone();
+            let call = dabi_editor::ToolCall {
+                id: "call-1".to_owned(),
+                tool: "transaction.apply".to_owned(),
+                arguments: serde_json::json!({
+                    "operations": [
+                        { "op": "set_translation", "node": 0, "value": [3.0, 4.0, 5.0] }
+                    ]
+                }),
+            };
+            dabi_editor::ToolExecutor::execute(&mut executor, &call, &spec)
+                .expect("executor always returns an in-band result")
+        });
+        drive_apply_poll_until_finished(&mut inner, &worker);
+        let result = worker.join().expect("apply worker thread must finish");
+        assert!(result.ok, "bridged apply must succeed: {:?}", result.error);
+        assert_eq!(result.error, None);
+        assert_eq!(result.call_id, "call-1");
+        assert_eq!(result.output, serde_json::json!({ "applied": 1 }));
+        let doc_loaded = inner.document.loaded.as_ref().expect("scene loaded");
+        assert_eq!(doc_loaded.scene.nodes[0].translation, [3.0, 4.0, 5.0]);
+        assert_eq!(
+            inner.editor.journal.undo_depth(),
+            1,
+            "the bridged apply committed exactly one journal transaction"
+        );
+        assert!(
+            inner.editor.ai.output_lines.iter().any(|line| {
+                line == "applied call-1: ok=true (applied 1 operation(s) via ai apply call-1)"
+            }),
+            "transcript must carry the apply line: {:?}",
+            inner.editor.ai.output_lines
+        );
+
+        // The same bridge carries `transaction.undo` back to the
+        // pre-apply translation.
+        let snapshot = dabi_editor::SceneReadExecutor::from_loaded(
+            inner.document.loaded.as_ref().expect("scene loaded"),
+            Vec::new(),
+        );
+        let (apply_req_tx, apply_req_rx) = std::sync::mpsc::channel::<dabi_editor::ApplyRequest>();
+        let (apply_res_tx, apply_res_rx) = std::sync::mpsc::channel::<dabi_editor::ApplyResult>();
+        inner.ai_apply_rx = Some(apply_req_rx);
+        inner.ai_apply_tx = Some(apply_res_tx);
+        let mut executor = snapshot.with_apply_bridge(
+            apply_req_tx,
+            apply_res_rx,
+            dabi_editor::CancellationToken::new(),
+        );
+        let worker = std::thread::spawn(move || {
+            let spec = dabi_editor::default_catalog()
+                .get("transaction.undo")
+                .expect("transaction.undo is in the default catalog")
+                .clone();
+            let call = dabi_editor::ToolCall {
+                id: "call-2".to_owned(),
+                tool: "transaction.undo".to_owned(),
+                arguments: serde_json::json!({}),
+            };
+            dabi_editor::ToolExecutor::execute(&mut executor, &call, &spec)
+                .expect("executor always returns an in-band result")
+        });
+        drive_apply_poll_until_finished(&mut inner, &worker);
+        let result = worker.join().expect("undo worker thread must finish");
+        assert!(result.ok, "bridged undo must succeed: {:?}", result.error);
+        assert_eq!(result.output, serde_json::json!({ "undone": true }));
+        let doc_loaded = inner.document.loaded.as_ref().expect("scene loaded");
+        assert_eq!(doc_loaded.scene.nodes[0].translation, before);
+        assert_eq!(inner.editor.journal.undo_depth(), 0);
     }
 }

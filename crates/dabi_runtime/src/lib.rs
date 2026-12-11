@@ -1996,6 +1996,7 @@ pub fn with_pbr_mesh_draws<R>(
             base_color_factor: param.base_color_factor,
             metallic: param.metallic_factor,
             roughness: param.roughness_factor,
+            exposure: 1.0,
             texture: param
                 .texture_index
                 .and_then(|index| cache.get(&index))

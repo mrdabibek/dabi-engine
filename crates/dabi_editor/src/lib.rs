@@ -78,14 +78,26 @@
 //!   cancelled/dropped, which decide as reject; there is no other
 //!   timeout on a pending approval). Approved stage tools execute
 //!   against the frozen snapshot — `scene.plan` validates its
-//!   operations but applies nothing, other stage tools report
-//!   not-implemented, and mutation tools report unavailable in
-//!   panel v1 (mutation execution on the main thread is a later
-//!   slice). Events flow back over an `mpsc` channel and are folded
+//!   operations but applies nothing and other stage tools report
+//!   not-implemented. Approved mutation tools (`transaction.apply`
+//!   with `set_translation` operations, and `transaction.undo`)
+//!   are the exception: the worker executor sends an
+//!   [`ApplyRequest`] over a dedicated channel and blocks until
+//!   the main thread replies — the main thread re-validates
+//!   against the live scene and executes through the undo journal
+//!   on the editor main thread (see [`execute_apply_request`];
+//!   the approval card's preview already showed the operations
+//!   arguments, and the apply itself runs the same frame the
+//!   request lands, so there is no pending-apply card — the
+//!   transcript line from [`note_ai_apply_applied`] is the status).
+//!   Events flow back over an `mpsc` channel and are folded
 //!   by [`handle_ai_completion`]. The HTTP call blocks the worker
 //!   thread (30 s provider timeout), not the UI; the executor's
 //!   scene snapshot is frozen at Ask time (like the PIE/script
-//!   isolated worlds, it never mutates the canonical scene). See
+//!   isolated worlds), so reads/plans never observe later edits
+//!   and the worker itself never mutates the canonical scene —
+//!   only the main-thread bridge execution does, through the
+//!   journal. See
 //!   [`apply_orbit_drag`] / [`orbit_mvp`] / [`viewport_mvp`] for the
 //!   viewport orbit.
 //! - [`load_scene`]: GLB-only v1 scene loading (other formats arrive
@@ -2931,6 +2943,7 @@ pub fn with_pbr_mesh_draws<R>(
             base_color_factor: param.base_color_factor,
             metallic: param.metallic_factor,
             roughness: param.roughness_factor,
+            exposure: 1.0,
             texture: param
                 .texture_index
                 .and_then(|index| cache.get(&index))
@@ -4885,12 +4898,73 @@ pub const AI_MESH_SCHEMA_FIELDS: [&str; 10] = [
     "joint_weights",
 ];
 
+/// One `set_translation` operation of an approved
+/// `transaction.apply` call (the only operation kind in v1):
+/// set `nodes[node].translation` to `value`. Produced worker-side
+/// by [`validate_apply_ops`] against the frozen snapshot and
+/// re-validated main-side against the live scene before anything
+/// executes (see [`execute_apply_request`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ApplyOp {
+    /// Index into the scene's `nodes`.
+    pub node: usize,
+    /// New translation `[x, y, z]` (finite; validated both sides).
+    pub value: [f32; 3],
+}
+
+/// What an approved mutation tool asks the editor main thread to
+/// do (see [`ApplyRequest`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ApplyRequestKind {
+    /// `transaction.apply`: run these `set_translation` operations
+    /// as one journal transaction.
+    Apply {
+        /// Validated operations, in application order.
+        operations: Vec<ApplyOp>,
+    },
+    /// `transaction.undo`: undo the most recent journal entry,
+    /// whatever its origin (see [`execute_apply_request`]).
+    Undo,
+}
+
+/// One approved-mutation request from the AI worker executor to
+/// the editor main thread: cut across the dedicated apply channel
+/// (separate from the `AiWorkerMsg` events channel), executed by
+/// the host's per-frame poll via [`execute_apply_request`], and
+/// answered with an [`ApplyResult`] on the return channel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApplyRequest {
+    /// [`ToolCall::id`] of the approved call (the reply echoes it;
+    /// the worker waits for its own id).
+    pub call_id: String,
+    /// The mutation to perform.
+    pub kind: ApplyRequestKind,
+}
+
+/// The main thread's answer to one [`ApplyRequest`]: `ok` mirrors
+/// whether the journal transaction (or the undo) committed;
+/// `message` is the receipt summary on success or the failure
+/// reason on error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyResult {
+    /// [`ApplyRequest::call_id`] echoed back.
+    pub call_id: String,
+    /// Whether the mutation committed.
+    pub ok: bool,
+    /// Receipt summary (`ok`) or failure reason (`!ok`).
+    pub message: String,
+}
+
 /// Read-only [`ToolExecutor`] over a frozen snapshot of the loaded
 /// scene (Phase 7 ASK mode v1). The snapshot is cloned at Ask time
-/// by the host, so a run never observes (or mutates) the live
-/// canonical scene, and `script_logs` are the editor's captured
-/// `dabi.log` lines at Ask time (the script world's own ECS state
-/// is separate — only its log lines cross over).
+/// by the host, so reads/plans never observe (and never mutate)
+/// the live canonical scene; the one exception is the approved
+/// mutation bridge (see [`Self::with_apply_bridge`]), where the
+/// *main thread* — never this worker-side executor — applies the
+/// change to the live scene through the journal. `script_logs`
+/// are the editor's captured `dabi.log` lines at Ask time (the
+/// script world's own ECS state is separate — only its log lines
+/// cross over).
 ///
 /// Tools (every outcome is an in-band `Ok(ToolResult)`; `ok: false`
 /// results carry the error in both `output.error` and `error`):
@@ -4922,10 +4996,27 @@ pub const AI_MESH_SCHEMA_FIELDS: [&str; 10] = [
 ///   `ok: false`, `"not implemented: <name>"` (approving them still
 ///   exercises the approval gate; execution arrives in later
 ///   slices).
-/// - `transaction.apply` / `transaction.undo` → `ok: false`,
-///   `"mutation tools not available in panel v1"` (a user may
-///   approve them interactively, but mutation execution on the main
-///   thread is a later slice).
+/// - `transaction.apply {operations: [{op: "set_translation",
+///   node, value: [x, y, z]}]}` → validates the operations against
+///   the frozen snapshot with the same rules as `scene.plan`
+///   (`scene.plan: …` reasons become `transaction.apply: …` here;
+///   invalid arguments produce an in-band `ok: false` and **no**
+///   bridge traffic). A valid call made on the host-spawned
+///   executor (see [`SceneReadExecutor::with_apply_bridge`]) sends
+///   an [`ApplyRequest`] to the main thread and blocks the worker
+///   until the reply arrives: the main thread re-validates against
+///   the **live** scene and executes one journal transaction (see
+///   [`execute_apply_request`]), so the result is
+///   `{applied: <count>}` on success or `{error: <message>}` on
+///   failure. On an executor without a bridge (direct unit-test
+///   construction) it reports `ok: false`,
+///   `"mutation bridge unavailable"`.
+/// - `transaction.undo` → the same bridge with
+///   [`ApplyRequestKind::Undo`]: the main thread undoes the most
+///   recent journal entry (whatever its origin — see
+///   [`execute_apply_request`]) and the result is `{undone: true}`
+///   on success or `{error: <message>}` (including
+///   `"nothing to undo"`).
 /// - any other tool → `ok: false`,
 ///   `"tool not available in ASK mode: <name>"` (executor-side
 ///   backstop for tools with no panel implementation).
@@ -4937,6 +5028,21 @@ pub struct SceneReadExecutor {
     pub source_file_name: String,
     /// Script log lines captured at Ask time, oldest first.
     pub script_logs: Vec<String>,
+    /// Sending end of the apply channel (worker → main thread);
+    /// `Some` only on the host-spawned executor (see
+    /// [`Self::with_apply_bridge`]). `None` on directly constructed
+    /// executors (unit tests), where mutation tools report
+    /// `"mutation bridge unavailable"`.
+    pub apply_tx: Option<std::sync::mpsc::Sender<ApplyRequest>>,
+    /// Receiving end of the apply-result channel (main → worker);
+    /// paired with `apply_tx` by [`Self::with_apply_bridge`].
+    pub apply_rx: Option<std::sync::mpsc::Receiver<ApplyResult>>,
+    /// Cancellation token polled while blocked awaiting an
+    /// [`ApplyResult`] (50 ms `recv_timeout` slices, mirroring the
+    /// host's `ChannelApprover`); `Some` on the host-spawned
+    /// executor (a clone of the run's token), `None` otherwise
+    /// (the wait then has no timeout, like an unanswered approval).
+    pub apply_cancel: Option<CancellationToken>,
 }
 
 impl SceneReadExecutor {
@@ -4958,6 +5064,121 @@ impl SceneReadExecutor {
             scene: loaded.scene.clone(),
             source_file_name,
             script_logs,
+            apply_tx: None,
+            apply_rx: None,
+            apply_cancel: None,
+        }
+    }
+
+    /// Attach the main-thread mutation bridge: `apply_tx` carries
+    /// [`ApplyRequest`]s to the host (worker → main), `apply_rx`
+    /// receives [`ApplyResult`]s back (main → worker), and
+    /// `cancel` is polled while the worker blocks awaiting a
+    /// reply. The windowed host creates both channels at spawn
+    /// and keeps the other ends in its inner state (see
+    /// `main.rs`); without this call (direct construction, unit
+    /// tests) mutation tools report `"mutation bridge unavailable"`.
+    #[must_use]
+    pub fn with_apply_bridge(
+        mut self,
+        apply_tx: std::sync::mpsc::Sender<ApplyRequest>,
+        apply_rx: std::sync::mpsc::Receiver<ApplyResult>,
+        cancel: CancellationToken,
+    ) -> Self {
+        self.apply_tx = Some(apply_tx);
+        self.apply_rx = Some(apply_rx);
+        self.apply_cancel = Some(cancel);
+        self
+    }
+
+    /// Whether the mutation bridge is fully attached (both channel
+    /// ends present; a half-attached bridge counts as absent).
+    #[must_use]
+    pub fn has_apply_bridge(&self) -> bool {
+        self.apply_tx.is_some() && self.apply_rx.is_some()
+    }
+
+    /// Send one [`ApplyRequest`] over the bridge and block the
+    /// worker until the main thread replies (50 ms
+    /// `recv_timeout` slices polling the cancel token when one is
+    /// attached — the same pattern as the host's approval bridge;
+    /// no other timeout). Replies naming a different call id are
+    /// ignored (the bridge is strictly sequential: at most one
+    /// request is ever in flight, so a mismatched reply can only
+    /// be stale). Errors are in-band tool messages:
+    /// `"mutation bridge unavailable"` (no/partial bridge),
+    /// `"mutation bridge disconnected"` (host end dropped), and
+    /// `"cancelled while waiting for mutation bridge"`.
+    fn send_apply_request(&mut self, request: ApplyRequest) -> Result<ApplyResult, String> {
+        let (Some(tx), Some(rx)) = (&self.apply_tx, &self.apply_rx) else {
+            return Err("mutation bridge unavailable".to_owned());
+        };
+        if self
+            .apply_cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err("cancelled while waiting for mutation bridge".to_owned());
+        }
+        let call_id = request.call_id.clone();
+        tx.send(request)
+            .map_err(|_| "mutation bridge disconnected".to_owned())?;
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(result) if result.call_id == call_id => return Ok(result),
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if self
+                        .apply_cancel
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        return Err("cancelled while waiting for mutation bridge".to_owned());
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("mutation bridge disconnected".to_owned());
+                }
+            }
+        }
+    }
+
+    /// `transaction.apply` worker side: validate against the
+    /// frozen snapshot (invalid arguments never touch the
+    /// bridge), then bridge to the main thread and map the reply
+    /// to `{applied: <count>}` / an in-band error.
+    fn execute_transaction_apply(&mut self, call: &ToolCall) -> ToolResult {
+        match validate_apply_ops(&call.arguments, &self.scene) {
+            Ok(operations) => {
+                let applied = operations.len();
+                let request = ApplyRequest {
+                    call_id: call.id.clone(),
+                    kind: ApplyRequestKind::Apply { operations },
+                };
+                match self.send_apply_request(request) {
+                    Ok(result) if result.ok => {
+                        ai_tool_ok(call, serde_json::json!({ "applied": applied }))
+                    }
+                    Ok(result) => ai_tool_error(call, result.message),
+                    Err(reason) => ai_tool_error(call, reason),
+                }
+            }
+            Err(reason) => ai_tool_error(call, format!("transaction.apply: {reason}")),
+        }
+    }
+
+    /// `transaction.undo` worker side: bridge an undo request to
+    /// the main thread and map the reply to `{undone: true}` /
+    /// an in-band error.
+    fn execute_transaction_undo(&mut self, call: &ToolCall) -> ToolResult {
+        let request = ApplyRequest {
+            call_id: call.id.clone(),
+            kind: ApplyRequestKind::Undo,
+        };
+        match self.send_apply_request(request) {
+            Ok(result) if result.ok => ai_tool_ok(call, serde_json::json!({ "undone": true })),
+            Ok(result) => ai_tool_error(call, result.message),
+            Err(reason) => ai_tool_error(call, reason),
         }
     }
 }
@@ -5063,60 +5284,92 @@ fn ai_node_index_arg(operation: &serde_json::Value) -> Option<usize> {
     value.as_str()?.trim().parse::<usize>().ok()
 }
 
-/// Validate `scene.plan` arguments against the frozen snapshot
-/// `scene`: every operation must be
-/// `{op: "set_translation", node: <index into scene.nodes>,
-/// value: [x, y, z]}` with a finite 3-number value. Returns the
-/// operation count on success, or a `scene.plan: …` failure reason
-/// for the first invalid operation. Validation only — a valid plan
-/// is never applied by the panel executor.
-fn validate_scene_plan(
-    scene: &CanonicalScene,
+/// Validate `transaction.apply`/`scene.plan` arguments against
+/// `snapshot`: every operation must be
+/// `{op: "set_translation", node: <index into snapshot.nodes>,
+/// value: [x, y, z]}` with a value that is finite in both `f64`
+/// and `f32`. Returns the parsed [`ApplyOp`]s in order, or a
+/// tool-agnostic failure reason (callers prefix their tool name,
+/// e.g. `scene.plan: …` / `transaction.apply: …`) for the first
+/// invalid operation. Shared by the worker-side snapshot check
+/// (`scene.plan` counts them, `transaction.apply` forwards them
+/// over the bridge); the main thread additionally re-validates
+/// the parsed ops against the live scene in
+/// [`execute_apply_request`].
+// The `as f32` narrowing is guarded by the finite checks around
+// it (a finite `f64` beyond `f32::MAX` becomes infinite and is
+// rejected), never a silent truncation of a usable value.
+#[allow(clippy::cast_possible_truncation)]
+pub fn validate_apply_ops(
     arguments: &serde_json::Value,
-) -> Result<usize, String> {
+    snapshot: &CanonicalScene,
+) -> Result<Vec<ApplyOp>, String> {
     let Some(operations) = arguments.get("operations") else {
-        return Err("scene.plan: missing operations".to_owned());
+        return Err("missing operations".to_owned());
     };
     let Some(operations) = operations.as_array() else {
-        return Err("scene.plan: operations must be an array".to_owned());
+        return Err("operations must be an array".to_owned());
     };
+    let mut ops = Vec::with_capacity(operations.len());
     for (index, operation) in operations.iter().enumerate() {
         if !operation.is_object() {
-            return Err(format!("scene.plan: operation {index} must be an object"));
+            return Err(format!("operation {index} must be an object"));
         }
         let op = operation
             .get("op")
             .and_then(|value| value.as_str())
             .unwrap_or("");
         if op != "set_translation" {
-            return Err(format!(
-                "scene.plan: operation {index}: unsupported op: {op}"
-            ));
+            return Err(format!("operation {index}: unsupported op: {op}"));
         }
         let Some(node) = ai_node_index_arg(operation) else {
-            return Err(format!("scene.plan: operation {index}: invalid node"));
+            return Err(format!("operation {index}: invalid node"));
         };
-        if scene.nodes.get(node).is_none() {
-            return Err(format!(
-                "scene.plan: operation {index}: node index out of range"
-            ));
+        if snapshot.nodes.get(node).is_none() {
+            return Err(format!("operation {index}: node index out of range"));
         }
-        let value_is_finite_triple = operation
+        let value = operation
             .get("value")
             .and_then(|value| value.as_array())
-            .is_some_and(|components| {
-                components.len() == 3
-                    && components
-                        .iter()
-                        .all(|component| component.as_f64().is_some_and(f64::is_finite))
+            .and_then(|components| {
+                if components.len() != 3 {
+                    return None;
+                }
+                let mut triple = [0.0_f32; 3];
+                for (slot, component) in triple.iter_mut().zip(components) {
+                    let wide = component.as_f64()?;
+                    if !wide.is_finite() {
+                        return None;
+                    }
+                    let narrow = wide as f32;
+                    if !narrow.is_finite() {
+                        return None;
+                    }
+                    *slot = narrow;
+                }
+                Some(triple)
             });
-        if !value_is_finite_triple {
+        let Some(value) = value else {
             return Err(format!(
-                "scene.plan: operation {index}: value must be a finite [x, y, z] array"
+                "operation {index}: value must be a finite [x, y, z] array"
             ));
-        }
+        };
+        ops.push(ApplyOp { node, value });
     }
-    Ok(operations.len())
+    Ok(ops)
+}
+
+/// Validate `scene.plan` arguments against the frozen snapshot:
+/// the [`validate_apply_ops`] rules, returning the operation
+/// count or a `scene.plan: …` reason. Validation only — a valid
+/// plan is never applied by the panel executor.
+fn validate_scene_plan(
+    scene: &CanonicalScene,
+    arguments: &serde_json::Value,
+) -> Result<usize, String> {
+    validate_apply_ops(arguments, scene)
+        .map(|ops| ops.len())
+        .map_err(|reason| format!("scene.plan: {reason}"))
 }
 
 impl ToolExecutor for SceneReadExecutor {
@@ -5197,11 +5450,15 @@ impl ToolExecutor for SceneReadExecutor {
             | "transaction.preview" => {
                 ai_tool_error(call, format!("not implemented: {}", call.tool))
             }
-            // Mutation tools need main-thread execution (a later
-            // slice); approving them interactively reaches here too.
-            "transaction.apply" | "transaction.undo" => {
-                ai_tool_error(call, "mutation tools not available in panel v1".to_owned())
-            }
+            // Mutation tools execute on the editor main thread via
+            // the apply bridge (see `with_apply_bridge`): validate
+            // against the frozen snapshot first (invalid arguments
+            // never touch the bridge), then block the worker until
+            // the main thread replies. Without a bridge (direct
+            // construction) this is the documented
+            // "mutation bridge unavailable" in-band error.
+            "transaction.apply" => self.execute_transaction_apply(call),
+            "transaction.undo" => self.execute_transaction_undo(call),
             other => ai_tool_error(call, format!("tool not available in ASK mode: {other}")),
         })
     }
@@ -5462,6 +5719,175 @@ pub fn handle_ai_completion(panel: &mut AiPanelState, msg: AiWorkerMsg) {
             panel.status = Some(format!("failed: {error}"));
         }
     }
+}
+
+/// Execute one approved mutation [`ApplyRequest`] on the **live**
+/// document (editor main thread only — the windowed host drains
+/// the apply channel each frame and calls exactly this).
+///
+/// - [`ApplyRequestKind::Apply`]: every operation is re-validated
+///   against the live scene first (a scene must be loaded, each
+///   `node` must exist, each `value` must be finite) — the worker
+///   validated against its Ask-time snapshot, and the live scene
+///   may have changed since (a node deleted by a scene swap must
+///   fail here with the document and journal untouched, never a
+///   tolerant partial write: validation of **all** ops precedes
+///   any execution). One journal transaction labelled
+///   `ai apply <call_id>` (base = the journal's current revision)
+///   then runs one `editor.set_translation` command per op, each
+///   `before` captured from the live node translation before the
+///   transaction executes, so undo restores the true pre-apply
+///   values. An empty operation list is a successful no-op
+///   (`"applied 0 operation(s)"`, no journal entry — an empty
+///   committed transaction would otherwise swallow the next
+///   undo). On success the in-progress edit sessions are
+///   discarded (they captured pre-apply node values; recording
+///   one over the apply would corrupt the before/after pairs),
+///   mirroring [`EditorState::apply_undo`]; `model_generation`
+///   does **not** bump and `camera_target` is **not** cleared
+///   (exactly like a manual translation edit: the host refreshes
+///   the viewport from its world-matrix snapshot and the frozen
+///   fit centre stays so the mesh visibly moves). A journal
+///   execute error leaves the document unchanged for this
+///   transaction (the journal compensates the applied prefix —
+///   see `dabi_commands`) and is reported verbatim.
+/// - [`ApplyRequestKind::Undo`]: [`EditorState::apply_undo`] —
+///   the **most recent journal entry, whatever its origin**
+///   (an AI apply, a manual slider edit, a scene replacement…).
+///   There is no AI-only undo stack in v1 (documented
+///   limitation); the scene-replaced branch of `apply_undo`
+///   (generation bump, selection/save clears, PIE stop request,
+///   fit-centre clear) applies exactly as for the Inspector
+///   Undo button. Nothing to undo → `ok: false`,
+///   `"nothing to undo"`; a journal error (surfaced by
+///   `apply_undo` in [`EditorState::load_error`]) → `ok: false`
+///   with that text.
+///
+/// PIE note: an apply lands on the canonical scene even while a
+/// PIE session runs (the Inspector sliders are read-only then);
+/// the isolated PIE world is unaffected and the change becomes
+/// visible on PIE Stop, exactly like any canonical edit made
+/// outside the PIE viewport.
+#[must_use]
+pub fn execute_apply_request(
+    state: &mut EditorState,
+    doc: &mut SceneDocument,
+    req: ApplyRequest,
+) -> ApplyResult {
+    let call_id = req.call_id.clone();
+    match req.kind {
+        ApplyRequestKind::Apply { operations } => {
+            let Some(loaded) = doc.loaded.as_ref() else {
+                return ApplyResult {
+                    call_id,
+                    ok: false,
+                    message: "transaction.apply: no scene loaded".to_owned(),
+                };
+            };
+            // Live re-validation of every op BEFORE anything runs.
+            let mut commands: Vec<SetTranslationCommand> = Vec::new();
+            for (index, op) in operations.iter().enumerate() {
+                let Some(node_data) = loaded.scene.nodes.get(op.node) else {
+                    return ApplyResult {
+                        call_id,
+                        ok: false,
+                        message: format!(
+                            "transaction.apply: operation {index}: node {} out of range",
+                            op.node
+                        ),
+                    };
+                };
+                if !op.value.iter().all(|component| component.is_finite()) {
+                    return ApplyResult {
+                        call_id,
+                        ok: false,
+                        message: format!(
+                            "transaction.apply: operation {index}: value must be finite"
+                        ),
+                    };
+                }
+                commands.push(SetTranslationCommand {
+                    node: op.node,
+                    before: node_data.translation,
+                    after: op.value,
+                });
+            }
+            if commands.is_empty() {
+                return ApplyResult {
+                    call_id,
+                    ok: true,
+                    message: "applied 0 operation(s)".to_owned(),
+                };
+            }
+            let mut transaction =
+                Transaction::new(format!("ai apply {call_id}"), state.journal.revision());
+            for command in commands {
+                transaction = transaction.push(Box::new(command));
+            }
+            match state.journal.execute(doc, transaction, Permission::Write) {
+                Ok(receipt) => {
+                    state.translation_edit_session = None;
+                    state.color_edit_session = None;
+                    state.rotation_edit_session = None;
+                    state.scale_edit_session = None;
+                    state.viewport_drag = None;
+                    ApplyResult {
+                        call_id,
+                        ok: true,
+                        message: format!(
+                            "applied {} operation(s) via {}",
+                            receipt.applied, receipt.label
+                        ),
+                    }
+                }
+                Err(error) => ApplyResult {
+                    call_id,
+                    ok: false,
+                    message: error.to_string(),
+                },
+            }
+        }
+        ApplyRequestKind::Undo => {
+            let can_undo = state.journal.can_undo();
+            if state.apply_undo(doc) {
+                ApplyResult {
+                    call_id,
+                    ok: true,
+                    message: "undone most recent transaction".to_owned(),
+                }
+            } else if can_undo {
+                ApplyResult {
+                    call_id,
+                    ok: false,
+                    message: state
+                        .load_error
+                        .clone()
+                        .unwrap_or_else(|| "undo failed".to_owned()),
+                }
+            } else {
+                ApplyResult {
+                    call_id,
+                    ok: false,
+                    message: "nothing to undo".to_owned(),
+                }
+            }
+        }
+    }
+}
+
+/// Append the transcript line for a main-thread-executed AI
+/// mutation: `applied <call_id>: ok=<true|false> (<message>)`,
+/// capped like every other AI output line (drop-oldest past
+/// [`AI_OUTPUT_LINE_CAP`]). The host calls this right after
+/// [`execute_apply_request`] each frame; there is no
+/// pending-apply card because the request executes the same
+/// frame it lands (the approval card already showed the
+/// operations arguments before the worker was unblocked).
+pub fn note_ai_apply_applied(state: &mut EditorState, call_id: &str, ok: bool, message: &str) {
+    push_ai_output_line(
+        &mut state.ai,
+        format!("applied {call_id}: ok={ok} ({message})"),
+    );
 }
 
 /// Apply one Assets-tab load attempt to the document's loaded
@@ -6740,7 +7166,7 @@ impl EditorViewer<'_> {
             ui.label(egui::RichText::new(line.clone()).monospace().size(11.0));
         }
         ui.label(
-            "Approvals: read-only tools auto-approved; staged tools ask here (scene.plan validates plans, applies nothing)",
+            "Approvals: read-only tools auto-approved; staged tools ask here (scene.plan validates plans, applies nothing; approved transaction.apply runs on the live scene)",
         );
     }
 }
@@ -14033,21 +14459,299 @@ mod tests {
             assert_eq!(result.error.as_deref(), Some(expected.as_str()));
             assert_eq!(result.output["error"], expected.as_str());
         }
-        // Mutation tools: even an interactively approved call gets
-        // the panel-v1 unavailable result (mutation execution on
-        // the main thread is a later slice).
-        for tool in ["transaction.apply", "transaction.undo"] {
-            let result = execute_ai_tool(&mut executor, tool, serde_json::json!({}));
-            assert!(!result.ok, "{tool} must be ok:false in panel v1");
+        // Mutation tools on a directly constructed executor (no
+        // bridge): valid `transaction.apply` arguments and any
+        // `transaction.undo` reach the bridge check and report
+        // the unavailable bridge.
+        let applied = execute_ai_tool(
+            &mut executor,
+            "transaction.apply",
+            serde_json::json!({
+                "operations": [{ "op": "set_translation", "node": 0, "value": [1.0, 2.0, 3.0] }]
+            }),
+        );
+        assert!(!applied.ok, "bridge-less apply must be ok:false");
+        assert_eq!(
+            applied.error.as_deref(),
+            Some("mutation bridge unavailable")
+        );
+        assert_eq!(applied.output["error"], "mutation bridge unavailable");
+        let undone = execute_ai_tool(&mut executor, "transaction.undo", serde_json::json!({}));
+        assert!(!undone.ok, "bridge-less undo must be ok:false");
+        assert_eq!(undone.error.as_deref(), Some("mutation bridge unavailable"));
+        assert_eq!(undone.output["error"], "mutation bridge unavailable");
+        // Invalid apply arguments fail snapshot validation before
+        // the bridge is consulted (no bridge traffic either way).
+        let invalid = execute_ai_tool(&mut executor, "transaction.apply", serde_json::json!({}));
+        assert!(!invalid.ok);
+        assert_eq!(
+            invalid.error.as_deref(),
+            Some("transaction.apply: missing operations")
+        );
+    }
+
+    #[test]
+    fn validate_apply_ops_parses_valid_and_rejects_invalid() {
+        let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let valid = serde_json::json!({
+            "operations": [
+                { "op": "set_translation", "node": 0, "value": [1.0, 2.0, 3.0] },
+                { "op": "set_translation", "node": "1", "value": [0, -1, 2] },
+            ]
+        });
+        assert_eq!(
+            validate_apply_ops(&valid, &loaded.scene),
+            Ok(vec![
+                ApplyOp {
+                    node: 0,
+                    value: [1.0, 2.0, 3.0]
+                },
+                ApplyOp {
+                    node: 1,
+                    value: [0.0, -1.0, 2.0]
+                },
+            ])
+        );
+        for (arguments, expected) in [
+            (serde_json::json!({}), "missing operations"),
+            (
+                serde_json::json!({ "operations": {} }),
+                "operations must be an array",
+            ),
+            (
+                serde_json::json!({ "operations": [42] }),
+                "operation 0 must be an object",
+            ),
+            (
+                serde_json::json!({
+                    "operations": [{ "op": "rotate", "node": 0, "value": [0, 0, 0] }]
+                }),
+                "operation 0: unsupported op: rotate",
+            ),
+            (
+                serde_json::json!({
+                    "operations": [{ "op": "set_translation", "value": [0, 0, 0] }]
+                }),
+                "operation 0: invalid node",
+            ),
+            (
+                serde_json::json!({
+                    "operations": [{ "op": "set_translation", "node": 999, "value": [0, 0, 0] }]
+                }),
+                "operation 0: node index out of range",
+            ),
+            (
+                serde_json::json!({
+                    "operations": [{ "op": "set_translation", "node": 0, "value": [1, 2] }]
+                }),
+                "operation 0: value must be a finite [x, y, z] array",
+            ),
+            // Finite in f64 but beyond f32 range (narrows to
+            // infinite f32): rejected as non-finite.
+            (
+                serde_json::json!({
+                    "operations": [{ "op": "set_translation", "node": 0, "value": [1e100, 0, 0] }]
+                }),
+                "operation 0: value must be a finite [x, y, z] array",
+            ),
+            (
+                serde_json::json!({
+                    "operations": [{ "op": "set_translation", "node": 0, "value": [1, "x", 3] }]
+                }),
+                "operation 0: value must be a finite [x, y, z] array",
+            ),
+        ] {
             assert_eq!(
-                result.error.as_deref(),
-                Some("mutation tools not available in panel v1")
-            );
-            assert_eq!(
-                result.output["error"],
-                "mutation tools not available in panel v1"
+                validate_apply_ops(&arguments, &loaded.scene),
+                Err(expected.to_owned()),
+                "arguments: {arguments}"
             );
         }
+    }
+
+    #[test]
+    fn execute_apply_request_applies_on_live_scene_and_undo_restores() {
+        let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let before = loaded.scene.nodes[0].translation;
+        let mut state = EditorState::new();
+        let mut doc = SceneDocument {
+            loaded: Some(loaded),
+        };
+        // An empty apply is a successful no-op with no journal entry.
+        let empty = execute_apply_request(
+            &mut state,
+            &mut doc,
+            ApplyRequest {
+                call_id: "call-0".to_owned(),
+                kind: ApplyRequestKind::Apply {
+                    operations: Vec::new(),
+                },
+            },
+        );
+        assert!(empty.ok);
+        assert_eq!(empty.message, "applied 0 operation(s)");
+        assert_eq!(state.journal.undo_depth(), 0);
+        // A stale in-progress edit session is discarded by a
+        // successful apply (it captured pre-apply values).
+        state.translation_edit_session = Some(TranslationEditSession { node: 0, before });
+        let result = execute_apply_request(
+            &mut state,
+            &mut doc,
+            ApplyRequest {
+                call_id: "call-1".to_owned(),
+                kind: ApplyRequestKind::Apply {
+                    operations: vec![ApplyOp {
+                        node: 0,
+                        value: [4.0, 5.0, 6.0],
+                    }],
+                },
+            },
+        );
+        assert!(result.ok, "apply must succeed: {}", result.message);
+        assert_eq!(result.call_id, "call-1");
+        assert_eq!(result.message, "applied 1 operation(s) via ai apply call-1");
+        let doc_loaded = doc.loaded.as_ref().expect("scene still loaded");
+        assert_eq!(doc_loaded.scene.nodes[0].translation, [4.0, 5.0, 6.0]);
+        assert_eq!(state.journal.undo_depth(), 1);
+        assert_eq!(
+            state.model_generation, 0,
+            "translation applies never bump the generation (manual-edit semantics)"
+        );
+        assert_eq!(state.translation_edit_session, None);
+        // Undo through the same bridge restores the live `before`.
+        let undone = execute_apply_request(
+            &mut state,
+            &mut doc,
+            ApplyRequest {
+                call_id: "call-2".to_owned(),
+                kind: ApplyRequestKind::Undo,
+            },
+        );
+        assert!(undone.ok, "undo must succeed: {}", undone.message);
+        assert_eq!(undone.message, "undone most recent transaction");
+        let doc_loaded = doc.loaded.as_ref().expect("scene still loaded");
+        assert_eq!(doc_loaded.scene.nodes[0].translation, before);
+        assert_eq!(state.journal.undo_depth(), 0);
+        assert_eq!(state.journal.redo_depth(), 1);
+    }
+
+    #[test]
+    fn execute_apply_request_rejects_stale_node_against_live_scene() {
+        let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        // Worker-side validation passes against the snapshot…
+        let operations = validate_apply_ops(
+            &serde_json::json!({
+                "operations": [{ "op": "set_translation", "node": 1, "value": [7.0, 8.0, 9.0] }]
+            }),
+            &loaded.scene,
+        )
+        .expect("node 1 exists in the snapshot");
+        // …but the live scene no longer has node 1.
+        let mut live = loaded.clone();
+        live.scene.nodes.truncate(1);
+        let before = live.scene.nodes[0].translation;
+        let mut state = EditorState::new();
+        let mut doc = SceneDocument { loaded: Some(live) };
+        let revision_before = state.journal.revision();
+        let result = execute_apply_request(
+            &mut state,
+            &mut doc,
+            ApplyRequest {
+                call_id: "call-1".to_owned(),
+                kind: ApplyRequestKind::Apply { operations },
+            },
+        );
+        assert!(!result.ok, "stale node must fail live re-validation");
+        assert_eq!(
+            result.message,
+            "transaction.apply: operation 0: node 1 out of range"
+        );
+        let doc_loaded = doc.loaded.as_ref().expect("scene still loaded");
+        assert_eq!(
+            doc_loaded.scene.nodes[0].translation, before,
+            "failed apply leaves the document unchanged"
+        );
+        assert_eq!(state.journal.undo_depth(), 0, "journal unchanged");
+        assert_eq!(state.journal.revision(), revision_before);
+        // Non-finite values are likewise rejected main-side.
+        let non_finite = execute_apply_request(
+            &mut state,
+            &mut doc,
+            ApplyRequest {
+                call_id: "call-2".to_owned(),
+                kind: ApplyRequestKind::Apply {
+                    operations: vec![ApplyOp {
+                        node: 0,
+                        value: [f32::NAN, 0.0, 0.0],
+                    }],
+                },
+            },
+        );
+        assert!(!non_finite.ok);
+        assert_eq!(
+            non_finite.message,
+            "transaction.apply: operation 0: value must be finite"
+        );
+        assert_eq!(state.journal.undo_depth(), 0);
+    }
+
+    #[test]
+    fn execute_apply_request_undo_undoes_manual_entry_and_reports_empty_journal() {
+        let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let before = loaded.scene.nodes[0].translation;
+        let mut state = EditorState::new();
+        let mut doc = SceneDocument {
+            loaded: Some(loaded),
+        };
+        // A *manual* journal entry (the same execute the Inspector
+        // slider finish path runs)…
+        execute_set_translation(&mut state.journal, &mut doc, 0, before, [9.0, 9.0, 9.0])
+            .expect("manual translation execute must succeed");
+        assert_eq!(state.journal.undo_depth(), 1);
+        // …is what `transaction.undo` undoes (most recent entry,
+        // whatever its origin — no AI-only undo stack in v1).
+        let undone = execute_apply_request(
+            &mut state,
+            &mut doc,
+            ApplyRequest {
+                call_id: "call-1".to_owned(),
+                kind: ApplyRequestKind::Undo,
+            },
+        );
+        assert!(undone.ok, "undo must succeed: {}", undone.message);
+        let doc_loaded = doc.loaded.as_ref().expect("scene still loaded");
+        assert_eq!(doc_loaded.scene.nodes[0].translation, before);
+        // With the entry consumed, a further undo reports empty.
+        let again = execute_apply_request(
+            &mut state,
+            &mut doc,
+            ApplyRequest {
+                call_id: "call-2".to_owned(),
+                kind: ApplyRequestKind::Undo,
+            },
+        );
+        assert!(!again.ok);
+        assert_eq!(again.message, "nothing to undo");
+    }
+
+    #[test]
+    fn note_ai_apply_applied_appends_formatted_line() {
+        let mut state = EditorState::new();
+        note_ai_apply_applied(
+            &mut state,
+            "call-7",
+            true,
+            "applied 1 operation(s) via ai apply call-7",
+        );
+        assert_eq!(
+            state.ai.output_lines,
+            vec!["applied call-7: ok=true (applied 1 operation(s) via ai apply call-7)"]
+        );
+        note_ai_apply_applied(&mut state, "call-8", false, "nothing to undo");
+        assert_eq!(
+            state.ai.output_lines.last().map(String::as_str),
+            Some("applied call-8: ok=false (nothing to undo)")
+        );
     }
 
     #[test]

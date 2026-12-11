@@ -214,7 +214,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 
 | AI interactive approvals (approver callback + editor bridge) | VERIFIED (headless) | channel bridge proven in threaded tests; windowed click path UNVERIFIED; mutations still rejected in-band (next slice) |
 
-Workspace gate: 1007 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| AI mutation execution (approved apply/undo on main thread) | VERIFIED (headless) | threaded bridge test: apply mutates live doc + undo restores; stale-node revalidation proven |
+| PBR ACES tonemapping + exposure | VERIFIED (scoped) | ceramic 157→184 measured; exposure 8.0 → 249 (shoulder, no clip); fallback magenta exact |
+
+Workspace gate: 1015 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -223,8 +226,7 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-AI mutation execution (approved `transaction.apply` ops execute on main
-thread via journal, result bridged back to worker) and PBR ACES tonemapping
-+ exposure in `dabi_render` — parallel. GPU ASTC upload remains blocked (no
-ARM device; emulator translation only). Windowed runtime still needs
-user-desktop confirmation.
+PBR image-based lighting (gradient env reflection for metals) and networking
+feasibility probe (transport + packet-simulation design) — parallel. GPU
+ASTC upload remains blocked (no ARM device; emulator translation only).
+Windowed runtime still needs user-desktop confirmation.

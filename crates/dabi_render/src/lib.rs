@@ -80,11 +80,15 @@
 //! path above, which is unchanged (so the golden renders are
 //! unaffected). Two fixed directional lights and a hemisphere
 //! ambient are constants in the shader (see [`PBR_WGSL`]); there
-//! is no IBL, tonemapping, normal mapping, shadow, or skinning
-//! in this slice, and material metallic/roughness are per-draw
+//! is no IBL, normal mapping, shadow, or skinning in this slice,
+//! and material metallic/roughness/exposure are per-draw
 //! parameters ([`PbrMaterial`]), not scene/material data yet.
+//! Linear radiance is multiplied by the per-material exposure and
+//! passed through an ACES filmic tonemapping approximation (see
+//! [`PBR_WGSL`]) before the `Rgba8UnormSrgb` target encodes it.
 //! Finite metallic/roughness outside `0..=1` are clamped at
-//! upload; non-finite values are rejected.
+//! upload; non-finite values and a negative/non-finite exposure
+//! are rejected.
 //!
 //! Shader validation / fallback (spec §7, Phase 1 gate slice): every
 //! pipeline is built from a shader module compiled through
@@ -770,7 +774,7 @@ const PBR_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferL
 /// of `normal_matrix`), then `cam_pos` (`xyz` = world-space camera
 /// position, `w` unused), `base_color_factor`, and `params`
 /// (`x` = metallic, `y` = roughness, `z` = use-texture flag
-/// `0.0`/`1.0`, `w` = pad). Every field is 16-byte aligned in both
+/// `0.0`/`1.0`, `w` = exposure). Every field is 16-byte aligned in both
 /// the Rust `#[repr(C)]` layout and WGSL's uniform layout, so the
 /// block is 240 bytes total (asserted below).
 #[repr(C)]
@@ -833,10 +837,20 @@ const PBR_UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(240) {
 /// (so `L = -normalize(...)`, i.e. from up/right/front) with
 /// radiance `vec3(1) * 3.0`; the fill travels along
 /// `(0.6, -0.4, 0.5)` with radiance `vec3(0.4, 0.45, 0.55) * 0.8`.
-/// No tonemapping in v1 (next slice): the fragment outputs linear
-/// radiance and the `Rgba8UnormSrgb` target sRGB-encodes and clamps
-/// values above 1.0 — the same output convention as the lambert
-/// path. Validated by `compile_shader_checked` via
+/// Tonemapping: the linear lighting sum is multiplied by the
+/// per-material exposure (`params.w`, see [`PbrMaterial::exposure`])
+/// and passed through `aces_filmic` — the ACES filmic fitted
+/// approximation (Stephen Hill's fit, as popularised by Krzysztof
+/// Narkowicz): an input colour matrix, the rational per-channel
+/// curve `(x * (2.51x + 0.03)) / (x * (2.43x + 0.59) + 0.14)`
+/// clamped to `0..=1`, then an output colour matrix. This is the
+/// well-known approximation only, **not** the full ACES stack.
+/// The tonemapped (display-referred approximation) result is
+/// written to the `Rgba8UnormSrgb` target, which then applies its
+/// sRGB encode; alpha passes through untonemapped. The magenta
+/// fallback is deliberately **not** tonemapped (its exact
+/// `vec4(1.0, 0.0, 1.0, 1.0)` output is asserted by tests).
+/// Validated by `compile_shader_checked` via
 /// `create_pbr_pipeline_from`; on error the magenta
 /// [`PBR_FALLBACK_WGSL`] pipeline is used instead.
 pub const PBR_WGSL: &str = r"
@@ -930,6 +944,31 @@ fn direct_light(
     return (diffuse + specular) * radiance * ndl;
 }
 
+// ACES filmic tonemapping, fitted approximation (Stephen Hill's
+// fit, as popularised by Krzysztof Narkowicz): input colour
+// matrix, rational per-channel curve clamped to 0..=1, output
+// colour matrix. Approximation only — NOT the full ACES stack
+// (no scene-referred AP0/AP1 pipeline beyond these fitted
+// matrices). Matrices are written in WGSL column order so that
+// `mat * colour` applies the printed matrix rows; both matrices
+// have unit row sums, so neutral grey stays neutral.
+fn aces_filmic(color: vec3<f32>) -> vec3<f32> {
+    let input_mat = mat3x3<f32>(
+        vec3<f32>(0.59719, 0.07600, 0.02840),
+        vec3<f32>(0.35458, 0.90834, 0.13383),
+        vec3<f32>(0.04823, 0.01566, 0.83777),
+    );
+    let output_mat = mat3x3<f32>(
+        vec3<f32>(1.60475, -0.10208, -0.00327),
+        vec3<f32>(-0.53108, 1.10813, -0.07276),
+        vec3<f32>(-0.07367, -0.00605, 1.07602),
+    );
+    let x = input_mat * color;
+    let y = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+    let clamped = clamp(y, vec3<f32>(0.0), vec3<f32>(1.0));
+    return output_mat * clamped;
+}
+
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let n_len = length(input.world_normal);
@@ -960,7 +999,11 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // Hemisphere ambient, diffuse only (ambient specular skipped).
     let hemi = mix(vec3<f32>(0.08), vec3<f32>(0.25), clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
     lo += (hemi * albedo / PI) * (1.0 - metallic);
-    return vec4<f32>(lo, alpha);
+    // Per-material exposure (params.w), then ACES filmic
+    // tonemapping; the sRGB target encodes after this.
+    let exposure = uniforms.params.w;
+    let mapped = aces_filmic(lo * exposure);
+    return vec4<f32>(mapped, alpha);
 }
 ";
 
@@ -1203,16 +1246,25 @@ fn validate_pbr_uvs(mesh: &MeshData) -> Result<(), RenderError> {
 }
 
 /// Validates a [`PbrMaterial`] and returns its `(metallic,
-/// roughness)` clamped to `0..=1` for upload. Decision (documented
-/// in [`PbrMaterial`]): finite out-of-range values are clamped —
-/// future material fields may arrive unvalidated, and clamping is
-/// the glTF-style tolerant behaviour — while non-finite
-/// metallic/roughness, or a non-finite `base_color_factor`
-/// component, are rejected with [`RenderError::InvalidMesh`].
-fn validate_pbr_material(material: &PbrMaterial<'_>) -> Result<(f32, f32), RenderError> {
+/// roughness, exposure)` for upload: metallic/roughness clamped
+/// to `0..=1`, exposure passed through verbatim. Decision
+/// (documented in [`PbrMaterial`]): finite out-of-range
+/// metallic/roughness values are clamped — future material
+/// fields may arrive unvalidated, and clamping is the glTF-style
+/// tolerant behaviour — while non-finite metallic/roughness, a
+/// non-finite `base_color_factor` component, or an exposure that
+/// is non-finite or negative (`0.0` is allowed: it renders black,
+/// since `ACES(0) = 0`), are rejected with
+/// [`RenderError::InvalidMesh`].
+fn validate_pbr_material(material: &PbrMaterial<'_>) -> Result<(f32, f32, f32), RenderError> {
     if !material.metallic.is_finite() || !material.roughness.is_finite() {
         return Err(RenderError::InvalidMesh(
             "metallic and roughness must be finite",
+        ));
+    }
+    if !material.exposure.is_finite() || material.exposure < 0.0 {
+        return Err(RenderError::InvalidMesh(
+            "exposure must be finite and non-negative",
         ));
     }
     if material.base_color_factor.iter().any(|c| !c.is_finite()) {
@@ -1221,6 +1273,7 @@ fn validate_pbr_material(material: &PbrMaterial<'_>) -> Result<(f32, f32), Rende
     Ok((
         material.metallic.clamp(0.0, 1.0),
         material.roughness.clamp(0.0, 1.0),
+        material.exposure,
     ))
 }
 
@@ -1272,10 +1325,16 @@ fn build_pbr_vertices(mesh: &MeshData) -> Result<Vec<PbrVertex>, RenderError> {
 }
 
 /// Builds the [`PbrUniforms`] block for a validated `draw` from its
-/// clamped `(metallic, roughness)`. The use-texture flag is `1.0`
-/// only when the material carries a texture *and* the mesh has UVs
-/// (see [`PbrMaterial::texture`]).
-fn build_pbr_uniforms(draw: &PbrMeshDraw<'_>, metallic: f32, roughness: f32) -> PbrUniforms {
+/// clamped `(metallic, roughness)` and validated `exposure`
+/// (`params.w`). The use-texture flag is `1.0` only when the
+/// material carries a texture *and* the mesh has UVs (see
+/// [`PbrMaterial::texture`]).
+fn build_pbr_uniforms(
+    draw: &PbrMeshDraw<'_>,
+    metallic: f32,
+    roughness: f32,
+    exposure: f32,
+) -> PbrUniforms {
     let use_texture = if draw.material.texture.is_some() && draw.mesh.has_uvs() {
         1.0
     } else {
@@ -1292,7 +1351,7 @@ fn build_pbr_uniforms(draw: &PbrMeshDraw<'_>, metallic: f32, roughness: f32) -> 
             0.0,
         ],
         base_color_factor: draw.material.base_color_factor,
-        params: [metallic, roughness, use_texture, 0.0],
+        params: [metallic, roughness, use_texture, exposure],
     }
 }
 
@@ -3439,7 +3498,11 @@ impl SpriteRenderer {
 /// metallic/roughness (or a non-finite `base_color_factor`
 /// component) reject the whole draw batch with
 /// [`RenderError::InvalidMesh`]. The shader additionally floors
-/// roughness at `0.045` for GGX stability.
+/// roughness at `0.045` for GGX stability. `exposure` must be
+/// finite and `>= 0.0` (`0.0` is allowed and renders black);
+/// negative or non-finite exposure likewise rejects the batch.
+/// [`Default`] is a white dielectric (`metallic 0.0`,
+/// `roughness 1.0`) at unit exposure with no texture.
 #[derive(Debug, Clone, Copy)]
 pub struct PbrMaterial<'a> {
     /// Linear RGBA base-color factor: multiplies the sampled
@@ -3453,6 +3516,15 @@ pub struct PbrMaterial<'a> {
     /// rough), clamped at upload when finite and out of range
     /// (and floored at `0.045` in the shader).
     pub roughness: f32,
+    /// Exposure multiplier applied to the linear lighting sum
+    /// before ACES filmic tonemapping in the shader (`params.w`;
+    /// see [`PBR_WGSL`]). Must be finite and `>= 0.0`: `1.0` is
+    /// neutral, `0.0` renders black (`ACES(0) = 0`), larger values
+    /// brighten with the ACES shoulder compressing highlights;
+    /// negative or non-finite values reject the draw batch. This
+    /// is per-material exposure in this slice, not a scene-global
+    /// exposure. ([`Default`] gives `1.0`.)
+    pub exposure: f32,
     /// Optional base-color texture (must have been created on the
     /// same device as the renderer). Sampled — multiplied into
     /// `base_color_factor`, sRGB-decoded on sample — only when
@@ -3461,6 +3533,21 @@ pub struct PbrMaterial<'a> {
     /// attribute exists but is not sampled), so a textured draw of
     /// a UV-less mesh renders exactly like the untextured one.
     pub texture: Option<&'a SpriteTexture>,
+}
+
+impl Default for PbrMaterial<'_> {
+    /// White dielectric at unit exposure with no texture:
+    /// `base_color_factor = [1.0, 1.0, 1.0, 1.0]`, `metallic = 0.0`,
+    /// `roughness = 1.0`, `exposure = 1.0`, `texture = None`.
+    fn default() -> Self {
+        Self {
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            metallic: 0.0,
+            roughness: 1.0,
+            exposure: 1.0,
+            texture: None,
+        }
+    }
 }
 
 /// Normal matrix for a model/world matrix: the inverse-transpose of
@@ -3531,8 +3618,8 @@ pub struct PbrMeshDraw<'a> {
 
 /// Metallic-roughness PBR renderer holding one PBR pipeline
 /// (non-skinned v1; see [`PBR_WGSL`] for the lighting model and
-/// its limitations: fixed lights, no IBL/tonemapping/normal
-/// maps/shadows).
+/// its limitations: fixed lights, no IBL/normal maps/shadows;
+/// ACES filmic tonemapping with per-material exposure applied).
 ///
 /// The `wgpu` device/queue handles are cloned at construction
 /// (like [`SpriteRenderer`]), so the originating handles may be
@@ -3652,8 +3739,8 @@ impl PbrRenderer {
         // the material re-validation here (pure, cheap) stages the
         // clamped factors for upload and cannot fail in practice;
         // its error is still propagated rather than unwrapped.
-        let (metallic, roughness) = validate_pbr_material(draw.material)?;
-        let uniforms = build_pbr_uniforms(draw, metallic, roughness);
+        let (metallic, roughness, exposure) = validate_pbr_material(draw.material)?;
+        let uniforms = build_pbr_uniforms(draw, metallic, roughness, exposure);
         let texture = draw.material.texture.unwrap_or(&self.white_texture);
         prepare_pbr_draw(
             &self.device,
@@ -3680,9 +3767,9 @@ impl PbrRenderer {
     /// that draw. Every draw is validated on the CPU before
     /// anything is recorded ([`validate_pbr_draw`]: mesh, UVs,
     /// material — finite metallic/roughness clamped to `0..=1`,
-    /// non-finite rejected — and finite matrices/camera), so an
-    /// invalid draw anywhere in the batch returns `Err` with the
-    /// encoder untouched.
+    /// non-finite rejected; exposure finite and `>= 0.0` required
+    /// — and finite matrices/camera), so an invalid draw anywhere
+    /// in the batch returns `Err` with the encoder untouched.
     ///
     /// * `view`'s format must equal [`Self::target_format`], and
     ///   every material texture must have been created on the same
@@ -5184,13 +5271,20 @@ mod tests {
             "vec3<f32>(-0.45, -1.0, -0.35)",
             "vec3<f32>(0.6, -0.4, 0.5)",
             "textureSample(tex, samp, input.uv)",
+            "aces_filmic",
+            "2.51 * x + 0.03",
+            "2.43 * x + 0.59",
+            "uniforms.params.w",
+            "aces_filmic(lo * exposure)",
         ] {
             assert!(PBR_WGSL.contains(needle), "PBR WGSL must contain {needle}");
         }
         // The fallback output is exact magenta and samples the
-        // texture weighted by 0.0 so the bindings stay alive.
+        // texture weighted by 0.0 so the bindings stay alive; it is
+        // deliberately NOT tonemapped (error colour must be exact).
         assert!(PBR_FALLBACK_WGSL.contains("vec4<f32>(1.0, 0.0, 1.0, 1.0)"));
         assert!(PBR_FALLBACK_WGSL.contains("sampled.r * 0.0"));
+        assert!(!PBR_FALLBACK_WGSL.contains("aces_filmic"));
         // Byte layouts the pipeline declares (also compile-time
         // asserted at the definitions).
         assert_eq!(core::mem::size_of::<PbrVertex>(), 32);
@@ -5234,25 +5328,27 @@ mod tests {
 
     #[test]
     fn validate_pbr_material_clamps_finite_and_rejects_non_finite() {
-        let material = |metallic: f32, roughness: f32| PbrMaterial {
+        let material = |metallic: f32, roughness: f32, exposure: f32| PbrMaterial {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             metallic,
             roughness,
+            exposure,
             texture: None,
         };
-        // In range: exact pass-through.
+        // In range: exact pass-through (exposure verbatim).
         assert_eq!(
-            validate_pbr_material(&material(0.25, 0.75)).expect("in-range material"),
-            (0.25, 0.75)
+            validate_pbr_material(&material(0.25, 0.75, 1.0)).expect("in-range material"),
+            (0.25, 0.75, 1.0)
         );
-        // Finite out of range: clamped (documented decision).
+        // Finite out of range: clamped (documented decision);
+        // exposure is never clamped.
         assert_eq!(
-            validate_pbr_material(&material(2.0, -1.0)).expect("finite material clamps"),
-            (1.0, 0.0)
+            validate_pbr_material(&material(2.0, -1.0, 2.5)).expect("finite material clamps"),
+            (1.0, 0.0, 2.5)
         );
         assert_eq!(
-            validate_pbr_material(&material(-0.5, 7.0)).expect("finite material clamps"),
-            (0.0, 1.0)
+            validate_pbr_material(&material(-0.5, 7.0, 0.0)).expect("finite material clamps"),
+            (0.0, 1.0, 0.0)
         );
         // Non-finite metallic/roughness: rejected.
         for (metallic, roughness) in [
@@ -5263,19 +5359,48 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    validate_pbr_material(&material(metallic, roughness)),
+                    validate_pbr_material(&material(metallic, roughness, 1.0)),
                     Err(RenderError::InvalidMesh(_))
                 ),
                 "metallic={metallic} roughness={roughness} must be rejected"
             );
         }
+        // Exposure: 0.0 is allowed (black frame); negative or
+        // non-finite exposure is rejected.
+        assert_eq!(
+            validate_pbr_material(&material(0.0, 0.5, 0.0)).expect("zero exposure is allowed"),
+            (0.0, 0.5, 0.0)
+        );
+        for exposure in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                matches!(
+                    validate_pbr_material(&material(0.0, 0.5, exposure)),
+                    Err(RenderError::InvalidMesh(_))
+                ),
+                "exposure={exposure} must be rejected"
+            );
+        }
         // Non-finite base-color factor component: rejected.
-        let mut bad_factor = material(0.0, 0.5);
+        let mut bad_factor = material(0.0, 0.5, 1.0);
         bad_factor.base_color_factor[1] = f32::NAN;
         assert!(matches!(
             validate_pbr_material(&bad_factor),
             Err(RenderError::InvalidMesh(_))
         ));
+    }
+
+    #[test]
+    fn pbr_material_default_is_white_dielectric_unit_exposure() {
+        let material = PbrMaterial::default();
+        assert_eq!(material.base_color_factor, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(material.metallic, 0.0);
+        assert_eq!(material.roughness, 1.0);
+        assert_eq!(material.exposure, 1.0);
+        assert!(material.texture.is_none());
+        assert_eq!(
+            validate_pbr_material(&material).expect("default material validates"),
+            (0.0, 1.0, 1.0)
+        );
     }
 
     #[test]
@@ -5393,6 +5518,7 @@ mod tests {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             metallic: 0.0,
             roughness: 0.9,
+            exposure: 1.0,
             texture: None,
         };
         let draw = PbrMeshDraw {

@@ -8,11 +8,13 @@
 //! detection with injected bad WGSL) is additionally covered by the
 //! unit tests in `src/lib.rs`.
 //!
-//! Colour note: like the lambert and sprite paths, the PBR fragment
-//! stage outputs *linear* radiance into an `Rgba8UnormSrgb` target,
-//! which sRGB-encodes (and clamps above 1.0) on write; there is no
-//! tonemapping in v1. Pinned pixel ranges below were measured on the
-//! test host (adapter named in the `eprintln!` evidence) — ranges are
+//! Colour note: the PBR fragment stage multiplies linear radiance
+//! by the per-material exposure and applies an ACES filmic
+//! tonemapping approximation (`aces_filmic` in `PBR_WGSL`) before
+//! writing into an `Rgba8UnormSrgb` target, which sRGB-encodes on
+//! write (the lambert/sprite paths write linear values directly).
+//! Pinned pixel ranges below were measured on the test host
+//! (adapter named in the `eprintln!` evidence) — ranges are
 //! deliberately wider than the measured values to absorb small
 //! driver rounding differences, while still proving the lighting
 //! terms actually differ between materials.
@@ -99,10 +101,20 @@ fn white_material(
     roughness: f32,
     texture: Option<&SpriteTexture>,
 ) -> PbrMaterial<'_> {
+    white_material_with_exposure(metallic, roughness, texture, 1.0)
+}
+
+fn white_material_with_exposure(
+    metallic: f32,
+    roughness: f32,
+    texture: Option<&SpriteTexture>,
+    exposure: f32,
+) -> PbrMaterial<'_> {
     PbrMaterial {
         base_color_factor: [1.0, 1.0, 1.0, 1.0],
         metallic,
         roughness,
+        exposure,
         texture,
     }
 }
@@ -175,13 +187,18 @@ fn white_ceramic_differs_from_lambert_and_clear() {
          (pbr {pbr_center:?} vs lambert {lambert_center:?})"
     );
     // Measured on NVIDIA GeForce RTX 3070 Laptop GPU (Vulkan),
-    // 2026-12-11: PBR ceramic centre [157, 157, 157, 255], lambert
-    // centre [206, 206, 206, 255]. Ranges leave driver-rounding
-    // room while keeping the two lighting models well separated.
+    // 2026-12-11 (ACES tonemapping slice): PBR ceramic centre
+    // [184, 184, 184, 255] (pre-tonemapping it was 157: ACES lifts
+    // this ~0.34-linear mid-tone to ~0.48 display-linear, sRGB
+    // ~184), lambert centre [206, 206, 206, 255] (unchanged path).
+    // Ranges leave driver-rounding room; the PBR-vs-lambert gap
+    // shrank from 49 to 22 with tonemapping, so ranges now overlap
+    // slightly and the exact-pixel `assert_ne` above carries the
+    // separation.
     for channel in 0..3 {
         assert!(
-            (135..=180).contains(&pbr_center[channel]),
-            "PBR ceramic channel {channel} must be in the measured range around 157, got {pbr_center:?}"
+            (164..=204).contains(&pbr_center[channel]),
+            "PBR ceramic channel {channel} must be in the measured range around 184, got {pbr_center:?}"
         );
         assert!(
             (185..=225).contains(&lambert_center[channel]),
@@ -226,24 +243,28 @@ fn metallic_mirror_differs_from_dielectric_same_setup() {
         "metallic and dielectric max channels must differ"
     );
     // Measured on NVIDIA GeForce RTX 3070 Laptop GPU (Vulkan),
-    // 2026-12-11: metallic (roughness 0.15) centre [3, 3, 3, 255] —
-    // the narrow GGX lobe misses the half-vector at this camera and
-    // there is no IBL/env specular in v1, so diffuse-less metal is
-    // near-black — vs dielectric centre [156, 156, 156, 255].
-    // Ranges absorb driver rounding but keep the separation huge.
+    // 2026-12-11 (ACES tonemapping slice): metallic (roughness
+    // 0.15) centre [1, 1, 1, 255] (pre-tonemapping 3 — tonemapping
+    // a near-zero value stays near-zero, ACES slope at 0 is even
+    // smaller) — the narrow GGX lobe misses the half-vector at
+    // this camera and there is no IBL/env specular in v1, so
+    // diffuse-less metal is near-black — vs dielectric centre
+    // [183, 183, 183, 255] (pre-tonemapping 156, lifted like the
+    // ceramic above). Ranges absorb driver rounding but keep the
+    // separation huge.
     assert!(
-        max_rgb(metallic_center) <= 30,
-        "metallic centre max channel must be near-black (measured 3), got {metallic_center:?}"
+        max_rgb(metallic_center) < 20,
+        "metallic centre max channel must be near-black (measured 1), got {metallic_center:?}"
     );
     for channel in 0..3 {
         assert!(
-            (135..=180).contains(&dielectric_center[channel]),
-            "dielectric channel {channel} must be in the measured range around 156, got {dielectric_center:?}"
+            (163..=203).contains(&dielectric_center[channel]),
+            "dielectric channel {channel} must be in the measured range around 183, got {dielectric_center:?}"
         );
     }
     assert!(
         i32::from(max_rgb(dielectric_center)) - i32::from(max_rgb(metallic_center)) >= 100,
-        "dielectric-metallic max-channel gap must be >= 100 (measured 153), got dielectric {dielectric_center:?} metallic {metallic_center:?}"
+        "dielectric-metallic max-channel gap must be >= 100 (measured 182), got dielectric {dielectric_center:?} metallic {metallic_center:?}"
     );
 }
 
@@ -278,39 +299,46 @@ fn checker_texture_quadrants_tint_by_lighting() {
          BL(blue)={bottom_left:?} BR(white)={bottom_right:?}"
     );
     // Measured on NVIDIA GeForce RTX 3070 Laptop GPU (Vulkan),
-    // 2026-12-11: TL [155, 25, 25], TR [25, 157, 25], BL [24, 24, 157],
-    // BR [157, 157, 157] (alpha 255): dominant ≈157 (the ceramic
-    // lighting level above), off-channels ≈25 (white specular only).
+    // 2026-12-11 (ACES tonemapping slice): TL [182, 0, 21],
+    // TR [53, 184, 39], BL [0, 10, 179], BR [184, 184, 184]
+    // (alpha 255; pre-tonemapping dominants were ≈157 and
+    // off-channels ≈25). Dominants now sit at the tonemapped
+    // ceramic level above; off-channels differ per quadrant
+    // because the ACES input/output matrices mix channels (the
+    // white specular-only off-channels are partly cancelled by
+    // the output matrix's negative coefficients — TL green and
+    // BL red land at exactly 0 — while TR red leaks to 53).
+    // Off-channel bound widened to the measured maximum (53).
     assert!(
-        (120..=190).contains(&top_left[0])
-            && top_left[1] < 60
-            && top_left[2] < 60
+        (155..=205).contains(&top_left[0])
+            && top_left[1] < 75
+            && top_left[2] < 75
             && top_left[0] > top_left[1] + 60
             && top_left[0] > top_left[2] + 60,
-        "top-left quadrant must be red-dominant (measured [155, 25, 25]), got {top_left:?}"
+        "top-left quadrant must be red-dominant (measured [182, 0, 21]), got {top_left:?}"
     );
     assert!(
-        (120..=190).contains(&top_right[1])
-            && top_right[0] < 60
-            && top_right[2] < 60
+        (155..=205).contains(&top_right[1])
+            && top_right[0] < 75
+            && top_right[2] < 75
             && top_right[1] > top_right[0] + 60
             && top_right[1] > top_right[2] + 60,
-        "top-right quadrant must be green-dominant (measured [25, 157, 25]), got {top_right:?}"
+        "top-right quadrant must be green-dominant (measured [53, 184, 39]), got {top_right:?}"
     );
     assert!(
-        (120..=190).contains(&bottom_left[2])
-            && bottom_left[0] < 60
-            && bottom_left[1] < 60
+        (155..=205).contains(&bottom_left[2])
+            && bottom_left[0] < 75
+            && bottom_left[1] < 75
             && bottom_left[2] > bottom_left[0] + 60
             && bottom_left[2] > bottom_left[1] + 60,
-        "bottom-left quadrant must be blue-dominant (measured [24, 24, 157]), got {bottom_left:?}"
+        "bottom-left quadrant must be blue-dominant (measured [0, 10, 179]), got {bottom_left:?}"
     );
     assert!(
-        (120..=190).contains(&bottom_right[0])
-            && (120..=190).contains(&bottom_right[1])
-            && (120..=190).contains(&bottom_right[2])
+        (155..=205).contains(&bottom_right[0])
+            && (155..=205).contains(&bottom_right[1])
+            && (155..=205).contains(&bottom_right[2])
             && max_rgb(bottom_right) < min_rgb(bottom_right) + 25,
-        "bottom-right (white) quadrant must be bright and near-neutral (measured [157, 157, 157]), got {bottom_right:?}"
+        "bottom-right (white) quadrant must be bright and near-neutral (measured [184, 184, 184]), got {bottom_right:?}"
     );
 }
 
@@ -360,6 +388,9 @@ fn roughness_out_of_range_clamps_and_non_finite_rejected() {
     let mesh = triangle_mesh();
 
     // roughness 2.0 clamps to 1.0: byte-identical to roughness 1.0.
+    // (Tonemapping does not break this identity: both draws feed
+    // the identical clamped value through the identical ACES
+    // curve, so their tonemapped outputs stay byte-identical.)
     let clamped = white_material(0.0, 2.0, None);
     let clamped_image = renderer
         .render_meshes_pbr_offscreen(&[pbr_draw(&mesh, &clamped)], 64, 64)
@@ -398,8 +429,86 @@ fn roughness_out_of_range_clamps_and_non_finite_rejected() {
         );
     }
 
+    // Invalid exposure (negative / non-finite): rejected before
+    // recording, mirroring the metallic/roughness precedent.
+    // (Exposure 0.0 is allowed and renders black — covered by
+    // `exposure_orders_and_compresses_highlights`.)
+    for (exposure, what) in [
+        (-1.0, "negative exposure"),
+        (f32::NAN, "NaN exposure"),
+        (f32::INFINITY, "infinite exposure"),
+    ] {
+        let bad = white_material_with_exposure(0.0, 0.9, None, exposure);
+        let result = renderer.render_meshes_pbr_offscreen(&[pbr_draw(&mesh, &bad)], 64, 64);
+        assert!(
+            matches!(result, Err(RenderError::InvalidMesh(_))),
+            "{what} must be InvalidMesh, got {result:?}"
+        );
+    }
+
     // Zero size mirrors the other offscreen paths.
     let ok = white_material(0.0, 0.9, None);
     let result = renderer.render_meshes_pbr_offscreen(&[pbr_draw(&mesh, &ok)], 0, 64);
     assert!(matches!(result, Err(RenderError::InvalidSize { .. })));
+}
+
+#[test]
+fn exposure_orders_and_compresses_highlights() {
+    let Some(gpu) = request_gpu() else {
+        return;
+    };
+    let renderer = PbrRenderer::new(gpu.device(), gpu.queue());
+    let mesh = triangle_mesh();
+
+    // Exposure is applied to linear radiance *before* ACES, so the
+    // centre channel must rise monotonically with exposure, the
+    // ACES shoulder must keep a heavily overexposed white below
+    // saturation, and exposure 0 must be exactly black
+    // (ACES(0) = 0 through both matrices).
+    // Measured on NVIDIA GeForce RTX 3070 Laptop GPU (Vulkan),
+    // 2026-12-11: centres 0.0=[0,0,0], 0.25=[88,88,88],
+    // 1.0=[184,184,184], 2.0=[219,219,219], 8.0=[249,249,249].
+    let centre_at = |exposure: f32| {
+        let material = white_material_with_exposure(0.0, 0.9, None, exposure);
+        let image = renderer
+            .render_meshes_pbr_offscreen(&[pbr_draw(&mesh, &material)], 64, 64)
+            .expect("exposure render must succeed");
+        image.pixel(32, 32).expect("centre pixel")
+    };
+    let at_025 = centre_at(0.25);
+    let at_1 = centre_at(1.0);
+    let at_2 = centre_at(2.0);
+    let at_8 = centre_at(8.0);
+    let at_0 = centre_at(0.0);
+    eprintln!(
+        "measured exposure centres: 0.0={at_0:?} 0.25={at_025:?} 1.0={at_1:?} 2.0={at_2:?} 8.0={at_8:?}"
+    );
+
+    for channel in 0..3 {
+        assert!(
+            at_025[channel] < at_1[channel],
+            "exposure 0.25 channel {channel} must be darker than 1.0: {at_025:?} vs {at_1:?}"
+        );
+        assert!(
+            at_1[channel] < at_2[channel],
+            "exposure 1.0 channel {channel} must be darker than 2.0: {at_1:?} vs {at_2:?}"
+        );
+        assert!(
+            at_2[channel] < at_8[channel],
+            "exposure 2.0 channel {channel} must be darker than 8.0: {at_2:?} vs {at_8:?}"
+        );
+        // ACES shoulder: at exposure 8 the white ceramic
+        // (~0.34 linear * 8 ≈ 2.7 linear in) maps to ~0.95
+        // display-linear, so its sRGB byte stays below 255
+        // instead of clipping like the pre-tonemapping path.
+        assert!(
+            at_8[channel] <= 254,
+            "exposure 8.0 channel {channel} must stay below saturation (<= 254), got {at_8:?}"
+        );
+    }
+    assert_eq!(
+        at_0,
+        [0, 0, 0, 255],
+        "exposure 0.0 must render an exactly black centre (ACES(0) = 0)"
+    );
 }
