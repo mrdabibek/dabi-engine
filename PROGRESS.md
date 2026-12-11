@@ -199,6 +199,7 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Viewport gizmo-lite (axis drag handles) — next slice. GPU ASTC upload remains blocked (no ARM
-device; emulator translation only). Windowed runtime still needs
-user-desktop confirmation.
+Inspector rotation/scale editing (Euler sliders + scale, journal commands)
+and Web/wasm runtime feasibility probe — parallel. GPU ASTC upload remains
+blocked (no ARM device; emulator translation only). Windowed runtime still
+needs user-desktop confirmation.
