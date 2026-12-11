@@ -34,8 +34,10 @@
 //!   [`draw_editor_ui`]), RGB sliders bound to
 //!   [`EditorState::clear_color`], the frame counter, a working
 //!   "Reset clear color" button, and — for the selected node — its
-//!   name/mesh/rotation/scale read-only labels plus translation
-//!   sliders that edit the scene node's translation directly, and a
+//!   name/mesh labels plus translation sliders, YXZ Euler-degree
+//!   rotation sliders, and scale sliders that edit the scene node's
+//!   TRS directly (each drag is one journal transaction, see the
+//!   journal bullet below), and a
 //!   "Save scene (.dabiscene)" button that persists the edited scene
 //!   to the sibling file derived by [`scene_save_path_for`] from the
 //!   loaded model's [`LoadedScene::source_path`] via
@@ -83,12 +85,19 @@
 //! - [`dabi_commands::CommandJournal`] (in [`EditorState::journal`]):
 //!   the bounded undo/redo journal (spec §5's "Undo/Redo is a
 //!   user-facing journal … bounded history"), migrated onto
-//!   `dabi_commands` (Tier 2). Three editor commands run against the
+//!   `dabi_commands` (Tier 2). Five editor commands run against the
 //!   [`SceneDocument`] document type: `editor.set_translation`
 //!   (Inspector drags — one transaction per drag session, captured
 //!   by [`update_translation_edit_session`] — and viewport Alt+drag
 //!   translations, one per finished drag via
-//!   [`finish_viewport_drag`]), `editor.set_material_color`
+//!   [`finish_viewport_drag`]), `editor.set_rotation` (Inspector
+//!   Euler-degree drags — one transaction per drag session,
+//!   captured by [`update_rotation_edit_session`] /
+//!   [`finish_rotation_edit`]; transaction label `"edit rotation"`),
+//!   `editor.set_scale` (Inspector scale drags — one per drag
+//!   session via [`update_scale_edit_session`] /
+//!   [`finish_scale_edit`]; label `"edit scale"`),
+//!   `editor.set_material_color`
 //!   (Inspector material-color drags — one transaction per drag
 //!   session, captured by [`update_color_edit_session`] /
 //!   [`finish_color_edit`]; transaction label `"edit material
@@ -200,8 +209,17 @@
 //!   through the GPU-skinning path (no first-skin fallback — legacy
 //!   scenes without a stored skin render bind pose). Morph-weight
 //!   evaluation is
-//!   still **not** applied (weights channels are skipped). Rotation and scale are
-//!   shown read-only (quaternion editing UI is deferred). When the
+//!   still **not** applied (weights channels are skipped). Rotation
+//!   is editable as YXZ Euler **degrees** (`-180.0..=180.0` per
+//!   component, via [`quat_to_euler_degrees`] /
+//!   [`euler_degrees_to_quat`]; the ±180° seam jump and the 90° pitch
+//!   (gimbal) equivalent-representation jump are known Euler v1
+//!   limitations) and scale is editable in `0.01..=5.0` per component
+//!   ([`SCALE_EDIT_MIN`]..=[`SCALE_EDIT_MAX`]; edits clamp to that
+//!   range, while an imported out-of-range value — zero, negative
+//!   mirroring, or above 5 — is preserved until the user edits that
+//!   component, via egui `SliderClamping::Edits`). There are still
+//!   no viewport gizmo rotation/scale handles in v1. When the
 //!   selected node's mesh carries a material, the Inspector also
 //!   shows the material name, editable `base_color_factor` RGBA
 //!   sliders (0.0..=1.0 per component, journaled like translation;
@@ -218,17 +236,18 @@
 //!   ([`draws_signature`]) plus the material-color bits
 //!   ([`viewport_material_color_bits`], held in `main.rs`'s
 //!   `viewport_last_material_color`), so a material edit
-//!   re-renders the viewport exactly like a transform edit. Material
-//!   editing is disabled (read-only) while PIE runs, like
-//!   translation. Hierarchy rows
+//!   re-renders the viewport exactly like a transform edit. Material,
+//!   rotation, and scale editing are disabled (read-only) while PIE
+//!   runs, like translation. Hierarchy rows
 //!   expand/collapse via `egui` collapsing headers (parent-row click
 //!   toggles **and** selects; leaf rows are `selectable_label`s);
 //!   malformed scenes are rendered defensively (out-of-range children
 //!   shown as disabled "(missing child #n)" labels, cycles as
 //!   "(cycle)", depth capped at [`HIERARCHY_MAX_DEPTH`]) even though
 //!   importers validate their output.
-//! - **Undo journal (v1 limits)**: only translation edits, material
-//!   color edits, and whole scene replacements are journaled; snapshot memory is two full
+//! - **Undo journal (v1 limits)**: only translation, rotation,
+//!   scale, and material color edits, and whole scene replacements
+//!   are journaled; snapshot memory is two full
 //!   [`LoadedScene`] clones per replacement entry retained up to
 //!   [`DEFAULT_JOURNAL_LIMIT`] entries (plus one document clone per
 //!   apply/revert replay). A new executed transaction clears the
@@ -513,8 +532,10 @@ pub struct EditorState {
     pub pie_error: Option<String>,
     /// Bounded undo/redo journal (`dabi_commands::CommandJournal`,
     /// limit [`DEFAULT_JOURNAL_LIMIT`]; v1 commands:
-    /// `editor.set_translation` + `editor.replace_scene` against
-    /// [`SceneDocument`]). Lives here so every mutation site
+    /// `editor.set_translation`, `editor.set_rotation`,
+    /// `editor.set_scale`, `editor.set_material_color`, and
+    /// `editor.replace_scene` against [`SceneDocument`]). Lives
+    /// here so every mutation site
     /// (`try_replace_model`, Inspector sliders, the Inspector
     /// Undo/Redo row, the keyboard shortcuts) shares one journal
     /// without extra parameters; `execute` clears the redo stack
@@ -536,6 +557,20 @@ pub struct EditorState {
     /// undo/redo, when PIE disables the sliders, and when the
     /// selected material changes mid-session.
     pub color_edit_session: Option<ColorEditSession>,
+    /// In-progress Inspector rotation-drag session: the node and
+    /// its pre-drag `rotation_xyzw` captured when the drag began
+    /// (see [`update_rotation_edit_session`] /
+    /// [`finish_rotation_edit`]). `None` between edits. Cleared
+    /// (without recording) on scene replacement, on undo/redo,
+    /// when PIE disables the sliders, and when the selected node
+    /// changes mid-session.
+    pub rotation_edit_session: Option<RotationEditSession>,
+    /// In-progress Inspector scale-drag session: the node and its
+    /// pre-drag `scale` captured when the drag began (see
+    /// [`update_scale_edit_session`] / [`finish_scale_edit`]).
+    /// `None` between edits. Discard rules mirror
+    /// [`Self::rotation_edit_session`].
+    pub scale_edit_session: Option<ScaleEditSession>,
     /// In-progress viewport Alt+drag / gizmo-axis translation
     /// session (see [`ViewportDragSession`] /
     /// [`apply_viewport_drag`]): the mesh node, its pre-drag
@@ -632,6 +667,8 @@ impl EditorState {
             journal: CommandJournal::new(DEFAULT_JOURNAL_LIMIT),
             translation_edit_session: None,
             color_edit_session: None,
+            rotation_edit_session: None,
+            scale_edit_session: None,
             viewport_drag: None,
             script_log_lines: Vec::new(),
             script_status: None,
@@ -694,6 +731,8 @@ impl EditorState {
     pub fn apply_undo(&mut self, doc: &mut SceneDocument) -> bool {
         self.translation_edit_session = None;
         self.color_edit_session = None;
+        self.rotation_edit_session = None;
+        self.scale_edit_session = None;
         self.viewport_drag = None;
         match self.journal.undo(doc) {
             Ok(Some(receipt)) => {
@@ -716,6 +755,8 @@ impl EditorState {
     pub fn apply_redo(&mut self, doc: &mut SceneDocument) -> bool {
         self.translation_edit_session = None;
         self.color_edit_session = None;
+        self.rotation_edit_session = None;
+        self.scale_edit_session = None;
         self.viewport_drag = None;
         match self.journal.redo(doc) {
             Ok(Some(receipt)) => {
@@ -752,9 +793,11 @@ impl EditorState {
             self.pie_wants_start = false;
             self.pie_active = false;
             self.pie_error = None;
-            // Both drag sessions described the swapped-away scene.
+            // All drag sessions described the swapped-away scene.
             self.translation_edit_session = None;
             self.color_edit_session = None;
+            self.rotation_edit_session = None;
+            self.scale_edit_session = None;
             self.viewport_drag = None;
             // The frozen fit centre described the swapped-away
             // scene too: clear it so auto-fit resumes on the
@@ -2456,6 +2499,8 @@ pub fn handle_pie_requests(
                         state.pie_error = None;
                         state.viewport_drag = None;
                         state.color_edit_session = None;
+                        state.rotation_edit_session = None;
+                        state.scale_edit_session = None;
                     }
                     Err(error) => {
                         state.pie_error = Some(error);
@@ -2640,18 +2685,141 @@ pub const SET_TRANSLATION_COMMAND_NAME: &str = "editor.set_translation";
 pub const REPLACE_SCENE_COMMAND_NAME: &str = "editor.replace_scene";
 /// `DynCommand::name()` of the material-color edit command.
 pub const SET_MATERIAL_COLOR_COMMAND_NAME: &str = "editor.set_material_color";
+/// `DynCommand::name()` of the node-rotation edit command.
+pub const SET_ROTATION_COMMAND_NAME: &str = "editor.set_rotation";
+/// `DynCommand::name()` of the node-scale edit command.
+pub const SET_SCALE_COMMAND_NAME: &str = "editor.set_scale";
 
-/// Set `nodes[node].translation` to `value`, tolerantly: no scene
-/// loaded or node out of range is a no-op (see the crate docs on
-/// the tolerant translation command).
-fn set_translation_value(doc: &mut SceneDocument, node: usize, value: [f32; 3]) {
+/// Minimum component the Inspector scale sliders *edit* to (v1
+/// chosen bound: edits clamp to `0.01..=5.0`, avoiding a degenerate
+/// zero matrix; an imported out-of-range component is preserved
+/// until edited — see the crate docs).
+pub const SCALE_EDIT_MIN: f32 = 0.01;
+/// Maximum component the Inspector scale sliders *edit* to.
+pub const SCALE_EDIT_MAX: f32 = 5.0;
+
+/// YXZ Euler-degree `Quat::to_euler` extraction, verified present
+/// in glam 0.34.3 (`src/f32/coresimd/quat.rs` `to_euler`, delegating
+/// to `Mat3::from_quat(...).to_euler_angles(order)`); glam has no
+/// `to_xyzw` in 0.34.3 — `[x, y, z, w]` comes from the public fields
+/// / `to_array()` (documented "`[x, y, z, w]`").
+///
+/// Converts a quaternion stored as `[x, y, z, w]` (the
+/// [`NodeData::rotation_xyzw`] layout) to YXZ Euler angles in
+/// **degrees**, returned as `[x_degrees, y_degrees, z_degrees]`
+/// (rotation about X / Y / Z respectively; internally
+/// `Quat::from_euler(EulerRot::YXZ, y, x, z)` — the glam argument
+/// order is axis order Y, X, Z).
+///
+/// Defensive normalization: any non-finite component, or a zero
+/// quaternion, yields the documented identity Euler `[0.0, 0.0,
+/// 0.0]` instead of NaNs. Other inputs are rescaled by their
+/// largest component before normalizing, so huge-but-finite
+/// components cannot overflow the length computation.
+///
+/// Euler limitations (v1, documented): extraction returns the
+/// middle (pitch/X) angle in `[-90, 90]` and yaw/roll in
+/// `[-180, 180]`, so very large axis angles come back as an
+/// equivalent representation; at ±90° pitch (gimbal lock) yaw and
+/// roll are not separately recoverable — the returned triple
+/// reconstructs the same rotation (see the roundtrip tests) but
+/// need not equal the triple that produced the quaternion. The
+/// ±180° seam is likewise a slider jump (see the Inspector).
+#[must_use]
+pub fn quat_to_euler_degrees(q: [f32; 4]) -> [f32; 3] {
+    if !q.iter().all(|component| component.is_finite()) {
+        return [0.0, 0.0, 0.0];
+    }
+    let max_abs = q.iter().fold(0.0_f32, |acc, c| acc.max(c.abs()));
+    if max_abs == 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let scaled = [
+        q[0] / max_abs,
+        q[1] / max_abs,
+        q[2] / max_abs,
+        q[3] / max_abs,
+    ];
+    let quat = Quat::from_xyzw(scaled[0], scaled[1], scaled[2], scaled[3]).normalize();
+    // glam returns (yaw_Y, pitch_X, roll_Z) for EulerRot::YXZ.
+    let (yaw_y, pitch_x, roll_z) = quat.to_euler(EulerRot::YXZ);
+    let to_degrees = 180.0 / core::f32::consts::PI;
+    [
+        pitch_x * to_degrees,
+        yaw_y * to_degrees,
+        roll_z * to_degrees,
+    ]
+}
+
+/// Converts YXZ Euler angles in **degrees**,
+/// `[x_degrees, y_degrees, z_degrees]`, to a quaternion stored as
+/// `[x, y, z, w]` (see [`quat_to_euler_degrees`] for the convention
+/// and its limitations). Delegates to
+/// `Quat::from_euler(EulerRot::YXZ, y_rad, x_rad, z_rad)` (glam
+/// 0.34.3, verified in the registry source) and reads back the
+/// public `x`/`y`/`z`/`w` fields — glam 0.34.3 has no `to_xyzw`.
+///
+/// Defensive: a non-finite component is treated as `0.0` degrees
+/// (mirroring [`clamped_component`]'s NaN rule) instead of
+/// propagating NaNs into the scene.
+#[must_use]
+pub fn euler_degrees_to_quat(e: [f32; 3]) -> [f32; 4] {
+    let degrees = e.map(|component| {
+        if component.is_finite() {
+            component
+        } else {
+            0.0
+        }
+    });
+    let to_radians = core::f32::consts::PI / 180.0;
+    let quat = Quat::from_euler(
+        EulerRot::YXZ,
+        degrees[1] * to_radians,
+        degrees[0] * to_radians,
+        degrees[2] * to_radians,
+    );
+    [quat.x, quat.y, quat.z, quat.w]
+}
+
+/// Shared tolerant node write for the editor node commands
+/// (translation, rotation, scale): run `write` on
+/// `nodes[node]` when a scene is loaded and the index resolves;
+/// otherwise a no-op success (see the crate docs on the tolerant
+/// editor commands). One helper so the three node commands cannot
+/// drift apart on OOB/no-scene semantics.
+fn with_node_mut(doc: &mut SceneDocument, node: usize, write: impl FnOnce(&mut NodeData)) {
     if let Some(node_data) = doc
         .loaded
         .as_mut()
         .and_then(|loaded| loaded.scene.nodes.get_mut(node))
     {
-        node_data.translation = value;
+        write(node_data);
     }
+}
+
+/// Set `nodes[node].translation` to `value`, tolerantly: no scene
+/// loaded or node out of range is a no-op (see the crate docs on
+/// the tolerant translation command).
+fn set_translation_value(doc: &mut SceneDocument, node: usize, value: [f32; 3]) {
+    with_node_mut(doc, node, |node_data| {
+        node_data.translation = value;
+    });
+}
+
+/// Set `nodes[node].rotation_xyzw` to `value`, tolerantly (mirror
+/// of [`set_translation_value`]).
+fn set_rotation_value(doc: &mut SceneDocument, node: usize, value: [f32; 4]) {
+    with_node_mut(doc, node, |node_data| {
+        node_data.rotation_xyzw = value;
+    });
+}
+
+/// Set `nodes[node].scale` to `value`, tolerantly (mirror of
+/// [`set_translation_value`]).
+fn set_scale_value(doc: &mut SceneDocument, node: usize, value: [f32; 3]) {
+    with_node_mut(doc, node, |node_data| {
+        node_data.scale = value;
+    });
 }
 
 /// One node-translation edit (`editor.set_translation`): `apply`
@@ -2682,6 +2850,68 @@ impl DynCommand for SetTranslationCommand {
         ctx.ensure_write().map_err(|error| error.to_string())?;
         let doc = doc_mut::<SceneDocument>(doc)?;
         set_translation_value(doc, self.node, self.before);
+        Ok(())
+    }
+}
+
+/// One node-rotation edit (`editor.set_rotation`, quaternion
+/// `[x, y, z, w]`): `apply` writes `after`, `revert` writes
+/// `before` — both tolerantly (a vanished scene/node is a no-op
+/// success, exactly like [`SetTranslationCommand`]; the journal
+/// revision still bumps).
+#[derive(Debug, Clone, Copy)]
+struct SetNodeRotationCommand {
+    node: usize,
+    before: [f32; 4],
+    after: [f32; 4],
+}
+
+impl DynCommand for SetNodeRotationCommand {
+    fn name(&self) -> &str {
+        SET_ROTATION_COMMAND_NAME
+    }
+
+    fn apply(&mut self, doc: &mut dyn std::any::Any, ctx: &CommandContext) -> Result<(), String> {
+        ctx.ensure_write().map_err(|error| error.to_string())?;
+        let doc = doc_mut::<SceneDocument>(doc)?;
+        set_rotation_value(doc, self.node, self.after);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut dyn std::any::Any, ctx: &CommandContext) -> Result<(), String> {
+        ctx.ensure_write().map_err(|error| error.to_string())?;
+        let doc = doc_mut::<SceneDocument>(doc)?;
+        set_rotation_value(doc, self.node, self.before);
+        Ok(())
+    }
+}
+
+/// One node-scale edit (`editor.set_scale`): `apply` writes
+/// `after`, `revert` writes `before` — both tolerantly (mirror of
+/// [`SetNodeRotationCommand`]).
+#[derive(Debug, Clone, Copy)]
+struct SetNodeScaleCommand {
+    node: usize,
+    before: [f32; 3],
+    after: [f32; 3],
+}
+
+impl DynCommand for SetNodeScaleCommand {
+    fn name(&self) -> &str {
+        SET_SCALE_COMMAND_NAME
+    }
+
+    fn apply(&mut self, doc: &mut dyn std::any::Any, ctx: &CommandContext) -> Result<(), String> {
+        ctx.ensure_write().map_err(|error| error.to_string())?;
+        let doc = doc_mut::<SceneDocument>(doc)?;
+        set_scale_value(doc, self.node, self.after);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut dyn std::any::Any, ctx: &CommandContext) -> Result<(), String> {
+        ctx.ensure_write().map_err(|error| error.to_string())?;
+        let doc = doc_mut::<SceneDocument>(doc)?;
+        set_scale_value(doc, self.node, self.before);
         Ok(())
     }
 }
@@ -2762,12 +2992,26 @@ impl DynCommand for ReplaceSceneCommand {
     }
 }
 
+/// Shared single-command transaction execute: build a one-command
+/// transaction with `label` at the journal's current revision and
+/// execute it under [`Permission::Write`]. Single-threaded UI
+/// callers always pass the live revision, so the stale-revision
+/// path is unreachable barring a bug; the tolerant editor commands
+/// themselves only fail on permission/document type, neither of
+/// which these call sites can trip.
+fn execute_editor_transaction(
+    journal: &mut CommandJournal,
+    doc: &mut SceneDocument,
+    label: &'static str,
+    command: Box<dyn DynCommand>,
+) -> Result<TransactionReceipt, dabi_commands::CommandError> {
+    let base_revision = journal.revision();
+    let transaction = Transaction::new(label, base_revision).push(command);
+    journal.execute(doc, transaction, Permission::Write)
+}
+
 /// Execute one `editor.set_translation` transaction (label
-/// `"edit translation"`) based on the journal's current revision.
-/// Single-threaded UI callers always pass the live revision, so
-/// the stale-revision path is unreachable barring a bug; the
-/// tolerant command itself only fails on permission/document
-/// type, neither of which these call sites can trip.
+/// `"edit translation"`). See [`execute_editor_transaction`].
 fn execute_set_translation(
     journal: &mut CommandJournal,
     doc: &mut SceneDocument,
@@ -2775,21 +3019,65 @@ fn execute_set_translation(
     before: [f32; 3],
     after: [f32; 3],
 ) -> Result<TransactionReceipt, dabi_commands::CommandError> {
-    let base_revision = journal.revision();
-    let transaction =
-        Transaction::new("edit translation", base_revision).push(Box::new(SetTranslationCommand {
+    execute_editor_transaction(
+        journal,
+        doc,
+        "edit translation",
+        Box::new(SetTranslationCommand {
             node,
             before,
             after,
-        }));
-    journal.execute(doc, transaction, Permission::Write)
+        }),
+    )
+}
+
+/// Execute one `editor.set_rotation` transaction (label
+/// `"edit rotation"`). Mirror of [`execute_set_translation`]; see
+/// [`execute_editor_transaction`].
+fn execute_set_rotation(
+    journal: &mut CommandJournal,
+    doc: &mut SceneDocument,
+    node: usize,
+    before: [f32; 4],
+    after: [f32; 4],
+) -> Result<TransactionReceipt, dabi_commands::CommandError> {
+    execute_editor_transaction(
+        journal,
+        doc,
+        "edit rotation",
+        Box::new(SetNodeRotationCommand {
+            node,
+            before,
+            after,
+        }),
+    )
+}
+
+/// Execute one `editor.set_scale` transaction (label
+/// `"edit scale"`). Mirror of [`execute_set_translation`]; see
+/// [`execute_editor_transaction`].
+fn execute_set_scale(
+    journal: &mut CommandJournal,
+    doc: &mut SceneDocument,
+    node: usize,
+    before: [f32; 3],
+    after: [f32; 3],
+) -> Result<TransactionReceipt, dabi_commands::CommandError> {
+    execute_editor_transaction(
+        journal,
+        doc,
+        "edit scale",
+        Box::new(SetNodeScaleCommand {
+            node,
+            before,
+            after,
+        }),
+    )
 }
 
 /// Execute one `editor.set_material_color` transaction (label
-/// `"edit material color"`) based on the journal's current
-/// revision. Mirror of [`execute_set_translation`]: single-threaded
-/// UI callers always pass the live revision, and the tolerant
-/// command itself only fails on permission/document type.
+/// `"edit material color"`). Mirror of [`execute_set_translation`];
+/// see [`execute_editor_transaction`].
 fn execute_set_material_color(
     journal: &mut CommandJournal,
     doc: &mut SceneDocument,
@@ -2797,15 +3085,16 @@ fn execute_set_material_color(
     before: [f32; 4],
     after: [f32; 4],
 ) -> Result<TransactionReceipt, dabi_commands::CommandError> {
-    let base_revision = journal.revision();
-    let transaction = Transaction::new("edit material color", base_revision).push(Box::new(
-        SetMaterialColorCommand {
+    execute_editor_transaction(
+        journal,
+        doc,
+        "edit material color",
+        Box::new(SetMaterialColorCommand {
             material,
             before,
             after,
-        },
-    ));
-    journal.execute(doc, transaction, Permission::Write)
+        }),
+    )
 }
 
 /// One in-progress Inspector translation edit session: which node
@@ -3110,6 +3399,277 @@ pub fn update_color_edit_session(
         return false;
     }
     finish_color_session(session, journal, doc, current_color, load_error)
+}
+
+/// One in-progress Inspector rotation edit session: which node
+/// is being dragged and its `rotation_xyzw` when the drag started.
+/// Stored in [`EditorState::rotation_edit_session`] between frames;
+/// see [`update_rotation_edit_session`] for the lifecycle (parallel
+/// to [`TranslationEditSession`], including the camera-target
+/// freeze, since a rotation moves geometry).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RotationEditSession {
+    /// Index into the loaded scene's `nodes` being edited.
+    pub node: usize,
+    /// The node's `rotation_xyzw` at session start (the journal
+    /// entry's `before` when the session finishes with a net
+    /// change).
+    pub before_quat: [f32; 4],
+}
+
+/// One in-progress Inspector scale edit session: which node is
+/// being dragged and its `scale` when the drag started. Stored in
+/// [`EditorState::scale_edit_session`] between frames; see
+/// [`update_scale_edit_session`] (parallel to
+/// [`TranslationEditSession`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScaleEditSession {
+    /// Index into the loaded scene's `nodes` being edited.
+    pub node: usize,
+    /// The node's `scale` at session start (the journal entry's
+    /// `before` when the session finishes with a net change).
+    pub before: [f32; 3],
+}
+
+/// Per-frame interaction signals from the rotation (or scale)
+/// sliders, aggregated by the Inspector draw into
+/// [`update_rotation_edit_session`] / [`update_scale_edit_session`].
+/// One shared signal type for the two TRS sessions added after
+/// translation/color (whose `TranslationEditSignals` /
+/// `ColorEditSignals` keep their existing shapes): all fields are
+/// "any of the three sliders this frame" (egui 0.38 `Response`
+/// methods `drag_started`/`drag_stopped`/`dragged`/`changed`/
+/// `has_focus`/`lost_focus`).
+// Six signal bools: the allow mirrors `TranslationEditSignals`.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InspectorEditSignals {
+    /// Any slider reported `drag_started()` this frame.
+    pub drag_started: bool,
+    /// Any slider reported `drag_stopped()` this frame.
+    pub drag_stopped: bool,
+    /// Any slider reported `changed()` this frame.
+    pub changed: bool,
+    /// Any slider reported `dragged()` this frame.
+    pub dragging: bool,
+    /// Any slider reported `has_focus()` this frame.
+    pub has_focus: bool,
+    /// Any slider reported `lost_focus()` this frame.
+    pub lost_focus: bool,
+}
+
+/// Shared session-start test for the rotation/scale sessions: a
+/// session starts on any drag-start or change this frame (the
+/// caller snapshots the frame-start value *before* its sliders ran,
+/// so a same-frame rail-click jump cannot poison `before`).
+fn inspector_edit_started(signals: InspectorEditSignals) -> bool {
+    signals.drag_started || signals.changed
+}
+
+/// Shared session-finish test for the rotation/scale sessions:
+/// `drag_stopped`, `lost_focus`, or a same-frame discrete change
+/// (`changed` while neither dragging nor focused). While dragging
+/// or merely focused the session persists (one entry per drag /
+/// per text-edit commit).
+fn inspector_edit_finished(signals: InspectorEditSignals) -> bool {
+    signals.drag_stopped
+        || signals.lost_focus
+        || (signals.changed && !signals.dragging && !signals.has_focus)
+}
+
+/// Shared finish step for rotation sessions: take the session and,
+/// iff `current` differs from `before_quat` by exact bit pattern,
+/// execute one `editor.set_rotation` transaction.
+fn finish_rotation_session(
+    session: &mut Option<RotationEditSession>,
+    journal: &mut CommandJournal,
+    doc: &mut SceneDocument,
+    current: [f32; 4],
+    load_error: &mut Option<String>,
+) -> bool {
+    let Some(active) = session.take() else {
+        return false;
+    };
+    if active.before_quat.map(f32::to_bits) == current.map(f32::to_bits) {
+        return false;
+    }
+    match execute_set_rotation(journal, doc, active.node, active.before_quat, current) {
+        Ok(_) => true,
+        Err(error) => {
+            *load_error = Some(format!("edit rotation failed: {error}"));
+            false
+        }
+    }
+}
+
+/// Shared finish step for scale sessions (mirror of
+/// [`finish_rotation_session`]).
+fn finish_scale_session(
+    session: &mut Option<ScaleEditSession>,
+    journal: &mut CommandJournal,
+    doc: &mut SceneDocument,
+    current: [f32; 3],
+    load_error: &mut Option<String>,
+) -> bool {
+    let Some(active) = session.take() else {
+        return false;
+    };
+    if active.before.map(f32::to_bits) == current.map(f32::to_bits) {
+        return false;
+    }
+    match execute_set_scale(journal, doc, active.node, active.before, current) {
+        Ok(_) => true,
+        Err(error) => {
+            *load_error = Some(format!("edit scale failed: {error}"));
+            false
+        }
+    }
+}
+
+/// Finish the in-progress Inspector rotation session in `state`
+/// against `doc`: reads the node's current `rotation_xyzw` from
+/// the document and, iff it differs from the session `before_quat`
+/// by exact bit pattern, executes one `editor.set_rotation`
+/// transaction (label `"edit rotation"`, journal =
+/// `state.journal`). No session, a missing/out-of-range node, or a
+/// net-zero edit records nothing and returns `false` (a present
+/// session is always taken/cleared). Mirror of
+/// [`finish_color_edit`]; the per-frame slider path is
+/// [`update_rotation_edit_session`], which funnels its finish
+/// through the same core.
+pub fn finish_rotation_edit(state: &mut EditorState, doc: &mut SceneDocument) -> bool {
+    let Some(active) = state.rotation_edit_session else {
+        return false;
+    };
+    let Some(current) = doc
+        .loaded
+        .as_ref()
+        .and_then(|loaded| loaded.scene.nodes.get(active.node))
+        .map(|node| node.rotation_xyzw)
+    else {
+        state.rotation_edit_session = None;
+        return false;
+    };
+    let mut session = state.rotation_edit_session.take();
+    finish_rotation_session(
+        &mut session,
+        &mut state.journal,
+        doc,
+        current,
+        &mut state.load_error,
+    )
+}
+
+/// Finish the in-progress Inspector scale session in `state`
+/// against `doc` (mirror of [`finish_rotation_edit`]).
+pub fn finish_scale_edit(state: &mut EditorState, doc: &mut SceneDocument) -> bool {
+    let Some(active) = state.scale_edit_session else {
+        return false;
+    };
+    let Some(current) = doc
+        .loaded
+        .as_ref()
+        .and_then(|loaded| loaded.scene.nodes.get(active.node))
+        .map(|node| node.scale)
+    else {
+        state.scale_edit_session = None;
+        return false;
+    };
+    let mut session = state.scale_edit_session.take();
+    finish_scale_session(
+        &mut session,
+        &mut state.journal,
+        doc,
+        current,
+        &mut state.load_error,
+    )
+}
+
+/// Advance the rotation edit session by one Inspector frame and
+/// execute an `editor.set_rotation` transaction when an edit
+/// finishes. Returns `true` iff a transaction was executed this
+/// call. Mirror of [`update_translation_edit_session`] (including
+/// the camera-target freeze on session start, since a rotation
+/// moves geometry) with the start/finish tests shared via
+/// [`inspector_edit_started`] / [`inspector_edit_finished`]:
+///
+/// - No session yet: a session starts when any slider drag-starts
+///   or changes, capturing `frame_start_quat` — the node's
+///   quaternion **before this frame's sliders ran** — and freezing
+///   `*camera_target` to `fit_centre_before_edit` when still `None`.
+/// - Session active for a different node: discarded without
+///   recording, then the no-session rule applies.
+/// - Finished: `drag_stopped`, `lost_focus`, or a same-frame
+///   discrete change. On finish the session clears; an entry is
+///   recorded iff `current_quat` differs from `before_quat` by
+///   exact bit pattern. Finishing keeps the frozen target.
+#[allow(clippy::too_many_arguments)]
+pub fn update_rotation_edit_session(
+    session: &mut Option<RotationEditSession>,
+    journal: &mut CommandJournal,
+    doc: &mut SceneDocument,
+    node: usize,
+    frame_start_quat: [f32; 4],
+    current_quat: [f32; 4],
+    signals: InspectorEditSignals,
+    camera_target: &mut Option<[f32; 3]>,
+    fit_centre_before_edit: Option<[f32; 3]>,
+    load_error: &mut Option<String>,
+) -> bool {
+    if session.is_some_and(|active| active.node != node) {
+        *session = None;
+    }
+    if session.is_none() && inspector_edit_started(signals) {
+        *session = Some(RotationEditSession {
+            node,
+            before_quat: frame_start_quat,
+        });
+        if camera_target.is_none()
+            && let Some(centre) = fit_centre_before_edit
+        {
+            *camera_target = Some(centre);
+        }
+    }
+    if session.is_none() || !inspector_edit_finished(signals) {
+        return false;
+    }
+    finish_rotation_session(session, journal, doc, current_quat, load_error)
+}
+
+/// Advance the scale edit session by one Inspector frame and
+/// execute an `editor.set_scale` transaction when an edit
+/// finishes. Mirror of [`update_rotation_edit_session`].
+#[allow(clippy::too_many_arguments)]
+pub fn update_scale_edit_session(
+    session: &mut Option<ScaleEditSession>,
+    journal: &mut CommandJournal,
+    doc: &mut SceneDocument,
+    node: usize,
+    frame_start_scale: [f32; 3],
+    current_scale: [f32; 3],
+    signals: InspectorEditSignals,
+    camera_target: &mut Option<[f32; 3]>,
+    fit_centre_before_edit: Option<[f32; 3]>,
+    load_error: &mut Option<String>,
+) -> bool {
+    if session.is_some_and(|active| active.node != node) {
+        *session = None;
+    }
+    if session.is_none() && inspector_edit_started(signals) {
+        *session = Some(ScaleEditSession {
+            node,
+            before: frame_start_scale,
+        });
+        if camera_target.is_none()
+            && let Some(centre) = fit_centre_before_edit
+        {
+            *camera_target = Some(centre);
+        }
+    }
+    if session.is_none() || !inspector_edit_finished(signals) {
+        return false;
+    }
+    finish_scale_session(session, journal, doc, current_scale, load_error)
 }
 
 /// One frame's undo-shortcut key state, read from egui by
@@ -3895,6 +4455,8 @@ pub fn try_replace_model(
                     // discard it (both Inspector and viewport Alt+drag).
                     state.translation_edit_session = None;
                     state.color_edit_session = None;
+                    state.rotation_edit_session = None;
+                    state.scale_edit_session = None;
                     state.viewport_drag = None;
                     // The frozen fit centre described the old scene:
                     // clear it so the new scene auto-fits.
@@ -4119,12 +4681,26 @@ fn render_hierarchy_node(
     }
 }
 
+/// Fold one slider `Response`'s egui 0.38 interaction signals
+/// into the shared rotation/scale [`InspectorEditSignals`].
+fn aggregate_inspector_signals(signals: &mut InspectorEditSignals, response: &egui::Response) {
+    signals.drag_started |= response.drag_started();
+    signals.drag_stopped |= response.drag_stopped();
+    signals.changed |= response.changed();
+    signals.dragging |= response.dragged();
+    signals.has_focus |= response.has_focus();
+    signals.lost_focus |= response.lost_focus();
+}
+
 /// Draw the Inspector's selected-node section: name/mesh labels,
-/// read-only rotation/scale labels, and translation sliders bound
-/// **directly** to `scene.nodes[index].translation` (the edit is the
-/// real scene data; showing another frame reads the new values back).
-/// While PIE runs (`pie_active`) the translation sliders render
-/// disabled (`ui.add_enabled(false, …)`) with read-only labels (v1:
+/// translation sliders, YXZ Euler-degree rotation sliders, and
+/// scale sliders. Translation and scale bind **directly** to
+/// `scene.nodes[index]` fields; rotation edits a local Euler triple
+/// live-written back as a quaternion on change (the edit is the
+/// real scene data; showing another frame reads the new values
+/// back). While PIE runs (`pie_active`) the translation sliders
+/// render disabled (`ui.add_enabled(false, …)`) and rotation/scale
+/// render as read-only labels (v1:
 /// the PIE world is an isolated clone — see [`build_pie`]) and any
 /// in-progress edit session is discarded, leaving the journal
 /// untouched. A stale `index` (scene replaced since selection)
@@ -4243,6 +4819,8 @@ fn draw_selected_node_inspector(
     journal: &mut CommandJournal,
     session: &mut Option<TranslationEditSession>,
     color_session: &mut Option<ColorEditSession>,
+    rotation_session: &mut Option<RotationEditSession>,
+    scale_session: &mut Option<ScaleEditSession>,
     camera_target: &mut Option<[f32; 3]>,
     fit_centre_before_edit: Option<[f32; 3]>,
     load_error: &mut Option<String>,
@@ -4295,8 +4873,6 @@ fn draw_selected_node_inspector(
             ui.label("mesh: —");
         }
     }
-    ui.label(format!("rotation (xyzw): {:?}", node.rotation_xyzw));
-    ui.label(format!("scale: {:?}", node.scale));
     if pie_active {
         // PIE runs an isolated clone (spec §5): editing the scene
         // here would mutate a document the PIE viewport no longer
@@ -4305,6 +4881,8 @@ fn draw_selected_node_inspector(
         // is discarded without recording (journal untouched).
         *session = None;
         *color_session = None;
+        *rotation_session = None;
+        *scale_session = None;
         ui.label("translation (PIE running, read-only):");
         for (label, component) in ["translation X", "translation Y", "translation Z"]
             .into_iter()
@@ -4314,6 +4892,15 @@ fn draw_selected_node_inspector(
             let hi = 10.0f32.max(*component);
             ui.add_enabled(false, egui::Slider::new(component, lo..=hi).text(label));
         }
+        ui.label(format!(
+            "rotation (degrees, PIE running, read-only): {:?}",
+            quat_to_euler_degrees(node.rotation_xyzw)
+        ));
+        ui.label(format!(
+            "rotation (xyzw, PIE running, read-only): {:?}",
+            node.rotation_xyzw
+        ));
+        ui.label(format!("scale (PIE running, read-only): {:?}", node.scale));
         if let Some((name, color, texture)) = &material_snapshot {
             if name.is_empty() {
                 ui.label(format!(
@@ -4359,10 +4946,56 @@ fn draw_selected_node_inspector(
         signals.lost_focus |= response.lost_focus();
     }
     let current_translation = node.translation;
-    // One journal transaction per finished drag/commit (nothing
-    // while a drag is still in flight); see the pure fn for the
-    // rules. `node` (borrowed from `doc`) is dead after this
-    // point, so `doc` can be re-borrowed for the execute.
+    // Rotation sliders (YXZ Euler degrees): the local euler triple
+    // is extracted from the frame-start quaternion before any
+    // slider runs; sliders edit the triple and — only when a slider
+    // actually changed this frame, so merely viewing a node never
+    // rewrites its quaternion through an Euler roundtrip — the
+    // result is live-written back as a quaternion, like translation
+    // live-writes its components during the drag. The ±180° seam
+    // and 90° pitch jumps are the documented Euler v1 limitations.
+    let frame_start_quat = node.rotation_xyzw;
+    let mut euler_degrees = quat_to_euler_degrees(frame_start_quat);
+    let mut rotation_signals = InspectorEditSignals::default();
+    ui.label("rotation (degrees, editable):");
+    for (label, component) in ["rotation X", "rotation Y", "rotation Z"]
+        .into_iter()
+        .zip(&mut euler_degrees)
+    {
+        let response = ui.add(egui::Slider::new(component, -180.0..=180.0).text(label));
+        aggregate_inspector_signals(&mut rotation_signals, &response);
+    }
+    if rotation_signals.changed {
+        node.rotation_xyzw = euler_degrees_to_quat(euler_degrees);
+    }
+    let current_quat = node.rotation_xyzw;
+    // Scale sliders (0.01..=5.0 on edit): `SliderClamping::Edits`
+    // (egui 0.38, verified in the registry source) clamps only once
+    // the user edits, so viewing an imported zero/negative/large
+    // component never clamps real data — the same never-clamp-on-
+    // view rule the translation sliders enforce by extending their
+    // range. An edit therefore lands in the documented v1 range
+    // (avoiding a degenerate zero matrix) while stored data outside
+    // it survives untouched until edited.
+    let frame_start_scale = node.scale;
+    let mut scale_signals = InspectorEditSignals::default();
+    ui.label("scale (editable):");
+    for (label, component) in ["scale X", "scale Y", "scale Z"]
+        .into_iter()
+        .zip(&mut node.scale)
+    {
+        let response = ui.add(
+            egui::Slider::new(component, SCALE_EDIT_MIN..=SCALE_EDIT_MAX)
+                .clamping(egui::SliderClamping::Edits)
+                .text(label),
+        );
+        aggregate_inspector_signals(&mut scale_signals, &response);
+    }
+    let current_scale = node.scale;
+    // One journal transaction per finished drag/commit per TRS axis
+    // group (nothing while a drag is still in flight); see the pure
+    // fns for the rules. `node` (borrowed from `doc`) is dead after
+    // this point, so `doc` can be re-borrowed for the executes.
     let _recorded = update_translation_edit_session(
         session,
         journal,
@@ -4375,8 +5008,32 @@ fn draw_selected_node_inspector(
         fit_centre_before_edit,
         load_error,
     );
-    // Material section (after translation; `node` is dead, so the
-    // material borrow inside the helper is disjoint).
+    let _recorded = update_rotation_edit_session(
+        rotation_session,
+        journal,
+        doc,
+        index,
+        frame_start_quat,
+        current_quat,
+        rotation_signals,
+        camera_target,
+        fit_centre_before_edit,
+        load_error,
+    );
+    let _recorded = update_scale_edit_session(
+        scale_session,
+        journal,
+        doc,
+        index,
+        frame_start_scale,
+        current_scale,
+        scale_signals,
+        camera_target,
+        fit_centre_before_edit,
+        load_error,
+    );
+    // Material section (after TRS; `node` is dead, so the material
+    // borrow inside the helper is disjoint).
     draw_material_inspector(
         ui,
         doc,
@@ -4388,10 +5045,13 @@ fn draw_selected_node_inspector(
         load_error,
     );
     ui.label(
-        "rotation/scale editing deferred (quaternion UI); \
-         translation edits apply in the viewport via the mesh node's \
-         world matrix (mesh-node animation applies; skinned meshes \
-         use GPU skinning in the viewport)",
+        "rotation uses YXZ Euler degrees (-180..=180; jumps at the \
+         ±180 seam and at 90° pitch are known Euler limitations, no \
+         gizmo rotation handles in v1); scale edits clamp to \
+         0.01..=5.0 (out-of-range imported values are preserved \
+         until edited); TRS edits apply in the viewport via the \
+         mesh node's world matrix (mesh-node animation applies; \
+         skinned meshes use GPU skinning in the viewport)",
     );
 }
 
@@ -4725,6 +5385,8 @@ impl EditorViewer<'_> {
             // while PIE runs and the drag orbits instead (below).
             state.viewport_drag = None;
             state.color_edit_session = None;
+            state.rotation_edit_session = None;
+            state.scale_edit_session = None;
         }
         if let Some(error) = &state.load_error {
             ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
@@ -4900,6 +5562,8 @@ impl EditorViewer<'_> {
                     &mut state.journal,
                     &mut state.translation_edit_session,
                     &mut state.color_edit_session,
+                    &mut state.rotation_edit_session,
+                    &mut state.scale_edit_session,
                     &mut state.camera_target,
                     fit_centre_before_edit,
                     &mut state.load_error,
@@ -10716,6 +11380,28 @@ mod tests {
             .expect("tolerant material execute must succeed");
     }
 
+    fn record_rotation(
+        journal: &mut CommandJournal,
+        doc: &mut SceneDocument,
+        node: usize,
+        before: [f32; 4],
+        after: [f32; 4],
+    ) {
+        execute_set_rotation(journal, doc, node, before, after)
+            .expect("tolerant rotation execute must succeed");
+    }
+
+    fn record_scale(
+        journal: &mut CommandJournal,
+        doc: &mut SceneDocument,
+        node: usize,
+        before: [f32; 3],
+        after: [f32; 3],
+    ) {
+        execute_set_scale(journal, doc, node, before, after)
+            .expect("tolerant scale execute must succeed");
+    }
+
     #[test]
     fn material_color_command_roundtrip_and_label() {
         let mut doc = SceneDocument {
@@ -10959,6 +11645,483 @@ mod tests {
         draw_one_frame(&mut state, &mut loaded_slot);
         assert_eq!(state.color_edit_session, None, "PIE discards color session");
         assert_eq!(state.journal.undo_depth(), 0);
+    }
+
+    #[test]
+    fn euler_degrees_roundtrip_and_defensive_cases() {
+        // Non-gimbal triple: euler -> quat -> euler is the identity
+        // (YXZ: X is pitch, extracted in [-90, 90]).
+        let original = [10.0, -20.0, 30.0];
+        let quat = euler_degrees_to_quat(original);
+        let extracted = quat_to_euler_degrees(quat);
+        for (got, want) in extracted.iter().zip(original) {
+            assert!(
+                (got - want).abs() < 1e-3,
+                "roundtrip {original:?}: got {extracted:?}"
+            );
+        }
+        // Identity, non-unit, zero, and non-finite quaternions.
+        assert_eq!(quat_to_euler_degrees([0.0, 0.0, 0.0, 1.0]), [0.0; 3]);
+        assert_eq!(quat_to_euler_degrees([0.0, 0.0, 0.0, 2.0]), [0.0; 3]);
+        assert_eq!(quat_to_euler_degrees([0.0; 4]), [0.0; 3]);
+        assert_eq!(quat_to_euler_degrees([f32::NAN, 0.0, 0.0, 1.0]), [0.0; 3]);
+        assert_eq!(
+            quat_to_euler_degrees([0.0, 0.0, 0.0, f32::INFINITY]),
+            [0.0; 3]
+        );
+        // Non-finite Euler components are treated as 0 degrees.
+        assert_eq!(
+            euler_degrees_to_quat([f32::NAN, f32::INFINITY, 0.0]),
+            [0.0, 0.0, 0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn euler_pitch_90_reconstructs_same_quaternion() {
+        // Gimbal case (pitch X = ±90°): yaw and roll are not
+        // separately recoverable, so extraction may return an
+        // equivalent triple. The reconstructed quaternion must
+        // still match the original (|dot| > 0.999, sign-free),
+        // which is the documented v1 guarantee.
+        // Array order is [x, y, z], so pitch (the YXZ middle axis)
+        // is the X component: gimbal triples have x = ±90.
+        for gimbal in [[90.0, 30.0, -20.0], [-90.0, 15.0, 40.0]] {
+            let quat = euler_degrees_to_quat(gimbal);
+            let reconstructed = euler_degrees_to_quat(quat_to_euler_degrees(quat));
+            let dot: f32 = quat.iter().zip(reconstructed).map(|(a, b)| a * b).sum();
+            assert!(
+                dot.abs() > 0.999,
+                "pitch-90 {gimbal:?}: quat {quat:?} vs reconstructed {reconstructed:?} (dot {dot})"
+            );
+        }
+    }
+
+    #[test]
+    fn rotation_command_roundtrip_and_label() {
+        let identity = [0.0, 0.0, 0.0, 1.0];
+        let rotated = euler_degrees_to_quat([0.0, 45.0, 0.0]);
+        let mut doc = SceneDocument {
+            loaded: Some(synthetic_loaded([0.0; 3])),
+        };
+        let mut journal = CommandJournal::new(DEFAULT_JOURNAL_LIMIT);
+        let receipt =
+            execute_set_rotation(&mut journal, &mut doc, 0, identity, rotated).expect("execute");
+        assert_eq!(receipt.label, "edit rotation");
+        assert_eq!(
+            receipt.command_names,
+            vec!["editor.set_rotation".to_owned()]
+        );
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].rotation_xyzw,
+            rotated
+        );
+        assert!(journal.undo(&mut doc).expect("undo").is_some());
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].rotation_xyzw,
+            identity
+        );
+        assert!(journal.redo(&mut doc).expect("redo").is_some());
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].rotation_xyzw,
+            rotated
+        );
+    }
+
+    #[test]
+    fn scale_command_roundtrip_and_label() {
+        let mut doc = SceneDocument {
+            loaded: Some(synthetic_loaded([0.0; 3])),
+        };
+        let mut journal = CommandJournal::new(DEFAULT_JOURNAL_LIMIT);
+        let receipt = execute_set_scale(&mut journal, &mut doc, 0, [1.0; 3], [2.0, 0.5, 3.0])
+            .expect("execute");
+        assert_eq!(receipt.label, "edit scale");
+        assert_eq!(receipt.command_names, vec!["editor.set_scale".to_owned()]);
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].scale,
+            [2.0, 0.5, 3.0]
+        );
+        assert!(journal.undo(&mut doc).expect("undo").is_some());
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].scale,
+            [1.0; 3]
+        );
+        assert!(journal.redo(&mut doc).expect("redo").is_some());
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].scale,
+            [2.0, 0.5, 3.0]
+        );
+    }
+
+    #[test]
+    fn rotation_scale_commands_tolerant_oob_and_no_scene() {
+        // Node index out of range: execute/undo/redo are tolerant
+        // no-op successes (entry still consumed/moved).
+        let mut doc = SceneDocument {
+            loaded: Some(synthetic_loaded([0.0; 3])),
+        };
+        let mut journal = CommandJournal::new(DEFAULT_JOURNAL_LIMIT);
+        record_rotation(
+            &mut journal,
+            &mut doc,
+            99,
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 0.0],
+        );
+        record_scale(&mut journal, &mut doc, 99, [1.0; 3], [2.0; 3]);
+        assert_eq!(journal.undo_depth(), 2);
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].rotation_xyzw,
+            [0.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].scale,
+            [1.0; 3]
+        );
+        assert!(journal.undo(&mut doc).expect("undo").is_some());
+        assert!(journal.undo(&mut doc).expect("undo").is_some());
+        assert!(journal.redo(&mut doc).expect("redo").is_some());
+        assert!(journal.redo(&mut doc).expect("redo").is_some());
+
+        // No scene loaded: also tolerant no-op successes.
+        let mut empty = SceneDocument::default();
+        let mut journal2 = CommandJournal::new(DEFAULT_JOURNAL_LIMIT);
+        record_rotation(
+            &mut journal2,
+            &mut empty,
+            0,
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 0.0],
+        );
+        record_scale(&mut journal2, &mut empty, 0, [1.0; 3], [0.0; 3]);
+        assert!(journal2.undo(&mut empty).expect("undo").is_some());
+        assert!(empty.loaded.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn rotation_edit_session_drag_lifecycle_and_finish_once() {
+        let identity = [0.0, 0.0, 0.0, 1.0];
+        let yaw45 = euler_degrees_to_quat([0.0, 45.0, 0.0]);
+        let mut journal = CommandJournal::new(DEFAULT_JOURNAL_LIMIT);
+        let mut doc = SceneDocument {
+            loaded: Some(synthetic_loaded([0.0; 3])),
+        };
+        let mut load_error: Option<String> = None;
+        let mut session: Option<RotationEditSession> = None;
+        let mut camera_target: Option<[f32; 3]> = None;
+        // Drag start with a same-frame rail jump: session captures
+        // the frame-start quaternion, records nothing, and freezes
+        // the (mirrored translation) camera target.
+        assert!(!update_rotation_edit_session(
+            &mut session,
+            &mut journal,
+            &mut doc,
+            0,
+            identity,
+            yaw45,
+            InspectorEditSignals {
+                drag_started: true,
+                dragging: true,
+                changed: true,
+                has_focus: true,
+                ..Default::default()
+            },
+            &mut camera_target,
+            Some([5.0, 0.0, 0.0]),
+            &mut load_error,
+        ));
+        assert_eq!(
+            session,
+            Some(RotationEditSession {
+                node: 0,
+                before_quat: identity
+            })
+        );
+        assert_eq!(camera_target, Some([5.0, 0.0, 0.0]));
+        assert_eq!(journal.undo_depth(), 0);
+        // Mid-drag: nothing records. Stop: exactly one entry.
+        assert!(!update_rotation_edit_session(
+            &mut session,
+            &mut journal,
+            &mut doc,
+            0,
+            identity,
+            yaw45,
+            InspectorEditSignals {
+                dragging: true,
+                changed: true,
+                has_focus: true,
+                ..Default::default()
+            },
+            &mut camera_target,
+            Some([9.0, 0.0, 0.0]),
+            &mut load_error,
+        ));
+        assert_eq!(journal.undo_depth(), 0);
+        doc.loaded.as_mut().expect("doc").scene.nodes[0].rotation_xyzw = yaw45;
+        assert!(update_rotation_edit_session(
+            &mut session,
+            &mut journal,
+            &mut doc,
+            0,
+            yaw45,
+            yaw45,
+            InspectorEditSignals {
+                drag_stopped: true,
+                ..Default::default()
+            },
+            &mut camera_target,
+            None,
+            &mut load_error,
+        ));
+        assert_eq!(session, None);
+        assert_eq!(journal.undo_depth(), 1);
+        assert!(journal.undo(&mut doc).expect("undo").is_some());
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].rotation_xyzw,
+            identity
+        );
+        assert!(journal.redo(&mut doc).expect("redo").is_some());
+
+        // finish_rotation_edit on EditorState: records exactly
+        // once, and a net-zero session records nothing.
+        let mut state = EditorState::new();
+        let mut doc2 = SceneDocument {
+            loaded: Some(synthetic_loaded([0.0; 3])),
+        };
+        doc2.loaded.as_mut().expect("doc2").scene.nodes[0].rotation_xyzw = yaw45;
+        state.rotation_edit_session = Some(RotationEditSession {
+            node: 0,
+            before_quat: identity,
+        });
+        assert!(finish_rotation_edit(&mut state, &mut doc2));
+        assert_eq!(state.rotation_edit_session, None);
+        assert_eq!(state.journal.undo_depth(), 1);
+        assert!(!finish_rotation_edit(&mut state, &mut doc2));
+        assert_eq!(state.journal.undo_depth(), 1);
+        state.rotation_edit_session = Some(RotationEditSession {
+            node: 0,
+            before_quat: yaw45,
+        });
+        assert!(
+            !finish_rotation_edit(&mut state, &mut doc2),
+            "net-zero edit records nothing"
+        );
+        assert_eq!(state.rotation_edit_session, None);
+        assert_eq!(state.journal.undo_depth(), 1);
+    }
+
+    #[test]
+    fn scale_edit_session_drag_lifecycle_and_finish_once() {
+        let mut journal = CommandJournal::new(DEFAULT_JOURNAL_LIMIT);
+        let mut doc = SceneDocument {
+            loaded: Some(synthetic_loaded([0.0; 3])),
+        };
+        let mut load_error: Option<String> = None;
+        let mut session: Option<ScaleEditSession> = None;
+        let mut camera_target: Option<[f32; 3]> = None;
+        assert!(!update_scale_edit_session(
+            &mut session,
+            &mut journal,
+            &mut doc,
+            0,
+            [1.0; 3],
+            [2.0, 1.0, 1.0],
+            InspectorEditSignals {
+                drag_started: true,
+                dragging: true,
+                changed: true,
+                has_focus: true,
+                ..Default::default()
+            },
+            &mut camera_target,
+            Some([5.0, 0.0, 0.0]),
+            &mut load_error,
+        ));
+        assert_eq!(
+            session,
+            Some(ScaleEditSession {
+                node: 0,
+                before: [1.0; 3]
+            })
+        );
+        assert_eq!(camera_target, Some([5.0, 0.0, 0.0]));
+        assert_eq!(journal.undo_depth(), 0);
+        doc.loaded.as_mut().expect("doc").scene.nodes[0].scale = [2.0, 0.5, 3.0];
+        assert!(update_scale_edit_session(
+            &mut session,
+            &mut journal,
+            &mut doc,
+            0,
+            [2.0, 1.0, 1.0],
+            [2.0, 0.5, 3.0],
+            InspectorEditSignals {
+                drag_stopped: true,
+                ..Default::default()
+            },
+            &mut camera_target,
+            None,
+            &mut load_error,
+        ));
+        assert_eq!(journal.undo_depth(), 1);
+        assert!(journal.undo(&mut doc).expect("undo").is_some());
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].scale,
+            [1.0; 3]
+        );
+        assert!(journal.redo(&mut doc).expect("redo").is_some());
+        assert_eq!(
+            doc.loaded.as_ref().expect("doc").scene.nodes[0].scale,
+            [2.0, 0.5, 3.0]
+        );
+
+        // Discrete single-frame change records immediately; a
+        // net-zero drag records nothing (mirror of translation).
+        let mut session2: Option<ScaleEditSession> = None;
+        assert!(update_scale_edit_session(
+            &mut session2,
+            &mut journal,
+            &mut doc,
+            0,
+            [2.0, 0.5, 3.0],
+            [4.0, 0.5, 3.0],
+            InspectorEditSignals {
+                changed: true,
+                ..Default::default()
+            },
+            &mut camera_target,
+            None,
+            &mut load_error,
+        ));
+        assert_eq!(journal.undo_depth(), 2);
+
+        // finish_scale_edit on EditorState: exactly once.
+        let mut state = EditorState::new();
+        let mut doc2 = SceneDocument {
+            loaded: Some(synthetic_loaded([0.0; 3])),
+        };
+        doc2.loaded.as_mut().expect("doc2").scene.nodes[0].scale = [3.0, 1.0, 1.0];
+        state.scale_edit_session = Some(ScaleEditSession {
+            node: 0,
+            before: [1.0; 3],
+        });
+        assert!(finish_scale_edit(&mut state, &mut doc2));
+        assert!(!finish_scale_edit(&mut state, &mut doc2));
+        assert_eq!(state.journal.undo_depth(), 1);
+        state.scale_edit_session = Some(ScaleEditSession {
+            node: 0,
+            before: [3.0, 1.0, 1.0],
+        });
+        assert!(
+            !finish_scale_edit(&mut state, &mut doc2),
+            "net-zero records nothing"
+        );
+        assert_eq!(state.journal.undo_depth(), 1);
+    }
+
+    #[test]
+    fn rotation_scale_sessions_discarded_on_undo_and_replace() {
+        let mut state = EditorState::new();
+        let mut doc = SceneDocument {
+            loaded: Some(synthetic_loaded([0.0; 3])),
+        };
+        record_rotation(
+            &mut state.journal,
+            &mut doc,
+            0,
+            [0.0, 0.0, 0.0, 1.0],
+            euler_degrees_to_quat([10.0, 0.0, 0.0]),
+        );
+        state.rotation_edit_session = Some(RotationEditSession {
+            node: 0,
+            before_quat: [0.0, 0.0, 0.0, 1.0],
+        });
+        state.scale_edit_session = Some(ScaleEditSession {
+            node: 0,
+            before: [1.0; 3],
+        });
+        assert!(state.apply_undo(&mut doc));
+        assert_eq!(
+            state.rotation_edit_session, None,
+            "undo discards rotation session"
+        );
+        assert_eq!(
+            state.scale_edit_session, None,
+            "undo discards scale session"
+        );
+
+        state.rotation_edit_session = Some(RotationEditSession {
+            node: 0,
+            before_quat: [0.0, 0.0, 0.0, 1.0],
+        });
+        state.scale_edit_session = Some(ScaleEditSession {
+            node: 0,
+            before: [1.0; 3],
+        });
+        try_replace_model(&mut state, &mut doc, Ok(synthetic_loaded([0.0; 3])));
+        assert_eq!(
+            state.rotation_edit_session, None,
+            "replace discards rotation session"
+        );
+        assert_eq!(
+            state.scale_edit_session, None,
+            "replace discards scale session"
+        );
+    }
+
+    #[test]
+    fn inspector_rotation_scale_draws_and_pie_discards_sessions() {
+        // Real Box: node 1 selected in the Inspector tab. Drawing
+        // with no input must leave rotation/scale untouched (no
+        // Euler roundtrip rewrite, no slider-clamp on view) and
+        // journal nothing; PIE then discards stale sessions.
+        let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        let before_rotation = loaded_slot.as_ref().expect("loaded").scene.nodes[1].rotation_xyzw;
+        let before_scale = loaded_slot.as_ref().expect("loaded").scene.nodes[1].scale;
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
+        state.selected_node = Some(1);
+        draw_one_frame(&mut state, &mut loaded_slot);
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert_eq!(
+            loaded_slot.as_ref().expect("loaded").scene.nodes[1].rotation_xyzw,
+            before_rotation,
+            "no input: rotation unchanged"
+        );
+        assert_eq!(
+            loaded_slot.as_ref().expect("loaded").scene.nodes[1].scale,
+            before_scale,
+            "no input: scale unchanged"
+        );
+        assert_eq!(state.journal.undo_depth(), 0, "no input: nothing journaled");
+        assert_eq!(state.rotation_edit_session, None);
+        assert_eq!(state.scale_edit_session, None);
+
+        state.rotation_edit_session = Some(RotationEditSession {
+            node: 1,
+            before_quat: [0.0, 0.0, 0.0, 1.0],
+        });
+        state.scale_edit_session = Some(ScaleEditSession {
+            node: 1,
+            before: [1.0; 3],
+        });
+        state.pie_active = true;
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert_eq!(
+            state.rotation_edit_session, None,
+            "PIE discards rotation session"
+        );
+        assert_eq!(state.scale_edit_session, None, "PIE discards scale session");
+        assert_eq!(state.journal.undo_depth(), 0);
+        assert_eq!(
+            loaded_slot.as_ref().expect("loaded").scene.nodes[1].rotation_xyzw,
+            before_rotation
+        );
+        assert_eq!(
+            loaded_slot.as_ref().expect("loaded").scene.nodes[1].scale,
+            before_scale
+        );
     }
 
     #[test]

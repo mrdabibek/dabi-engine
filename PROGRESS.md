@@ -190,7 +190,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 
 | Viewport gizmo-lite (world-axis drag handles) | VERIFIED (headless logic) | pointer-injection + projection tests; orientation assumption documented (GUI-unverified, 1-line flip risk) |
 
-Workspace gate: 857 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Editor rotation/scale inspector (Euler+scale journal commands) | VERIFIED (headless) | glam EulerRot YXZ source-verified; gimbal caveat tested |
+| Web/wasm probe (Phase 6) | VERIFIED (research) | ADR-0013 ACCEPTED: WebGL2 fallback screenshot PASS headless Chromium (480k px exact clear); WebGPU headless BLOCKED; limits/async-entry traps documented |
+
+Workspace gate: 866 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
