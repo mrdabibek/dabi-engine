@@ -23,6 +23,9 @@
 //! Audio slice (ADR-0011 Decision 5, likewise additive): scene audios
 //! carrying encoded source bytes plus header-derived metadata; decoding
 //! happens at runtime load in `dabi_audio`, never at import.
+//! Physics-bodies slice (likewise additive): scene [`BodyDef`]s binding
+//! ball/cuboid rigid bodies to nodes; simulation happens at runtime
+//! load in `dabi_physics`, never at import.
 //! Importers must report still-unrepresented source data (morphs, cameras,
 //! lights, sampler state) as diagnostics rather than silently dropping it
 //! (spec §6.3). Downgrade note: old binaries reading new JSON silently drop
@@ -248,6 +251,60 @@ impl Default for MaterialData {
     }
 }
 
+/// Whether a [`BodyDef`]'s rigid body is immovable (`Static`) or
+/// simulated under gravity/contacts (`Dynamic`). Mirrors
+/// `dabi_physics::BodyKind` without depending on it (Tier 2 stays
+/// dependency-free of physics; the runtime maps this onto the facade).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BodyKindData {
+    /// Fixed in place unless teleported by the simulation owner.
+    Static,
+    /// Responds to gravity, contacts, and its initial velocity
+    /// (identity/zero in v1 authored data).
+    Dynamic,
+}
+
+/// Collider shape authored for a [`BodyDef`] (v1: ball and cuboid
+/// only — the shapes `dabi_physics` slice 1 supports). Sizes are in
+/// meters and must be finite and `> 0` (validated by the runtime at
+/// physics build; a non-positive size is invalid scene data, not a
+/// silent clamp).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ShapeData {
+    /// Sphere of `radius` meters centered on the body/node origin.
+    Ball {
+        /// Sphere radius in meters; must be finite and `> 0`.
+        radius: f32,
+    },
+    /// Axis-aligned box (in body space) with the given half-extents.
+    Cuboid {
+        /// Half size along local X, Y, and Z in meters; every
+        /// component must be finite and `> 0`.
+        half_extents: [f32; 3],
+    },
+}
+
+/// A canonical rigid-body definition bound to a scene node.
+///
+/// The body's initial world pose is the node's static world matrix
+/// (`dabi_anim::node_world_matrix`) at runtime build time; authored
+/// `ccd` requests Rapier's continuous collision detection upgrade
+/// for this body (see `dabi_physics` crate docs for the exact
+/// Rapier 0.36 semantics of the flag in a mixed world). No default
+/// is provided: every persisted body names its node, kind, shape,
+/// and CCD flag explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BodyDef {
+    /// Index into the owning scene's `nodes` this body is bound to.
+    pub node: usize,
+    /// Static or dynamic.
+    pub kind: BodyKindData,
+    /// The body's single collider shape.
+    pub shape: ShapeData,
+    /// Request continuous collision detection for this body.
+    pub ccd: bool,
+}
+
 /// A canonical scene node: a named transform in a hierarchy.
 ///
 /// The transform composes as `T * R * S` (scale first, then rotation, then
@@ -321,6 +378,14 @@ pub struct CanonicalScene {
     /// metadata, decoded at runtime by `dabi_audio`).
     #[serde(default)]
     pub audios: Vec<AudioData>,
+    /// All canonical rigid-body definitions (physics slice; additive
+    /// `#[serde(default)]` field: scene JSON written before this field
+    /// existed loads with no bodies, i.e. no physics, exactly as
+    /// before. Old binaries reading new JSON silently drop the field
+    /// — the documented ADR-0005 downgrade behaviour, acceptable
+    /// pre-1.0).
+    #[serde(default)]
+    pub bodies: Vec<BodyDef>,
 }
 
 /// Which node property an [`AnimChannel`] animates (ADR-0005; glTF paths).
@@ -467,6 +532,13 @@ impl CanonicalScene {
     pub fn audio_count(&self) -> usize {
         self.audios.len()
     }
+
+    /// Number of rigid-body definitions (physics slice).
+    #[inline]
+    #[must_use]
+    pub fn body_count(&self) -> usize {
+        self.bodies.len()
+    }
 }
 
 #[cfg(test)]
@@ -576,6 +648,8 @@ mod tests {
         assert_eq!(scene.animation_count(), 0);
         assert_eq!(scene.skin_count(), 0);
         assert_eq!(scene.audio_count(), 0);
+        assert_eq!(scene.body_count(), 0);
+        assert_eq!(scene.bodies, Vec::<BodyDef>::new());
     }
 
     #[test]
@@ -604,6 +678,10 @@ mod tests {
         assert_eq!(scene.skins, Vec::<SkinData>::new());
         assert_eq!(scene.audios, Vec::<AudioData>::new());
         assert_eq!(scene.audio_count(), 0);
+        // Pre-physics JSON (no `bodies` key) loads with no bodies:
+        // the additive serde-default pattern keeps v1 loadable.
+        assert_eq!(scene.bodies, Vec::<BodyDef>::new());
+        assert_eq!(scene.body_count(), 0);
     }
 
     #[test]
@@ -681,5 +759,38 @@ mod tests {
         let back: CanonicalScene = serde_json::from_str(&text).expect("deserialize");
         assert_eq!(back, scene);
         assert_eq!(back.audio_count(), 2);
+    }
+
+    #[test]
+    fn body_defs_roundtrip_both_shapes() {
+        let mut scene = CanonicalScene::default();
+        scene.bodies.push(BodyDef {
+            node: 0,
+            kind: BodyKindData::Static,
+            shape: ShapeData::Cuboid {
+                half_extents: [1.0, 0.5, 2.0],
+            },
+            ccd: false,
+        });
+        scene.bodies.push(BodyDef {
+            node: 3,
+            kind: BodyKindData::Dynamic,
+            shape: ShapeData::Ball { radius: 0.25 },
+            ccd: true,
+        });
+        assert_eq!(scene.body_count(), 2);
+        let text = serde_json::to_string(&scene).expect("serialize");
+        let back: CanonicalScene = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back, scene);
+        assert_eq!(back.bodies[0].kind, BodyKindData::Static);
+        assert_eq!(
+            back.bodies[0].shape,
+            ShapeData::Cuboid {
+                half_extents: [1.0, 0.5, 2.0]
+            }
+        );
+        assert_eq!(back.bodies[1].kind, BodyKindData::Dynamic);
+        assert_eq!(back.bodies[1].shape, ShapeData::Ball { radius: 0.25 });
+        assert!(back.bodies[1].ccd);
     }
 }

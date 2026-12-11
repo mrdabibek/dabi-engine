@@ -202,6 +202,8 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | Script input bindings (host-fed snapshot) | VERIFIED (scoped) | measured Lua tostring pins; unlisted actions invisible to scripts (sandbox surface control) |
 | OpenAI-compatible provider (feature-gated ureq) | VERIFIED (loopback stub) | lead re-run --features provider-ureq: 39 pass; default build has zero ureq in tree; key never logged (redacted Debug) |
 
+| Canonical scene physics bodies + runtime stepping | VERIFIED (headless/logic), windowed IMPLEMENTED-UNVERIFIED | additive `bodies: Vec<BodyDef>` (serde-default, `body_count()`), legacy JSON still loads empty; `build_runtime_physics`/`step_runtime_physics` (0.25s clamp, 5-step cap, editor-PIE mirror) + draw world override via `physics_worlds` in `runtime_mesh_draws` (skin normalization stays posed-reference so the rigid delta is not cancelled — editor PIE algebra); measured settle ball centre y=-0.50007 (expected -0.5±0.06); deterministic bit-identical re-runs; runtime smokes Box/Fox/BoxAnimated counts unchanged (52549 / 5300+5201 / 52456) + `bodies=0`, synthetic bodies scene `bodies=1`; invalid body data is fatal at windowed startup. Literal fixes: `dabi_import` (3), `dabi_cli` starter scene, `dabi_scene` roundtrip test. Limits: ball/cuboid node bodies only, no joints/character in runtime loop v1, no GUI launched |
+
 Workspace gate: 915 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
@@ -212,7 +214,8 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 ## Next action
 
 Multi-turn AI runner loop in `dabi_ai_protocol` (provider ↔ executor with
-policy/budget gates) and canonical scene physics bodies + runtime stepping
-(schema v1 additive, dynamic bodies synced into pose) — parallel. GPU ASTC
+policy/budget gates). Canonical scene physics bodies + runtime stepping
+landed (above) — next: user-desktop confirmation of the windowed physics
+path. GPU ASTC
 upload remains blocked (no ARM device; emulator translation only). Windowed
 runtime still needs user-desktop confirmation.

@@ -28,6 +28,14 @@
 //!   headless GPU device, counted against the clear bytes.
 //! - [`default_runtime_map`] / [`apply_runtime_input`]: WASD/arrow
 //!   orbit, `Space` play/pause, `R` reset view, over `dabi_input`.
+//! - Physics (windowed path): [`build_runtime_physics`] turns the
+//!   scene's canonical `bodies` into an isolated ECS + `dabi_physics`
+//!   world ([`RuntimePhysics`]); the windowed draw steps it with a
+//!   fixed-step accumulator ([`step_runtime_physics`], mirroring the
+//!   editor PIE stepper) and overrides body mesh nodes' worlds with
+//!   the simulated poses. Scenes with no bodies get `None` and behave
+//!   exactly as before. Invalid body data is a fatal startup error
+//!   (see [`build_runtime_physics`]).
 //! - Audio (windowed path): [`prepare_audio`] decodes the scene's
 //!   first audio (`scene.audios[0]`, looped at the runtime level —
 //!   the clip is re-voiced whenever the mixer runs empty at a chunk
@@ -42,10 +50,12 @@
 //!   headless smoke never opens a sink: it renders 0.5 s offline
 //!   and reports `audio_frames`/`audio_nonzero` counts.
 //!
-//! Explicitly deferred (documented, not stubbed): no `egui`/UI and
-//! no physics in the runtime loop v1 — playback is animation plus
-//! orbit only (plus the first-audio loop above), through the same
-//! fixed 45-degree bounds-fit camera the editor viewport uses.
+//! Explicitly deferred (documented, not stubbed): no `egui`/UI in
+//! the runtime loop v1 — playback is animation plus orbit plus
+//! canonical-body physics (ball/cuboid node bodies only, no joints
+//! or character controller in the runtime loop) plus the
+//! first-audio loop, through the same fixed 45-degree bounds-fit
+//! camera the editor viewport uses.
 //! Audio limits: first clip only, no volume/mute UI, no buses or
 //! spatial audio, no resampling (clip rate/channels must match the
 //! output device or playback falls back to silence), looping
@@ -102,6 +112,7 @@
 #![deny(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 /// Frame-clock instant for the player `dt`. `std::time::Instant::
@@ -115,12 +126,13 @@ use std::time::Instant;
 use web_time::Instant;
 
 use dabi_anim::{
-    clip_duration, node_local_matrix, posed_local_matrices, skin_matrices, world_from_locals,
+    clip_duration, node_local_matrix, node_world_matrix, posed_local_matrices, skin_matrices,
+    world_from_locals,
 };
-use dabi_asset_types::{AnimClip, AudioSource, CanonicalScene, MeshData};
+use dabi_asset_types::{AnimClip, AudioSource, BodyKindData, CanonicalScene, MeshData, ShapeData};
 use dabi_audio::AudioSink;
 use dabi_input::{Control, InputMap, InputState, KeyCode};
-use dabi_math::{EulerRot, Mat4, Quat, Vec3};
+use dabi_math::{EulerRot, Mat4, Quat, Transform3, Vec3};
 
 /// Default runtime orbit yaw (radians), matching the editor viewport
 /// and sample fit rotation's Y angle.
@@ -674,6 +686,216 @@ fn auto_orbit_advance(orbit: &mut OrbitState, dt: f32) {
     apply_drag(orbit, dt * AUTO_ORBIT_YAW_PER_SEC / 0.01, 0.0);
 }
 
+/// Maximum frame dt fed into [`step_runtime_physics`]'s
+/// accumulator, in seconds (the editor PIE clamp,
+/// `PIE_MAX_FRAME_DT`): larger frame times are clamped and the
+/// excess dropped, bounding catch-up work after a stall.
+pub const RUNTIME_PHYSICS_MAX_FRAME_DT: f32 = 0.25;
+
+/// Maximum fixed physics steps [`step_runtime_physics`] runs per
+/// call (the editor PIE spiral-of-death guard): at
+/// [`dabi_physics::FIXED_DT`] = 1/60 s that is ~83 ms of simulation
+/// per call. Leftover accumulator time past the cap is retained
+/// for the next call.
+pub const RUNTIME_PHYSICS_MAX_FIXED_STEPS: usize = 5;
+
+/// One isolated runtime physics session built from a scene's
+/// canonical `bodies` (see [`build_runtime_physics`]): an ECS world
+/// holding one entity per body, the `dabi_physics` world they are
+/// synced into, the node-index → `(Entity, BodyId)` map, and the
+/// fixed-step accumulator.
+///
+/// The canonical scene is only read at build time; simulation
+/// never writes back into it. The windowed draw reads simulated
+/// world matrices back out through [`RuntimePhysics::world_matrices`]
+/// and overrides the bound mesh nodes' posed worlds for drawing.
+pub struct RuntimePhysics {
+    /// Isolated ECS world: one entity per body, each carrying a
+    /// `dabi_math::Transform3` plus a `dabi_physics::PhysicsBody`.
+    pub world: dabi_ecs::World,
+    /// Isolated physics world (one ball/cuboid collider per body).
+    pub physics: dabi_physics::PhysicsWorld,
+    /// Scene node index → `(ECS entity, physics body id)` for every
+    /// authored body. If a scene binds two bodies to one node the
+    /// last definition wins in this map (both bodies still
+    /// simulate; only the last drives the draw override) —
+    /// authored scenes should bind at most one body per node.
+    pub bodies: HashMap<usize, (dabi_ecs::Entity, dabi_physics::BodyId)>,
+    /// Fixed-step accumulator in seconds (see
+    /// [`step_runtime_physics`]).
+    pub accumulator: f32,
+}
+
+impl RuntimePhysics {
+    /// Current simulated world matrix per bound node index, from
+    /// each entity's ECS `Transform3` (`Transform3::to_matrix`,
+    /// preserving the scale decomposed at build time — Rapier
+    /// poses carry no scale and `sync_to_ecs` leaves it untouched).
+    /// An entity missing its `Transform3` (impossible for worlds
+    /// built by [`build_runtime_physics`]) contributes identity.
+    #[must_use]
+    pub fn world_matrices(&self) -> HashMap<usize, Mat4> {
+        self.bodies
+            .iter()
+            .map(|(&node, &(entity, _))| {
+                let world = self
+                    .world
+                    .get::<Transform3>(entity)
+                    .map_or(Mat4::IDENTITY, Transform3::to_matrix);
+                (node, world)
+            })
+            .collect()
+    }
+}
+
+/// Build the runtime physics world for `scene` from its canonical
+/// `bodies` (v1: ball/cuboid bodies bound to scene nodes only — no
+/// joints, no character controller, no mesh-fitting proxies; the
+/// editor PIE's mesh-derived ground/ball stay editor-only).
+///
+/// - `Ok(None)` when `scene.bodies` is empty: the runtime behaves
+///   exactly as before physics existed (no ECS/physics state, no
+///   draw overrides, no busy repaint).
+/// - Otherwise, for each [`dabi_asset_types::BodyDef`] in order:
+///   the node's static world matrix ([`node_world_matrix`]) is
+///   decomposed with glam's `Mat4::to_scale_rotation_translation`
+///   (verified via `dabi_math`'s glam 0.34 re-export: returns
+///   `(scale, rotation, translation)`); a body is spawned at that
+///   translation/rotation with the authored shape/kind/CCD mapped
+///   verbatim onto `dabi_physics::BodyDesc` (default gravity scale
+///   1.0, zero initial velocity), plus one ECS entity carrying
+///   `Transform3 { translation, rotation, scale }` from the same
+///   decomposition and `PhysicsBody { id }`.
+///
+/// Errors are strings — this is invalid authored scene data, and
+/// the windowed player treats every error here as a fatal startup
+/// error (printed, exit 1; never a silent no-physics fallback, so
+/// a broken scene cannot masquerade as a working one):
+///
+/// - exactly `body <i> references missing node <node>` when a
+///   body’s node index is out of range;
+/// - `body <i> has invalid ball radius …` / `… invalid cuboid
+///   half_extents …` when a shape size is non-finite or `<= 0`
+///   (checked here before spawning, so the message names the
+///   authored field);
+/// - `body <i> spawn failed: …` wrapping a `dabi_physics`
+///   validation error (e.g. a non-finite node world pose), and
+///   `body <i> … insert failed: …` for ECS insertion failures.
+pub fn build_runtime_physics(scene: &CanonicalScene) -> Result<Option<RuntimePhysics>, String> {
+    if scene.bodies.is_empty() {
+        return Ok(None);
+    }
+    let mut physics = dabi_physics::PhysicsWorld::new();
+    let mut world = dabi_ecs::World::new();
+    let mut bodies: HashMap<usize, (dabi_ecs::Entity, dabi_physics::BodyId)> = HashMap::new();
+    for (index, def) in scene.bodies.iter().enumerate() {
+        if scene.nodes.get(def.node).is_none() {
+            return Err(format!("body {index} references missing node {}", def.node));
+        }
+        // Validate the authored shape here so the error names the
+        // scene field; `spawn_body` re-validates as a backstop.
+        let shape = match def.shape {
+            ShapeData::Ball { radius } => {
+                if !radius.is_finite() || radius <= 0.0 {
+                    return Err(format!(
+                        "body {index} has invalid ball radius {radius}: must be finite and > 0"
+                    ));
+                }
+                dabi_physics::ColliderShape::Ball { radius }
+            }
+            ShapeData::Cuboid { half_extents } => {
+                if !half_extents
+                    .iter()
+                    .all(|component| component.is_finite() && *component > 0.0)
+                {
+                    return Err(format!(
+                        "body {index} has invalid cuboid half_extents {half_extents:?}: must be finite and > 0"
+                    ));
+                }
+                dabi_physics::ColliderShape::Cuboid { half_extents }
+            }
+        };
+        let kind = match def.kind {
+            BodyKindData::Static => dabi_physics::BodyKind::Static,
+            BodyKindData::Dynamic => dabi_physics::BodyKind::Dynamic,
+        };
+        let node_world = node_world_matrix(scene, def.node);
+        let (scale, rotation, translation) = node_world.to_scale_rotation_translation();
+        let body_id = physics
+            .spawn_body(&dabi_physics::BodyDesc {
+                position: translation.to_array(),
+                rotation_xyzw: rotation.to_array(),
+                kind,
+                shape,
+                ccd: def.ccd,
+                ..dabi_physics::BodyDesc::default()
+            })
+            .map_err(|error| format!("body {index} spawn failed: {error}"))?;
+        let entity = world.spawn();
+        world
+            .insert(
+                entity,
+                Transform3 {
+                    translation,
+                    rotation,
+                    scale,
+                },
+            )
+            .map_err(|error| format!("body {index} transform insert failed: {error}"))?;
+        world
+            .insert(entity, dabi_physics::PhysicsBody { id: body_id })
+            .map_err(|error| format!("body {index} body insert failed: {error}"))?;
+        bodies.insert(def.node, (entity, body_id));
+    }
+    Ok(Some(RuntimePhysics {
+        world,
+        physics,
+        bodies,
+        accumulator: 0.0,
+    }))
+}
+
+/// Advance runtime physics by `dt` seconds of frame time using a
+/// fixed-step accumulator (the `dabi_physics` facade only steps at
+/// [`dabi_physics::FIXED_DT`]; mirrors the editor PIE stepper
+/// `step_pie`):
+///
+/// - `dt` is sanitized first: non-finite values contribute `0`,
+///   finite values are clamped into
+///   `0.0..=RUNTIME_PHYSICS_MAX_FRAME_DT` (0.25 s), then added to
+///   the accumulator;
+/// - while the accumulator holds a full fixed step and fewer than
+///   [`RUNTIME_PHYSICS_MAX_FIXED_STEPS`] (5) steps ran this call,
+///   step once and subtract the step (leftover past the cap is
+///   retained for the next call);
+/// - if at least one step ran, the ECS tick advances once for this
+///   call, then `sync_to_ecs` copies body poses into the ECS
+///   `Transform3`s — on every call, stepped or not, per the facade
+///   contract.
+///
+/// Animation playback is independent: this never touches the
+/// transport. The windowed draw steps physics BEFORE computing
+/// draws and overrides body mesh nodes' worlds with the synced
+/// poses (see [`runtime_mesh_draws`]).
+pub fn step_runtime_physics(rp: &mut RuntimePhysics, dt: f32) {
+    let dt = if dt.is_finite() {
+        dt.clamp(0.0, RUNTIME_PHYSICS_MAX_FRAME_DT)
+    } else {
+        0.0
+    };
+    rp.accumulator += dt;
+    let mut steps = 0_usize;
+    while rp.accumulator >= dabi_physics::FIXED_DT && steps < RUNTIME_PHYSICS_MAX_FIXED_STEPS {
+        rp.physics.step_fixed();
+        rp.accumulator -= dabi_physics::FIXED_DT;
+        steps += 1;
+    }
+    if steps > 0 {
+        rp.world.advance_tick();
+    }
+    rp.physics.sync_to_ecs(&mut rp.world);
+}
+
 /// Mutable windowed-player state shared by the draw and events
 /// closures (`Rc<RefCell<…>>`, single-threaded winit loop): the
 /// events closure feeds `input`, the draw closure consumes it.
@@ -700,6 +922,11 @@ struct RuntimeInner {
     /// chunk (~`MAX_FRAME_DT` seconds of the clip's format) and
     /// then reused — no steady-state allocation in the draw.
     audio_scratch: Vec<f32>,
+    /// Canonical-body physics state, or `None` when the scene has
+    /// no bodies (the pre-physics behaviour exactly). Built once
+    /// at player start by [`build_runtime_physics`]; a build error
+    /// is fatal before any window opens (see [`player_callbacks`]).
+    physics: Option<RuntimePhysics>,
 }
 
 /// Boxed platform draw callback (one hosted draw per
@@ -767,13 +994,17 @@ fn push_audio_chunk(
 /// hosts them differs).
 ///
 /// Per presented frame, in order: compute `dt` (clamped), advance
-/// playback FIRST (this frame shows the new pose — no lag), push
+/// playback FIRST (this frame shows the new pose — no lag), step
+/// canonical-body physics by the same `dt` when present (before
+/// draws are computed, so this frame shows the new simulated
+/// poses), push
 /// one `dt`-sized audio chunk to the sink when the scene has audio
 /// (rendered by [`render_audio_chunk`] into the reusable scratch),
 /// auto-orbit when enabled, consume one frame of keyboard input,
 /// compute the posed/skinned MVP at the surface aspect, draw
 /// (skinned when skin matrices exist), submit, busy-repaint while
-/// playing, auto-orbiting, or audio is present (audio needs
+/// playing, auto-orbiting, physics is active, or audio is present
+/// (physics/audio need continuous frames — audio needs
 /// continuous pushes — a paused-but-sounding scene must keep
 /// drawing), and close the input frame at the END of the draw so
 /// edges fed between draws fire exactly once. The events closure
@@ -787,11 +1018,25 @@ fn push_audio_chunk(
 /// opened ([`open_audio_sink`], which starts the device stream:
 /// this is the windowed path, the only place audible playback may
 /// start). Scenes with no audio never touch a device.
+///
+/// Physics setup also happens here, once, at player start:
+/// [`build_runtime_physics`] turns the scene's canonical bodies
+/// into a [`RuntimePhysics`]. Unlike audio (never fatal), an
+/// invalid body definition IS fatal: this function returns
+/// `Err("physics: …")` before any window/callback exists, and
+/// every host surfaces it as a startup failure (desktop: printed
+/// by `main`, exit 1; Android: logged by `android_main`; wasm:
+/// the `#status`/console error path of `wasm_start`). Invalid
+/// authored scene data must not silently play without physics.
+/// Scenes with no bodies get `physics: None` and the pre-physics
+/// behaviour exactly.
 fn player_callbacks(
     loaded: LoadedRuntimeScene,
     clip_index: usize,
     auto_orbit: bool,
-) -> (Rc<Cell<bool>>, BoxedDraw, BoxedEvents) {
+) -> Result<(Rc<Cell<bool>>, BoxedDraw, BoxedEvents), String> {
+    let physics =
+        build_runtime_physics(&loaded.scene).map_err(|error| format!("physics: {error}"))?;
     let (audio, sink) = prepare_windowed_audio(&loaded);
     // Clamped to the clip range at every use site; an out-of-range
     // clip index therefore selects the last clip, not an error.
@@ -807,6 +1052,7 @@ fn player_callbacks(
         audio,
         sink,
         audio_scratch: Vec::new(),
+        physics,
     }));
     let exit_flag = Rc::new(Cell::new(false));
     let draw_shared = Rc::clone(&shared);
@@ -826,17 +1072,33 @@ fn player_callbacks(
                 audio,
                 sink,
                 audio_scratch,
+                physics,
             } = &mut *inner;
             let dt = last_instant.elapsed().as_secs_f32().min(MAX_FRAME_DT);
             *last_instant = Instant::now();
             playback.advance(&loaded.scene, dt);
+            // Physics steps BEFORE draws are computed (same dt), so
+            // body mesh nodes show this frame's simulated poses.
+            // Inactive (None) for body-less scenes: exact
+            // pre-physics behaviour.
+            if let Some(rp) = physics.as_mut() {
+                step_runtime_physics(rp, dt);
+            }
             push_audio_chunk(audio, sink.as_mut(), audio_scratch, dt);
             if auto_orbit {
                 auto_orbit_advance(orbit, dt);
             }
             apply_runtime_input(playback, orbit, input);
             let aspect = aspect_ratio(ctx.width, ctx.height);
-            let draws = runtime_mesh_draws(&loaded.scene, loaded, playback, orbit, aspect);
+            let physics_worlds = physics.as_ref().map(RuntimePhysics::world_matrices);
+            let draws = runtime_mesh_draws(
+                &loaded.scene,
+                loaded,
+                playback,
+                orbit,
+                aspect,
+                physics_worlds.as_ref(),
+            );
             if draws.is_empty() {
                 input.begin_frame();
                 return Err(dabi_platform::PlatformError::SurfaceCreateFailed(
@@ -867,8 +1129,12 @@ fn player_callbacks(
             // Audio present also busy-repaints: its chunks are
             // pushed per presented frame, so a paused-but-sounding
             // scene must keep presenting or the sink ring drains
-            // to silence.
-            let busy_repaint = playback.playing || auto_orbit || audio.is_some();
+            // to silence. Physics present busy-repaints for the
+            // same reason: simulated bodies must keep stepping
+            // every presented frame (documented v1 CPU busy loop,
+            // like the editor's PIE host — no frame pacing yet).
+            let busy_repaint =
+                playback.playing || auto_orbit || audio.is_some() || physics.is_some();
             // Close the input frame at the END of the draw: the edges
             // consumed above fire exactly once per press.
             input.begin_frame();
@@ -888,20 +1154,22 @@ fn player_callbacks(
         },
     );
 
-    (exit_flag, draw, events)
+    Ok((exit_flag, draw, events))
 }
 
 /// Run the windowed player for an already-loaded scene on desktop
 /// (keyboard orbit, no auto-orbit) — the loop the `dabi_runtime`
 /// binary delegates to after argument parsing and scene loading.
 ///
-/// Errors are strings: `window: …` wraps the platform error.
+/// Errors are strings: `physics: …` for an invalid canonical-body
+/// definition (fatal before any window opens — the desktop binary
+/// prints it and exits 1), `window: …` wraps the platform error.
 pub fn run_windowed_loaded_scene(
     loaded: LoadedRuntimeScene,
     title: &str,
     clip_index: usize,
 ) -> Result<(), String> {
-    let (exit_flag, draw, events) = player_callbacks(loaded, clip_index, false);
+    let (exit_flag, draw, events) = player_callbacks(loaded, clip_index, false)?;
     dabi_platform::run_windowed_full(title, draw, events, &exit_flag)
         .map_err(|error| format!("window: {error}"))
 }
@@ -930,7 +1198,7 @@ pub fn run_android_loaded_scene(
     title: &str,
     clip_index: usize,
 ) -> Result<(), String> {
-    let (exit_flag, draw, events) = player_callbacks(loaded, clip_index, true);
+    let (exit_flag, draw, events) = player_callbacks(loaded, clip_index, true)?;
     dabi_platform::run_windowed_full_android(app, title, draw, events, &exit_flag)
         .map_err(|error| format!("window: {error}"))
 }
@@ -1147,7 +1415,7 @@ async fn wasm_main() -> Result<(), String> {
         }
     };
     let (loaded, title) = loaded_and_title;
-    let (exit_flag, draw, events) = player_callbacks(loaded, 0, true);
+    let (exit_flag, draw, events) = player_callbacks(loaded, 0, true)?;
     dabi_platform::spawn_windowed_wasm(canvas, &title, draw, events, exit_flag);
     Ok(())
 }
@@ -1408,9 +1676,27 @@ pub fn render_mesh_draws<'a>(
 ///   entries' world bounds, times each entry's world — so animated
 ///   nodes stay framed under a single camera;
 /// - skin matrices per entry from that node's stored
-///   `NodeData::skin` via [`skin_matrices`] with that node's world
-///   (the mesh-node space the matrices are relative to) when the
-///   mesh carries skinning data, else `None`.
+///   `NodeData::skin` via [`skin_matrices`] with that node's posed
+///   world (the mesh-node space the matrices are relative to) when
+///   the mesh carries skinning data, else `None`.
+///
+/// Physics override (`physics_worlds`): when `Some`, a mesh node's
+/// effective world is the map's entry for that node instead of its
+/// posed world — `MeshDraw.world`, the union bounds fit, and the
+/// MVP all use the simulated pose, so a body follows physics while
+/// non-body nodes keep their posed worlds. Skin matrices keep the
+/// POSED world as their normalization reference: the shader
+/// composes `fit · override · skin`, and
+/// `skin = posed⁻¹ · joint_world · IBM`, giving
+/// `fit · override · posed⁻¹ · joint_world · IBM` — the rigid
+/// physics delta (`override · posed⁻¹`) applied to the mesh-local
+/// skinned pose (the same algebra as the editor PIE viewport; it
+/// normalizes by the static world there, the posed world here).
+/// Normalizing by the override instead would cancel the delta
+/// exactly (`override · override⁻¹ = I`) and skinned vertices
+/// would ignore the physics entirely. The orphan-primary entry
+/// (`node_index: None`) has no node to override and always draws
+/// at identity.
 fn runtime_mesh_draws_with_pose(
     scene: &CanonicalScene,
     loaded: &LoadedRuntimeScene,
@@ -1418,12 +1704,15 @@ fn runtime_mesh_draws_with_pose(
     time: f32,
     orbit: OrbitState,
     aspect: f32,
+    physics_worlds: Option<&HashMap<usize, Mat4>>,
 ) -> Vec<MeshDraw> {
     let locals: Vec<Mat4> = match clip {
         Some(clip) => posed_local_matrices(scene, clip, time),
         None => scene.nodes.iter().map(node_local_matrix).collect(),
     };
-    let mut entries: Vec<(Option<usize>, usize, Mat4)> = Vec::new();
+    // (node, mesh, effective_world, posed_world): effective is the
+    // physics override when the node has a body, else posed.
+    let mut entries: Vec<(Option<usize>, usize, Mat4, Mat4)> = Vec::new();
     for (node_index, node) in scene.nodes.iter().enumerate() {
         let Some(mesh_index) = node.mesh else {
             continue;
@@ -1431,25 +1720,25 @@ fn runtime_mesh_draws_with_pose(
         if scene.meshes.get(mesh_index).is_none() {
             continue;
         }
-        entries.push((
-            Some(node_index),
-            mesh_index,
-            world_from_locals(scene, &locals, node_index),
-        ));
+        let posed_world = world_from_locals(scene, &locals, node_index);
+        let effective_world = physics_worlds
+            .and_then(|worlds| worlds.get(&node_index).copied())
+            .unwrap_or(posed_world);
+        entries.push((Some(node_index), mesh_index, effective_world, posed_world));
     }
     if !entries
         .iter()
-        .any(|(_, mesh_index, _)| *mesh_index == loaded.mesh_index)
+        .any(|(_, mesh_index, _, _)| *mesh_index == loaded.mesh_index)
         && scene.meshes.get(loaded.mesh_index).is_some()
     {
-        entries.push((None, loaded.mesh_index, Mat4::IDENTITY));
+        entries.push((None, loaded.mesh_index, Mat4::IDENTITY, Mat4::IDENTITY));
     }
     if entries.is_empty() {
         return Vec::new();
     }
     let mut union_min = [f32::INFINITY; 3];
     let mut union_max = [f32::NEG_INFINITY; 3];
-    for (_, mesh_index, world) in &entries {
+    for (_, mesh_index, world, _) in &entries {
         let (min, max) = world_bounds(&scene.meshes[*mesh_index], *world);
         for axis in 0..3 {
             union_min[axis] = union_min[axis].min(min[axis]);
@@ -1459,7 +1748,7 @@ fn runtime_mesh_draws_with_pose(
     let fit = orbit_mvp_bounds(union_min, union_max, orbit.yaw, orbit.pitch, aspect);
     entries
         .into_iter()
-        .map(|(node_index, mesh_index, world)| {
+        .map(|(node_index, mesh_index, world, posed_world)| {
             let mesh = &scene.meshes[mesh_index];
             let skin = if mesh.has_skinning() {
                 let node_skin = node_index
@@ -1467,7 +1756,7 @@ fn runtime_mesh_draws_with_pose(
                     .and_then(|node| node.skin);
                 node_skin
                     .and_then(|index| scene.skins.get(index))
-                    .map(|skin_data| skin_matrices(scene, skin_data, &locals, world))
+                    .map(|skin_data| skin_matrices(scene, skin_data, &locals, posed_world))
             } else {
                 None
             };
@@ -1498,7 +1787,7 @@ fn runtime_mvp_with_pose(
     orbit: OrbitState,
     aspect: f32,
 ) -> (Mat4, Option<Vec<Mat4>>) {
-    let draws = runtime_mesh_draws_with_pose(scene, loaded, clip, time, orbit, aspect);
+    let draws = runtime_mesh_draws_with_pose(scene, loaded, clip, time, orbit, aspect, None);
     draws
         .iter()
         .find(|draw| draw.mesh_index == loaded.mesh_index)
@@ -1518,8 +1807,9 @@ fn runtime_mvp_with_pose(
 /// ([`PlaybackState::active_clip`]) posed at `playback.time`
 /// (static pose when the scene has no clips), fitted by [`orbit`]
 /// over the union of drawn meshes' world bounds. Delegates to
-/// [`runtime_mesh_draws`] and returns the primary mesh's entry —
-/// prefer that batch API for new code (it draws every mesh).
+/// [`runtime_mesh_draws`] with no physics worlds and returns the
+/// primary mesh's entry — prefer that batch API for new code (it
+/// draws every mesh and accepts physics overrides).
 ///
 /// `scene` must be `loaded.scene` (the caller passes the same
 /// scene under two borrows). The returned skin matrices are `Some`
@@ -1553,16 +1843,34 @@ pub fn runtime_mvp(
 /// under two borrows). `aspect` is width/height and must be
 /// positive/finite (callers pass `1.0` for square targets or
 /// `width/height` for a window).
+///
+/// `physics_worlds` is the optional simulated-world override map
+/// (node index → world matrix, from
+/// [`RuntimePhysics::world_matrices`]): a mesh node present in the
+/// map draws at that world instead of its posed world (see
+/// `runtime_mesh_draws_with_pose` for the fit/skin treatment).
+/// `None` — or a map with no entry for a node — is exactly the
+/// pre-physics posed behaviour for that node.
 #[must_use]
+#[allow(clippy::implicit_hasher)]
 pub fn runtime_mesh_draws(
     scene: &CanonicalScene,
     loaded: &LoadedRuntimeScene,
     playback: &PlaybackState,
     orbit: &OrbitState,
     aspect: f32,
+    physics_worlds: Option<&HashMap<usize, Mat4>>,
 ) -> Vec<MeshDraw> {
     let clip = playback.active_clip(scene);
-    runtime_mesh_draws_with_pose(scene, loaded, clip, playback.time, *orbit, aspect)
+    runtime_mesh_draws_with_pose(
+        scene,
+        loaded,
+        clip,
+        playback.time,
+        *orbit,
+        aspect,
+        physics_worlds,
+    )
 }
 
 /// The runtime player's default keyboard map: context `"runtime"`
@@ -1655,9 +1963,15 @@ pub fn apply_runtime_input(state: &mut PlaybackState, orbit: &mut OrbitState, in
 
 /// Run the headless runtime smoke for `path` and return a one-line
 /// summary of the form:
-/// `runtime-smoke: meshes=N anim_clips=C skins=S viewport_nonclear=N skin_nonclear=M audio_frames=N audio_nonzero=M adapter=<name>`
+/// `runtime-smoke: meshes=N anim_clips=C skins=S viewport_nonclear=N skin_nonclear=M audio_frames=N audio_nonzero=M bodies=B adapter=<name>`
 ///
-/// Steps: load the scene via [`load_scene_any`]; prepare the first
+/// Steps: load the scene via [`load_scene_any`]; build (but do not
+/// step) the scene's canonical-body physics via
+/// [`build_runtime_physics`] — `physics: …` error prefix on an
+/// invalid body definition, and the authored `bodies` count is
+/// always printed (`0` when the scene has none). The renders below
+/// stay at the authored static/posed poses (the initial physics
+/// pose is that same authored pose by construction); prepare the first
 /// audio clip ([`prepare_audio`] — `audio: …` error prefix on
 /// failure) and render 0.5 s of it *offline* through the mixer
 /// (never a device sink — headless smoke must stay silent and
@@ -1675,13 +1989,21 @@ pub fn apply_runtime_input(state: &mut PlaybackState, orbit: &mut OrbitState, in
 /// not applicable).
 ///
 /// Errors are strings prefixed with the failing stage
-/// (`load model: …`, `audio: …`, `device: …`, `viewport render: …`,
-/// `skin render: …`) so callers can distinguish "no GPU on this
+/// (`load model: …`, `physics: …`, `audio: …`, `device: …`,
+/// `viewport render: …`, `skin render: …`) so callers can distinguish "no GPU on this
 /// host" (the `device` error carries the platform's device-error
 /// text) from a real failure. Load/audio failure returns `Err`
 /// before any GPU work.
 pub fn run_headless_smoke(path: &Path) -> Result<String, String> {
     let loaded = load_scene_any(path).map_err(|error| format!("load model: {error}"))?;
+
+    // Physics validation proof (no stepping, no sink): building
+    // must succeed for authored bodies to be playable at all; the
+    // world is dropped immediately (the still renders below use
+    // the authored poses — the initial physics pose by
+    // construction). Body-less scenes build to `None`.
+    let _physics =
+        build_runtime_physics(&loaded.scene).map_err(|error| format!("physics: {error}"))?;
 
     // Offline audio proof (no sink, no device — deterministic):
     // render 0.5 s of the looped first clip and count frames +
@@ -1715,7 +2037,8 @@ pub fn run_headless_smoke(path: &Path) -> Result<String, String> {
     // Static proof: the clip-less pose at the default orbit, every
     // mesh node in one offscreen target (single-mesh scenes are
     // pixel-identical to the old single `render_mesh` proof).
-    let static_draws = runtime_mesh_draws_with_pose(&loaded.scene, &loaded, None, 0.0, orbit, 1.0);
+    let static_draws =
+        runtime_mesh_draws_with_pose(&loaded.scene, &loaded, None, 0.0, orbit, 1.0, None);
     let static_render_draws = render_mesh_draws(&loaded.scene, &static_draws);
     let viewport_nonclear = renderer
         .render_meshes_offscreen(&static_render_draws, 256, 256)
@@ -1727,8 +2050,15 @@ pub fn run_headless_smoke(path: &Path) -> Result<String, String> {
     let mut skin_nonclear = 0_usize;
     if let Some(clip) = loaded.scene.animations.first() {
         let time = clip_duration(clip) * 0.5;
-        let posed_draws =
-            runtime_mesh_draws_with_pose(&loaded.scene, &loaded, Some(clip), time, orbit, 1.0);
+        let posed_draws = runtime_mesh_draws_with_pose(
+            &loaded.scene,
+            &loaded,
+            Some(clip),
+            time,
+            orbit,
+            1.0,
+            None,
+        );
         if posed_draws.iter().any(|draw| draw.skin.is_some()) {
             let posed_render_draws = render_mesh_draws(&loaded.scene, &posed_draws);
             skin_nonclear = renderer
@@ -1739,7 +2069,7 @@ pub fn run_headless_smoke(path: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "runtime-smoke: meshes={} anim_clips={} skins={} viewport_nonclear={} skin_nonclear={} audio_frames={} audio_nonzero={} adapter={}",
+        "runtime-smoke: meshes={} anim_clips={} skins={} viewport_nonclear={} skin_nonclear={} audio_frames={} audio_nonzero={} bodies={} adapter={}",
         loaded.scene.meshes.len(),
         loaded.scene.animations.len(),
         loaded.scene.skins.len(),
@@ -1747,6 +2077,7 @@ pub fn run_headless_smoke(path: &Path) -> Result<String, String> {
         skin_nonclear,
         audio_frames,
         audio_nonzero,
+        loaded.scene.body_count(),
         adapter_name
     ))
 }
@@ -1754,7 +2085,10 @@ pub fn run_headless_smoke(path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dabi_asset_types::{AnimChannel, AnimOutputs, AnimPath, AnimSampler, Interpolation};
+    use dabi_asset_types::{
+        AnimChannel, AnimOutputs, AnimPath, AnimSampler, BodyDef, BodyKindData, Interpolation,
+        NodeData, ShapeData,
+    };
     use dabi_input::InputEvent;
     use dabi_math::{Mat4, Vec3, Vec4};
 
@@ -2108,6 +2442,7 @@ mod tests {
                     count_after(&summary, "viewport_nonclear=") > 0,
                     "pack scene must render non-clear pixels: {summary}"
                 );
+                assert_eq!(count_after(&summary, "bodies="), 0, "summary: {summary}");
             }
             Err(error) => {
                 let lower = error.to_lowercase();
@@ -2476,6 +2811,7 @@ mod tests {
             &playback,
             &OrbitState::default(),
             1.0,
+            None,
         );
         assert_eq!(draws.len(), 2, "inner_box and outer_box must both draw");
         let names: Vec<&str> = draws
@@ -2507,6 +2843,7 @@ mod tests {
             &playback,
             &OrbitState::default(),
             1.0,
+            None,
         );
         assert_eq!(draws.len(), 1);
         let skin = draws[0].skin.as_ref().expect("Fox draw must be skinned");
@@ -2522,7 +2859,7 @@ mod tests {
             time: 0.0,
             clip_index: 0,
         };
-        let draws = runtime_mesh_draws(&loaded.scene, &loaded, &playback, &orbit, 1.0);
+        let draws = runtime_mesh_draws(&loaded.scene, &loaded, &playback, &orbit, 1.0, None);
         assert_eq!(draws.len(), 1);
         // Pre-multi-mesh runtime_mvp_with_pose formula, by hand:
         let locals: Vec<Mat4> = loaded.scene.nodes.iter().map(node_local_matrix).collect();
@@ -2592,6 +2929,9 @@ mod tests {
                     0,
                     "summary: {summary}"
                 );
+                // Box carries no authored bodies: always-printed
+                // bodies count is exactly 0.
+                assert_eq!(count_after(&summary, "bodies="), 0, "summary: {summary}");
             }
             Err(error) => {
                 let lower = error.to_lowercase();
@@ -2798,6 +3138,335 @@ mod tests {
         assert_eq!(audio_frames_for_dt(-1.0, 48_000), 0);
         assert_eq!(audio_frames_for_dt(f32::NAN, 48_000), 0);
         assert_eq!(audio_frames_for_dt(f32::INFINITY, 48_000), 0);
+    }
+
+    /// Synthetic two-body physics scene: a static ground cuboid
+    /// (node 0 at y=-2, `half_y=1`, so its top face is y=-1) and a
+    /// dynamic ball (node 1 at y=3, radius 0.5, so it must settle
+    /// centred at y=-0.5).
+    fn physics_test_scene() -> CanonicalScene {
+        let node = |name: &str, translation: [f32; 3]| NodeData {
+            name: name.to_owned(),
+            translation,
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+            mesh: None,
+            skin: None,
+            children: Vec::new(),
+        };
+        CanonicalScene {
+            name: "physics-test".to_owned(),
+            nodes: vec![
+                node("ground", [0.0, -2.0, 0.0]),
+                node("ball", [0.0, 3.0, 0.0]),
+            ],
+            bodies: vec![
+                BodyDef {
+                    node: 0,
+                    kind: BodyKindData::Static,
+                    shape: ShapeData::Cuboid {
+                        half_extents: [10.0, 1.0, 10.0],
+                    },
+                    ccd: false,
+                },
+                BodyDef {
+                    node: 1,
+                    kind: BodyKindData::Dynamic,
+                    shape: ShapeData::Ball { radius: 0.5 },
+                    ccd: false,
+                },
+            ],
+            ..CanonicalScene::default()
+        }
+    }
+
+    fn physics_transform(rp: &RuntimePhysics, node: usize) -> Transform3 {
+        let (entity, _) = rp.bodies[&node];
+        rp.world
+            .get::<Transform3>(entity)
+            .copied()
+            .expect("body entity must carry a Transform3")
+    }
+
+    #[test]
+    fn build_runtime_physics_empty_bodies_is_none() {
+        let scene = CanonicalScene::default();
+        assert!(
+            build_runtime_physics(&scene)
+                .expect("empty builds")
+                .is_none()
+        );
+        let scene = physics_test_scene();
+        let mut scene = scene;
+        scene.bodies.clear();
+        assert!(
+            build_runtime_physics(&scene)
+                .expect("cleared builds")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn build_runtime_physics_rejects_oob_node_and_bad_shapes() {
+        let mut scene = physics_test_scene();
+        scene.bodies = vec![BodyDef {
+            node: 99,
+            kind: BodyKindData::Dynamic,
+            shape: ShapeData::Ball { radius: 0.5 },
+            ccd: false,
+        }];
+        let error = build_runtime_physics(&scene)
+            .err()
+            .expect("OOB node must Err");
+        assert_eq!(error, "body 0 references missing node 99");
+
+        scene.bodies = vec![BodyDef {
+            node: 1,
+            kind: BodyKindData::Dynamic,
+            shape: ShapeData::Ball { radius: 0.0 },
+            ccd: false,
+        }];
+        let error = build_runtime_physics(&scene)
+            .err()
+            .expect("zero radius must Err");
+        assert!(error.contains("radius"), "error: {error}");
+
+        scene.bodies = vec![BodyDef {
+            node: 0,
+            kind: BodyKindData::Static,
+            shape: ShapeData::Cuboid {
+                half_extents: [1.0, 0.0, 1.0],
+            },
+            ccd: false,
+        }];
+        let error = build_runtime_physics(&scene)
+            .err()
+            .expect("zero half extent must Err");
+        assert!(error.contains("half_extents"), "error: {error}");
+    }
+
+    #[test]
+    fn runtime_physics_ball_settles_on_ground() {
+        let scene = physics_test_scene();
+        let mut rp = build_runtime_physics(&scene)
+            .expect("two-body scene builds")
+            .expect("bodies present");
+        assert_eq!(rp.bodies.len(), 2);
+        // 120 fixed steps = 2 simulated seconds: the ball drops
+        // 3.5 m and must come to rest on the ground top (y=-1)
+        // with radius 0.5 -> centre y=-0.5.
+        for _ in 0..120 {
+            step_runtime_physics(&mut rp, dabi_physics::FIXED_DT);
+        }
+        let transform = physics_transform(&rp, 1);
+        eprintln!(
+            "measured settled ball centre: x={} y={} z={}",
+            transform.translation.x, transform.translation.y, transform.translation.z
+        );
+        assert_f32_near(transform.translation.y, -0.5, 0.06, "settled ball centre y");
+        assert_f32_near(transform.translation.x, 0.0, 0.06, "settled ball centre x");
+        assert_f32_near(transform.translation.z, 0.0, 0.06, "settled ball centre z");
+    }
+
+    #[test]
+    fn runtime_physics_is_deterministic_and_step_clamps() {
+        let scene = physics_test_scene();
+        let mut first = build_runtime_physics(&scene)
+            .expect("builds")
+            .expect("bodies present");
+        let mut second = build_runtime_physics(&scene)
+            .expect("builds")
+            .expect("bodies present");
+        for _ in 0..120 {
+            step_runtime_physics(&mut first, dabi_physics::FIXED_DT);
+            step_runtime_physics(&mut second, dabi_physics::FIXED_DT);
+        }
+        let a = physics_transform(&first, 1);
+        let b = physics_transform(&second, 1);
+        assert_eq!(
+            a.translation.to_array().map(f32::to_bits),
+            b.translation.to_array().map(f32::to_bits),
+            "identical inputs must settle bit-identically (same-host determinism)"
+        );
+        assert_eq!(
+            a.rotation.to_array().map(f32::to_bits),
+            b.rotation.to_array().map(f32::to_bits),
+            "identical inputs must settle bit-identically (rotation)"
+        );
+
+        // One huge dt is clamped + capped at 5 fixed steps: exactly
+        // the pose of five explicit fixed steps on a fresh build.
+        let mut capped = build_runtime_physics(&scene)
+            .expect("builds")
+            .expect("bodies present");
+        step_runtime_physics(&mut capped, 10.0);
+        let mut five = build_runtime_physics(&scene)
+            .expect("builds")
+            .expect("bodies present");
+        for _ in 0..5 {
+            step_runtime_physics(&mut five, dabi_physics::FIXED_DT);
+        }
+        let capped_t = physics_transform(&capped, 1);
+        let five_t = physics_transform(&five, 1);
+        assert_eq!(
+            capped_t.translation.to_array().map(f32::to_bits),
+            five_t.translation.to_array().map(f32::to_bits),
+            "dt=10.0 must clamp/cap to exactly 5 fixed steps"
+        );
+
+        // Non-finite dt contributes nothing (pose untouched).
+        let mut fresh = build_runtime_physics(&scene)
+            .expect("builds")
+            .expect("bodies present");
+        step_runtime_physics(&mut fresh, f32::NAN);
+        assert_f32_near(
+            physics_transform(&fresh, 1).translation.y,
+            3.0,
+            1e-6,
+            "NaN dt leaves the ball at its spawn pose",
+        );
+    }
+
+    #[test]
+    fn runtime_mesh_draws_physics_override_moves_only_body_node() {
+        let loaded =
+            load_scene_any(&box_animated_glb_path()).expect("real BoxAnimated.glb must load");
+        let playback = PlaybackState {
+            playing: false,
+            time: 0.0,
+            clip_index: 0,
+        };
+        let orbit = OrbitState::default();
+        let baseline = runtime_mesh_draws(&loaded.scene, &loaded, &playback, &orbit, 1.0, None);
+        assert_eq!(baseline.len(), 2);
+        let body_node = baseline[0].node_index.expect("first draw has a node");
+        let mut worlds = HashMap::new();
+        worlds.insert(body_node, Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0)));
+        let overridden = runtime_mesh_draws(
+            &loaded.scene,
+            &loaded,
+            &playback,
+            &orbit,
+            1.0,
+            Some(&worlds),
+        );
+        assert_eq!(overridden.len(), 2);
+        // The body node's world is replaced verbatim: its origin
+        // now sits exactly 5 m along +X from the posed origin.
+        assert_eq!(overridden[0].world, worlds[&body_node]);
+        let posed_origin = baseline[0].world.transform_point3(Vec3::ZERO);
+        let physics_origin = overridden[0].world.transform_point3(Vec3::ZERO);
+        assert_f32_near(
+            (physics_origin - posed_origin).x,
+            5.0,
+            1e-5,
+            "override origin offset x",
+        );
+        assert_f32_near(
+            (physics_origin - posed_origin).y,
+            0.0,
+            1e-5,
+            "override origin offset y",
+        );
+        // The MVP also moves the transformed origin point (the
+        // union fit changes with the overridden bounds, so the
+        // screen offset is not a bare 5 m — it must differ).
+        let base_ndc = project_ndc(baseline[0].mvp, [0.0, 0.0, 0.0]);
+        let over_ndc = project_ndc(overridden[0].mvp, [0.0, 0.0, 0.0]);
+        assert_ne!(over_ndc.to_array(), base_ndc.to_array());
+        // The other mesh node keeps its posed world exactly.
+        assert_eq!(overridden[1].world, baseline[1].world);
+        assert_eq!(overridden[1].node_index, baseline[1].node_index);
+    }
+
+    #[test]
+    fn runtime_mesh_draws_physics_override_keeps_skin_reference_posed() {
+        // Skin algebra (editor PIE precedent): vertices compose as
+        // fit · override · skin with skin = posed⁻¹ · joint · IBM,
+        // so the rigid delta override·posed⁻¹ moves skinned
+        // vertices. Normalizing by the override would cancel the
+        // delta exactly. Lock that in: skin matrices are unchanged
+        // by the override while the draw world (and hence MVP)
+        // carries the simulated pose.
+        let loaded = load_scene_any(&fox_glb_path()).expect("real Fox.glb must load");
+        let playback = PlaybackState {
+            playing: false,
+            time: 0.0,
+            clip_index: 0,
+        };
+        let orbit = OrbitState::default();
+        let baseline = runtime_mesh_draws(&loaded.scene, &loaded, &playback, &orbit, 1.0, None);
+        assert_eq!(baseline.len(), 1);
+        let baseline_skin = baseline[0].skin.clone().expect("Fox draw is skinned");
+        let node = baseline[0].node_index.expect("Fox draw has a node");
+        let mut worlds = HashMap::new();
+        worlds.insert(node, Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0)));
+        let overridden = runtime_mesh_draws(
+            &loaded.scene,
+            &loaded,
+            &playback,
+            &orbit,
+            1.0,
+            Some(&worlds),
+        );
+        assert_eq!(overridden[0].world, worlds[&node]);
+        assert_eq!(
+            overridden[0].skin.as_deref(),
+            Some(baseline_skin.as_slice()),
+            "skin normalization reference stays the posed world"
+        );
+        assert_ne!(overridden[0].mvp, baseline[0].mvp);
+    }
+
+    #[test]
+    fn headless_smoke_with_bodies_reports_count_or_no_adapter() {
+        // Synthetic .dabiscene with one authored body (the real Box
+        // mesh/node plus a static cuboid body on its mesh node):
+        // Ok-or-NoAdapter pattern like the other smoke tests, plus
+        // bodies=1 in the summary.
+        let loaded = load_scene_any(&box_glb_path()).expect("real Box.glb must load");
+        let mesh_node = loaded
+            .scene
+            .nodes
+            .iter()
+            .position(|node| node.mesh == Some(loaded.mesh_index))
+            .expect("Box mesh node");
+        let mut scene = loaded.scene.clone();
+        scene.bodies.push(BodyDef {
+            node: mesh_node,
+            kind: BodyKindData::Static,
+            shape: ShapeData::Cuboid {
+                half_extents: [0.5, 0.5, 0.5],
+            },
+            ccd: false,
+        });
+        let temp = TempDir::new("dabiscene_bodies");
+        let path = temp.path.join("BoxBodies.dabiscene");
+        dabi_scene::save_scene(&path, &scene).expect("scene with bodies must save");
+
+        match run_headless_smoke(&path) {
+            Ok(summary) => {
+                assert!(summary.starts_with("runtime-smoke:"), "summary: {summary}");
+                assert_eq!(count_after(&summary, "bodies="), 1, "summary: {summary}");
+                assert!(
+                    count_after(&summary, "viewport_nonclear=") > 0,
+                    "Box must render non-clear pixels: {summary}"
+                );
+            }
+            Err(error) => {
+                let lower = error.to_lowercase();
+                if lower.contains("adapter")
+                    || lower.contains("noadapter")
+                    || lower.contains("device")
+                {
+                    eprintln!("skipping bodies smoke GPU assertions: {error}");
+                } else {
+                    panic!(
+                        "unexpected bodies smoke failure (expected only no-adapter on GPU-less hosts): {error}"
+                    );
+                }
+            }
+        }
     }
 
     /// Manual device test (never in default runs): opens the real

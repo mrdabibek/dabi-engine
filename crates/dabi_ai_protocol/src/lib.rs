@@ -24,6 +24,11 @@
 //!   `dabi_commands::CommandJournal` transaction. The host executes
 //!   approved tools and reports the outcome back through
 //!   [`ToolProposal::mark_executed`]/[`ToolProposal::mark_failed`].
+//!   The generic multi-turn host loop ([`AiRunner`], `runner`
+//!   module) drives a provider ⇄ [`ToolExecutor`] pair under
+//!   [`ApprovalPolicy`]/[`RunnerLimits`] gates; it computes no
+//!   plans/diffs itself (staging is bookkeeping only there) and
+//!   editor wiring is a later slice.
 //! - No editor UI, no streaming transport: [`AiEvent`] is the event
 //!   vocabulary a future transport would carry; this slice defines
 //!   the types only.
@@ -1336,6 +1341,15 @@ pub mod provider;
 /// root when the `provider-ureq` feature is enabled.
 #[cfg(feature = "provider-ureq")]
 pub use provider::OpenAiCompatibleProvider;
+
+/// Generic multi-turn host loop (spec §10.5): [`AiRunner`] drives a
+/// provider ⇄ [`ToolExecutor`] pair under approval-policy and
+/// budget gates. See the module docs for event ownership, budget
+/// semantics, and the v1 assistant-echo limitation.
+pub mod runner;
+
+/// [`runner::AiRunner`], re-exported at the crate root.
+pub use runner::{AiRunner, RunnerLimits, RunnerOutcome, ToolExecutor};
 
 /// Provider contract (spec §10.1). The shipped implementation is
 /// [`OpenAiCompatibleProvider`] behind the `provider-ureq` feature.

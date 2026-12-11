@@ -1121,6 +1121,7 @@ pub fn starter_scene() -> dabi_asset_types::CanonicalScene {
         animations: Vec::new(),
         skins: Vec::new(),
         audios: Vec::new(),
+        bodies: Vec::new(),
     }
 }
 

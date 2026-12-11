@@ -1,0 +1,455 @@
+//! Generic multi-turn host loop ([`AiRunner`], spec §10.5): drives
+//! one [`AiProvider`](super::AiProvider) and one [`ToolExecutor`]
+//! back and forth until the model stops proposing tools, a budget
+//! gate trips, or the run is cancelled. This module is the reusable
+//! host loop with no editor coupling: the host supplies the
+//! provider, the executor closure/object that actually runs tools,
+//! the [`ApprovalPolicy`](super::ApprovalPolicy), and the
+//! [`RunnerLimits`]; editor wiring is a later slice.
+//!
+//! # Event ownership
+//!
+//! The provider emits [`AiEvent::ToolProposed`](super::AiEvent::ToolProposed)
+//! for each call it returns (provider v1 emits only that variant).
+//! The runner collects those calls during `provider.run` **and
+//! forwards each `ToolProposed` to the host sink exactly once, at
+//! collection time** — it never re-emits `ToolProposed` afterwards.
+//! All other provider events are forwarded to the host sink
+//! unchanged. The runner emits, as the transitions happen:
+//! `ToolStaged`, `ToolApproved`, `ToolRejected`, and `ToolExecuted`
+//! (the last also for a failed execution, where `result.ok` is
+//! `false`). The runner does **not** emit `RunStarted`/`RunFinished`:
+//! run lifecycle and final accounting remain the host's, and on
+//! [`RunnerOutcome::Completed`] the host emits `RunFinished` with
+//! the outcome's usage. Cancellation emits nothing extra.
+//!
+//! # Approval (v1: policy only)
+//!
+//! Approval sources in v1 are exactly the
+//! [`ApprovalPolicy`](super::ApprovalPolicy) flags via
+//! [`ToolProposal::auto_approve`](super::ToolProposal::auto_approve):
+//! a proposal the policy auto-approves is approved silently and
+//! executed. A proposal the policy does not auto-approve (stage
+//! consent off, or any risk above [`ToolRisk::StageOnly`](super::ToolRisk::StageOnly))
+//! is **rejected**: the executor is not called,
+//! [`AiEvent::ToolRejected`](super::AiEvent::ToolRejected) is
+//! emitted, and a tool result
+//! `{ok: false, output: {"error": "approval required"}}` is fed
+//! back to the model as a tool message so it can adapt; the host
+//! may approve out-of-band and start a fresh run. Rejection does
+//! not abort the run and does not stop other calls in the round.
+//! There is no interactive approval callback in v1.
+//!
+//! # Staging bookkeeping
+//!
+//! Each validated call is run through the
+//! [`ToolProposal`](super::ToolProposal) state machine
+//! (propose → stage → approve/reject → execute/fail) and the
+//! corresponding events. This `stage()` step is pure bookkeeping:
+//! the generic loop owns no journal, so proposals are constructed
+//! against `WorldRevision(0)` and **no plan/diff computation
+//! happens here**. For stage-only tools the executor's `execute`
+//! produces the plan (per its output schema); stale-revision
+//! checks against a real journal are the executor's job. The
+//! proposal objects themselves are internal to the loop and are
+//! not returned to the host.
+//!
+//! # Executor outcomes
+//!
+//! - `Ok(result)` with `result.call_id` matching the call (checked
+//!   by [`ToolProposal::mark_executed`](super::ToolProposal::mark_executed)):
+//!   the proposal is marked executed — including when `result.ok`
+//!   is `false`, which is an in-band tool failure, not a runner
+//!   failure — `ToolExecuted` is emitted, and the result JSON is
+//!   fed back as a tool message.
+//! - `Ok(result)` with a mismatched `call_id`: the executor broke
+//!   its contract; [`ProtocolError::CallIdMismatch`](super::ProtocolError::CallIdMismatch)
+//!   propagates and aborts the run.
+//! - `Err(ProtocolError::Cancelled)`: the whole run stops with
+//!   [`RunnerOutcome::Cancelled`].
+//! - Any other `Err`: the proposal is marked failed, a synthetic
+//!   `{ok: false, error}` tool result is emitted via
+//!   `ToolExecuted` and fed back as a tool message, and the run
+//!   continues with the remaining calls. Executor errors are tool
+//!   failures, not run failures.
+//!
+//! # Provider outcomes
+//!
+//! `Err(ProtocolError::Cancelled)` from the provider maps to
+//! [`RunnerOutcome::Cancelled`]; any other provider error
+//! propagates as `Err`. A provider round with zero proposed calls
+//! completes the run ([`RunnerOutcome::Completed`]).
+//! Cancellation is otherwise checked at the top of each iteration:
+//! proposals from a round that already returned are still processed
+//! (and approved tools executed) before a cancellation requested
+//! during that provider call is honoured at the next iteration top.
+//!
+//! # Budgets
+//!
+//! [`RunnerLimits`] gates, checked in this order at the top of
+//! every iteration (before the next provider call):
+//!
+//! 1. cancellation → [`RunnerOutcome::Cancelled`],
+//! 2. `iterations >= max_iterations` →
+//!    [`RunnerOutcome::BudgetExhausted`] with reason `"iterations"`
+//!    (`max_iterations: 0` exhausts before any provider call),
+//! 3. accumulated prompt+completion tokens exceeding a non-zero
+//!    `max_total_tokens` → `BudgetExhausted` with reason
+//!    `"max_total_tokens"`.
+//!
+//! The token gate only refuses the *next* provider call: a round
+//! that exceeds the token budget still has its proposed tools
+//! processed, and a final round with zero proposals still completes
+//! even if it pushed usage over the limit. The per-round call gate
+//! (`max_tool_calls`) is checked before processing each proposed
+//! call in order: the first call that would exceed it stops the
+//! run with `BudgetExhausted` reason `"tool_calls"` — results of
+//! calls already executed in that round stand (partial progress is
+//! documented behaviour, not rolled back). The counter includes
+//! rejected and failed calls (they were processed). A run whose
+//! provider proposes no calls completes regardless of a zero
+//! `max_tool_calls`.
+//!
+//! Usage is accumulated across rounds: prompt tokens, completion
+//! tokens, and tool calls are summed (saturating); the estimated
+//! cost is `Some(sum)` when at least one round reported a cost and
+//! `None` only when no round did (pricing is never invented for
+//! rounds that omitted it).
+//! [`RunnerOutcome::BudgetExhausted`] and
+//! [`RunnerOutcome::Cancelled`] carry no usage in v1 (their shape
+//! is fixed); only `Completed` reports the accumulated totals.
+//!
+//! # Request refresh and the assistant-echo limitation
+//!
+//! Before every provider round the runner replaces
+//! `req.tools` with the runner catalog's specs (cloned, sorted by
+//! name), so a stale caller-supplied tool list cannot leak into a
+//! later round. After processing calls, the runner appends, per
+//! call, a synthesised assistant message
+//! `called <tool>(<arguments JSON>)` followed by a tool message
+//! carrying the result JSON.
+//!
+//! **v1 limitation:** the provider trait returns only a
+//! [`UsageReport`](super::UsageReport); proposed calls arrive as
+//! events and the provider's raw assistant message (including any
+//! real `tool_calls` structure OpenAI-style APIs expect echoed
+//! before tool results) is discarded by the adapter. The
+//! synthesised assistant echo above is therefore an approximation:
+//! tolerant OpenAI-compatible servers accept the fed-back tool
+//! messages, strict ones may error. Faithful assistant-echo
+//! fidelity is provider-adapter work (a future provider API
+//! extension to surface the raw assistant turn); the loop itself
+//! is provider-agnostic and is proven against the stub providers
+//! in `tests/runner_loop.rs` plus the feature-gated loopback
+//! end-to-end test there.
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    AiEvent, AiProvider, AiRunRequest, ApprovalPolicy, CallLimits, CancellationToken, ChatMessage,
+    ChatRole, ProtocolError, ToolCall, ToolCatalog, ToolProposal, ToolResult, ToolSpec,
+    UsageReport, WorldRevision,
+};
+
+/// Budgets for one [`AiRunner::run`] invocation. `max_iterations: 0`
+/// exhausts before the first provider call; `max_total_tokens: 0`
+/// means unlimited (the default), because some hosts/providers do
+/// not account tokens and a zero budget must never silently block
+/// every run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerLimits {
+    /// Maximum provider rounds per run (default 8).
+    pub max_iterations: usize,
+    /// Maximum proposed calls processed per run, including
+    /// rejected/failed ones (default 32).
+    pub max_tool_calls: usize,
+    /// Maximum accumulated prompt+completion tokens; checked at
+    /// the top of each iteration after the first round (see the
+    /// module docs for the exact gate). `0` = unlimited (default).
+    pub max_total_tokens: u64,
+}
+
+impl Default for RunnerLimits {
+    fn default() -> Self {
+        Self {
+            max_iterations: 8,
+            max_tool_calls: 32,
+            max_total_tokens: 0,
+        }
+    }
+}
+
+/// How an [`AiRunner::run`] invocation ended without a propagating
+/// error. `Err(ProtocolError)` from `run` is reserved for
+/// validation failures (unknown tool, oversize/invalid arguments),
+/// provider failures other than cancellation, executor contract
+/// violations (call-id mismatch), and proposal state-machine
+/// failures — see the module docs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RunnerOutcome {
+    /// The provider proposed no tools in its final round. `usage`
+    /// is the sum across all rounds (see the module docs for the
+    /// cost rule). The host emits `RunFinished` with this usage;
+    /// the runner emits nothing extra.
+    Completed {
+        /// Accumulated usage across every provider round.
+        usage: UsageReport,
+    },
+    /// A [`RunnerLimits`] gate tripped. `reason` is exactly one of
+    /// `"iterations"`, `"tool_calls"`, or `"max_total_tokens"`.
+    /// Work already executed stands (partial progress).
+    BudgetExhausted {
+        /// Which gate tripped (see the variant docs).
+        reason: String,
+    },
+    /// Cancellation was requested via the
+    /// [`CancellationToken`](super::CancellationToken) (checked at
+    /// each iteration top) or reported by the provider/executor as
+    /// [`ProtocolError::Cancelled`]. Nothing extra is emitted.
+    Cancelled,
+}
+
+/// Host operation that actually runs one approved tool call. The
+/// executor maps the tool name to a host operation and owns every
+/// real-world concern of execution (staging plans, journal
+/// revisions, real diffs); the runner only controls *whether* a
+/// call reaches the executor and feeds the outcome back.
+///
+/// The returned [`ToolResult`] must carry
+/// `call_id == call.id` (a mismatch aborts the run with
+/// [`ProtocolError::CallIdMismatch`]). See the module docs for how
+/// `Ok`/`Err` outcomes are treated.
+pub trait ToolExecutor {
+    /// Execute one approved `call` (whose registered [`ToolSpec`]
+    /// is `spec`).
+    fn execute(&mut self, call: &ToolCall, spec: &ToolSpec) -> Result<ToolResult, ProtocolError>;
+}
+
+/// Generic multi-turn host loop over an owned [`ToolCatalog`]:
+/// provider ⇄ executor with policy and budget gates. One
+/// `AiRunner` owns one catalog and may be reused across runs; the
+/// catalog is re-offered to the provider on every round (see the
+/// module docs).
+#[derive(Clone, Debug)]
+pub struct AiRunner {
+    catalog: ToolCatalog,
+}
+
+impl AiRunner {
+    /// A runner over `catalog`. The runner owns the catalog and
+    /// refreshes `req.tools` from it before every provider round.
+    #[must_use]
+    pub fn new(catalog: ToolCatalog) -> Self {
+        Self { catalog }
+    }
+
+    /// Drive `provider` ⇄ `executor` until completion, budget
+    /// exhaustion, or cancellation (module docs give the exact
+    /// semantics, event ownership, and budget gates).
+    ///
+    /// `req` is consumed and mutated (tools refreshed, assistant
+    /// echoes and tool results appended) but not returned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        &mut self,
+        provider: &mut dyn AiProvider,
+        executor: &mut dyn ToolExecutor,
+        mut req: AiRunRequest,
+        policy: &ApprovalPolicy,
+        limits: &RunnerLimits,
+        cancel: &CancellationToken,
+        events: &mut dyn FnMut(AiEvent),
+    ) -> Result<RunnerOutcome, ProtocolError> {
+        let call_limits = CallLimits::default();
+        let mut iterations: usize = 0;
+        let mut tool_calls_made: usize = 0;
+        let mut accumulated = UsageReport::default();
+
+        loop {
+            // Budget/cancellation gates, in documented order.
+            if cancel.is_cancelled() {
+                return Ok(RunnerOutcome::Cancelled);
+            }
+            if iterations >= limits.max_iterations {
+                return Ok(RunnerOutcome::BudgetExhausted {
+                    reason: "iterations".to_owned(),
+                });
+            }
+            if limits.max_total_tokens > 0
+                && accumulated
+                    .prompt_tokens
+                    .saturating_add(accumulated.completion_tokens)
+                    > limits.max_total_tokens
+            {
+                return Ok(RunnerOutcome::BudgetExhausted {
+                    reason: "max_total_tokens".to_owned(),
+                });
+            }
+
+            req.tools = self.catalog.list().into_iter().cloned().collect();
+            iterations += 1;
+
+            let mut proposed: Vec<ToolCall> = Vec::new();
+            let usage_result = {
+                let mut collect = |event: AiEvent| match event {
+                    AiEvent::ToolProposed { call } => {
+                        events(AiEvent::ToolProposed { call: call.clone() });
+                        proposed.push(call);
+                    }
+                    other => events(other),
+                };
+                provider.run(&req, cancel, &mut collect)
+            };
+            let usage = match usage_result {
+                Ok(usage) => usage,
+                Err(ProtocolError::Cancelled) => return Ok(RunnerOutcome::Cancelled),
+                Err(error) => return Err(error),
+            };
+            accumulate_usage(&mut accumulated, usage);
+
+            if proposed.is_empty() {
+                return Ok(RunnerOutcome::Completed { usage: accumulated });
+            }
+
+            for call in proposed {
+                if tool_calls_made >= limits.max_tool_calls {
+                    return Ok(RunnerOutcome::BudgetExhausted {
+                        reason: "tool_calls".to_owned(),
+                    });
+                }
+                // Catalog validation (unknown tool / non-object or
+                // oversize arguments) runs BEFORE approval and
+                // execution; failures abort the whole run.
+                self.catalog.validate_call(&call, &call_limits)?;
+                tool_calls_made += 1;
+
+                if let CallProcessed::Cancelled =
+                    self.process_call(&call, &mut req, executor, *policy, events)?
+                {
+                    return Ok(RunnerOutcome::Cancelled);
+                }
+            }
+        }
+    }
+
+    /// Stage → approve-or-reject → execute-or-fail for one
+    /// already-validated call, emitting the transition events and
+    /// appending the feedback messages to `req` (see the module
+    /// docs). Returns [`CallProcessed::Cancelled`] only when the
+    /// executor itself reported cancellation.
+    fn process_call(
+        &self,
+        call: &ToolCall,
+        req: &mut AiRunRequest,
+        executor: &mut dyn ToolExecutor,
+        policy: ApprovalPolicy,
+        events: &mut dyn FnMut(AiEvent),
+    ) -> Result<CallProcessed, ProtocolError> {
+        let Some(spec) = self.catalog.get(&call.tool) else {
+            return Err(ProtocolError::UnknownTool(call.tool.clone()));
+        };
+        let mut proposal = ToolProposal::new(call.clone(), spec, WorldRevision(0), req.run_id);
+        proposal.stage()?;
+        events(AiEvent::ToolStaged {
+            call_id: call.id.clone(),
+        });
+
+        if proposal.auto_approve(&policy) {
+            proposal.approve(&policy)?;
+            events(AiEvent::ToolApproved {
+                call_id: call.id.clone(),
+            });
+        } else {
+            proposal.reject()?;
+            events(AiEvent::ToolRejected {
+                call_id: call.id.clone(),
+            });
+            let result = ToolResult {
+                call_id: call.id.clone(),
+                ok: false,
+                output: serde_json::json!({"error": "approval required"}),
+                error: Some("approval required".to_owned()),
+            };
+            push_feedback(req, call, &result);
+            return Ok(CallProcessed::Done);
+        }
+
+        match executor.execute(call, spec) {
+            Ok(result) => {
+                proposal.mark_executed(&result)?;
+                events(AiEvent::ToolExecuted {
+                    result: result.clone(),
+                });
+                push_feedback(req, call, &result);
+                Ok(CallProcessed::Done)
+            }
+            Err(ProtocolError::Cancelled) => Ok(CallProcessed::Cancelled),
+            Err(error) => {
+                let message = error.to_string();
+                proposal.mark_failed(&message)?;
+                let result = ToolResult {
+                    call_id: call.id.clone(),
+                    ok: false,
+                    output: serde_json::json!({"error": message.clone()}),
+                    error: Some(message),
+                };
+                events(AiEvent::ToolExecuted {
+                    result: result.clone(),
+                });
+                push_feedback(req, call, &result);
+                Ok(CallProcessed::Done)
+            }
+        }
+    }
+}
+
+/// Disposition of one processed call (see
+/// [`AiRunner::process_call`]).
+enum CallProcessed {
+    /// Feedback was appended; the run continues with the next call.
+    Done,
+    /// The executor reported cancellation; the run stops.
+    Cancelled,
+}
+
+/// Fold one provider round's `usage` into `accumulated`: token and
+/// call counts saturate-add; cost sums only reported costs and
+/// stays `None` when no round reported one.
+fn accumulate_usage(accumulated: &mut UsageReport, usage: UsageReport) {
+    accumulated.prompt_tokens = accumulated
+        .prompt_tokens
+        .saturating_add(usage.prompt_tokens);
+    accumulated.completion_tokens = accumulated
+        .completion_tokens
+        .saturating_add(usage.completion_tokens);
+    accumulated.tool_calls = accumulated.tool_calls.saturating_add(usage.tool_calls);
+    accumulated.estimated_cost_usd =
+        match (accumulated.estimated_cost_usd, usage.estimated_cost_usd) {
+            (Some(total), Some(round)) => Some(total + round),
+            (Some(total), None) => Some(total),
+            (None, round) => round,
+        };
+}
+
+/// Append the synthesised assistant echo and the tool message for
+/// one processed call (see the module docs for why the echo is an
+/// approximation in v1).
+fn push_feedback(req: &mut AiRunRequest, call: &ToolCall, result: &ToolResult) {
+    req.messages.push(ChatMessage {
+        role: ChatRole::Assistant,
+        content: format!("called {}({})", call.tool, call.arguments),
+    });
+    req.messages.push(ChatMessage {
+        role: ChatRole::Tool,
+        content: result_json(result),
+    });
+}
+
+/// Serialize a tool result for the tool message. A serialization
+/// failure (not reachable for well-formed `ToolResult` values,
+/// whose payloads are JSON values) degrades to a static error
+/// object rather than aborting the run.
+fn result_json(result: &ToolResult) -> String {
+    serde_json::to_string(result)
+        .unwrap_or_else(|_| "{\"error\":\"result serialization failed\"}".to_owned())
+}

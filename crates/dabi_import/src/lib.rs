@@ -625,6 +625,7 @@ fn import_from_json(
         animations,
         skins,
         audios: Vec::new(),
+        bodies: Vec::new(),
     };
     let report = ImportReport {
         mesh_count: scene.mesh_count(),

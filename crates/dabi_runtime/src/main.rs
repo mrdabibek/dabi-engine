@@ -3,7 +3,10 @@
 //! Modes:
 //! - `<scene-path> [--clip <idx>]`: windowed player on
 //!   `dabi_platform::run_windowed_full` — playback advances first
-//!   each frame (the pose drawn THIS frame, no lag), WASD/arrows
+//!   each frame (the pose drawn THIS frame, no lag), canonical-body
+//!   physics (when the scene authors any) steps by the same frame
+//!   dt before draws and overrides body mesh nodes' worlds,
+//!   WASD/arrows
 //!   orbit, `Space` pauses/resumes, `R` resets the view, drawing
 //!   that frame's posed (and, for skinned meshes, GPU-skinned)
 //!   mesh nodes directly into the surface via
@@ -33,8 +36,13 @@
 //! launched during development/testing (per task rule); a
 //! user-desktop run is the pending proof step.
 //!
-//! V1 limitations (documented, not stubbed): no UI panels or
-//! physics — animation playback plus keyboard orbit plus the
+//! V1 limitations (documented, not stubbed): no UI panels;
+//! physics is canonical ball/cuboid node bodies only (no joints
+//! or character controller in the runtime loop, no editor PIE
+//! mesh-derived proxies) and an invalid body definition is a
+//! fatal startup error (printed, exit 1 — invalid scene data
+//! never silently plays without physics) — animation playback
+//! plus keyboard orbit plus the
 //! looped first audio clip (windowed only; first clip only, no
 //! volume/mute UI, no resampling — a device whose rate/channels
 //! differ from the clip plays silent), through the fixed
@@ -44,9 +52,10 @@
 //! `OffscreenRenderer` is deliberately not cached here: that type
 //! builds pipelines for the offscreen format only, while the
 //! windowed draw needs the surface format (which the free draw
-//! functions take per call). Repaint is busy while playing and
-//! event-driven while paused (translated input events request a
-//! redraw, so a held key advances on OS key repeats).
+//! functions take per call). Repaint is busy while playing,
+//! physics-active, or audio-present and event-driven otherwise
+//! (translated input events request a redraw, so a held key
+//! advances on OS key repeats).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

@@ -50,6 +50,11 @@ dabi_input = { path = "../dabi_input", features = ["winit"] }
 # one (offline mixer only); the sink-open failure/rate-mismatch
 # fallback is a silent `NullSink` (see `open_audio_sink` in lib.rs).
 dabi_audio = { path = "../dabi_audio", features = ["cpal"] }
+# Tier 6 -> Tier 1 (`dabi_ecs`) + Tier 3 (`dabi_physics`): canonical
+# scene bodies (`scene.bodies`) build an isolated ECS+physics runtime
+# world stepped by the player loop (see `RuntimePhysics` in lib.rs).
+dabi_ecs = { path = "../dabi_ecs" }
+dabi_physics = { path = "../dabi_physics" }
 serde_json.workspace = true
 wgpu.workspace = true
 winit.workspace = true
