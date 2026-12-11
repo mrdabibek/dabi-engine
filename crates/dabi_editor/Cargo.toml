@@ -21,6 +21,9 @@ dabi_import = { path = "../dabi_import" }
 dabi_scene = { path = "../dabi_scene" }
 dabi_render = { path = "../dabi_render" }
 dabi_asset_types = { path = "../dabi_asset_types" }
+# Tier 6 -> Tier 3 (`dabi_anim`): animation sampler/pose/skin-matrix
+# math extracted from this crate's lib (editor viewport consumes it).
+dabi_anim = { path = "../dabi_anim" }
 dabi_math = { path = "../dabi_math" }
 dabi_input = { path = "../dabi_input", features = ["winit"] }
 wgpu.workspace = true

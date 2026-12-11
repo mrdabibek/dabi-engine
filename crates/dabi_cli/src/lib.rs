@@ -39,7 +39,8 @@ Dabi Engine command-line tools (spec section 11).
 
 Commands:
   doctor             Report environment prerequisites: rustc, cargo,
-                     Blender, GPU adapters, git, Android SDK, project
+                     Blender, GPU adapters, git, Android SDK, Android
+                     target, Java, project
   inspect <path>     Import an asset (glb/gltf/fbx/obj) and print a
                      summary: meshes, nodes, vertices, triangles,
                      materials, textures, animations, skins, diagnostics
@@ -110,7 +111,7 @@ pub struct Check {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct DoctorReport {
     /// Checks in probe order: `rustc`, `cargo`, `blender`, `gpu`,
-    /// `git`, `android-sdk`, `project`.
+    /// `git`, `android-sdk`, `android-target`, `java`, `project`.
     pub checks: Vec<Check>,
 }
 
@@ -198,6 +199,8 @@ pub fn run_doctor(project: Option<&Path>) -> DoctorReport {
             check_gpu(),
             tool_check("git", "git", "install git: https://git-scm.com/downloads"),
             check_android_sdk(),
+            check_android_target(),
+            check_java(),
             project_check(project, &cwd),
         ],
     }
@@ -234,8 +237,14 @@ fn probe_version_line(program: &Path, args: &[&str]) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    first_non_empty_line(&stdout)
+}
+
+/// First non-empty, trimmed line of `text`, if any. Pure helper shared
+/// by the version probes (stdout and, for `java`, stderr).
+fn first_non_empty_line(text: &str) -> Option<String> {
+    text.lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(ToOwned::to_owned)
@@ -338,54 +347,309 @@ fn check_gpu() -> Check {
     }
 }
 
-/// Android SDK check over injected `(variable name, value)`
-/// candidates: `ok` when a set variable points at an existing
-/// directory, `warn` otherwise. Pure over the filesystem `is_dir`
-/// tests so it is unit-testable without touching the environment.
-fn android_check(candidates: &[(&'static str, Option<PathBuf>)]) -> Check {
-    for (name, value) in candidates {
-        if let Some(path) = value
-            && path.is_dir()
-        {
-            return Check {
-                name: "android-sdk".to_owned(),
-                status: CheckStatus::Ok,
-                detail: format!("{name}={}", path.display()),
-                remediation: None,
-            };
+/// Candidate Android SDK roots in probe order: `$ANDROID_HOME`,
+/// `$ANDROID_SDK_ROOT`, `$HOME/Android/Sdk` (Linux convention), then
+/// `$HOME/Library/Android/sdk` (macOS convention — code only, not
+/// exercised on a macOS host by this slice). Pure over the injected
+/// `env` getter and explicit `home` path, so unit tests stay
+/// hermetic regardless of the host's real environment/defaults.
+/// Empty or unset env values are skipped.
+fn android_sdk_candidates(
+    env: &dyn Fn(&str) -> Option<String>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for name in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(value) = env(name).filter(|value| !value.is_empty()) {
+            candidates.push(PathBuf::from(value));
         }
     }
-    for (name, value) in candidates {
-        let Some(path) = value else { continue };
+    if let Some(home) = home {
+        candidates.push(home.join("Android/Sdk"));
+        candidates.push(home.join("Library/Android/sdk"));
+    }
+    candidates
+}
+
+/// First candidate root for which the injected `exists` probe
+/// succeeds, cloned. Pure given `exists`, for precedence tests.
+fn first_existing_android_root(
+    candidates: &[PathBuf],
+    exists: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|candidate| exists(candidate.as_path()))
+        .cloned()
+}
+
+/// Sorted names of the subdirectories of `dir` (empty when the
+/// directory is missing/unreadable): the evidence listing used for
+/// an SDK root's `platforms/` and `ndk/` subdirectories.
+fn sorted_dir_names(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Platform list for the android-sdk detail: `"none"` when empty,
+/// all names when at most three, otherwise the latest three plus a
+/// `(+N earlier)` tail so long platform lists stay one line.
+fn summarize_platforms(platforms: &[String]) -> String {
+    if platforms.is_empty() {
+        return "none".to_owned();
+    }
+    if platforms.len() <= 3 {
+        return platforms.join(", ");
+    }
+    let shown = &platforms[platforms.len() - 3..];
+    format!("{} (+{} earlier)", shown.join(", "), platforms.len() - 3)
+}
+
+/// Remediation shared by the no-root-found android-sdk `warn`.
+fn android_sdk_not_found_remediation() -> String {
+    "install the Android SDK and set ANDROID_HOME (or ANDROID_SDK_ROOT) to its \
+     root, or install it at ~/Android/Sdk (Linux) or ~/Library/Android/sdk (macOS)"
+        .to_owned()
+}
+
+/// Android SDK check at one existing `root`: `ok` only when both
+/// `platforms/` and `ndk/` exist and are non-empty; otherwise
+/// `warn` naming which of the two is missing or empty. Presence
+/// only — no `sdkmanager`/Gradle/signing probing in this slice.
+fn android_sdk_check_at_root(root: &Path) -> Check {
+    let platforms = sorted_dir_names(&root.join("platforms"));
+    let ndk = sorted_dir_names(&root.join("ndk"));
+    let ndk_detail = if ndk.is_empty() {
+        "none".to_owned()
+    } else {
+        ndk.join(", ")
+    };
+    let detail = format!(
+        "Android SDK at {} (platforms: {}; ndk: {ndk_detail})",
+        root.display(),
+        summarize_platforms(&platforms)
+    );
+    let platforms_missing = platforms.is_empty();
+    let ndk_missing = ndk.is_empty();
+    if !platforms_missing && !ndk_missing {
         return Check {
             name: "android-sdk".to_owned(),
-            status: CheckStatus::Warn,
-            detail: format!(
-                "{name} is set to {} but that directory does not exist; \
-                 Android SDK not found; Android export unavailable (see ROADMAP Phase 6)",
-                path.display()
-            ),
-            remediation: Some(
-                "install the Android SDK and set ANDROID_HOME to its root".to_owned(),
-            ),
+            status: CheckStatus::Ok,
+            detail,
+            remediation: None,
         };
+    }
+    let mut missing: Vec<&str> = Vec::new();
+    if platforms_missing {
+        missing.push("platforms");
+    }
+    if ndk_missing {
+        missing.push("ndk");
+    }
+    let detail = format!("{detail} — missing or empty: {}", missing.join(", "));
+    let remediation = if platforms_missing && ndk_missing {
+        format!(
+            "install an Android platform into {} and an Android NDK into {} \
+             (via sdkmanager/Android Studio), or set ANDROID_HOME to a complete \
+             SDK root",
+            root.join("platforms").display(),
+            root.join("ndk").display()
+        )
+    } else if platforms_missing {
+        format!(
+            "install an Android platform (e.g. android-35) into {} \
+             (via sdkmanager/Android Studio), or set ANDROID_HOME to a complete \
+             SDK root",
+            root.join("platforms").display()
+        )
+    } else {
+        format!(
+            "install an Android NDK into {} (via sdkmanager/Android Studio), or \
+             set ANDROID_HOME to a complete SDK root",
+            root.join("ndk").display()
+        )
+    };
+    Check {
+        name: "android-sdk".to_owned(),
+        status: CheckStatus::Warn,
+        detail,
+        remediation: Some(remediation),
+    }
+}
+
+/// Android SDK check over injected environment/home/exists probes.
+///
+/// Status semantics are backward-compatible with the previous
+/// env-only check (`ok` iff a usable SDK root exists, else `warn`,
+/// never `fail`), deepened with evidence: candidate roots are
+/// [`android_sdk_candidates`] in order, the first existing root
+/// wins, and that root must have non-empty `platforms/` and `ndk/`
+/// subdirectories to be `ok` (see [`android_sdk_check_at_root`]).
+/// When no root exists, a set-but-missing env var is still named in
+/// the detail; otherwise the generic not-found `warn` applies.
+fn android_check(
+    env: &dyn Fn(&str) -> Option<String>,
+    home: Option<&Path>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Check {
+    let candidates = android_sdk_candidates(env, home);
+    if let Some(root) = first_existing_android_root(&candidates, exists) {
+        return android_sdk_check_at_root(&root);
+    }
+    for name in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(value) = env(name).filter(|value| !value.is_empty()) {
+            let path = PathBuf::from(value);
+            if !exists(&path) {
+                return Check {
+                    name: "android-sdk".to_owned(),
+                    status: CheckStatus::Warn,
+                    detail: format!(
+                        "{name} is set to {} but that directory does not exist; \
+                         Android SDK not found; Android export unavailable \
+                         (see ROADMAP Phase 6)",
+                        path.display()
+                    ),
+                    remediation: Some(android_sdk_not_found_remediation()),
+                };
+            }
+        }
     }
     Check {
         name: "android-sdk".to_owned(),
         status: CheckStatus::Warn,
         detail: "Android SDK not found; Android export unavailable (see ROADMAP Phase 6)"
             .to_owned(),
-        remediation: Some("install the Android SDK and set ANDROID_HOME to its root".to_owned()),
+        remediation: Some(android_sdk_not_found_remediation()),
     }
 }
 
-/// Production Android SDK check from the real environment:
-/// `$ANDROID_HOME`, then `$ANDROID_SDK_ROOT`.
+/// Production Android SDK check wiring the real environment: env
+/// getter over `std::env`, home from `$HOME`, existence via
+/// `is_dir`.
 fn check_android_sdk() -> Check {
-    android_check(&[
-        ("ANDROID_HOME", non_empty_var("ANDROID_HOME")),
-        ("ANDROID_SDK_ROOT", non_empty_var("ANDROID_SDK_ROOT")),
-    ])
+    let home = non_empty_var("HOME");
+    android_check(
+        &|name| std::env::var(name).ok().filter(|value| !value.is_empty()),
+        home.as_deref(),
+        &|path: &Path| path.is_dir(),
+    )
+}
+
+/// Rust target triple required for Android ARM64 builds.
+const ANDROID_RUST_TARGET: &str = "aarch64-linux-android";
+
+/// Whether `rustup target list --installed` output (stdout text)
+/// contains the Android ARM64 target. Pure: lines are trimmed, so
+/// surrounding whitespace and CRLF endings are accepted, and a
+/// merely similar triple does not match.
+fn parse_installed_targets(output: &str) -> bool {
+    output
+        .lines()
+        .map(str::trim)
+        .any(|line| line == ANDROID_RUST_TARGET)
+}
+
+/// Android-target check from a `rustup target list --installed`
+/// probe: `Some(output)` when rustup ran, `None` when it is missing
+/// or failed. `ok` iff the Android ARM64 target is listed.
+fn android_target_check(probe: Option<&str>) -> Check {
+    match probe {
+        Some(output) if parse_installed_targets(output) => Check {
+            name: "android-target".to_owned(),
+            status: CheckStatus::Ok,
+            detail: format!("{ANDROID_RUST_TARGET} installed"),
+            remediation: None,
+        },
+        Some(_) => Check {
+            name: "android-target".to_owned(),
+            status: CheckStatus::Warn,
+            detail: format!("{ANDROID_RUST_TARGET} target not installed"),
+            remediation: Some(format!("rustup target add {ANDROID_RUST_TARGET}")),
+        },
+        None => Check {
+            name: "android-target".to_owned(),
+            status: CheckStatus::Warn,
+            detail: "rustup not found or `rustup target list --installed` failed".to_owned(),
+            remediation: Some(format!(
+                "install rustup: https://rustup.rs, then run `rustup target add \
+                 {ANDROID_RUST_TARGET}`"
+            )),
+        },
+    }
+}
+
+/// Runs `rustup target list --installed`, returning its stdout text
+/// on success (`None` when rustup is missing or exits non-zero).
+fn probe_installed_rust_targets() -> Option<String> {
+    let output = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Production android-target check.
+fn check_android_target() -> Check {
+    android_target_check(probe_installed_rust_targets().as_deref())
+}
+
+/// Java check from a probed `java -version` first line: `ok` with
+/// that line as detail, `warn` when `java` is unavailable. A JDK is
+/// required for Android packaging, but doctor stays advisory.
+fn java_check_from_version(version: Option<&str>) -> Check {
+    match version {
+        Some(version) => Check {
+            name: "java".to_owned(),
+            status: CheckStatus::Ok,
+            detail: version.to_owned(),
+            remediation: None,
+        },
+        None => Check {
+            name: "java".to_owned(),
+            status: CheckStatus::Warn,
+            detail: "java not found or failed to run `java -version`".to_owned(),
+            remediation: Some(
+                "install a JDK (needed for Android packaging) and put `java` on PATH".to_owned(),
+            ),
+        },
+    }
+}
+
+/// Probes `java -version`: `OpenJDK` writes its version banner to
+/// stderr, so the first non-empty stdout line wins, falling back
+/// to the first non-empty stderr line.
+fn probe_java_version() -> Option<String> {
+    let output = Command::new("java")
+        .arg("-version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Some(line) = first_non_empty_line(&stdout) {
+        return Some(line);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    first_non_empty_line(&stderr)
+}
+
+/// Production java check.
+fn check_java() -> Check {
+    java_check_from_version(probe_java_version().as_deref())
 }
 
 /// Walks up from `start` (the start directory plus up to 8 parents)
@@ -1184,37 +1448,288 @@ mod tests {
         assert!(text.contains("summary: 1 ok, 0 warn, 1 fail"), "{text}");
     }
 
-    // -- Android check (pure over injected candidates) --
+    // -- Android SDK / target / java checks (hermetic, injected probes) --
 
-    #[test]
-    fn android_check_ok_when_env_dir_exists() {
-        let dir = temp_dir("android_ok");
-        let check = android_check(&[
-            ("ANDROID_HOME", Some(dir.clone())),
-            ("ANDROID_SDK_ROOT", None),
-        ]);
-        assert_eq!(check.status, CheckStatus::Ok);
-        assert!(check.detail.contains("ANDROID_HOME="), "{}", check.detail);
-        let _ = std::fs::remove_dir_all(&dir);
+    fn fake_sdk_root(tag: &str, platforms: &[&str], ndk: &[&str]) -> PathBuf {
+        let root = temp_dir(tag);
+        for platform in platforms {
+            std::fs::create_dir_all(root.join("platforms").join(platform)).expect("platform dir");
+        }
+        for version in ndk {
+            std::fs::create_dir_all(root.join("ndk").join(version)).expect("ndk dir");
+        }
+        root
+    }
+
+    fn unset_env(_name: &str) -> Option<String> {
+        None
     }
 
     #[test]
-    fn android_check_warn_when_env_dir_missing() {
-        let missing = temp_dir("android_missing_root").join("does-not-exist");
-        let check = android_check(&[("ANDROID_HOME", Some(missing)), ("ANDROID_SDK_ROOT", None)]);
-        assert_eq!(check.status, CheckStatus::Warn);
-        assert!(check.detail.contains("does not exist"), "{}", check.detail);
+    fn android_candidates_precedence_env_then_home_defaults() {
+        let env = |name: &str| match name {
+            "ANDROID_HOME" => Some("/env/home".to_owned()),
+            "ANDROID_SDK_ROOT" => Some("/env/root".to_owned()),
+            _ => None,
+        };
+        let candidates = android_sdk_candidates(&env, Some(Path::new("/home/test")));
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("/env/home"),
+                PathBuf::from("/env/root"),
+                PathBuf::from("/home/test/Android/Sdk"),
+                PathBuf::from("/home/test/Library/Android/sdk"),
+            ]
+        );
     }
 
     #[test]
-    fn android_check_warn_when_env_unset() {
-        let check = android_check(&[("ANDROID_HOME", None), ("ANDROID_SDK_ROOT", None)]);
-        assert_eq!(check.status, CheckStatus::Warn);
+    fn android_candidates_skip_unset_and_empty_env_and_missing_home() {
+        let env = |name: &str| match name {
+            "ANDROID_HOME" => Some(String::new()),
+            _ => None,
+        };
+        let candidates = android_sdk_candidates(&env, Some(Path::new("/home/test")));
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0], PathBuf::from("/home/test/Android/Sdk"));
+        assert_eq!(android_sdk_candidates(&env, None), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn first_existing_android_root_wins_with_injected_exists() {
+        let candidates = vec![
+            PathBuf::from("/a"),
+            PathBuf::from("/b"),
+            PathBuf::from("/c"),
+        ];
+        let exists = |path: &Path| path != Path::new("/a");
+        assert_eq!(
+            first_existing_android_root(&candidates, &exists),
+            Some(PathBuf::from("/b"))
+        );
+        assert_eq!(first_existing_android_root(&candidates, &|_| false), None);
+    }
+
+    #[test]
+    fn android_check_ok_fake_root_with_platforms_and_ndk() {
+        let root = fake_sdk_root("android_ok", &["android-35"], &["28"]);
+        let root_arg = root.to_string_lossy().into_owned();
+        let env = move |name: &str| match name {
+            "ANDROID_HOME" => Some(root_arg.clone()),
+            _ => None,
+        };
+        let check = android_check(&env, Some(Path::new("/unused-home")), &|path: &Path| {
+            path.is_dir()
+        });
+        assert_eq!(check.status, CheckStatus::Ok, "{}", check.detail);
+        assert_eq!(check.name, "android-sdk");
+        assert!(
+            check
+                .detail
+                .contains(&format!("Android SDK at {}", root.display())),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("platforms: android-35"),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("ndk: 28"), "{}", check.detail);
+        assert_eq!(check.remediation, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_check_warn_root_without_ndk() {
+        let root = fake_sdk_root("android_no_ndk", &["android-35"], &[]);
+        let root_arg = root.to_string_lossy().into_owned();
+        let env = move |name: &str| match name {
+            "ANDROID_SDK_ROOT" => Some(root_arg.clone()),
+            _ => None,
+        };
+        let check = android_check(&env, None, &|path: &Path| path.is_dir());
+        assert_eq!(check.status, CheckStatus::Warn, "{}", check.detail);
+        assert!(check.detail.contains("ndk"), "{}", check.detail);
+        assert!(
+            check.detail.contains("missing or empty: ndk"),
+            "{}",
+            check.detail
+        );
+        let remediation = check.remediation.expect("warn carries remediation");
+        assert!(remediation.contains("NDK"), "{remediation}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_check_warn_root_without_platforms() {
+        let root = fake_sdk_root("android_no_platforms", &[], &["28"]);
+        let root_arg = root.to_string_lossy().into_owned();
+        let env = move |name: &str| match name {
+            "ANDROID_HOME" => Some(root_arg.clone()),
+            _ => None,
+        };
+        let check = android_check(&env, None, &|path: &Path| path.is_dir());
+        assert_eq!(check.status, CheckStatus::Warn, "{}", check.detail);
+        assert!(
+            check.detail.contains("missing or empty: platforms"),
+            "{}",
+            check.detail
+        );
+        let remediation = check.remediation.expect("warn carries remediation");
+        assert!(remediation.contains("platform"), "{remediation}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_check_warn_no_root_found_hermetic() {
+        // Explicit empty home + unset env: hermetic even though the
+        // real host has ~/Android/Sdk.
+        let home = temp_dir("android_no_root_home");
+        let check = android_check(&unset_env, Some(&home), &|path: &Path| path.is_dir());
+        assert_eq!(check.status, CheckStatus::Warn, "{}", check.detail);
         assert!(
             check.detail.contains("Android SDK not found"),
             "{}",
             check.detail
         );
+        let remediation = check.remediation.expect("warn carries remediation");
+        assert!(remediation.contains("ANDROID_HOME"), "{remediation}");
+        assert!(remediation.contains("ANDROID_SDK_ROOT"), "{remediation}");
+        assert!(remediation.contains("Android/Sdk"), "{remediation}");
+        assert!(remediation.contains("Library/Android/sdk"), "{remediation}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn android_check_warn_env_set_but_missing_names_variable() {
+        let home = temp_dir("android_env_missing_home");
+        let env = |name: &str| match name {
+            "ANDROID_HOME" => Some("/nonexistent/dabi-test-sdk".to_owned()),
+            _ => None,
+        };
+        let check = android_check(&env, Some(&home), &|path: &Path| path.is_dir());
+        assert_eq!(check.status, CheckStatus::Warn, "{}", check.detail);
+        assert!(check.detail.contains("ANDROID_HOME"), "{}", check.detail);
+        assert!(check.detail.contains("does not exist"), "{}", check.detail);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn android_check_summarizes_latest_platforms() {
+        let root = fake_sdk_root(
+            "android_many_platforms",
+            &["android-34", "android-35", "android-36", "android-37.0"],
+            &["28.2.13676358"],
+        );
+        let root_arg = root.to_string_lossy().into_owned();
+        let env = move |name: &str| match name {
+            "ANDROID_HOME" => Some(root_arg.clone()),
+            _ => None,
+        };
+        let check = android_check(&env, None, &|path: &Path| path.is_dir());
+        assert_eq!(check.status, CheckStatus::Ok, "{}", check.detail);
+        assert!(check.detail.contains("android-35"), "{}", check.detail);
+        assert!(check.detail.contains("android-37.0"), "{}", check.detail);
+        assert!(check.detail.contains("(+1 earlier)"), "{}", check.detail);
+        assert!(!check.detail.contains("android-34"), "{}", check.detail);
+        assert!(
+            check.detail.contains("ndk: 28.2.13676358"),
+            "{}",
+            check.detail
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summarize_platforms_none_few_and_many() {
+        assert_eq!(summarize_platforms(&[]), "none");
+        assert_eq!(
+            summarize_platforms(&["android-34".to_owned(), "android-35".to_owned()]),
+            "android-34, android-35"
+        );
+        let many: Vec<String> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        assert_eq!(summarize_platforms(&many), "c, d, e (+2 earlier)");
+    }
+
+    #[test]
+    fn parse_installed_targets_matches_aarch64_with_whitespace_and_crlf() {
+        assert!(parse_installed_targets(
+            "aarch64-linux-android\nwasm32-unknown-unknown\nx86_64-unknown-linux-gnu\n"
+        ));
+        assert!(parse_installed_targets(
+            "  aarch64-linux-android \r\n\tx86_64-unknown-linux-gnu\r\n"
+        ));
+    }
+
+    #[test]
+    fn parse_installed_targets_rejects_absent_empty_and_similar() {
+        assert!(!parse_installed_targets(
+            "wasm32-unknown-unknown\nx86_64-unknown-linux-gnu\n"
+        ));
+        assert!(!parse_installed_targets(""));
+        assert!(!parse_installed_targets("aarch64-linux-android-extra\n"));
+    }
+
+    #[test]
+    fn android_target_check_ok_when_installed() {
+        let check = android_target_check(Some("aarch64-linux-android\nx86_64-unknown-linux-gnu\n"));
+        assert_eq!(check.name, "android-target");
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert_eq!(check.detail, "aarch64-linux-android installed");
+        assert_eq!(check.remediation, None);
+    }
+
+    #[test]
+    fn android_target_check_warn_when_not_installed() {
+        let check = android_target_check(Some("x86_64-unknown-linux-gnu\n"));
+        assert_eq!(check.status, CheckStatus::Warn);
+        let remediation = check.remediation.expect("warn carries remediation");
+        assert!(
+            remediation.contains("rustup target add aarch64-linux-android"),
+            "{remediation}"
+        );
+    }
+
+    #[test]
+    fn android_target_check_warn_when_rustup_missing() {
+        let check = android_target_check(None);
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("rustup"), "{}", check.detail);
+        let remediation = check.remediation.expect("warn carries remediation");
+        assert!(remediation.contains("rustup"), "{remediation}");
+    }
+
+    #[test]
+    fn java_check_ok_with_version_line() {
+        let line = "openjdk version \"21.0.13.1\" 2026-11-17 LTS";
+        let check = java_check_from_version(Some(line));
+        assert_eq!(check.name, "java");
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert_eq!(check.detail, line);
+        assert_eq!(check.remediation, None);
+    }
+
+    #[test]
+    fn java_check_warn_without_java() {
+        let check = java_check_from_version(None);
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("java"), "{}", check.detail);
+        let remediation = check.remediation.expect("warn carries remediation");
+        assert!(remediation.contains("JDK"), "{remediation}");
+    }
+
+    #[test]
+    fn first_non_empty_line_trims_and_skips_blanks() {
+        assert_eq!(
+            first_non_empty_line("\n  \r\n  openjdk version \"21\"  \nsecond"),
+            Some("openjdk version \"21\"".to_owned())
+        );
+        assert_eq!(first_non_empty_line(" \n\t\n"), None);
     }
 
     // -- Project / workspace detection (temp-dir fixtures) --
@@ -1397,20 +1912,22 @@ mod tests {
             .iter()
             .map(|check| check.name.as_str())
             .collect();
-        for expected in [
-            "rustc",
-            "cargo",
-            "blender",
-            "gpu",
-            "git",
-            "android-sdk",
-            "project",
-        ] {
-            assert!(
-                names.contains(&expected),
-                "missing check {expected} in {names:?}"
-            );
-        }
+        // Exact order is the contract; android/java statuses are
+        // host facts and deliberately not asserted here.
+        assert_eq!(
+            names,
+            [
+                "rustc",
+                "cargo",
+                "blender",
+                "gpu",
+                "git",
+                "android-sdk",
+                "android-target",
+                "java",
+                "project",
+            ]
+        );
         let rustc = report
             .checks
             .iter()

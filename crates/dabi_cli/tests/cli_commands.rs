@@ -314,6 +314,8 @@ fn binary_doctor_json_still_works() {
         "gpu",
         "git",
         "android-sdk",
+        "android-target",
+        "java",
         "project",
     ] {
         assert!(names.contains(&expected), "missing {expected} in {names:?}");

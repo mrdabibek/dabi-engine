@@ -12,4 +12,3 @@ workspace = true
 [dependencies]
 dabi_asset_types = { path = "../dabi_asset_types" }
 dabi_math = { path = "../dabi_math" }
-thiserror.workspace = true

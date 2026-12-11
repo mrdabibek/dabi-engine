@@ -142,7 +142,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | Editor `.dabiscene` load-back (save/load loop closed) | VERIFIED (headless) | smoke on saved dabiscene identical (52549); strict clippy after doc fix |
 | Android aarch64 feasibility probe | VERIFIED (research) | leaf crates PASS plain; physics/import/script PASS with NDK CC/CXX/AR env; platform needs activity feature; scratch `.so` LINKED (ELF aarch64); device/ASTC/signing still BLOCKED |
 
-Workspace gate: 583 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| `dabi_anim` extraction (Tier-3 sampling/pose/skin) | VERIFIED | editor behavior identical (smoke counts unchanged); moved tests in new crate |
+| Doctor Android-depth (sdk/target/java checks) | VERIFIED | lead re-run: 9/9 ok on host, --strict exit 0 |
+
+Workspace gate: 598 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -151,8 +154,7 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Extract sampler/pose/skin-matrix math from editor into Tier-3 `dabi_anim`
-(editor consumes it; runtime will too) + doctor Android-depth check
-(default SDK location + NDK presence) — parallel. GPU ASTC upload remains
-blocked (no Android device). Windowed runtime still needs user-desktop
-confirmation.
+`dabi_runtime` desktop loop (Tier-6 player: .dabiscene/.glb load, posed+
+skinned playback, WASD orbit — the exportable runtime core Android reuses).
+GPU ASTC upload remains blocked (no Android device). Windowed runtime still
+needs user-desktop confirmation.

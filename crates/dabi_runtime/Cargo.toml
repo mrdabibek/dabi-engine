@@ -1,0 +1,24 @@
+[package]
+name = "dabi_runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi runtime player (Tier 6 app): scene playback loop"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_platform = { path = "../dabi_platform" }
+dabi_render = { path = "../dabi_render" }
+dabi_anim = { path = "../dabi_anim" }
+dabi_asset_types = { path = "../dabi_asset_types" }
+dabi_scene = { path = "../dabi_scene" }
+dabi_import = { path = "../dabi_import" }
+dabi_math = { path = "../dabi_math" }
+dabi_input = { path = "../dabi_input", features = ["winit"] }
+wgpu.workspace = true
+winit.workspace = true
+pollster.workspace = true

@@ -1,5 +1,1221 @@
 //! Dabi Engine animation sampling (Tier 3): sampler evaluation, posed
 //! local/world matrices, skin matrices. Extracted from the editor shell.
 //! See `PROGRESS.md`.
+//!
+//! Pure animation math over the canonical asset types
+//! (`dabi_asset_types`): `LINEAR`/`STEP`/`CUBICSPLINE` (glTF Hermite)
+//! sampler evaluation for translation/scale/rotation/weights, the
+//! defensive `T * R * S` composition from raw components or a
+//! [`NodeData`], root-first hierarchy world matrices from per-node
+//! locals (cycle- and out-of-range-safe), posed locals for a clip at
+//! a time, and per-joint skin matrices. Malformed input never panics:
+//! empty/count-mismatched samplers sample to `None`, zero-length or
+//! non-finite quaternions fall back to the identity rotation, cyclic
+//! or out-of-range hierarchy walks terminate with each distinct
+//! ancestor applied once (out-of-range node: identity), and a
+//! singular mesh-node world in [`skin_matrices`] falls back to the
+//! identity inverse. Morph `Weights` channels are sampled by
+//! [`sample_weights`] but not evaluated by [`posed_local_matrices`]
+//! (morph evaluation deferred, as in the editor viewport that this
+//! math was extracted from unchanged).
 
 #![forbid(unsafe_code)]
+
+use dabi_asset_types::{
+    AnimClip, AnimOutputs, AnimPath, AnimSampler, CanonicalScene, Interpolation, NodeData, SkinData,
+};
+use dabi_math::{Mat4, Quat, Transform3, Vec3};
+
+/// The local `T * R * S` matrix of one node (scale first, then
+/// rotation, then translation), via
+/// [`Transform3::to_matrix`](dabi_math::Transform3::to_matrix).
+///
+/// The stored quaternion `(x, y, z, w)` is normalized defensively
+/// (glTF importers emit unit quaternions, but a slightly drifted one
+/// must not scale the view). A zero-length, near-zero
+/// (`length² ≤ 1e-12`), or non-finite quaternion falls back to the
+/// identity rotation instead of normalizing garbage — documented
+/// and unit-tested.
+#[must_use]
+pub fn node_local_matrix(node: &NodeData) -> Mat4 {
+    trs_matrix(node.translation, node.rotation_xyzw, node.scale)
+}
+
+/// Build the local `T * R * S` matrix from raw TRS components: the
+/// stored quaternion `(x, y, z, w)` is normalized defensively (see
+/// [`node_local_matrix`]); a zero-length/near-zero/non-finite
+/// quaternion falls back to the identity rotation. Shared by the
+/// static pose and the animated ([`posed_local_matrices`]) path so
+/// both normalize identically.
+#[must_use]
+pub fn trs_matrix(translation: [f32; 3], rotation_xyzw: [f32; 4], scale: [f32; 3]) -> Mat4 {
+    let raw = Quat::from_xyzw(
+        rotation_xyzw[0],
+        rotation_xyzw[1],
+        rotation_xyzw[2],
+        rotation_xyzw[3],
+    );
+    let length_squared = raw.length_squared();
+    let rotation = if length_squared.is_finite() && length_squared > 1e-12 {
+        raw.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    Transform3 {
+        translation: Vec3::from(translation),
+        rotation,
+        scale: Vec3::from(scale),
+    }
+    .to_matrix()
+}
+
+/// Index of the first node (in scene node order) referencing
+/// `mesh_index`, or `None` when no node does. This first-match rule
+/// is the viewport's documented mesh-node selection: a mesh bound by
+/// several nodes renders through the first one only.
+#[must_use]
+pub fn find_mesh_node(scene: &CanonicalScene, mesh_index: usize) -> Option<usize> {
+    scene
+        .nodes
+        .iter()
+        .position(|node| node.mesh == Some(mesh_index))
+}
+
+/// World matrix of `node_idx`: the root-first composition of the
+/// local matrices along its ancestor chain,
+/// `world = local(root) * … * local(node)` (column-vector
+/// convention: the node's own local applies first to its points).
+///
+/// Parent map: built by scanning parents in node-index order; the
+/// **first** parent wins for a child listed under several parents
+/// (later parents are ignored). Out-of-range child indices are
+/// ignored.
+///
+/// Cycles never loop or panic: the ancestor walk stops just before
+/// revisiting a node already on the chain, so that last distinct
+/// ancestor is treated as the root of the remainder (its local
+/// matrix is topmost, included exactly once) and all ancestry beyond
+/// the repeat is omitted. A self-loop therefore contributes its
+/// local matrix exactly once.
+///
+/// An out-of-range `node_idx` yields [`Mat4::IDENTITY`] (documented
+/// fallback: the viewport stays renderable with the mesh-local fit).
+#[must_use]
+pub fn node_world_matrix(scene: &CanonicalScene, node_idx: usize) -> Mat4 {
+    if scene.nodes.get(node_idx).is_none() {
+        return Mat4::IDENTITY;
+    }
+    let locals: Vec<Mat4> = scene.nodes.iter().map(node_local_matrix).collect();
+    world_from_locals(scene, &locals, node_idx)
+}
+
+/// Parent map of `scene`: `parent_of[child]` is the **first** parent
+/// in node-index order listing that child (later parents ignored);
+/// out-of-range child indices are ignored. Roots map to `None`.
+#[must_use]
+pub fn parent_map(scene: &CanonicalScene) -> Vec<Option<usize>> {
+    let mut parent_of: Vec<Option<usize>> = vec![None; scene.nodes.len()];
+    for (parent_idx, node) in scene.nodes.iter().enumerate() {
+        for &child in &node.children {
+            if let Some(slot) = parent_of.get_mut(child)
+                && slot.is_none()
+            {
+                *slot = Some(parent_idx);
+            }
+        }
+    }
+    parent_of
+}
+
+/// World matrix of `node` from per-node local matrices (`locals`
+/// parallel to `scene.nodes`; a missing entry contributes identity):
+/// the root-first composition along the ancestor chain, with the
+/// same cycle rule as [`node_world_matrix`] (the walk stops just
+/// before revisiting a node, so each distinct ancestor's local
+/// applies exactly once) and the same out-of-range `node` identity
+/// fallback. Shared by the static and posed paths.
+#[must_use]
+pub fn world_from_locals(scene: &CanonicalScene, locals: &[Mat4], node: usize) -> Mat4 {
+    if scene.nodes.get(node).is_none() {
+        return Mat4::IDENTITY;
+    }
+    let parent_of = parent_map(scene);
+    // Ancestor chain, node-first. `idx` stays in range: the start was
+    // checked above and parents are only assigned in-range indices.
+    let mut chain: Vec<usize> = Vec::new();
+    let mut current = Some(node);
+    while let Some(idx) = current {
+        if chain.contains(&idx) {
+            break;
+        }
+        chain.push(idx);
+        current = parent_of[idx];
+    }
+    let mut world = Mat4::IDENTITY;
+    for &idx in chain.iter().rev() {
+        if let Some(local) = locals.get(idx) {
+            world *= *local;
+        }
+    }
+    world
+}
+
+/// Locate the keyframe segment containing `t`: returns
+/// `(segment_start, fraction)` with `fraction` in `[0, 1]`, where
+/// `t` is clamped to `[times.first(), times.last()]` first (so
+/// out-of-range times sample the end values). A single-key sampler
+/// yields `(0, 0.0)`. Empty `times`, a non-finite `t`, or a reversed
+/// (`first > last`) range yield `None`. Linear scan (v1; key counts
+/// are small — documented cost, revisit if clips grow huge).
+/// `times` is assumed ascending (importer-validated).
+fn find_segment(times: &[f32], t: f32) -> Option<(usize, f32)> {
+    let first = *times.first()?;
+    let last = *times.last()?;
+    if !t.is_finite()
+        || first
+            .partial_cmp(&last)
+            .is_none_or(|order| order == core::cmp::Ordering::Greater)
+    {
+        return None;
+    }
+    if times.len() == 1 {
+        return Some((0, 0.0));
+    }
+    let clamped = t.clamp(first, last);
+    for (index, pair) in times.windows(2).enumerate() {
+        if clamped < pair[1] {
+            let dt = pair[1] - pair[0];
+            let fraction = if dt > 0.0 {
+                ((clamped - pair[0]) / dt).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            return Some((index, fraction));
+        }
+    }
+    // `clamped == last` (or a non-finite interior key): the endpoint
+    // of the final segment.
+    Some((times.len() - 2, 1.0))
+}
+
+/// Cubic Hermite component (glTF §3.11.2 / Appendix C): with
+/// `dt = t1 - t0` and normalized `u`, the value is
+/// `(2u³-3u²+1)·v0 + dt·(u³-2u²+u)·m0 + (-2u³+3u²)·v1 + dt·(u³-u²)·m1`,
+/// where `m0` is key `k`'s out-tangent and `m1` key `k+1`'s
+/// in-tangent (tangents are per-second slopes, scaled here by `dt`).
+fn hermite_component(v0: f32, m0: f32, v1: f32, m1: f32, dt: f32, u: f32) -> f32 {
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+    let h10 = u3 - 2.0 * u2 + u;
+    let h01 = -2.0 * u3 + 3.0 * u2;
+    let h11 = u3 - u2;
+    h00 * v0 + dt * h10 * m0 + h01 * v1 + dt * h11 * m1
+}
+
+/// Sample a flat component list: `flat` holds `comps` components per
+/// key (`3 × comps` per key for `CubicSpline`, laid out as
+/// in-tangent/value/out-tangent triples per glTF). Returns `None`
+/// on a count mismatch, empty `times`, or a bad segment (see
+/// [`find_segment`]).
+fn sample_flat(
+    times: &[f32],
+    interpolation: Interpolation,
+    flat: &[f32],
+    comps: usize,
+    t: f32,
+) -> Option<Vec<f32>> {
+    let (index, fraction) = find_segment(times, t)?;
+    let keys = times.len();
+    let expected = match interpolation {
+        Interpolation::CubicSpline => keys.checked_mul(3)?.checked_mul(comps)?,
+        Interpolation::Step | Interpolation::Linear => keys.checked_mul(comps)?,
+    };
+    if comps == 0 || flat.len() != expected {
+        return None;
+    }
+    let key_at = |key: usize| -> &[f32] {
+        // Indexing is in range by the validation above (flat length
+        // was checked against comps × keys for this interpolation).
+        &flat[key * comps..(key + 1) * comps]
+    };
+    match interpolation {
+        Interpolation::Step => {
+            // `fraction == 1.0` only at the clamped final time.
+            let key = if fraction >= 1.0 {
+                (index + 1).min(keys - 1)
+            } else {
+                index
+            };
+            Some(key_at(key).to_vec())
+        }
+        Interpolation::Linear => {
+            if keys == 1 {
+                return Some(key_at(0).to_vec());
+            }
+            let a = key_at(index);
+            let b = key_at(index + 1);
+            Some(
+                a.iter()
+                    .zip(b)
+                    .map(|(&x, &y)| x + (y - x) * fraction)
+                    .collect(),
+            )
+        }
+        Interpolation::CubicSpline => {
+            if keys == 1 {
+                // Value entry of the single in/value/out triple.
+                return Some(flat[comps..2 * comps].to_vec());
+            }
+            let dt = times[index + 1] - times[index];
+            let triple = |key: usize| -> (&[f32], &[f32], &[f32]) {
+                let base = key * 3 * comps;
+                (
+                    &flat[base..base + comps],
+                    &flat[base + comps..base + 2 * comps],
+                    &flat[base + 2 * comps..base + 3 * comps],
+                )
+            };
+            let (_, v0, m0) = triple(index);
+            let (m1, v1, _) = triple(index + 1);
+            Some(
+                (0..comps)
+                    .map(|c| hermite_component(v0[c], m0[c], v1[c], m1[c], dt, fraction))
+                    .collect(),
+            )
+        }
+    }
+}
+
+/// Normalize an `(x, y, z, w)` quaternion defensively: `None` for a
+/// zero-length, near-zero (`length² ≤ 1e-12`), or non-finite input
+/// (same rule as [`node_local_matrix`]).
+fn normalized_quat(xyzw: [f32; 4]) -> Option<Quat> {
+    let quat = Quat::from_xyzw(xyzw[0], xyzw[1], xyzw[2], xyzw[3]);
+    let length_squared = quat.length_squared();
+    if length_squared.is_finite() && length_squared > 1e-12 {
+        Some(quat.normalize())
+    } else {
+        None
+    }
+}
+
+/// Flatten `[[f32; 3]]` keyframes into the component layout
+/// [`sample_flat`] consumes.
+fn flatten3(values: &[[f32; 3]]) -> Vec<f32> {
+    values.iter().flatten().copied().collect()
+}
+
+/// Sample a translation sampler at `time` (seconds, clamped to the
+/// key range). `None` when `times` is empty, the outputs variant is
+/// not [`AnimOutputs::Translation`], or the output count does not
+/// match `times` (`times.len()` entries, `3 ×` for `CubicSpline`) —
+/// the importer validates, but the editor stays robust on its own.
+/// `LINEAR` lerps per component, `STEP` holds the segment's first
+/// key, `CUBICSPLINE` applies the glTF Hermite formula.
+#[must_use]
+pub fn sample_translation(sampler: &AnimSampler, time: f32) -> Option<[f32; 3]> {
+    let AnimOutputs::Translation(outputs) = &sampler.outputs else {
+        return None;
+    };
+    let flat = flatten3(outputs);
+    let translated = sample_flat(&sampler.times, sampler.interpolation, &flat, 3, time)?;
+    Some([translated[0], translated[1], translated[2]])
+}
+
+/// Sample a scale sampler at `time`; same rules as
+/// [`sample_translation`] (variant [`AnimOutputs::Scale`]).
+#[must_use]
+pub fn sample_scale(sampler: &AnimSampler, time: f32) -> Option<[f32; 3]> {
+    let AnimOutputs::Scale(outputs) = &sampler.outputs else {
+        return None;
+    };
+    let flat = flatten3(outputs);
+    let scaled = sample_flat(&sampler.times, sampler.interpolation, &flat, 3, time)?;
+    Some([scaled[0], scaled[1], scaled[2]])
+}
+
+/// Sample a rotation sampler at `time`, returning `(x, y, z, w)`.
+/// `LINEAR` slerps between the normalized endpoint quaternions
+/// (`Quat::slerp`, shortest arc; a non-normalizable endpoint yields
+/// `None`), `STEP` holds the segment's key verbatim (pose
+/// application normalizes it via [`trs_matrix`]), and
+/// `CUBICSPLINE` Hermite-interpolates per component then
+/// normalizes (`None` on a zero-length/non-finite result). Same
+/// empty/count/variant `None` rules as [`sample_translation`]
+/// (variant [`AnimOutputs::Rotation`]).
+#[must_use]
+pub fn sample_rotation(sampler: &AnimSampler, time: f32) -> Option<[f32; 4]> {
+    let AnimOutputs::Rotation(outputs) = &sampler.outputs else {
+        return None;
+    };
+    match sampler.interpolation {
+        Interpolation::Linear => {
+            let (index, fraction) = find_segment(&sampler.times, time)?;
+            if outputs.len() != sampler.times.len() {
+                return None;
+            }
+            let a = normalized_quat(outputs[index])?;
+            if sampler.times.len() == 1 {
+                return Some([a.x, a.y, a.z, a.w]);
+            }
+            let b = normalized_quat(outputs[index + 1])?;
+            let slerped = a.slerp(b, fraction);
+            Some([slerped.x, slerped.y, slerped.z, slerped.w])
+        }
+        Interpolation::Step => {
+            let (index, fraction) = find_segment(&sampler.times, time)?;
+            if outputs.len() != sampler.times.len() {
+                return None;
+            }
+            let key = if fraction >= 1.0 {
+                (index + 1).min(outputs.len() - 1)
+            } else {
+                index
+            };
+            Some(outputs[key])
+        }
+        Interpolation::CubicSpline => {
+            let flat: Vec<f32> = outputs.iter().flatten().copied().collect();
+            let hermite = sample_flat(&sampler.times, Interpolation::CubicSpline, &flat, 4, time)?;
+            let quat = normalized_quat([hermite[0], hermite[1], hermite[2], hermite[3]])?;
+            Some([quat.x, quat.y, quat.z, quat.w])
+        }
+    }
+}
+
+/// Sample a morph-weights sampler at `time`. The component count
+/// per key is derived from the flat outputs (`len / times.len()`,
+/// or `len / (3 × times.len())` for `CubicSpline`); a non-multiple
+/// or empty output yields `None`, as do the usual empty-times and
+/// wrong-variant ([`AnimOutputs::Weights`]) cases. Interpolation
+/// matches [`sample_translation`]. Note: pose application does not
+/// evaluate weights channels yet (morphs deferred) — this sampler
+/// is provided for completeness/testing.
+#[must_use]
+pub fn sample_weights(sampler: &AnimSampler, time: f32) -> Option<Vec<f32>> {
+    let AnimOutputs::Weights(outputs) = &sampler.outputs else {
+        return None;
+    };
+    let keys = sampler.times.len();
+    if keys == 0 || outputs.is_empty() {
+        return None;
+    }
+    let divisor = match sampler.interpolation {
+        Interpolation::CubicSpline => keys.checked_mul(3)?,
+        Interpolation::Step | Interpolation::Linear => keys,
+    };
+    if outputs.len() % divisor != 0 {
+        return None;
+    }
+    let comps = outputs.len() / divisor;
+    sample_flat(&sampler.times, sampler.interpolation, outputs, comps, time)
+}
+
+/// Clip duration in seconds: the maximum last-key time across its
+/// samplers (`0.0` for a clip with no sampler times).
+#[must_use]
+pub fn clip_duration(clip: &AnimClip) -> f32 {
+    let mut duration = 0.0_f32;
+    for sampler in &clip.samplers {
+        if let Some(&last) = sampler.times.last() {
+            duration = duration.max(last);
+        }
+    }
+    duration
+}
+
+/// Per-node local matrices of `scene` with `clip` sampled at
+/// `time` applied: each node's base TRS (from its [`NodeData`]) has
+/// every channel component overwritten by that channel's sampled
+/// value, in channel order (a later channel for the same
+/// `(node, path)` overwrites an earlier one; glTF forbids
+/// duplicates and the importer dedups first-wins, so this only
+/// matters for hand-built clips). Channels targeting an
+/// out-of-range node or sampler are skipped, as are `Weights`
+/// channels (morph evaluation deferred) and channels whose sampler
+/// samples to `None` (wrong outputs variant/count — the base
+/// component is kept). This function itself does not evaluate
+/// skinning: joint nodes pose as plain hierarchy nodes, and
+/// [`skin_matrices`] turns the resulting locals into the GPU joint
+/// matrices a skinned mesh (e.g. Fox) is drawn with.
+#[must_use]
+pub fn posed_local_matrices(scene: &CanonicalScene, clip: &AnimClip, time: f32) -> Vec<Mat4> {
+    let mut translations: Vec<[f32; 3]> = scene.nodes.iter().map(|node| node.translation).collect();
+    let mut rotations: Vec<[f32; 4]> = scene.nodes.iter().map(|node| node.rotation_xyzw).collect();
+    let mut scales: Vec<[f32; 3]> = scene.nodes.iter().map(|node| node.scale).collect();
+    for channel in &clip.channels {
+        let Some(sampler) = clip.samplers.get(channel.sampler) else {
+            continue;
+        };
+        match channel.path {
+            AnimPath::Translation => {
+                if let (Some(slot), Some(value)) = (
+                    translations.get_mut(channel.target_node),
+                    sample_translation(sampler, time),
+                ) {
+                    *slot = value;
+                }
+            }
+            AnimPath::Rotation => {
+                if let (Some(slot), Some(value)) = (
+                    rotations.get_mut(channel.target_node),
+                    sample_rotation(sampler, time),
+                ) {
+                    *slot = value;
+                }
+            }
+            AnimPath::Scale => {
+                if let (Some(slot), Some(value)) = (
+                    scales.get_mut(channel.target_node),
+                    sample_scale(sampler, time),
+                ) {
+                    *slot = value;
+                }
+            }
+            AnimPath::Weights => {
+                // Morph weights are not evaluated in this slice.
+            }
+        }
+    }
+    translations
+        .iter()
+        .zip(&rotations)
+        .zip(&scales)
+        .map(|((translation, rotation), scale)| trs_matrix(*translation, *rotation, *scale))
+        .collect()
+}
+
+/// Per-joint skin matrices for `skin` under the pose `pose_locals`
+/// (per-node local matrices parallel to `scene.nodes`, as produced
+/// by [`posed_local_matrices`] or the static [`node_local_matrix`]
+/// chain), in the standard glTF mesh-node space:
+///
+/// `skin_matrix[j] = mesh_node_world⁻¹ · world_from_locals(joint_j) · IBM[j]`
+///
+/// where `IBM[j]` is `skin.inverse_bind_matrices[j]` interpreted
+/// column-major via [`Mat4::from_cols_array`] (the importer stores
+/// glTF MAT4 accessors verbatim column-major), and `world_from_locals`
+/// composes the root-first ancestor chain. At the bind pose
+/// (`pose_locals` = static locals and `mesh_node_world` = the mesh
+/// node's bind world) every factor cancels to the identity for a
+/// well-formed skin, so skinned-at-rest reproduces the unskinned
+/// bind-pose vertices (verified on Fox in the tests below).
+///
+/// Defensive rules (malformed input never panics): a missing/short
+/// `inverse_bind_matrices` entry contributes the identity IBM; an
+/// out-of-range joint node contributes the identity world matrix
+/// (the `world_from_locals` fallback); a singular
+/// `mesh_node_world` (no inverse) falls back to the identity inverse
+/// — callers pass `Mat4::IDENTITY` as `mesh_node_world` when no mesh
+/// node is found, which likewise yields the identity inverse.
+#[must_use]
+pub fn skin_matrices(
+    scene: &CanonicalScene,
+    skin: &SkinData,
+    pose_locals: &[Mat4],
+    mesh_node_world: Mat4,
+) -> Vec<Mat4> {
+    let mesh_inverse = mesh_node_world.try_inverse().unwrap_or(Mat4::IDENTITY);
+    skin.joints
+        .iter()
+        .enumerate()
+        .map(|(joint_index, &joint_node)| {
+            let inverse_bind = skin
+                .inverse_bind_matrices
+                .get(joint_index)
+                .map_or(Mat4::IDENTITY, Mat4::from_cols_array);
+            let joint_world = world_from_locals(scene, pose_locals, joint_node);
+            mesh_inverse * joint_world * inverse_bind
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trs_node(
+        name: &str,
+        translation: [f32; 3],
+        rotation_xyzw: [f32; 4],
+        scale: [f32; 3],
+        mesh: Option<usize>,
+        children: Vec<usize>,
+    ) -> NodeData {
+        NodeData {
+            name: name.to_owned(),
+            translation,
+            rotation_xyzw,
+            scale,
+            mesh,
+            children,
+        }
+    }
+
+    /// Unit quaternion for +90° about +Y (`(x, y, z, w)`).
+    fn quat_y_90() -> [f32; 4] {
+        let s = core::f32::consts::FRAC_1_SQRT_2;
+        [0.0, s, 0.0, s]
+    }
+
+    fn assert_vec3_near(actual: Vec3, expected: [f32; 3], eps: f32, what: &str) {
+        let expected = Vec3::from(expected);
+        let diff = (actual - expected).length();
+        assert!(
+            diff <= eps,
+            "{what}: actual {actual:?}, expected {expected:?}, |diff| {diff} > {eps}"
+        );
+    }
+
+    fn translation_sampler(
+        times: Vec<f32>,
+        interpolation: Interpolation,
+        outputs: Vec<[f32; 3]>,
+    ) -> AnimSampler {
+        AnimSampler {
+            times,
+            interpolation,
+            outputs: AnimOutputs::Translation(outputs),
+        }
+    }
+
+    fn assert_arr3_near(actual: [f32; 3], expected: [f32; 3], eps: f32, what: &str) {
+        for (a, e) in actual.iter().zip(expected) {
+            assert!(
+                (a - e).abs() <= eps,
+                "{what}: actual {actual:?}, expected {expected:?}"
+            );
+        }
+    }
+
+    fn assert_mat_near(actual: Mat4, expected: Mat4, eps: f32, what: &str) {
+        for (idx, (a, e)) in actual
+            .to_cols_array()
+            .iter()
+            .zip(expected.to_cols_array())
+            .enumerate()
+        {
+            assert!(
+                (a - e).abs() <= eps,
+                "{what} element {idx}: {a} vs {e} (actual {actual:?} expected {expected:?})"
+            );
+        }
+    }
+
+    /// Root T(2,0,0) -> joint T(0,3,0) with the exact inverse-bind
+    /// T(-2,-3,0): at the bind pose world*IBM cancels to identity.
+    fn skin_test_scene() -> (CanonicalScene, SkinData) {
+        let scene = CanonicalScene {
+            nodes: vec![
+                trs_node(
+                    "root",
+                    [2.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    None,
+                    vec![1],
+                ),
+                trs_node(
+                    "joint",
+                    [0.0, 3.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    None,
+                    Vec::new(),
+                ),
+            ],
+            ..CanonicalScene::default()
+        };
+        let skin = SkinData {
+            name: "test skin".to_owned(),
+            joints: vec![1],
+            inverse_bind_matrices: vec![
+                Mat4::from_translation(Vec3::new(-2.0, -3.0, 0.0)).to_cols_array(),
+            ],
+            skeleton: Some(0),
+        };
+        (scene, skin)
+    }
+
+    #[test]
+    fn node_local_matrix_applies_trs_and_normalizes_quat() {
+        // Default node is the identity transform.
+        assert_eq!(node_local_matrix(&NodeData::default()), Mat4::IDENTITY);
+
+        // T*R*S order with a *non-unit* (2x-scaled) +90°Z quaternion:
+        // (1,1,1) --scale (2,3,4)--> (2,3,4) --rotZ90--> (-3,2,4)
+        // --translate (5,-2,7)--> (2,0,11). Normalization means the
+        // 2x quat scale must not leak into the result.
+        let s2 = 2.0 * core::f32::consts::FRAC_1_SQRT_2;
+        let node = trs_node(
+            "trs",
+            [5.0, -2.0, 7.0],
+            [0.0, 0.0, s2, s2],
+            [2.0, 3.0, 4.0],
+            None,
+            Vec::new(),
+        );
+        assert_vec3_near(
+            node_local_matrix(&node).transform_point3(Vec3::ONE),
+            [2.0, 0.0, 11.0],
+            1e-5,
+            "local T*R*S with normalized quat",
+        );
+
+        // Zero quaternion: documented identity-rotation fallback.
+        let zero_quat = trs_node(
+            "zero",
+            [1.0, 2.0, 3.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            None,
+            Vec::new(),
+        );
+        assert_vec3_near(
+            node_local_matrix(&zero_quat).transform_point3(Vec3::X),
+            [2.0, 2.0, 3.0],
+            1e-6,
+            "zero quat falls back to identity rotation",
+        );
+
+        // Non-finite quaternion: same identity fallback, no NaN spread.
+        let nan_quat = trs_node(
+            "nan",
+            [0.0, 0.0, 0.0],
+            [f32::NAN, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            None,
+            Vec::new(),
+        );
+        assert_vec3_near(
+            node_local_matrix(&nan_quat).transform_point3(Vec3::X),
+            [1.0, 0.0, 0.0],
+            1e-6,
+            "NaN quat falls back to identity rotation",
+        );
+    }
+
+    #[test]
+    fn find_mesh_node_returns_first_match_or_none() {
+        let scene = CanonicalScene {
+            nodes: vec![
+                trs_node(
+                    "plain",
+                    [0.0; 3],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    None,
+                    Vec::new(),
+                ),
+                trs_node(
+                    "m0a",
+                    [0.0; 3],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(0),
+                    Vec::new(),
+                ),
+                trs_node(
+                    "m0b",
+                    [0.0; 3],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(0),
+                    Vec::new(),
+                ),
+                trs_node(
+                    "m1",
+                    [0.0; 3],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(1),
+                    Vec::new(),
+                ),
+            ],
+            ..CanonicalScene::default()
+        };
+        assert_eq!(find_mesh_node(&scene, 0), Some(1));
+        assert_eq!(find_mesh_node(&scene, 1), Some(3));
+        assert_eq!(find_mesh_node(&scene, 99), None);
+        assert_eq!(find_mesh_node(&CanonicalScene::default(), 0), None);
+    }
+
+    #[test]
+    fn node_world_matrix_composes_root_first() {
+        // root T(10,0,0) -> child T(0,2,0): origin lands at (10,2,0).
+        let scene = CanonicalScene {
+            nodes: vec![
+                trs_node(
+                    "root",
+                    [10.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    None,
+                    vec![1],
+                ),
+                trs_node(
+                    "child",
+                    [0.0, 2.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(0),
+                    Vec::new(),
+                ),
+            ],
+            ..CanonicalScene::default()
+        };
+        let world = node_world_matrix(&scene, 1);
+        assert_vec3_near(
+            world.transform_point3(Vec3::ZERO),
+            [10.0, 2.0, 0.0],
+            1e-6,
+            "chain world origin",
+        );
+        assert_vec3_near(
+            world.transform_point3(Vec3::ONE),
+            [11.0, 3.0, 1.0],
+            1e-6,
+            "chain world unit point",
+        );
+        // The root's own world is just its local matrix.
+        assert_vec3_near(
+            node_world_matrix(&scene, 0).transform_point3(Vec3::ZERO),
+            [10.0, 0.0, 0.0],
+            1e-6,
+            "root world origin",
+        );
+    }
+
+    #[test]
+    fn node_world_matrix_parent_rotation_rotates_child_offset() {
+        // Parent +90°Y maps +X to -Z, so child T(1,0,0) lands at -Z.
+        let scene = CanonicalScene {
+            nodes: vec![
+                trs_node("root", [0.0; 3], quat_y_90(), [1.0; 3], None, vec![1]),
+                trs_node(
+                    "child",
+                    [1.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(0),
+                    Vec::new(),
+                ),
+            ],
+            ..CanonicalScene::default()
+        };
+        let world = node_world_matrix(&scene, 1);
+        assert_vec3_near(
+            world.transform_point3(Vec3::ZERO),
+            [0.0, 0.0, -1.0],
+            1e-5,
+            "rotated child offset (origin)",
+        );
+        assert_vec3_near(
+            world.transform_point3(Vec3::X),
+            [0.0, 0.0, -2.0],
+            1e-5,
+            "rotated child offset (point X)",
+        );
+    }
+
+    #[test]
+    fn node_world_matrix_first_parent_wins() {
+        // Node 2 is listed under both node 0 (T x=10) and node 1
+        // (T y=20); the first parent in node order (0) wins.
+        let scene = CanonicalScene {
+            nodes: vec![
+                trs_node(
+                    "p0",
+                    [10.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    None,
+                    vec![2],
+                ),
+                trs_node(
+                    "p1",
+                    [0.0, 20.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    None,
+                    vec![2],
+                ),
+                trs_node(
+                    "leaf",
+                    [0.0, 0.0, 1.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(0),
+                    Vec::new(),
+                ),
+            ],
+            ..CanonicalScene::default()
+        };
+        assert_vec3_near(
+            node_world_matrix(&scene, 2).transform_point3(Vec3::ZERO),
+            [10.0, 0.0, 1.0],
+            1e-6,
+            "first parent wins",
+        );
+    }
+
+    #[test]
+    fn node_world_matrix_cycle_self_loop_and_oob_terminate() {
+        // Two-node cycle 0 <-> 1: each local is included exactly
+        // once (the repeat stops the walk; a duplicated round would
+        // double the offsets to (2,4,0)).
+        let cyclic = CanonicalScene {
+            nodes: vec![
+                trs_node(
+                    "a",
+                    [1.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    None,
+                    vec![1],
+                ),
+                trs_node(
+                    "b",
+                    [0.0, 2.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    Some(0),
+                    vec![0],
+                ),
+            ],
+            ..CanonicalScene::default()
+        };
+        for idx in [0, 1] {
+            assert_vec3_near(
+                node_world_matrix(&cyclic, idx).transform_point3(Vec3::ZERO),
+                [1.0, 2.0, 0.0],
+                1e-6,
+                "cycle includes each local once",
+            );
+        }
+
+        // Self-loop: local applied exactly once.
+        let self_loop = CanonicalScene {
+            nodes: vec![trs_node(
+                "self",
+                [3.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                Some(0),
+                vec![0],
+            )],
+            ..CanonicalScene::default()
+        };
+        assert_vec3_near(
+            node_world_matrix(&self_loop, 0).transform_point3(Vec3::ZERO),
+            [3.0, 0.0, 0.0],
+            1e-6,
+            "self-loop local applied once",
+        );
+
+        // Out-of-range index: documented identity fallback.
+        assert_eq!(node_world_matrix(&cyclic, 99), Mat4::IDENTITY);
+        assert_eq!(
+            node_world_matrix(&CanonicalScene::default(), 0),
+            Mat4::IDENTITY
+        );
+    }
+
+    #[test]
+    fn sampler_linear_translation_clamps_ends_and_single_key() {
+        let sampler = translation_sampler(
+            vec![1.0, 3.0],
+            Interpolation::Linear,
+            vec![[0.0, 0.0, 0.0], [4.0, 2.0, -1.0]],
+        );
+        assert_arr3_near(
+            sample_translation(&sampler, 2.0).expect("midpoint"),
+            [2.0, 1.0, -0.5],
+            1e-6,
+            "linear midpoint",
+        );
+        // Clamped to the key range at both ends.
+        assert_eq!(sample_translation(&sampler, -5.0), Some([0.0, 0.0, 0.0]));
+        assert_eq!(sample_translation(&sampler, 99.0), Some([4.0, 2.0, -1.0]));
+        assert_eq!(sample_translation(&sampler, 1.0), Some([0.0, 0.0, 0.0]));
+        assert_eq!(sample_translation(&sampler, 3.0), Some([4.0, 2.0, -1.0]));
+
+        let single = translation_sampler(vec![2.0], Interpolation::Linear, vec![[1.0, 2.0, 3.0]]);
+        assert_eq!(sample_translation(&single, 0.0), Some([1.0, 2.0, 3.0]));
+        assert_eq!(sample_translation(&single, 8.0), Some([1.0, 2.0, 3.0]));
+
+        let empty = translation_sampler(vec![], Interpolation::Linear, vec![]);
+        assert_eq!(sample_translation(&empty, 0.0), None);
+        assert_eq!(sample_translation(&sampler, f32::NAN), None);
+    }
+
+    #[test]
+    fn sampler_step_holds_segment_key_until_next() {
+        let sampler = translation_sampler(
+            vec![0.0, 1.0, 2.0],
+            Interpolation::Step,
+            vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
+        );
+        assert_eq!(sample_translation(&sampler, 0.0), Some([0.0, 0.0, 0.0]));
+        assert_eq!(sample_translation(&sampler, 0.999), Some([0.0, 0.0, 0.0]));
+        assert_eq!(sample_translation(&sampler, 1.0), Some([10.0, 0.0, 0.0]));
+        assert_eq!(sample_translation(&sampler, 1.5), Some([10.0, 0.0, 0.0]));
+        assert_eq!(sample_translation(&sampler, 2.0), Some([20.0, 0.0, 0.0]));
+        assert_eq!(sample_translation(&sampler, 50.0), Some([20.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn sampler_cubic_hermite_zero_and_out_tangent_cases() {
+        // Two keys, values 0 -> 2 on X, zero tangents: the Hermite
+        // midpoint is smoothstep(0.5) * (v0 + v1) = 1.0.
+        let zero_tangents = translation_sampler(
+            vec![0.0, 1.0],
+            Interpolation::CubicSpline,
+            vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0], // key0 in/val/out
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0], // key1 in/val/out
+            ],
+        );
+        let mid = sample_translation(&zero_tangents, 0.5).expect("cubic midpoint");
+        assert!((mid[0] - 1.0).abs() < 1e-6, "cubic midpoint {mid:?} != 1.0");
+        assert_eq!(
+            sample_translation(&zero_tangents, 0.0),
+            Some([0.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            sample_translation(&zero_tangents, 1.0),
+            Some([2.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            sample_translation(&zero_tangents, -3.0),
+            Some([0.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            sample_translation(&zero_tangents, 9.0),
+            Some([2.0, 0.0, 0.0])
+        );
+
+        // Out-tangent of key0 = 2 (per second), dt = 1, u = 0.5:
+        // h10(0.5) = 0.125, so x = 0.5*0 + 1*0.125*2 + 0.5*2 + 0 = 1.25.
+        let out_tangent = translation_sampler(
+            vec![0.0, 1.0],
+            Interpolation::CubicSpline,
+            vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+            ],
+        );
+        let mid = sample_translation(&out_tangent, 0.5).expect("cubic out-tangent midpoint");
+        assert!(
+            (mid[0] - 1.25).abs() < 1e-6,
+            "cubic out-tangent midpoint {mid:?} != 1.25"
+        );
+    }
+
+    #[test]
+    fn sampler_rotation_slerp_step_and_cubic() {
+        let s45 = core::f32::consts::FRAC_1_SQRT_2;
+        // LINEAR: identity -> 180 deg about X; midpoint is 90 deg
+        // about X: (sin45, 0, 0, cos45).
+        let linear = AnimSampler {
+            times: vec![0.0, 1.0],
+            interpolation: Interpolation::Linear,
+            outputs: AnimOutputs::Rotation(vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0]]),
+        };
+        let mid = sample_rotation(&linear, 0.5).expect("slerp midpoint");
+        assert!((mid[0] - s45).abs() < 1e-5, "slerp mid x {mid:?}");
+        assert!(
+            mid[1].abs() < 1e-6 && mid[2].abs() < 1e-6,
+            "slerp mid yz {mid:?}"
+        );
+        assert!((mid[3] - s45).abs() < 1e-5, "slerp mid w {mid:?}");
+        assert_eq!(sample_rotation(&linear, 0.0), Some([0.0, 0.0, 0.0, 1.0]));
+
+        // STEP holds the key verbatim.
+        let step = AnimSampler {
+            interpolation: Interpolation::Step,
+            ..linear.clone()
+        };
+        assert_eq!(sample_rotation(&step, 0.9), Some([0.0, 0.0, 0.0, 1.0]));
+        assert_eq!(sample_rotation(&step, 1.0), Some([1.0, 0.0, 0.0, 0.0]));
+
+        // CUBICSPLINE: Hermite then normalize. Values (0,0,0,2) ->
+        // (0,0,0,4) with zero tangents give (0,0,0,3) at the
+        // midpoint, normalized to identity.
+        let cubic = AnimSampler {
+            times: vec![0.0, 1.0],
+            interpolation: Interpolation::CubicSpline,
+            outputs: AnimOutputs::Rotation(vec![
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 2.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 4.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ]),
+        };
+        let mid = sample_rotation(&cubic, 0.5).expect("cubic rotation midpoint");
+        assert!(
+            (mid[3] - 1.0).abs() < 1e-6,
+            "cubic rotation normalized {mid:?}"
+        );
+
+        // All-zero cubic values normalize to zero length -> None.
+        let zero = AnimSampler {
+            outputs: AnimOutputs::Rotation(vec![[0.0; 4]; 6]),
+            ..cubic.clone()
+        };
+        assert_eq!(sample_rotation(&zero, 0.5), None);
+    }
+
+    #[test]
+    fn sampler_weights_linear_step_cubic() {
+        let linear = AnimSampler {
+            times: vec![0.0, 2.0],
+            interpolation: Interpolation::Linear,
+            outputs: AnimOutputs::Weights(vec![0.0, 10.0, 2.0, 20.0]),
+        };
+        assert_eq!(sample_weights(&linear, 1.0), Some(vec![1.0, 15.0]));
+        let step = AnimSampler {
+            interpolation: Interpolation::Step,
+            ..linear.clone()
+        };
+        assert_eq!(sample_weights(&step, 1.5), Some(vec![0.0, 10.0]));
+        assert_eq!(sample_weights(&step, 2.0), Some(vec![2.0, 20.0]));
+        // Cubic, 2 components/key, zero tangents: midpoint averages.
+        let cubic = AnimSampler {
+            times: vec![0.0, 1.0],
+            interpolation: Interpolation::CubicSpline,
+            outputs: AnimOutputs::Weights(vec![
+                0.0, 0.0, 0.0, 10.0, 0.0, 0.0, // key0 in/val/out
+                0.0, 0.0, 2.0, 20.0, 0.0, 0.0, // key1 in/val/out
+            ]),
+        };
+        assert_eq!(sample_weights(&cubic, 0.5), Some(vec![1.0, 15.0]));
+    }
+
+    #[test]
+    fn samplers_reject_variant_and_count_mismatches() {
+        let rotation_sampler = AnimSampler {
+            times: vec![0.0, 1.0],
+            interpolation: Interpolation::Linear,
+            outputs: AnimOutputs::Rotation(vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0]]),
+        };
+        // Wrong outputs variant for the requested sampler shape.
+        assert_eq!(sample_translation(&rotation_sampler, 0.5), None);
+        assert_eq!(sample_scale(&rotation_sampler, 0.5), None);
+        assert_eq!(sample_weights(&rotation_sampler, 0.5), None);
+        let translation = translation_sampler(
+            vec![0.0, 1.0],
+            Interpolation::Linear,
+            vec![[0.0; 3], [1.0; 3]],
+        );
+        assert_eq!(sample_rotation(&translation, 0.5), None);
+
+        // Count mismatch: 2 times but 1 output.
+        let short = translation_sampler(vec![0.0, 1.0], Interpolation::Linear, vec![[0.0; 3]]);
+        assert_eq!(sample_translation(&short, 0.5), None);
+        // Cubic count mismatch: 2 times need 6 outputs, got 2.
+        let short_cubic = translation_sampler(
+            vec![0.0, 1.0],
+            Interpolation::CubicSpline,
+            vec![[0.0; 3], [1.0; 3]],
+        );
+        assert_eq!(sample_translation(&short_cubic, 0.5), None);
+        // Weights count not a multiple of the key count.
+        let weights = AnimSampler {
+            times: vec![0.0, 1.0],
+            interpolation: Interpolation::Linear,
+            outputs: AnimOutputs::Weights(vec![1.0, 2.0, 3.0]),
+        };
+        assert_eq!(sample_weights(&weights, 0.5), None);
+        // Scale sampling works on a Scale variant (same shape).
+        let scale_sampler = AnimSampler {
+            times: vec![0.0, 1.0],
+            interpolation: Interpolation::Linear,
+            outputs: AnimOutputs::Scale(vec![[1.0; 3], [3.0; 3]]),
+        };
+        assert_eq!(sample_scale(&scale_sampler, 0.5), Some([2.0, 2.0, 2.0]));
+    }
+
+    #[test]
+    fn skin_matrices_identity_at_bind_and_track_joint_motion() {
+        let (scene, skin) = skin_test_scene();
+        let locals: Vec<Mat4> = scene.nodes.iter().map(node_local_matrix).collect();
+
+        // Bind pose + identity mesh world: world * IBM == I.
+        let mats = skin_matrices(&scene, &skin, &locals, Mat4::IDENTITY);
+        assert_eq!(mats.len(), 1);
+        assert_mat_near(mats[0], Mat4::IDENTITY, 1e-6, "bind-pose skin matrix");
+
+        // Joint local moves +1y (3 -> 4): skin becomes T(0,1,0).
+        let mut moved = locals.clone();
+        moved[1] = Mat4::from_translation(Vec3::new(0.0, 4.0, 0.0));
+        let mats = skin_matrices(&scene, &skin, &moved, Mat4::IDENTITY);
+        assert_mat_near(
+            mats[0],
+            Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+            1e-6,
+            "joint moved +1y skin matrix",
+        );
+        assert_vec3_near(
+            mats[0].transform_point3(Vec3::ZERO),
+            [0.0, 1.0, 0.0],
+            1e-6,
+            "joint moved +1y origin",
+        );
+
+        // Mesh-node world factor: bind pose with mesh_world
+        // T(10,0,0) leaves only its inverse, T(-10,0,0).
+        let mats = skin_matrices(
+            &scene,
+            &skin,
+            &locals,
+            Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+        );
+        assert_mat_near(
+            mats[0],
+            Mat4::from_translation(Vec3::new(-10.0, 0.0, 0.0)),
+            1e-6,
+            "mesh-world inverse factor",
+        );
+    }
+
+    #[test]
+    fn skin_matrices_fallbacks_for_missing_ibm_oob_joint_and_singular_world() {
+        let (scene, _skin) = skin_test_scene();
+        // No IBM entries at all + out-of-range and in-range joints,
+        // empty pose locals: identity world * identity IBM == I.
+        let skin = SkinData {
+            name: String::new(),
+            joints: vec![99, 0],
+            inverse_bind_matrices: Vec::new(),
+            skeleton: None,
+        };
+        let mats = skin_matrices(&scene, &skin, &[], Mat4::IDENTITY);
+        assert_eq!(mats.len(), 2);
+        assert_mat_near(mats[0], Mat4::IDENTITY, 1e-6, "oob joint fallback");
+        assert_mat_near(mats[1], Mat4::IDENTITY, 1e-6, "missing IBM fallback");
+
+        // Singular mesh world: documented identity-inverse fallback,
+        // so the bind pose still cancels to identity.
+        let (scene2, skin2) = skin_test_scene();
+        let locals: Vec<Mat4> = scene2.nodes.iter().map(node_local_matrix).collect();
+        let mats = skin_matrices(&scene2, &skin2, &locals, Mat4::ZERO);
+        assert_mat_near(
+            mats[0],
+            Mat4::IDENTITY,
+            1e-6,
+            "singular mesh world fallback",
+        );
+    }
+}

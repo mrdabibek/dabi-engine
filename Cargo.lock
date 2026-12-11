@@ -663,6 +663,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
+name = "dabi_anim"
+version = "0.1.0"
+dependencies = [
+ "dabi_asset_types",
+ "dabi_math",
+]
+
+[[package]]
 name = "dabi_asset_types"
 version = "0.1.0"
 dependencies = [
@@ -723,6 +731,7 @@ dependencies = [
 name = "dabi_editor"
 version = "0.1.0"
 dependencies = [
+ "dabi_anim",
  "dabi_asset_types",
  "dabi_import",
  "dabi_input",
@@ -814,6 +823,23 @@ name = "dabi_render_graph"
 version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "dabi_runtime"
+version = "0.1.0"
+dependencies = [
+ "dabi_anim",
+ "dabi_asset_types",
+ "dabi_import",
+ "dabi_input",
+ "dabi_math",
+ "dabi_platform",
+ "dabi_render",
+ "dabi_scene",
+ "pollster",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]
