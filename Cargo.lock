@@ -843,6 +843,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dabi_commands"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "dabi_cook"
 version = "0.1.0"
 dependencies = [

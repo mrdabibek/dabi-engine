@@ -9,7 +9,10 @@
 //! - [`draw_editor_ui`]: one `egui_dock` dock area (see
 //!   [`initial_dock_state`]) with four real tabs — **Viewport** (the
 //!   rendered mesh image with drag-to-orbit when the host supplies a
-//!   viewport texture id, otherwise an "unavailable" label, any
+//!   viewport texture id (Alt+drag instead translates the mesh node
+//!   in the camera plane, feeding the undo journal — see
+//!   [`apply_viewport_drag`] / [`finish_viewport_drag`]), otherwise
+//!   an "unavailable" label, any
 //!   model-load error, and — above the image — the animation
 //!   transport: clip selector, Play/Pause, time slider, and time
 //!   label, plus the isolated PIE-physics Play/Stop toggle — see
@@ -58,8 +61,10 @@
 //!   "Undo/Redo is a user-facing journal … bounded history", sliced
 //!   to the two mutation kinds the editor has today — see
 //!   [`JournalEntry`]): Inspector translation drags (one entry per
-//!   drag session, captured by [`update_translation_edit_session`])
-//!   and whole-scene replacements via [`try_replace_model`] (full
+//!   drag session, captured by [`update_translation_edit_session`]),
+//!   viewport Alt+drag translations (one entry per finished drag,
+//!   captured by [`finish_viewport_drag`]), and whole-scene
+//!   replacements via [`try_replace_model`] (full
 //!   before/after [`LoadedScene`] snapshots). The full typed
 //!   `CommandRegistry`/`CommandEnvelope`/`ValidationReport` model is
 //!   future work: v1 records each entry only after its mutation has
@@ -93,6 +98,10 @@
 //!   pipeline via `dabi_render::draw_mesh` + egui texture registration —
 //!   see `main.rs`); orbiting is by drag or keyboard (WASD/arrows,
 //!   `R` resets — see [`apply_keyboard_orbit`]; no wheel zoom/pan).
+//!   Alt+drag on the image translates the mesh node in the camera
+//!   plane instead (mesh-node only, no gizmo handles/axes; the
+//!   grab scale is the documented approximation in
+//!   [`viewport_world_per_pixel`]).
 //! - **Asset browser (v1 limits)**: `.glb` and `.dabiscene` files
 //!   only (no `.gltf` browser/load dispatch in this slice), no
 //!   thumbnails, no delete/rename; the asset directory is manual
@@ -401,6 +410,16 @@ pub struct EditorState {
     /// replacement, on undo/redo, when PIE disables the sliders, and
     /// when the selected node changes mid-session.
     pub translation_edit_session: Option<TranslationEditSession>,
+    /// In-progress viewport Alt+drag translation session (see
+    /// [`ViewportDragSession`] / [`apply_viewport_drag`]): the mesh
+    /// node, its pre-drag translation, and the accumulated drag
+    /// delta in egui points. `None` between drags. Cleared (without
+    /// recording) on scene replacement, on undo/redo, and when PIE
+    /// becomes active (PIE alt-drag is ignored); a finished drag
+    /// with a net change records one
+    /// [`JournalEntry::TranslationEdited`] (see
+    /// [`finish_viewport_drag`]).
+    pub viewport_drag: Option<ViewportDragSession>,
 }
 
 /// Animation playback transport state. Pure data (seconds + indices);
@@ -461,6 +480,7 @@ impl EditorState {
             pie_error: None,
             journal: UndoJournal::new(),
             translation_edit_session: None,
+            viewport_drag: None,
         }
     }
 
@@ -492,9 +512,10 @@ impl EditorState {
 
     /// Undo the newest journal entry against the loaded slot (the
     /// Inspector Undo button and `Ctrl`/`Cmd`+`Z` call exactly this).
-    /// Any in-progress translation-drag session is discarded first,
-    /// so a drag already in flight cannot record a stale entry over
-    /// the undo. When the entry replaced the whole scene
+    /// Any in-progress translation-drag session (Inspector sliders
+    /// or viewport Alt+drag) is discarded first, so a drag already
+    /// in flight cannot record a stale entry over the undo. When
+    /// the entry replaced the whole scene
     /// ([`JournalApplyResult::AppliedSceneReplaced`]),
     /// [`Self::model_generation`] bumps (wrapping) so the host
     /// re-renders the viewport, the selection and save bookkeeping
@@ -506,6 +527,7 @@ impl EditorState {
     /// already detects the translation change.
     pub fn apply_undo(&mut self, loaded: &mut Option<LoadedScene>) -> JournalApplyResult {
         self.translation_edit_session = None;
+        self.viewport_drag = None;
         let result = self.journal.undo(loaded);
         self.after_journal_apply(result);
         result
@@ -517,6 +539,7 @@ impl EditorState {
     /// bookkeeping as [`Self::apply_undo`].
     pub fn apply_redo(&mut self, loaded: &mut Option<LoadedScene>) -> JournalApplyResult {
         self.translation_edit_session = None;
+        self.viewport_drag = None;
         let result = self.journal.redo(loaded);
         self.after_journal_apply(result);
         result
@@ -540,6 +563,9 @@ impl EditorState {
             self.pie_wants_start = false;
             self.pie_active = false;
             self.pie_error = None;
+            // Both drag sessions described the swapped-away scene.
+            self.translation_edit_session = None;
+            self.viewport_drag = None;
         }
     }
 }
@@ -556,6 +582,251 @@ pub fn apply_orbit_drag(state: &mut EditorState, dx: f32, dy: f32) {
     let pi = core::f32::consts::PI;
     state.yaw = (state.yaw + dx * 0.01 + pi).rem_euclid(two_pi) - pi;
     state.pitch = (state.pitch + dy * 0.01).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+}
+
+/// Divisor for the v1 approximate viewport grab scale (see
+/// [`viewport_world_per_pixel`]): the mesh node's world-bounds
+/// largest extent is assumed to span roughly 300 displayed pixels,
+/// so one drag point moves the mesh by `extent / 300` world units.
+/// Documented approximation (v1 grab fidelity): the displayed image
+/// is a fixed 480x360 egui size while the fit scale depends on the
+/// orbit, so the mesh does not track the pointer pixel-perfectly.
+pub const VIEWPORT_WORLD_PER_PIXEL_DIVISOR: f32 = 300.0;
+
+/// Fallback world-per-pixel scale when the viewport mesh's world
+/// bounds have no positive finite extent (empty mesh, zero-size
+/// bounds): a documented `0.01` world units per drag point.
+pub const VIEWPORT_WORLD_PER_PIXEL_FALLBACK: f32 = 0.01;
+
+/// Camera-plane translation delta for a viewport drag of `dx`/`dy`
+/// egui points at orbit angles `yaw`/`pitch` (YXZ, the same
+/// rotation [`orbit_mvp_bounds`] fits with).
+///
+/// With `q = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0)`, the
+/// camera-right vector is `q * (1, 0, 0)` and the camera-up vector
+/// is `q * (0, 1, 0)`; the world delta is
+/// `(right * dx - up * dy) * world_per_pixel` component-wise.
+/// Sign convention (screen space, egui `dy` grows **downward**):
+/// dragging right (`dx > 0`) moves the mesh to the viewer's right;
+/// dragging down (`dy > 0`) moves the mesh **down** in view, i.e.
+/// `-up * dy` — the mesh follows the pointer in the camera plane.
+/// Pure: unit-tested at identity and 90° yaw.
+#[must_use]
+pub fn drag_translation_delta(
+    yaw: f32,
+    pitch: f32,
+    dx: f32,
+    dy: f32,
+    world_per_pixel: f32,
+) -> [f32; 3] {
+    let q = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+    let right = q * Vec3::X;
+    let up = q * Vec3::Y;
+    ((right * dx - up * dy) * world_per_pixel).to_array()
+}
+
+/// Approximate world-units-per-drag-point scale for viewport
+/// Alt+drag (see [`drag_translation_delta`]): the largest extent
+/// of the viewport mesh's **world** bounds — [`world_bounds`] of
+/// `loaded`'s viewport mesh under the mesh node's static world
+/// matrix ([`node_world_matrix`], identity when no node references
+/// the mesh, mirroring [`viewport_mvp`]) — divided by
+/// [`VIEWPORT_WORLD_PER_PIXEL_DIVISOR`] (300).
+///
+/// Documented v1 approximation ("grab fidelity approximate"): the
+/// extent is assumed to span ~300 displayed pixels regardless of
+/// the actual 480x360 image size, orbit foreshortening, or window
+/// scaling, so the mesh tracks the pointer only approximately.
+/// A zero, negative, or non-finite extent (empty or degenerate
+/// mesh, missing mesh) yields [`VIEWPORT_WORLD_PER_PIXEL_FALLBACK`]
+/// (`0.01`). `scene` must be `loaded.scene` (the same two-borrow
+/// pattern as [`viewport_mvp`]); only its mesh/node data is read.
+#[must_use]
+pub fn viewport_world_per_pixel(loaded: &LoadedScene, scene: &CanonicalScene) -> f32 {
+    let Some(mesh) = loaded.scene.meshes.get(loaded.mesh_index) else {
+        return VIEWPORT_WORLD_PER_PIXEL_FALLBACK;
+    };
+    let world = find_mesh_node(scene, loaded.mesh_index)
+        .map_or(Mat4::IDENTITY, |node| node_world_matrix(scene, node));
+    let (min, max) = world_bounds(mesh, world);
+    let extent = Vec3::from(max) - Vec3::from(min);
+    let max_extent = extent.x.max(extent.y).max(extent.z);
+    if !max_extent.is_finite() || max_extent <= 0.0 {
+        return VIEWPORT_WORLD_PER_PIXEL_FALLBACK;
+    }
+    max_extent / VIEWPORT_WORLD_PER_PIXEL_DIVISOR
+}
+
+/// One in-progress viewport Alt+drag translation session: the mesh
+/// node being dragged, its translation when the drag started, and
+/// the drag delta accumulated (in egui points) since then. Stored
+/// in [`EditorState::viewport_drag`] between frames; see
+/// [`apply_viewport_drag`] for the lifecycle (one
+/// [`JournalEntry::TranslationEdited`] per finished drag, recorded
+/// by [`finish_viewport_drag`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportDragSession {
+    /// Index into the loaded scene's `nodes` being dragged (the
+    /// first node referencing the viewport mesh, see
+    /// [`find_mesh_node`]).
+    pub node: usize,
+    /// The node's translation at session start (the journal
+    /// entry's `before` when the session finishes with a net
+    /// change).
+    pub before: [f32; 3],
+    /// Accumulated horizontal drag delta (egui points, right +)
+    /// since session start.
+    pub acc_dx: f32,
+    /// Accumulated vertical drag delta (egui points, down + —
+    /// egui screen-space `dy`) since session start.
+    pub acc_dy: f32,
+}
+
+/// Shared core of [`apply_viewport_drag`]: accumulate `dx`/`dy`
+/// into the session in `state` (creating it from the mesh node's
+/// current translation on first call) and write
+/// `before + drag_translation_delta(yaw, pitch, acc, wpp)` into
+/// `scene.nodes[node].translation`. `mesh_node`/`world_per_pixel`
+/// are precomputed by the caller (the public wrapper resolves
+/// them from `loaded`+`scene`; the Viewport tab resolves them in
+/// an immutable phase because it cannot borrow `loaded.scene`
+/// mutably while also borrowing `loaded` immutably — the fields
+/// it needs, mesh index and mesh-node index/scale, are all
+/// readable before the mutable borrow).
+///
+/// Returns `false` (no-op, session cleared) when `pie_active` is
+/// set, when there is no mesh node, or when the session's node is
+/// out of range for `scene`. A session whose node no longer
+/// matches `mesh_node` (scene swapped mid-drag) is discarded and
+/// a fresh one starts from the current mesh node.
+fn apply_viewport_drag_scaled(
+    state: &mut EditorState,
+    scene: &mut CanonicalScene,
+    mesh_node: Option<usize>,
+    world_per_pixel: f32,
+    pie_active: bool,
+    dx: f32,
+    dy: f32,
+) -> bool {
+    if pie_active {
+        return false;
+    }
+    let mut session = match state.viewport_drag {
+        Some(active) if mesh_node == Some(active.node) => active,
+        _ => {
+            let Some(node) = mesh_node else {
+                state.viewport_drag = None;
+                return false;
+            };
+            let Some(current) = scene.nodes.get(node) else {
+                state.viewport_drag = None;
+                return false;
+            };
+            ViewportDragSession {
+                node,
+                before: current.translation,
+                acc_dx: 0.0,
+                acc_dy: 0.0,
+            }
+        }
+    };
+    session.acc_dx += dx;
+    session.acc_dy += dy;
+    let Some(node_data) = scene.nodes.get_mut(session.node) else {
+        state.viewport_drag = None;
+        return false;
+    };
+    let delta = drag_translation_delta(
+        state.yaw,
+        state.pitch,
+        session.acc_dx,
+        session.acc_dy,
+        world_per_pixel,
+    );
+    node_data.translation = [
+        session.before[0] + delta[0],
+        session.before[1] + delta[1],
+        session.before[2] + delta[2],
+    ];
+    state.viewport_drag = Some(session);
+    true
+}
+
+/// Advance the viewport Alt+drag by one frame's drag delta
+/// (`dx`/`dy` in egui points, from `Response::drag_delta`):
+/// creates the [`ViewportDragSession`] from the mesh node's
+/// current translation on the first call, accumulates the delta,
+/// and sets the mesh node's translation to
+/// `before + drag_translation_delta(state.yaw, state.pitch, acc,
+/// viewport_world_per_pixel(loaded, scene))` in `scene` — so the
+/// mesh follows the pointer in the camera plane (see
+/// [`drag_translation_delta`] for the sign convention). Returns
+/// `true` iff the drag was applied.
+///
+/// `pie_active` is passed explicitly (callers pass
+/// `state.pie_active`): while PIE runs, alt-drag is ignored and
+/// this returns `false` with no session created and the scene
+/// untouched (the PIE world is an isolated clone; see
+/// [`build_pie`]). Also returns `false` (no-op) when no node
+/// references `loaded.mesh_index`, or when the session's node is
+/// out of range for `scene`.
+///
+/// Borrow note: `scene` is the scene the translation is written
+/// to and must be `loaded.scene`'s contents. Safe callers cannot
+/// pass `&mut loaded.scene` together with `&loaded` (overlapping
+/// mutable/immutable borrows of one value), so callers that hold
+/// the loaded slot — the Viewport tab — resolve the mesh node and
+/// scale immutably first and call the shared core; this wrapper
+/// serves callers holding `scene` as a separate value (tests).
+/// Finishing (journal recording) is [`finish_viewport_drag`]'s
+/// job; this fn never records.
+pub fn apply_viewport_drag(
+    state: &mut EditorState,
+    scene: &mut CanonicalScene,
+    loaded: &LoadedScene,
+    pie_active: bool,
+    dx: f32,
+    dy: f32,
+) -> bool {
+    if pie_active {
+        return false;
+    }
+    let mesh_node = find_mesh_node(scene, loaded.mesh_index);
+    let world_per_pixel = viewport_world_per_pixel(loaded, scene);
+    apply_viewport_drag_scaled(state, scene, mesh_node, world_per_pixel, false, dx, dy)
+}
+
+/// Finish the in-progress viewport Alt+drag: takes the session
+/// from `state` and, iff the mesh node's current translation in
+/// `scene` differs from the session's `before` by exact bit
+/// pattern, records one [`JournalEntry::TranslationEdited`]
+/// (`before` = session start, `after` = current) in
+/// `state.journal` — the same entry kind the Inspector sliders
+/// record (see [`update_translation_edit_session`]), so undo/redo
+/// treats both drag kinds identically. Returns `true` iff an
+/// entry was recorded. No session, a missing/out-of-range node,
+/// or a net-zero drag records nothing and returns `false` (a
+/// present session is always taken/cleared).
+pub fn finish_viewport_drag(state: &mut EditorState, scene: &CanonicalScene) -> bool {
+    let Some(session) = state.viewport_drag.take() else {
+        return false;
+    };
+    let Some(node_data) = scene.nodes.get(session.node) else {
+        return false;
+    };
+    let current = node_data.translation;
+    // Exact-bit equality: the net-zero check is "the drag wrote
+    // back the precise value it started from" (same rule as the
+    // Inspector session in `update_translation_edit_session`).
+    if session.before.map(f32::to_bits) == current.map(f32::to_bits) {
+        return false;
+    }
+    state.journal.record(JournalEntry::TranslationEdited {
+        node: session.node,
+        before: session.before,
+        after: current,
+    });
+    true
 }
 
 /// Per-frame keyboard-orbit step in drag-pixel equivalents:
@@ -1145,7 +1416,10 @@ pub fn pie_viewport_mvp(
 ///   any `pie_error` clears.
 /// - **Start:** with `pie_wants_start` set and no world yet, build
 ///   one from `loaded` via [`build_pie`]: success sets
-///   `pie_active` and clears `pie_error`; failure (including
+///   `pie_active`, clears `pie_error`, and discards any in-progress
+///   viewport Alt+drag session without recording (alt-drag is
+///   ignored while PIE runs — see [`apply_viewport_drag`]);
+///   failure (including
 ///   `loaded == None`, reported as `"no scene loaded"`) keeps the
 ///   slot empty, `pie_active` false, and records `pie_error`. A
 ///   start request while a world already exists is an idempotent
@@ -1174,6 +1448,7 @@ pub fn handle_pie_requests(
                     Ok(world) => {
                         *pie = Some(world);
                         state.pie_error = None;
+                        state.viewport_drag = None;
                     }
                     Err(error) => {
                         state.pie_error = Some(error);
@@ -2231,8 +2506,10 @@ pub fn try_replace_model(
             state.pie_active = false;
             state.pie_error = None;
             // A translation session captured the old scene's node:
-            // discard it, then journal the swap post-commit.
+            // discard it (both Inspector and viewport Alt+drag),
+            // then journal the swap post-commit.
             state.translation_edit_session = None;
+            state.viewport_drag = None;
             state
                 .journal
                 .record(JournalEntry::SceneReplaced { before, after });
@@ -2604,10 +2881,99 @@ fn draw_transport(ui: &mut egui::Ui, scene: &CanonicalScene, playback: &mut Play
     });
 }
 
+/// Finish any active viewport Alt+drag session against the loaded
+/// slot (one journal entry iff the mesh node moved; a bare clear
+/// when no scene is loaded). No-op between drags.
+fn finish_active_viewport_drag(state: &mut EditorState, loaded: Option<&LoadedScene>) {
+    if state.viewport_drag.is_some() {
+        match loaded {
+            Some(loaded_scene) => {
+                let _recorded = finish_viewport_drag(state, &loaded_scene.scene);
+            }
+            None => state.viewport_drag = None,
+        }
+    }
+}
+
+/// Draw the viewport image (or the unavailable label) and handle
+/// its drag: Alt+drag translates the mesh node in the camera
+/// plane (see [`apply_viewport_drag`]), a plain drag orbits (see
+/// [`apply_orbit_drag`]). Extracted from
+/// `EditorViewer::draw_viewport_tab` (which captures `alt` /
+/// `pie_active` at tab start) to keep that fn readable.
+///
+/// Rules per frame, with the image `Response`:
+/// - `alt && dragged && !pie_active`: translate via the shared
+///   core (session created on the first applied frame). The mesh
+///   node + grab scale are resolved immutably first:
+///   `loaded.scene` cannot be borrowed mutably and immutably at
+///   once (see `apply_viewport_drag`'s borrow note).
+/// - Plain drag orbits only when `dragged`, there is **no active
+///   translation session**, and `!alt || pie_active`: releasing
+///   Alt mid-drag must not suddenly orbit with the remaining
+///   movement — the session simply pauses (translation resumes
+///   if Alt is re-pressed before release). While PIE runs
+///   alt-drag is ignored, so this orbit path is what an Alt+drag
+///   does there.
+/// - `!dragged` with an active session finishes it (pointer
+///   released): one journal entry iff the mesh node moved. With
+///   no texture at all, any stale session finishes the same way.
+fn draw_viewport_image(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    loaded: &mut Option<LoadedScene>,
+    viewport_texture: Option<egui::TextureId>,
+    alt: bool,
+    pie_active: bool,
+) {
+    if let Some(id) = viewport_texture {
+        let response =
+            ui.add(egui::Image::new((id, egui::vec2(480.0, 360.0))).sense(egui::Sense::drag()));
+        let dragged = response.dragged();
+        let delta = response.drag_delta();
+        if alt && dragged && !pie_active {
+            let drag_inputs = loaded.as_ref().map(|loaded_scene| {
+                (
+                    find_mesh_node(&loaded_scene.scene, loaded_scene.mesh_index),
+                    viewport_world_per_pixel(loaded_scene, &loaded_scene.scene),
+                )
+            });
+            if let (Some(loaded_scene), Some((mesh_node, world_per_pixel))) =
+                (loaded.as_mut(), drag_inputs)
+            {
+                let _applied = apply_viewport_drag_scaled(
+                    state,
+                    &mut loaded_scene.scene,
+                    mesh_node,
+                    world_per_pixel,
+                    pie_active,
+                    delta.x,
+                    delta.y,
+                );
+            }
+        } else if dragged
+            && delta != egui::Vec2::ZERO
+            && state.viewport_drag.is_none()
+            && (!alt || pie_active)
+        {
+            apply_orbit_drag(state, delta.x, delta.y);
+        }
+        if !dragged {
+            finish_active_viewport_drag(state, loaded.as_ref());
+        }
+    } else {
+        ui.label("Viewport texture unavailable");
+        finish_active_viewport_drag(state, loaded.as_ref());
+    }
+}
+
 impl EditorViewer<'_> {
     /// Draw the Viewport tab: load error, animation transport (when
     /// a model is loaded), skinning-limitation note, then the
-    /// viewport image with drag-to-orbit (or the unavailable label).
+    /// viewport image with drag-to-orbit — or, while Alt is held,
+    /// Alt+drag camera-plane translation of the mesh node feeding
+    /// the undo journal (see [`apply_viewport_drag`] /
+    /// [`finish_viewport_drag`]) — or the unavailable label.
     fn draw_viewport_tab(&mut self, ui: &mut egui::Ui) {
         // Disjoint field split: transport reads the loaded scene's
         // clips while writing `state.playback`.
@@ -2617,6 +2983,21 @@ impl EditorViewer<'_> {
             viewport_texture,
             ..
         } = self;
+        // Alt snapshot for this frame, captured before the image
+        // draws (egui 0.38 `InputState::modifiers`, `Modifiers::alt`
+        // — the same `ctx.input(|i| i.modifiers.…)` pattern the
+        // undo shortcuts use in `draw_editor_ui`): the whole
+        // pointer drag below keys off this one frame's value.
+        let alt = ui.ctx().input(|i| i.modifiers.alt);
+        let pie_active = state.pie_active;
+        if pie_active {
+            // PIE runs an isolated clone (see `build_pie`): any
+            // in-progress viewport Alt+drag session is discarded
+            // without recording (journal untouched, mirroring the
+            // Inspector's PIE session discard); alt-drag is ignored
+            // while PIE runs and the drag orbits instead (below).
+            state.viewport_drag = None;
+        }
         if let Some(error) = &state.load_error {
             ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
         }
@@ -2670,20 +3051,7 @@ impl EditorViewer<'_> {
                 ui.label("Skinning not evaluated; mesh-node animation only");
             }
         }
-        match *viewport_texture {
-            Some(id) => {
-                let response = ui.add(
-                    egui::Image::new((id, egui::vec2(480.0, 360.0))).sense(egui::Sense::drag()),
-                );
-                let delta = response.drag_delta();
-                if delta != egui::Vec2::ZERO {
-                    apply_orbit_drag(state, delta.x, delta.y);
-                }
-            }
-            None => {
-                ui.label("Viewport texture unavailable");
-            }
-        }
+        draw_viewport_image(ui, state, loaded, *viewport_texture, alt, pie_active);
     }
 
     /// Draw the Inspector tab: heading, the Undo/Redo journal row
@@ -3325,6 +3693,7 @@ mod tests {
         assert!(!state.journal.can_undo());
         assert!(!state.journal.can_redo());
         assert_eq!(state.translation_edit_session, None);
+        assert_eq!(state.viewport_drag, None);
     }
 
     #[test]
@@ -6642,6 +7011,443 @@ mod tests {
         ));
         assert_eq!(session, None);
         assert_eq!(journal.undo_depth(), 0);
+    }
+
+    #[test]
+    fn drag_translation_delta_axis_cases() {
+        let k = 0.01_f32;
+        // Identity orbit: right = +X, up = +Y. Drag right moves
+        // +X; drag down (dy+, egui screen space) moves DOWN in
+        // view = -Y world.
+        let delta = drag_translation_delta(0.0, 0.0, 30.0, 0.0, k);
+        assert!(
+            (delta[0] - 0.3).abs() < 1e-6 && delta[1].abs() < 1e-6 && delta[2].abs() < 1e-6,
+            "dx at yaw0: {delta:?}"
+        );
+        let delta = drag_translation_delta(0.0, 0.0, 0.0, 30.0, k);
+        assert!(
+            delta[0].abs() < 1e-6 && (delta[1] + 0.3).abs() < 1e-6 && delta[2].abs() < 1e-6,
+            "dy down at yaw0 must be -Y: {delta:?}"
+        );
+        let delta = drag_translation_delta(0.0, 0.0, -30.0, 0.0, k);
+        assert!((delta[0] + 0.3).abs() < 1e-6, "dx left at yaw0: {delta:?}");
+
+        // Yaw +90°: camera right (q * +X) points along -Z, so a
+        // rightward drag moves the mesh along -Z (dominant axis);
+        // camera up stays +Y, so drag down still moves -Y.
+        let yaw90 = core::f32::consts::FRAC_PI_2;
+        let delta = drag_translation_delta(yaw90, 0.0, 30.0, 0.0, k);
+        assert!(delta[2] < -0.29, "dx at yaw90 dominant -Z: {delta:?}");
+        assert!(
+            delta[2].abs() > delta[0].abs() && delta[2].abs() > delta[1].abs(),
+            "dx at yaw90 dominant axis: {delta:?}"
+        );
+        let delta = drag_translation_delta(yaw90, 0.0, 0.0, 30.0, k);
+        assert!(
+            (delta[1] + 0.3).abs() < 1e-5,
+            "dy at yaw90 still -Y: {delta:?}"
+        );
+    }
+
+    #[test]
+    fn viewport_world_per_pixel_extent_and_fallback() {
+        // Synthetic extent-1 mesh under an identity mesh node:
+        // 1.0 / 300 (the loaded `scene` is the same value
+        // `viewport_world_per_pixel` reads through `loaded`).
+        let loaded = synthetic_loaded([5.0, 0.0, 0.0]);
+        let wpp = viewport_world_per_pixel(&loaded, &loaded.scene);
+        assert!(
+            (wpp - 1.0 / 300.0).abs() < 1e-9,
+            "extent 1 / 300, got {wpp}"
+        );
+        // Zero-extent (degenerate bounds) mesh: documented 0.01.
+        let zero = loaded_with(
+            vec![trs_node(
+                "only-node",
+                [0.0; 3],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                Some(0),
+                Vec::new(),
+            )],
+            cube_mesh_with_bounds([1.0, 1.0, 1.0], [1.0, 1.0, 1.0]),
+        );
+        assert_eq!(
+            viewport_world_per_pixel(&zero, &zero.scene),
+            VIEWPORT_WORLD_PER_PIXEL_FALLBACK
+        );
+        assert_eq!(VIEWPORT_WORLD_PER_PIXEL_FALLBACK, 0.01);
+        // Empty mesh: world_bounds is documented zeros -> fallback.
+        let empty = loaded_with(
+            vec![trs_node(
+                "only-node",
+                [0.0; 3],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                Some(0),
+                Vec::new(),
+            )],
+            MeshData::default(),
+        );
+        assert_eq!(
+            viewport_world_per_pixel(&empty, &empty.scene),
+            VIEWPORT_WORLD_PER_PIXEL_FALLBACK
+        );
+    }
+
+    #[test]
+    fn apply_viewport_drag_accumulates_and_finish_records_one_entry() {
+        // The public wrapper takes `scene` as a separate value
+        // (safe callers cannot borrow `loaded.scene` mutably while
+        // borrowing `loaded` — see its borrow note; the Viewport
+        // tab uses the shared core), so this test clones the
+        // synthetic scene and applies/finishes against the clone.
+        let loaded = synthetic_loaded([1.0, 2.0, 3.0]);
+        let mut scene = loaded.scene.clone();
+        let mut state = EditorState::new();
+        state.yaw = 0.0;
+        state.pitch = 0.0;
+        assert_eq!(state.viewport_drag, None);
+
+        // First frame creates the session from the current
+        // translation and applies +30pt right (30 * 1/300 = +0.1 X
+        // at yaw/pitch 0 with the extent-1 synthetic mesh).
+        assert!(apply_viewport_drag(
+            &mut state, &mut scene, &loaded, false, 30.0, 0.0
+        ));
+        assert_eq!(
+            state.viewport_drag,
+            Some(ViewportDragSession {
+                node: 0,
+                before: [1.0, 2.0, 3.0],
+                acc_dx: 30.0,
+                acc_dy: 0.0,
+            })
+        );
+        let t = scene.nodes[0].translation;
+        assert!(
+            (t[0] - 1.1).abs() < 1e-6 && (t[1] - 2.0).abs() < 1e-6 && (t[2] - 3.0).abs() < 1e-6,
+            "{t:?}"
+        );
+        assert_eq!(state.journal.undo_depth(), 0, "nothing mid-drag");
+
+        // Second frame accumulates: +30pt down -> -0.1 Y.
+        assert!(apply_viewport_drag(
+            &mut state, &mut scene, &loaded, false, 0.0, 30.0
+        ));
+        let t = scene.nodes[0].translation;
+        assert!(
+            (t[0] - 1.1).abs() < 1e-6 && (t[1] - 1.9).abs() < 1e-6 && (t[2] - 3.0).abs() < 1e-6,
+            "{t:?}"
+        );
+        assert_eq!(state.journal.undo_depth(), 0, "nothing mid-drag");
+
+        // Finish records exactly one entry with exact before/after.
+        let after_drag = scene.nodes[0].translation;
+        assert!(finish_viewport_drag(&mut state, &scene));
+        assert_eq!(state.viewport_drag, None);
+        assert_eq!(state.journal.undo_depth(), 1);
+        match &state.journal.undo_stack[0] {
+            JournalEntry::TranslationEdited {
+                node,
+                before,
+                after,
+            } => {
+                assert_eq!(*node, 0);
+                assert_eq!(*before, [1.0, 2.0, 3.0]);
+                assert_eq!(*after, after_drag);
+            }
+            other @ JournalEntry::SceneReplaced { .. } => {
+                panic!("expected TranslationEdited, got {other:?}")
+            }
+        }
+        // The entry undoes through the ordinary journal path.
+        let mut slot_loaded = loaded.clone();
+        slot_loaded.scene = scene.clone();
+        let mut slot = Some(slot_loaded);
+        assert_eq!(state.apply_undo(&mut slot), JournalApplyResult::Applied);
+        assert_eq!(
+            slot.as_ref().expect("slot").scene.nodes[0].translation,
+            [1.0, 2.0, 3.0]
+        );
+    }
+
+    #[test]
+    fn apply_viewport_drag_no_change_missing_node_and_pie_guards() {
+        let loaded = synthetic_loaded([1.0, 2.0, 3.0]);
+        let mut scene = loaded.scene.clone();
+        let mut state = EditorState::new();
+        state.yaw = 0.0;
+        state.pitch = 0.0;
+
+        // Zero drag: session created, translation bit-identical,
+        // finish records nothing.
+        assert!(apply_viewport_drag(
+            &mut state, &mut scene, &loaded, false, 0.0, 0.0
+        ));
+        assert_eq!(scene.nodes[0].translation, [1.0, 2.0, 3.0]);
+        assert!(!finish_viewport_drag(&mut state, &scene));
+        assert_eq!(state.viewport_drag, None);
+        assert_eq!(state.journal.undo_depth(), 0);
+        // Finish without a session: false, no-op.
+        assert!(!finish_viewport_drag(&mut state, &scene));
+
+        // PIE active (factored bool param): ignored entirely.
+        assert!(!apply_viewport_drag(
+            &mut state, &mut scene, &loaded, true, 30.0, 30.0
+        ));
+        assert_eq!(state.viewport_drag, None);
+        assert_eq!(scene.nodes[0].translation, [1.0, 2.0, 3.0]);
+        assert_eq!(state.journal.undo_depth(), 0);
+
+        // No node references the mesh: false no-op.
+        let orphan = loaded_with(
+            vec![trs_node(
+                "plain",
+                [7.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                None,
+                Vec::new(),
+            )],
+            cube_mesh_with_bounds([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]),
+        );
+        let mut orphan_scene = orphan.scene.clone();
+        assert!(!apply_viewport_drag(
+            &mut state,
+            &mut orphan_scene,
+            &orphan,
+            false,
+            30.0,
+            0.0
+        ));
+        assert_eq!(state.viewport_drag, None);
+        assert_eq!(orphan_scene.nodes[0].translation, [7.0, 0.0, 0.0]);
+
+        // Session node out of range for the target scene: the
+        // shared core clears the stale session and refuses.
+        state.viewport_drag = Some(ViewportDragSession {
+            node: 99,
+            before: [0.0; 3],
+            acc_dx: 0.0,
+            acc_dy: 0.0,
+        });
+        assert!(!apply_viewport_drag_scaled(
+            &mut state,
+            &mut scene,
+            Some(99),
+            0.01,
+            false,
+            1.0,
+            0.0,
+        ));
+        assert_eq!(state.viewport_drag, None);
+        assert!(!finish_viewport_drag(&mut state, &scene));
+    }
+
+    /// One `draw_editor_ui` frame with a (fake, GPU-less) viewport
+    /// texture id and the given raw input on an existing context —
+    /// multi-frame pointer sequences reuse one `Context`.
+    fn draw_frame_with_texture(
+        ctx: &egui::Context,
+        state: &mut EditorState,
+        loaded: &mut Option<LoadedScene>,
+        raw_input: egui::RawInput,
+    ) {
+        let output = ctx.run_pass(raw_input, |inner_ctx| {
+            draw_editor_ui(
+                inner_ctx,
+                state,
+                loaded,
+                "Test Adapter (fake) backend=test",
+                Some(egui::TextureId::User(999_002)),
+            );
+        });
+        assert!(!output.shapes.is_empty(), "expected non-empty shapes");
+        output.drop_without_applying_deltas();
+    }
+
+    fn viewport_raw_input(time: f64, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn viewport_alt_pointer_drag_translates_and_journals() {
+        // End-to-end headless pointer proof (no window/GPU): egui
+        // 0.38 carries Alt in `InputState::modifiers` via
+        // `Event::ModifiersChanged` (persisting across frames on
+        // one Context), and `Sense::drag` reports `dragged()` from
+        // the press frame. The press point (24, 150) is inside the
+        // 480x360 viewport image (which starts below the tab's
+        // PIE/transport rows in the 800x600 test window and spans
+        // most of its height) for the synthetic no-animation
+        // scene; a miss would leave yaw/pitch/session untouched
+        // and fail the asserts below.
+        let press_pos = egui::pos2(24.0, 150.0);
+        let moved_pos = egui::pos2(54.0, 150.0); // +30pt right
+        let ctx = egui::Context::default();
+        let mut loaded_slot = Some(synthetic_loaded([1.0, 2.0, 3.0]));
+        let mut state = EditorState::new();
+        let (yaw0, pitch0) = (state.yaw, state.pitch);
+
+        // Layout frame (no input) so dock/image rects exist.
+        draw_frame_with_texture(
+            &ctx,
+            &mut state,
+            &mut loaded_slot,
+            viewport_raw_input(0.0, Vec::new()),
+        );
+        // Press with Alt held.
+        draw_frame_with_texture(
+            &ctx,
+            &mut state,
+            &mut loaded_slot,
+            viewport_raw_input(
+                1.0 / 60.0,
+                vec![
+                    egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+                    egui::Event::PointerButton {
+                        pos: press_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::ALT,
+                    },
+                ],
+            ),
+        );
+        assert!(
+            state.viewport_drag.is_some(),
+            "Alt+press on the image must start a viewport drag session"
+        );
+        assert_eq!(state.journal.undo_depth(), 0, "nothing mid-drag");
+        // Move right with Alt still held (modifiers persist).
+        draw_frame_with_texture(
+            &ctx,
+            &mut state,
+            &mut loaded_slot,
+            viewport_raw_input(2.0 / 60.0, vec![egui::Event::PointerMoved(moved_pos)]),
+        );
+        let expected_delta = drag_translation_delta(yaw0, pitch0, 30.0, 0.0, 1.0 / 300.0);
+        let expected = [
+            1.0 + expected_delta[0],
+            2.0 + expected_delta[1],
+            3.0 + expected_delta[2],
+        ];
+        let current = loaded_slot.as_ref().expect("slot").scene.nodes[0].translation;
+        for (actual, want) in current.iter().zip(expected) {
+            assert!(
+                (actual - want).abs() < 1e-5,
+                "alt-dragged {current:?} vs {expected:?}"
+            );
+        }
+        assert_eq!(
+            (state.yaw, state.pitch),
+            (yaw0, pitch0),
+            "Alt+drag must not orbit"
+        );
+        assert_eq!(state.journal.undo_depth(), 0, "nothing until release");
+        // Release: !dragged finishes the session and journals once.
+        draw_frame_with_texture(
+            &ctx,
+            &mut state,
+            &mut loaded_slot,
+            viewport_raw_input(
+                3.0 / 60.0,
+                vec![egui::Event::PointerButton {
+                    pos: moved_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::ALT,
+                }],
+            ),
+        );
+        assert_eq!(state.viewport_drag, None);
+        assert_eq!(state.journal.undo_depth(), 1);
+        match &state.journal.undo_stack[0] {
+            JournalEntry::TranslationEdited {
+                node,
+                before,
+                after,
+            } => {
+                assert_eq!(*node, 0);
+                assert_eq!(*before, [1.0, 2.0, 3.0]);
+                assert_eq!(*after, expected);
+            }
+            other @ JournalEntry::SceneReplaced { .. } => {
+                panic!("expected TranslationEdited, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn viewport_draw_pie_discards_session_and_idle_frame_finishes() {
+        // Deterministic draw-level guards (no pointer hit-testing):
+        // (a) PIE active discards a stale viewport session without
+        // recording; (b) a non-dragged frame finishes a session
+        // whose node moved, recording exactly one entry.
+        let ctx = egui::Context::default();
+
+        // (a) PIE discard.
+        let mut loaded_slot = Some(synthetic_loaded([1.0, 2.0, 3.0]));
+        let mut state = EditorState::new();
+        state.pie_active = true;
+        state.viewport_drag = Some(ViewportDragSession {
+            node: 0,
+            before: [0.0; 3],
+            acc_dx: 30.0,
+            acc_dy: 0.0,
+        });
+        draw_frame_with_texture(
+            &ctx,
+            &mut state,
+            &mut loaded_slot,
+            viewport_raw_input(0.0, Vec::new()),
+        );
+        assert_eq!(state.viewport_drag, None, "PIE must discard the session");
+        assert_eq!(state.journal.undo_depth(), 0, "PIE discard records nothing");
+        assert_eq!(
+            loaded_slot.as_ref().expect("slot").scene.nodes[0].translation,
+            [1.0, 2.0, 3.0]
+        );
+
+        // (b) Idle (!dragged) finish records one entry.
+        let mut state = EditorState::new();
+        state.viewport_drag = Some(ViewportDragSession {
+            node: 0,
+            before: [0.0; 3],
+            acc_dx: 30.0,
+            acc_dy: 0.0,
+        });
+        draw_frame_with_texture(
+            &ctx,
+            &mut state,
+            &mut loaded_slot,
+            viewport_raw_input(1.0 / 60.0, Vec::new()),
+        );
+        assert_eq!(state.viewport_drag, None);
+        assert_eq!(state.journal.undo_depth(), 1);
+        match &state.journal.undo_stack[0] {
+            JournalEntry::TranslationEdited {
+                node,
+                before,
+                after,
+            } => {
+                assert_eq!(*node, 0);
+                assert_eq!(*before, [0.0; 3]);
+                assert_eq!(*after, [1.0, 2.0, 3.0]);
+            }
+            other @ JournalEntry::SceneReplaced { .. } => {
+                panic!("expected TranslationEdited, got {other:?}")
+            }
+        }
     }
 
     #[test]
