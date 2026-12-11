@@ -496,6 +496,52 @@ pub enum CookError {
     Encode(String),
 }
 
+/// Decodes encoded image `bytes` (PNG/JPEG, sniffed from magic bytes
+/// via the `image` crate — the same decode [`cook_texture`] uses) to
+/// tight-packed RGBA8, returning `(width, height, rgba)` with
+/// `rgba.len() == width * height * 4` (row-major, top row first).
+///
+/// This is the shared decode half of the cook path, factored out for
+/// callers that need raw decoded pixels without cooking a `KTX2` blob
+/// (editor/runtime base-color texture upload: decode → GPU texture).
+/// No color-space conversion happens here: bytes are stored-space
+/// RGBA8 exactly as decoded (sRGB linearization is a cook-path step,
+/// not a decode step).
+///
+/// # Errors
+///
+/// - [`CookError::Decode`] if `bytes` are empty or not a decodable
+///   PNG/JPEG (the payload is the decoder's message).
+/// - [`CookError::InvalidDimensions`] if the decoded image has a zero
+///   dimension.
+/// - [`CookError::Encode`] if the decoded RGBA8 length does not match
+///   `width * height * 4` (an internal invariant failure).
+pub fn decode_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), CookError> {
+    if bytes.is_empty() {
+        return Err(CookError::Decode("empty texture bytes".to_owned()));
+    }
+    // `image` sniffs the format from the magic bytes (features: png,
+    // jpeg only); any recorded MIME type is advisory and ignored.
+    let decoded =
+        image::load_from_memory(bytes).map_err(|err| CookError::Decode(err.to_string()))?;
+    let width = decoded.width();
+    let height = decoded.height();
+    if width == 0 || height == 0 {
+        return Err(CookError::InvalidDimensions(format!(
+            "decoded texture is {width}x{height}"
+        )));
+    }
+    let rgba8 = decoded.to_rgba8().into_raw();
+    let expected_len = checked_rgba_len(width, height)?;
+    if rgba8.len() != expected_len {
+        return Err(CookError::Encode(format!(
+            "decoded RGBA8 length {} does not match {width}x{height} (expected {expected_len})",
+            rgba8.len()
+        )));
+    }
+    Ok((width, height, rgba8))
+}
+
 /// Decodes `tex`, applies the `max_dimension` cap, builds the mip chain
 /// (see crate docs for the color-space and filter rules), encodes each
 /// level per `settings.compression`/`target` (see the crate-level
@@ -526,34 +572,17 @@ pub fn cook_texture(
         TextureSource::Embedded { bytes, .. } => bytes.as_slice(),
         TextureSource::External { .. } => return Err(CookError::ExternalTexture),
     };
-    if bytes.is_empty() {
-        return Err(CookError::Decode(decode_context(
-            tex,
-            "empty texture bytes".to_owned(),
-        )));
-    }
-
-    // `image` sniffs the format from the magic bytes (features: png,
-    // jpeg only); the recorded MIME type is advisory and ignored.
-    let decoded = image::load_from_memory(bytes)
-        .map_err(|err| CookError::Decode(decode_context(tex, err.to_string())))?;
-    let width = decoded.width();
-    let height = decoded.height();
-    if width == 0 || height == 0 {
-        return Err(CookError::InvalidDimensions(format!(
-            "decoded texture is {width}x{height}"
-        )));
-    }
+    // Shared decode ([`decode_rgba8`]): decode failures are re-wrapped
+    // with the texture-name context this path has always added;
+    // dimension/length failures pass through unchanged. Behaviour is
+    // identical to the former inline decode (same error variants and
+    // messages, plus the name prefix on decode errors).
+    let (width, height, rgba8) = decode_rgba8(bytes).map_err(|err| match err {
+        CookError::Decode(message) => CookError::Decode(decode_context(tex, message)),
+        other => other,
+    })?;
 
     let srgb = tex.color_space == ColorSpace::SRgb;
-    let rgba8 = decoded.to_rgba8().into_raw();
-    let expected_len = checked_rgba_len(width, height)?;
-    if rgba8.len() != expected_len {
-        return Err(CookError::Encode(format!(
-            "decoded RGBA8 length {} does not match {width}x{height} (expected {expected_len})",
-            rgba8.len()
-        )));
-    }
 
     // Working buffer: straight-alpha RGBA as `f32` in 0.0..=1.0. For
     // sRGB maps RGB is linear (EOTF applied); otherwise it is the

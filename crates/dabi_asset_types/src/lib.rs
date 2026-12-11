@@ -224,10 +224,41 @@ pub struct AudioData {
     pub duration_secs: Option<f32>,
 }
 
-/// A canonical material: only the glTF-style PBR base-color factor is
-/// represented in this Phase 1 slice. Maps not yet represented (metallic /
-/// roughness factors and textures from the source) are reported by importers
-/// as diagnostics rather than silently dropped, per spec §6.3 fidelity rules.
+/// Serde default for [`MaterialData::metallic_factor`] (see its docs):
+/// the canonical default for hand-authored/legacy data is dielectric.
+const fn default_metallic_factor() -> f32 {
+    0.0
+}
+
+/// Serde default for [`MaterialData::roughness_factor`] (see its docs).
+const fn default_roughness_factor() -> f32 {
+    1.0
+}
+
+/// A canonical material: the glTF-style PBR base-color factor plus the
+/// metallic/roughness factors. Maps not yet represented (e.g. metallic /
+/// roughness textures) are reported by importers as diagnostics rather
+/// than silently dropped, per spec §6.3 fidelity rules.
+///
+/// # Canonical factor defaults differ from glTF — read this
+///
+/// **Canonical defaults (this type's `Default` + serde defaults) are
+/// `metallic_factor = 0.0`, `roughness_factor = 1.0`** — a fully
+/// dielectric, fully rough material. That is *not* the glTF spec default
+/// (`metallicFactor`/`roughnessFactor` both default to `1.0` when a
+/// glTF material omits them). The divergence is deliberate: scenes
+/// authored before the PBR slice were authored against the lambert-lite
+/// renderer (dielectric shading, no metalness), so old hand-written
+/// `.dabiscene` JSON — which has no metallic/roughness keys at all —
+/// must keep loading as dielectric-rough and render as it did before,
+/// not suddenly turn into mirror-smooth metal. Importers of glTF
+/// content do **not** use these canonical defaults for absent fields:
+/// they store the glTF spec defaults (`1.0`/`1.0`) verbatim for absent
+/// glTF fields (see `dabi_import::parse_materials`), so imported
+/// content keeps its authored glTF meaning while hand-authored legacy
+/// JSON keeps its pre-PBR look. Both rules are documented loudly here
+/// because silently conflating them would either break old scenes or
+/// mis-import new ones.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaterialData {
     /// Material name (empty when the source provides none).
@@ -238,15 +269,36 @@ pub struct MaterialData {
     /// `None` (ADR-0005).
     #[serde(default)]
     pub base_color_texture: Option<usize>,
+    /// Metallic factor in `0.0..=1.0` (`0.0` = dielectric, `1.0` = metal).
+    ///
+    /// Canonical serde/`Default` value is `0.0` (dielectric) — **not**
+    /// the glTF spec default of `1.0`; see the type-level docs for why
+    /// legacy hand-authored JSON must load dielectric while glTF
+    /// imports store spec values.
+    #[serde(default = "default_metallic_factor")]
+    pub metallic_factor: f32,
+    /// Roughness factor in `0.0..=1.0` (`0.0` = mirror-smooth, `1.0` =
+    /// fully rough).
+    ///
+    /// Canonical serde/`Default` value is `1.0`, which coincides with
+    /// the glTF spec default; see the type-level docs.
+    #[serde(default = "default_roughness_factor")]
+    pub roughness_factor: f32,
 }
 
 impl Default for MaterialData {
-    /// Default material: empty name, opaque white `(1, 1, 1, 1)`, no texture.
+    /// Default material: empty name, opaque white `(1, 1, 1, 1)`, no
+    /// texture, dielectric (`metallic_factor = 0.0`) and fully rough
+    /// (`roughness_factor = 1.0`) — the canonical defaults documented
+    /// on [`MaterialData`] (deliberately not the glTF `1.0` metallic
+    /// default, so pre-PBR hand-authored scenes keep their look).
     fn default() -> Self {
         Self {
             name: String::new(),
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             base_color_texture: None,
+            metallic_factor: default_metallic_factor(),
+            roughness_factor: default_roughness_factor(),
         }
     }
 }
@@ -550,6 +602,11 @@ mod tests {
         let material = MaterialData::default();
         assert_eq!(material.name, "");
         assert_eq!(material.base_color_factor, [1.0, 1.0, 1.0, 1.0]);
+        // Canonical defaults (documented on MaterialData): dielectric
+        // + fully rough, deliberately NOT the glTF metallic default.
+        assert_eq!(material.metallic_factor, 0.0);
+        assert_eq!(material.roughness_factor, 1.0);
+        assert_eq!(material.base_color_texture, None);
     }
 
     #[test]
@@ -673,6 +730,14 @@ mod tests {
         assert_eq!(scene.meshes[0].uvs, Vec::<[f32; 2]>::new());
         assert_eq!(scene.meshes[0].material, None);
         assert_eq!(scene.materials[0].base_color_texture, None);
+        // Pre-PBR material JSON (no metallic/roughness keys) loads with
+        // the canonical dielectric-rough defaults (0.0 / 1.0), NOT the
+        // glTF spec defaults (1.0 / 1.0): pre-PBR scenes were authored
+        // lambert-dielectric and must keep that look (see MaterialData
+        // docs). glTF imports fill absent fields with spec values in
+        // dabi_import instead — serde defaults never see glTF JSON.
+        assert_eq!(scene.materials[0].metallic_factor, 0.0);
+        assert_eq!(scene.materials[0].roughness_factor, 1.0);
         assert_eq!(scene.textures, Vec::<TextureData>::new());
         assert_eq!(scene.animations, Vec::<AnimClip>::new());
         assert_eq!(scene.skins, Vec::<SkinData>::new());
@@ -719,6 +784,8 @@ mod tests {
         });
         scene.materials.push(MaterialData {
             base_color_texture: Some(0),
+            metallic_factor: 0.25,
+            roughness_factor: 0.75,
             ..MaterialData::default()
         });
         let mesh = MeshData {

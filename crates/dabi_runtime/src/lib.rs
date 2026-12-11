@@ -23,6 +23,14 @@
 //!   from that node's stored `NodeData::skin` when the mesh carries
 //!   skinning); [`runtime_mvp`] remains as the primary-mesh
 //!   compatibility wrapper.
+//! - PBR wiring (windowed + smoke): a frame with **no** skinned
+//!   mesh renders through `dabi_render::PbrRenderer` with live
+//!   per-mesh material params (`base_color_factor` + metallic /
+//!   roughness + cached embedded base-color texture, decoded via
+//!   the local [`decode_rgba8`] — see its docs for why this crate
+//!   does not depend on `dabi_cook`); if **any** drawn mesh carries
+//!   skinning data the whole frame keeps the lambert(-lite) /
+//!   GPU-skinned path (skinned PBR is deferred — see [`use_pbr`]).
 //! - [`run_headless_smoke`]: one static offscreen render plus (for
 //!   skinned/clipped scenes) one posed-skinned render on a real
 //!   headless GPU device, counted against the clear bytes.
@@ -129,7 +137,9 @@ use dabi_anim::{
     clip_duration, node_local_matrix, node_world_matrix, posed_local_matrices, skin_matrices,
     world_from_locals,
 };
-use dabi_asset_types::{AnimClip, AudioSource, BodyKindData, CanonicalScene, MeshData, ShapeData};
+use dabi_asset_types::{
+    AnimClip, AudioSource, BodyKindData, CanonicalScene, MeshData, ShapeData, TextureSource,
+};
 use dabi_audio::AudioSink;
 use dabi_input::{Control, InputMap, InputState, KeyCode};
 use dabi_math::{EulerRot, Mat4, Quat, Transform3, Vec3};
@@ -927,6 +937,21 @@ struct RuntimeInner {
     /// at player start by [`build_runtime_physics`]; a build error
     /// is fatal before any window opens (see [`player_callbacks`]).
     physics: Option<RuntimePhysics>,
+    /// Lazy PBR renderer (PBR wiring slice), created on the first
+    /// unskinned frame via `new_for_format` with that frame's
+    /// surface format. Skinned-mesh frames never touch it (the
+    /// lambert path draws them — see [`use_pbr`]).
+    pbr_renderer: Option<dabi_render::PbrRenderer>,
+    /// In-session decoded-texture cache for PBR base-color textures
+    /// (scene texture index → uploaded texture or cached decode
+    /// error; see [`MaterialTextureCache`]). One scene per player
+    /// process, so no generation invalidation is needed.
+    pbr_texture_cache: MaterialTextureCache,
+    /// First base-color texture decode/upload failure text, set
+    /// once (the affected material falls back to factor-only
+    /// shading). Diagnostic only — the windowed draw logs via this
+    /// field's existence, never crashes on texture data.
+    material_texture_error: Option<String>,
 }
 
 /// Boxed platform draw callback (one hosted draw per
@@ -1030,6 +1055,10 @@ fn push_audio_chunk(
 /// authored scene data must not silently play without physics.
 /// Scenes with no bodies get `physics: None` and the pre-physics
 /// behaviour exactly.
+// Long on purpose: player setup + the draw/events closures read
+// top-to-bottom in one place (same precedent as the editor's
+// `refresh_viewport_texture` allow).
+#[allow(clippy::too_many_lines)]
 fn player_callbacks(
     loaded: LoadedRuntimeScene,
     clip_index: usize,
@@ -1053,6 +1082,9 @@ fn player_callbacks(
         sink,
         audio_scratch: Vec::new(),
         physics,
+        pbr_renderer: None,
+        pbr_texture_cache: MaterialTextureCache::new(),
+        material_texture_error: None,
     }));
     let exit_flag = Rc::new(Cell::new(false));
     let draw_shared = Rc::clone(&shared);
@@ -1073,6 +1105,9 @@ fn player_callbacks(
                 sink,
                 audio_scratch,
                 physics,
+                pbr_renderer,
+                pbr_texture_cache,
+                material_texture_error,
             } = &mut *inner;
             let dt = last_instant.elapsed().as_secs_f32().min(MAX_FRAME_DT);
             *last_instant = Instant::now();
@@ -1105,23 +1140,61 @@ fn player_callbacks(
                     "runtime scene mesh missing".to_owned(),
                 ));
             }
-            let render_draws = render_mesh_draws(&loaded.scene, &draws);
             let mut encoder = ctx
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("dabi_runtime encoder"),
                 });
             // One encoder, one clear (first draw), every mesh node
-            // accumulated in caller order — skinned draws route
+            // accumulated in caller order. Draw-path selection (PBR
+            // wiring slice, whole-frame rule — see `use_pbr`): a
+            // frame with no skinned mesh renders through the lazy
+            // PBR renderer direct to the surface view; any skinned
+            // mesh keeps the lambert path, where skinned draws route
             // through the skinned pipeline inside `draw_meshes`.
-            let draw_result = dabi_render::draw_meshes(
-                ctx.device,
-                ctx.queue,
-                &mut encoder,
-                ctx.view,
-                ctx.format,
-                &render_draws,
-            );
+            let draw_result = if use_pbr(&loaded.scene, &draws) {
+                if pbr_renderer.is_none() {
+                    *pbr_renderer = Some(dabi_render::PbrRenderer::new_for_format(
+                        ctx.device, ctx.queue, ctx.format,
+                    ));
+                }
+                match pbr_renderer {
+                    Some(renderer) => with_pbr_mesh_draws(
+                        &loaded.scene,
+                        loaded,
+                        &draws,
+                        orbit.yaw,
+                        orbit.pitch,
+                        pbr_texture_cache,
+                        ctx.device,
+                        ctx.queue,
+                        |pbr_draws| renderer.draw_meshes_pbr(&mut encoder, ctx.view, pbr_draws),
+                    ),
+                    None => Err(dabi_render::RenderError::InvalidMesh(
+                        "pbr renderer missing after lazy creation",
+                    )),
+                }
+            } else {
+                let render_draws = render_mesh_draws(&loaded.scene, &draws);
+                dabi_render::draw_meshes(
+                    ctx.device,
+                    ctx.queue,
+                    &mut encoder,
+                    ctx.view,
+                    ctx.format,
+                    &render_draws,
+                )
+            };
+            // Texture decode failures (cached per texture index):
+            // record the first once; the material already fell back
+            // to factor-only shading above.
+            if material_texture_error.is_none()
+                && let Some(error) = pbr_texture_cache
+                    .values()
+                    .find_map(|entry| entry.as_ref().err().cloned())
+            {
+                *material_texture_error = Some(error);
+            }
             draw_result.map_err(|error| {
                 dabi_platform::PlatformError::SurfaceCreateFailed(format!("runtime draw: {error}"))
             })?;
@@ -1661,6 +1734,295 @@ pub fn render_mesh_draws<'a>(
         .collect()
 }
 
+/// Live PBR material parameters for one drawn mesh (runtime-owned
+/// counterpart of the editor's helper — the runtime crate must not
+/// depend on `dabi_editor`, both are Tier 6): factors resolved
+/// **live** from `scene.materials[mesh.material]` plus the resolved
+/// base-color texture index. The GPU texture itself is resolved
+/// separately through [`MaterialTextureCache`] /
+/// [`texture_for_index`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveMaterialParams {
+    /// Linear RGBA base-color factor (fallback rule mirrors
+    /// `mesh_draw_base_color`).
+    pub base_color_factor: [f32; 4],
+    /// Metallic factor from the material, else canonical `0.0`.
+    pub metallic_factor: f32,
+    /// Roughness factor from the material, else `1.0`.
+    pub roughness_factor: f32,
+    /// Index into `scene.textures` when the material binds a texture
+    /// that exists; `None` when it binds none **or** the index is out
+    /// of range (factor-only fallback).
+    pub texture_index: Option<usize>,
+}
+
+/// Resolve [`LiveMaterialParams`] for `mesh_index` live from `scene`
+/// (`scene` must be `loaded.scene`).
+///
+/// Colour mirrors [`mesh_draw_base_color`] exactly: the mesh
+/// material's factor when it resolves, else `loaded.base_color` for
+/// the primary mesh and opaque white otherwise. Metallic/roughness
+/// come from the same material when it resolves, else the canonical
+/// defaults (`0.0` / `1.0`). A bound texture index resolves only
+/// when `scene.textures[index]` exists (out of bounds → `None`).
+/// An out-of-range `mesh_index` defensively yields the primary
+/// fallback colour with canonical factors and no texture.
+#[must_use]
+pub fn live_material_params(
+    scene: &CanonicalScene,
+    loaded: &LoadedRuntimeScene,
+    mesh_index: usize,
+) -> LiveMaterialParams {
+    let fallback_color = if mesh_index == loaded.mesh_index {
+        loaded.base_color
+    } else {
+        [1.0, 1.0, 1.0, 1.0]
+    };
+    let material = scene
+        .meshes
+        .get(mesh_index)
+        .and_then(|mesh| mesh.material)
+        .and_then(|index| scene.materials.get(index));
+    match material {
+        Some(material) => LiveMaterialParams {
+            base_color_factor: material.base_color_factor,
+            metallic_factor: material.metallic_factor,
+            roughness_factor: material.roughness_factor,
+            texture_index: material
+                .base_color_texture
+                .filter(|index| scene.textures.get(*index).is_some()),
+        },
+        None => LiveMaterialParams {
+            base_color_factor: fallback_color,
+            metallic_factor: 0.0,
+            roughness_factor: 1.0,
+            texture_index: None,
+        },
+    }
+}
+
+/// Whole-frame draw-path selection (PBR wiring slice; runtime-owned
+/// copy of the editor's rule): `true` when the **whole frame** may
+/// use the PBR pipeline, i.e. no draw's mesh carries skinning data
+/// (`mesh.has_skinning()`).
+///
+/// Whole-frame, not per-draw: the PBR pipeline is non-skinned v1
+/// (skinned PBR deferred), so any skinned mesh keeps the entire
+/// frame on the lambert(-lite)/skinned path (Fox stays
+/// byte-identical) and only fully unskinned frames (Box,
+/// `BoxAnimated`) take PBR. An out-of-range mesh index (skipped by
+/// [`render_mesh_draws`] anyway) does not force lambert. Pure;
+/// unit-tested.
+#[must_use]
+pub fn use_pbr(scene: &CanonicalScene, draws: &[MeshDraw]) -> bool {
+    draws.iter().all(|draw| {
+        scene
+            .meshes
+            .get(draw.mesh_index)
+            .is_none_or(|mesh| !mesh.has_skinning())
+    })
+}
+
+/// World-space camera position for the runtime orbit camera:
+/// `centre + R_yxz(yaw, pitch, 0) * (0, 0, 2.4)` — the runtime-owned
+/// copy of the editor's helper (this crate must not depend on
+/// `dabi_editor`). `2.4` matches the view-translation distance in
+/// [`orbit_mvp_bounds`]; the fit scale is not divided back out
+/// (documented v1 simplification, same as the editor: specular view
+/// vectors are approximate for very large/small models). Pure;
+/// unit-tested (`yaw = pitch = 0` → `centre + (0, 0, 2.4)`).
+#[must_use]
+pub fn orbit_camera_position(centre: [f32; 3], yaw: f32, pitch: f32) -> [f32; 3] {
+    let rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+    (Vec3::from(centre) + rotation * Vec3::new(0.0, 0.0, 2.4)).to_array()
+}
+
+/// In-session GPU cache of decoded base-color textures, keyed by
+/// scene texture index: `Ok` is the uploaded texture, `Err` the
+/// decode/upload failure text (cached so a broken texture is decoded
+/// **once**, then falls back to factor-only shading — see
+/// [`texture_for_index`]). Owned by the windowed player state /
+/// smoke, never persisted.
+pub type MaterialTextureCache = HashMap<usize, Result<dabi_render::SpriteTexture, String>>;
+
+/// Decodes encoded image `bytes` (PNG/JPEG sniffed from magic bytes
+/// via the `image` crate) to tight-packed RGBA8
+/// `(width, height, rgba)`, `rgba.len() == width * height * 4`.
+///
+/// This is byte-for-byte the decode `dabi_cook::decode_rgba8`
+/// performs (`image::load_from_memory` → `to_rgba8`), duplicated
+/// locally **on purpose**: this crate is also the web/Android
+/// player (ADR-0013), and `dabi_cook`'s pinned ASTC encoder
+/// (`ctt-astcenc`) rejects wasm32 in its build script ("unsupported
+/// target architecture: wasm32" — verified), so depending on
+/// `dabi_cook` would break those builds for the sake of a five-line
+/// decode. The desktop-only editor binary uses
+/// `dabi_cook::decode_rgba8` directly. Errors are strings (empty
+/// bytes, undecodable input, zero dimensions, length mismatch —
+/// the last two are internal invariants `image` upholds, kept as
+/// checks rather than assumptions).
+fn decode_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.is_empty() {
+        return Err("empty texture bytes".to_owned());
+    }
+    let decoded =
+        image::load_from_memory(bytes).map_err(|error| format!("decode texture: {error}"))?;
+    let (width, height) = (decoded.width(), decoded.height());
+    if width == 0 || height == 0 {
+        return Err(format!("decoded texture is {width}x{height}"));
+    }
+    let rgba = decoded.to_rgba8().into_raw();
+    let expected = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "decoded texture size overflows".to_owned())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "decoded RGBA8 length {} does not match {width}x{height} (expected {expected})",
+            rgba.len()
+        ));
+    }
+    Ok((width, height, rgba))
+}
+
+/// Get-or-decode the GPU texture for `scene.textures[texture_index]`
+/// in `cache` (runtime-owned copy of the editor's helper; see its
+/// docs for the full rule list).
+///
+/// Rules: a cache hit (success *or* failure) returns immediately
+/// without calling `decode` again — a failed decode is attempted
+/// exactly once per session. A miss decodes only
+/// [`TextureSource::Embedded`] bytes (external textures are never
+/// fetched: `None`, uncached); `decode` maps encoded bytes to
+/// `(width, height, rgba8)` (production wiring passes the local
+/// [`decode_rgba8`]), then uploads via
+/// `SpriteTexture::from_rgba8`. Failures are cached as `Err(..)` and
+/// yield `None` (factor-only fallback). An out-of-range index yields
+/// `None` without caching.
+pub fn texture_for_index<'cache, F>(
+    cache: &'cache mut MaterialTextureCache,
+    scene: &CanonicalScene,
+    texture_index: usize,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    decode: F,
+) -> Option<&'cache dabi_render::SpriteTexture>
+where
+    F: FnOnce(&[u8]) -> Result<(u32, u32, Vec<u8>), String>,
+{
+    use std::collections::hash_map::Entry;
+    match cache.entry(texture_index) {
+        Entry::Occupied(entry) => entry.into_mut().as_ref().ok(),
+        Entry::Vacant(entry) => {
+            let texture = scene.textures.get(texture_index)?;
+            let TextureSource::Embedded { bytes, .. } = &texture.source else {
+                return None;
+            };
+            let result = decode(bytes).and_then(|(width, height, rgba)| {
+                dabi_render::SpriteTexture::from_rgba8(device, queue, width, height, &rgba)
+                    .map_err(|error| error.to_string())
+            });
+            entry.insert(result).as_ref().ok()
+        }
+    }
+}
+
+/// Union midpoint of a draw batch's world bounds (the centre
+/// [`runtime_mesh_draws_with_pose`] fitted with; the runtime fit has
+/// no frozen-target override), or `[0, 0, 0]` for an empty batch.
+fn draws_union_centre(scene: &CanonicalScene, draws: &[MeshDraw]) -> [f32; 3] {
+    let mut union_min = [f32::INFINITY; 3];
+    let mut union_max = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for draw in draws {
+        let Some(mesh) = scene.meshes.get(draw.mesh_index) else {
+            continue;
+        };
+        any = true;
+        let (min, max) = world_bounds(mesh, draw.world);
+        for axis in 0_usize..3 {
+            union_min[axis] = union_min[axis].min(min[axis]);
+            union_max[axis] = union_max[axis].max(max[axis]);
+        }
+    }
+    if any {
+        Vec3::from(union_min)
+            .lerp(Vec3::from(union_max), 0.5)
+            .to_array()
+    } else {
+        [0.0; 3]
+    }
+}
+
+/// Build the [`dabi_render::PbrMeshDraw`] batch for `draws` and hand
+/// it to `render` (the shared conversion for the windowed draw and
+/// the headless smoke): live material params per mesh
+/// ([`live_material_params`]), textures resolved through `cache`
+/// via [`texture_for_index`] with the local [`decode_rgba8`]
+/// decoder, world = each draw's `world`,
+/// normal matrix = `dabi_render::normal_matrix(world)`, and one
+/// camera position from [`orbit_camera_position`] over the union
+/// midpoint ([`draws_union_centre`]) at `yaw`/`pitch`.
+///
+/// The closure form exists because `PbrMeshDraw` borrows both the
+/// scene meshes and the per-draw `PbrMaterial`s this helper builds.
+/// Callers gate on [`use_pbr`] first. Draws whose mesh index is out
+/// of range are skipped (as in [`render_mesh_draws`]).
+#[allow(clippy::too_many_arguments)]
+pub fn with_pbr_mesh_draws<R>(
+    scene: &CanonicalScene,
+    loaded: &LoadedRuntimeScene,
+    draws: &[MeshDraw],
+    yaw: f32,
+    pitch: f32,
+    cache: &mut MaterialTextureCache,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    render: impl FnOnce(&[dabi_render::PbrMeshDraw<'_>]) -> R,
+) -> R {
+    let params: Vec<LiveMaterialParams> = draws
+        .iter()
+        .map(|draw| live_material_params(scene, loaded, draw.mesh_index))
+        .collect();
+    for param in &params {
+        if let Some(texture_index) = param.texture_index {
+            let _ = texture_for_index(cache, scene, texture_index, device, queue, decode_rgba8);
+        }
+    }
+    let materials: Vec<dabi_render::PbrMaterial<'_>> = params
+        .iter()
+        .map(|param| dabi_render::PbrMaterial {
+            base_color_factor: param.base_color_factor,
+            metallic: param.metallic_factor,
+            roughness: param.roughness_factor,
+            texture: param
+                .texture_index
+                .and_then(|index| cache.get(&index))
+                .and_then(|entry| entry.as_ref().ok()),
+        })
+        .collect();
+    let camera_position = orbit_camera_position(draws_union_centre(scene, draws), yaw, pitch);
+    let pbr_draws: Vec<dabi_render::PbrMeshDraw<'_>> = draws
+        .iter()
+        .zip(&materials)
+        .filter_map(|(draw, material)| {
+            scene
+                .meshes
+                .get(draw.mesh_index)
+                .map(|mesh| dabi_render::PbrMeshDraw {
+                    mesh,
+                    mvp: draw.mvp,
+                    model: draw.world,
+                    normal_matrix: dabi_render::normal_matrix(&draw.world),
+                    camera_position,
+                    material,
+                })
+        })
+        .collect();
+    render(&pbr_draws)
+}
+
 /// Posed multi-mesh draws for an explicit clip/time (shared by
 /// [`runtime_mesh_draws`], the compatibility [`runtime_mvp`], and
 /// the headless smoke):
@@ -1980,8 +2342,11 @@ pub fn apply_runtime_input(state: &mut PlaybackState, orbit: &mut OrbitState, in
 /// audio; the fields are always printed for format stability);
 /// then all-real-GPU work: request a headless device via
 /// `dabi_platform`; render every mesh node offscreen at 256x256
-/// through [`dabi_render::OffscreenRenderer::render_meshes_offscreen`]
-/// at the static pose (no clip) and default orbit, counting pixels
+/// at the static pose (no clip) and default orbit — through the
+/// PBR offscreen renderer when no drawn mesh is skinned
+/// ([`use_pbr`]), else through
+/// [`dabi_render::OffscreenRenderer::render_meshes_offscreen`] —
+/// counting pixels
 /// differing from the clear bytes `[63, 97, 153, 255]` (the sRGB
 /// encoding of `dabi_render`'s clear color); when any posed draw is
 /// skinned and the scene has clips, additionally render the posed
@@ -2037,13 +2402,39 @@ pub fn run_headless_smoke(path: &Path) -> Result<String, String> {
     // Static proof: the clip-less pose at the default orbit, every
     // mesh node in one offscreen target (single-mesh scenes are
     // pixel-identical to the old single `render_mesh` proof).
+    // Draw-path selection (whole-frame rule, see `use_pbr`): an
+    // unskinned frame renders through PBR (Box's count changes with
+    // PBR shading — measured; the smoke tests assert
+    // `viewport_nonclear=` substrings only), a skinned frame keeps
+    // the lambert renderer byte-identical (Fox unchanged).
     let static_draws =
         runtime_mesh_draws_with_pose(&loaded.scene, &loaded, None, 0.0, orbit, 1.0, None);
-    let static_render_draws = render_mesh_draws(&loaded.scene, &static_draws);
-    let viewport_nonclear = renderer
-        .render_meshes_offscreen(&static_render_draws, 256, 256)
-        .map(|image| image.non_clear_pixel_count([63, 97, 153, 255]))
-        .map_err(|error| format!("viewport render: {error}"))?;
+    let viewport_nonclear = if use_pbr(&loaded.scene, &static_draws) {
+        let pbr_renderer = dabi_render::PbrRenderer::new(gpu.device(), gpu.queue());
+        let mut cache = MaterialTextureCache::new();
+        with_pbr_mesh_draws(
+            &loaded.scene,
+            &loaded,
+            &static_draws,
+            orbit.yaw,
+            orbit.pitch,
+            &mut cache,
+            gpu.device(),
+            gpu.queue(),
+            |pbr_draws| {
+                pbr_renderer
+                    .render_meshes_pbr_offscreen(pbr_draws, 256, 256)
+                    .map(|image| image.non_clear_pixel_count([63, 97, 153, 255]))
+                    .map_err(|error| format!("viewport render: {error}"))
+            },
+        )?
+    } else {
+        let static_render_draws = render_mesh_draws(&loaded.scene, &static_draws);
+        renderer
+            .render_meshes_offscreen(&static_render_draws, 256, 256)
+            .map(|image| image.non_clear_pixel_count([63, 97, 153, 255]))
+            .map_err(|error| format!("viewport render: {error}"))?
+    };
 
     // Posed-skinned proof when applicable (0 otherwise): the whole
     // posed batch at half clip 0 when any draw is skinned.
@@ -2087,7 +2478,7 @@ mod tests {
     use super::*;
     use dabi_asset_types::{
         AnimChannel, AnimOutputs, AnimPath, AnimSampler, BodyDef, BodyKindData, Interpolation,
-        NodeData, ShapeData,
+        MaterialData, MeshData, NodeData, ShapeData, TextureData, TextureSource,
     };
     use dabi_input::InputEvent;
     use dabi_math::{Mat4, Vec3, Vec4};
@@ -2893,6 +3284,203 @@ mod tests {
         digits
             .parse()
             .unwrap_or_else(|_| panic!("summary field {field} not a count: {summary}"))
+    }
+
+    #[test]
+    fn use_pbr_box_true_fox_false() {
+        // Real fixtures: Box is unskinned (whole frame PBR), Fox's
+        // mesh carries skinning data (whole frame stays lambert).
+        let orbit = OrbitState::default();
+        let loaded = load_scene_any(&box_glb_path()).expect("Box must load");
+        let draws =
+            runtime_mesh_draws_with_pose(&loaded.scene, &loaded, None, 0.0, orbit, 1.0, None);
+        assert_eq!(draws.len(), 1, "Box has exactly one drawn mesh node");
+        assert!(use_pbr(&loaded.scene, &draws), "Box draws must select PBR");
+
+        let loaded = load_scene_any(&fox_glb_path()).expect("Fox must load");
+        assert!(loaded.scene.meshes[0].has_skinning());
+        let draws =
+            runtime_mesh_draws_with_pose(&loaded.scene, &loaded, None, 0.0, orbit, 1.0, None);
+        assert!(
+            !use_pbr(&loaded.scene, &draws),
+            "Fox (skinned) draws must stay lambert"
+        );
+
+        // Empty batch: vacuously PBR (nothing skinned to defer).
+        assert!(use_pbr(&loaded.scene, &[]));
+    }
+
+    #[test]
+    fn live_material_params_and_camera_position_helpers() {
+        let scene = CanonicalScene {
+            meshes: vec![MeshData {
+                material: Some(0),
+                ..MeshData::default()
+            }],
+            materials: vec![MaterialData {
+                base_color_factor: [0.2, 0.4, 0.6, 1.0],
+                metallic_factor: 0.3,
+                roughness_factor: 0.8,
+                base_color_texture: Some(0),
+                ..MaterialData::default()
+            }],
+            textures: vec![TextureData {
+                name: "base".to_owned(),
+                source: TextureSource::Embedded {
+                    bytes: vec![1, 2, 3],
+                    mime: None,
+                },
+                width: None,
+                height: None,
+                color_space: dabi_asset_types::ColorSpace::default(),
+            }],
+            ..CanonicalScene::default()
+        };
+        let loaded = LoadedRuntimeScene {
+            scene,
+            mesh_index: 0,
+            base_color: [0.9, 0.9, 0.9, 1.0],
+            source_path: PathBuf::from("synthetic"),
+        };
+        let params = live_material_params(&loaded.scene, &loaded, 0);
+        assert_eq!(params.base_color_factor, [0.2, 0.4, 0.6, 1.0]);
+        assert_eq!(params.metallic_factor, 0.3);
+        assert_eq!(params.roughness_factor, 0.8);
+        assert_eq!(params.texture_index, Some(0));
+
+        // Out-of-bounds texture index resolves to None; factors live.
+        let mut scene = loaded.scene.clone();
+        scene.materials[0].base_color_texture = Some(9);
+        let loaded_oob = LoadedRuntimeScene {
+            scene,
+            ..loaded.clone()
+        };
+        let params = live_material_params(&loaded_oob.scene, &loaded_oob, 0);
+        assert_eq!(params.metallic_factor, 0.3);
+        assert_eq!(params.texture_index, None);
+
+        // No material: cached-colour fallback + canonical factors.
+        let mut scene = loaded.scene.clone();
+        scene.meshes[0].material = None;
+        let loaded_none = LoadedRuntimeScene {
+            scene,
+            ..loaded.clone()
+        };
+        let params = live_material_params(&loaded_none.scene, &loaded_none, 0);
+        assert_eq!(params.base_color_factor, [0.9, 0.9, 0.9, 1.0]);
+        assert_eq!(params.metallic_factor, 0.0);
+        assert_eq!(params.roughness_factor, 1.0);
+        assert_eq!(params.texture_index, None);
+
+        // Camera helper: identity angles and a yaw quarter-turn.
+        assert_eq!(
+            orbit_camera_position([1.0, 2.0, 3.0], 0.0, 0.0),
+            [1.0, 2.0, 5.4]
+        );
+        let pos = orbit_camera_position([1.0, 2.0, 3.0], core::f32::consts::FRAC_PI_2, 0.0);
+        assert!((pos[0] - 3.4).abs() < 1e-5, "yaw90: {pos:?}");
+        assert!((pos[1] - 2.0).abs() < 1e-5, "yaw90: {pos:?}");
+        assert!((pos[2] - 3.0).abs() < 1e-5, "yaw90: {pos:?}");
+    }
+
+    #[test]
+    fn decode_rgba8_local_helper_roundtrips_png() {
+        use std::io::Cursor;
+        let buffer = image::ImageBuffer::from_fn(2, 1, |x, _y| {
+            image::Rgba([u8::try_from(x * 50).expect("test fits u8"), 10, 20, 255])
+        });
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(buffer)
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .expect("synthetic PNG must encode");
+        let (width, height, rgba) =
+            decode_rgba8(&bytes).expect("tiny PNG must decode via the local helper");
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(rgba, vec![0, 10, 20, 255, 50, 10, 20, 255]);
+        assert!(decode_rgba8(&[]).is_err());
+        assert!(decode_rgba8(b"not an image").is_err());
+    }
+
+    #[test]
+    fn texture_for_index_runtime_decodes_once_and_caches_failures() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let gpu = match pollster::block_on(dabi_platform::request_headless_device()) {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                eprintln!("skipping runtime texture cache test (no GPU): {error}");
+                return;
+            }
+        };
+        let scene = CanonicalScene {
+            textures: vec![
+                TextureData {
+                    name: "good".to_owned(),
+                    source: TextureSource::Embedded {
+                        bytes: vec![137, 80, 78, 71],
+                        mime: Some("image/png".to_owned()),
+                    },
+                    width: None,
+                    height: None,
+                    color_space: dabi_asset_types::ColorSpace::SRgb,
+                },
+                TextureData {
+                    name: "bad".to_owned(),
+                    source: TextureSource::Embedded {
+                        bytes: vec![0],
+                        mime: None,
+                    },
+                    width: None,
+                    height: None,
+                    color_space: dabi_asset_types::ColorSpace::SRgb,
+                },
+            ],
+            ..CanonicalScene::default()
+        };
+        let mut cache = MaterialTextureCache::new();
+        let calls = Rc::new(Cell::new(0_usize));
+        let dims = {
+            let counter = Rc::clone(&calls);
+            texture_for_index(
+                &mut cache,
+                &scene,
+                0,
+                gpu.device(),
+                gpu.queue(),
+                move |_bytes| {
+                    counter.set(counter.get() + 1);
+                    Ok((1, 1, vec![255, 0, 0, 255]))
+                },
+            )
+            .map(|texture| (texture.width, texture.height))
+        };
+        assert_eq!(dims, Some((1, 1)));
+        assert_eq!(calls.get(), 1);
+        let counter = Rc::clone(&calls);
+        let dims = texture_for_index(
+            &mut cache,
+            &scene,
+            0,
+            gpu.device(),
+            gpu.queue(),
+            move |_bytes| {
+                counter.set(counter.get() + 1);
+                Ok((1, 1, vec![0, 255, 0, 255]))
+            },
+        )
+        .map(|texture| (texture.width, texture.height));
+        assert_eq!(dims, Some((1, 1)));
+        assert_eq!(calls.get(), 1, "cache hit must not decode again");
+
+        let missing =
+            texture_for_index(&mut cache, &scene, 1, gpu.device(), gpu.queue(), |_bytes| {
+                Err("boom".to_owned())
+            });
+        assert!(missing.is_none());
+        match cache.get(&1) {
+            Some(Err(error)) => assert_eq!(error, "boom"),
+            other => panic!("failed decode must be cached as Err, got {other:?}"),
+        }
     }
 
     #[test]

@@ -344,6 +344,11 @@ fn parse_mtl(
                         name: name.clone(),
                         base_color_factor: white,
                         base_color_texture: None,
+                        // Canonical defaults (OBJ/MTL has no metallic
+                        // concept in this slice): dielectric + rough,
+                        // matching MaterialData::default().
+                        metallic_factor: 0.0,
+                        roughness_factor: 1.0,
                     });
                     by_name.insert(name, material_index);
                     Some(material_index)
@@ -646,6 +651,8 @@ impl ObjParseState {
             name: name.to_owned(),
             base_color_factor: MaterialData::default().base_color_factor,
             base_color_texture: None,
+            metallic_factor: 0.0,
+            roughness_factor: 1.0,
         });
         self.material_by_name
             .insert(name.to_owned(), material_index);

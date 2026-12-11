@@ -36,6 +36,16 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 dabi_platform = { path = "../dabi_platform" }
 dabi_render = { path = "../dabi_render" }
+# NOTE: no `dabi_cook` dependency here, deliberately. The PBR
+# texture decode in this crate is a local `decode_rgba8` over the
+# `image` crate (the exact decode `dabi_cook::decode_rgba8` performs)
+# because `dabi_cook`'s pinned ASTC encoder (`ctt-astcenc`) rejects
+# the wasm32 target in its build script ("unsupported target
+# architecture: wasm32", verified by `cargo check --target
+# wasm32-unknown-unknown`), which would break this crate's web
+# (ADR-0013) and Android builds. The desktop-only editor binary
+# uses `dabi_cook::decode_rgba8` directly.
+image.workspace = true
 dabi_anim = { path = "../dabi_anim" }
 dabi_asset_types = { path = "../dabi_asset_types" }
 dabi_assets = { path = "../dabi_assets" }

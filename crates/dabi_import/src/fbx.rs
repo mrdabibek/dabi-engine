@@ -1095,6 +1095,14 @@ fn convert_materials(
             name: raw_name.to_owned(),
             base_color_factor,
             base_color_texture,
+            // Canonical defaults (mechanical literal fix for the new
+            // fields): this slice reads only ufbx's base-color maps, so
+            // metallic/roughness take the dielectric-rough canonical
+            // defaults; ufbx `pbr.metalness`/`pbr.roughness` maps are
+            // not read yet (documented limitation, not silent loss of
+            // a field this slice claims to import).
+            metallic_factor: 0.0,
+            roughness_factor: 1.0,
         });
     }
     out

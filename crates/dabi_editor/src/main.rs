@@ -226,6 +226,23 @@ struct EditorInner {
     /// for the window's lifetime, same assumption as the lazy egui
     /// renderer above).
     mesh_renderer: Option<dabi_render::OffscreenRenderer>,
+    /// Lazy PBR viewport renderer (PBR wiring slice), created on the
+    /// first refresh via `new_for_format` with that frame's
+    /// `DrawContext::format` (the surface format) plus the shared
+    /// device/queue. Used for the whole frame whenever no drawn mesh
+    /// is skinned (`dabi_editor::use_pbr`); skinned frames keep the
+    /// lambert `mesh_renderer` above.
+    pbr_renderer: Option<dabi_render::PbrRenderer>,
+    /// In-session decoded-texture cache for PBR base-color textures
+    /// (scene texture index → uploaded texture or cached decode
+    /// error; see `dabi_editor::MaterialTextureCache`). Cleared when
+    /// [`EditorState::model_generation`] changes (indices belong to
+    /// the replaced scene — tracked by `pbr_cache_generation`).
+    pbr_texture_cache: dabi_editor::MaterialTextureCache,
+    /// `model_generation` the texture cache was built for (`None`
+    /// until the first PBR refresh). A mismatch at refresh time
+    /// clears `pbr_texture_cache` before rendering.
+    pbr_cache_generation: Option<u64>,
     /// Currently registered egui viewport texture, if any.
     viewport_texture_id: Option<egui::TextureId>,
     /// The `wgpu` texture backing `viewport_texture_id`; kept alive
@@ -409,6 +426,9 @@ impl EditorInner {
             viewport_info_initialized: false,
             document: dabi_editor::SceneDocument::default(),
             mesh_renderer: None,
+            pbr_renderer: None,
+            pbr_texture_cache: dabi_editor::MaterialTextureCache::new(),
+            pbr_cache_generation: None,
             viewport_texture_id: None,
             viewport_wgpu_texture: None,
             viewport_last_bits: None,
@@ -434,6 +454,21 @@ impl EditorInner {
         if self.mesh_renderer.is_none() {
             self.mesh_renderer = Some(dabi_render::OffscreenRenderer::new_from_handles(
                 device, queue,
+            ));
+        }
+    }
+
+    /// Lazily create the PBR viewport renderer on the shared device
+    /// for target `format` (the first refresh's `DrawContext::format`).
+    fn ensure_pbr_renderer(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+    ) {
+        if self.pbr_renderer.is_none() {
+            self.pbr_renderer = Some(dabi_render::PbrRenderer::new_for_format(
+                device, queue, format,
             ));
         }
     }
@@ -474,12 +509,23 @@ impl EditorInner {
     /// idle frames skip only the GPU re-render).
     ///
     /// On change: free the old egui texture id
-    /// (`Renderer::free_texture`), render a fresh 640x480 texture via
-    /// `render_meshes_texture` with every computed draw converted by
-    /// `dabi_editor::render_mesh_draws` (first draw clears, the rest
-    /// load — one texture carrying all mesh nodes; clip/time
-    /// snapshot taken here at frame start, pre-UI advance, so the
-    /// texture lags the UI transport by one frame). While PIE is
+    /// (`Renderer::free_texture`), render a fresh 640x480 texture
+    /// with every computed draw (first draw clears, the rest load —
+    /// one texture carrying all mesh nodes; clip/time snapshot taken
+    /// here at frame start, pre-UI advance, so the texture lags the
+    /// UI transport by one frame). Draw-path selection (PBR wiring
+    /// slice): when no drawn mesh is skinned
+    /// (`dabi_editor::use_pbr`), the frame renders through the lazy
+    /// `PbrRenderer` (`render_meshes_pbr_texture`, built for the
+    /// surface format on first refresh) with live material params
+    /// and cached base-color textures
+    /// (`dabi_editor::with_pbr_mesh_draws`); a decode failure is
+    /// recorded once in `EditorState::material_texture_error` and
+    /// that material falls back to factor-only shading. When any
+    /// drawn mesh is skinned, the whole frame keeps the lambert
+    /// `render_meshes_texture` path via
+    /// `dabi_editor::render_mesh_draws` (skinned PBR is deferred).
+    /// While PIE is
     /// active the PIE mesh node's world is replaced by the PIE
     /// world's (skin normalized by its static world, so the PIE
     /// rigid motion moves skinned vertices). Register the result
@@ -498,7 +544,8 @@ impl EditorInner {
     // branching read top-to-bottom in one place (same precedent as
     // `run_headless_smoke`'s allow in the lib).
     #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-    fn refresh_viewport_texture(&mut self, device: &wgpu::Device) {
+    fn refresh_viewport_texture(&mut self, ctx: &DrawContext) {
+        let device = ctx.device;
         let bits = (self.editor.yaw.to_bits(), self.editor.pitch.to_bits());
         let generation = self.editor.model_generation;
         let playback = (
@@ -620,8 +667,17 @@ impl EditorInner {
         {
             return;
         }
+        // Lazy PBR renderer for the surface format (first refresh
+        // creates it; the platform serves one format per window).
+        self.ensure_pbr_renderer(ctx.device, ctx.queue, ctx.format);
         if self.document.loaded.is_none() || self.mesh_renderer.is_none() {
             return;
+        }
+        // Texture indices belong to the loaded scene: a generation
+        // change invalidates every cached GPU texture.
+        if self.pbr_cache_generation != Some(generation) {
+            self.pbr_texture_cache.clear();
+            self.pbr_cache_generation = Some(generation);
         }
         self.viewport_last_bits = Some(bits);
         self.viewport_last_generation = Some(generation);
@@ -639,15 +695,62 @@ impl EditorInner {
         // live colours and skins are already in `computed_draws`, so
         // Inspector material/transform edits (any mesh node) show on
         // this refresh without a model reload.
+        //
+        // PBR camera target: the frozen centre, except while PIE
+        // runs (the PIE fit ignores it, exactly as its MVP does).
+        // Copied out before the block so the PBR branch borrows only
+        // disjoint fields (`document` / `pbr_renderer` /
+        // `pbr_texture_cache`) of `self`.
+        let pbr_camera_target = match (&self.pie, self.editor.pie_active) {
+            (Some(_), true) => None,
+            _ => self.editor.camera_target,
+        };
         let rendered = {
-            let (Some(loaded), Some(mesh_renderer), Some(draws)) =
-                (&self.document.loaded, &self.mesh_renderer, &computed_draws)
-            else {
+            let (Some(loaded), Some(draws)) = (&self.document.loaded, &computed_draws) else {
                 return;
             };
-            let render_draws = dabi_editor::render_mesh_draws(&loaded.scene, draws);
-            mesh_renderer.render_meshes_texture(&render_draws, VIEWPORT_WIDTH, VIEWPORT_HEIGHT)
+            if dabi_editor::use_pbr(&loaded.scene, draws) {
+                let Some(pbr_renderer) = &self.pbr_renderer else {
+                    return;
+                };
+                let (yaw, pitch) = (self.editor.yaw, self.editor.pitch);
+                dabi_editor::with_pbr_mesh_draws(
+                    &loaded.scene,
+                    loaded,
+                    draws,
+                    pbr_camera_target,
+                    yaw,
+                    pitch,
+                    &mut self.pbr_texture_cache,
+                    ctx.device,
+                    ctx.queue,
+                    |pbr_draws| {
+                        pbr_renderer.render_meshes_pbr_texture(
+                            pbr_draws,
+                            VIEWPORT_WIDTH,
+                            VIEWPORT_HEIGHT,
+                        )
+                    },
+                )
+            } else {
+                let Some(mesh_renderer) = &self.mesh_renderer else {
+                    return;
+                };
+                let render_draws = dabi_editor::render_mesh_draws(&loaded.scene, draws);
+                mesh_renderer.render_meshes_texture(&render_draws, VIEWPORT_WIDTH, VIEWPORT_HEIGHT)
+            }
         };
+        // Texture decode failures (cached per texture index): surface
+        // the first one once into the editor state; the material
+        // already fell back to factor-only shading above.
+        if self.editor.material_texture_error.is_none()
+            && let Some(error) = self
+                .pbr_texture_cache
+                .values()
+                .find_map(|entry| entry.as_ref().err().cloned())
+        {
+            self.editor.material_texture_error = Some(error);
+        }
         match rendered {
             Ok(texture) => {
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1003,7 +1106,7 @@ fn draw_frame(
     // frame's step shows up here; busy repaint presents it on
     // the next frame). While PIE is active the refresh uses
     // `pie_viewport_mvp_posed` instead of the posed path.
-    inner.refresh_viewport_texture(ctx.device);
+    inner.refresh_viewport_texture(ctx);
     let viewport_texture = inner.viewport_texture_id;
     // Copy out (disjoint-field destructure below cannot borrow it):
     // this frame's gizmo placement, derived by the refresh above.

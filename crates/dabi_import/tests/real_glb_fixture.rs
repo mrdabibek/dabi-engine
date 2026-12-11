@@ -55,6 +55,16 @@ fn khronos_box_glb_imports() {
     assert_eq!(outcome.scene.meshes[0].name, "Mesh");
     assert_eq!(outcome.scene.meshes[0].bounds_min, [-0.5, -0.5, -0.5]);
     assert_eq!(outcome.scene.meshes[0].bounds_max, [0.5, 0.5, 0.5]);
+    // Measured from the fixture's own glTF JSON (parsed directly):
+    // material "Red" is
+    // `{"baseColorFactor":[0.800000011920929,0,0,1],"metallicFactor":0.0}`
+    // with NO roughnessFactor. So metallic stores 0.0 verbatim and
+    // roughness takes the glTF spec default 1.0 (not a canonical
+    // serde default — importers never use those).
+    assert_eq!(outcome.scene.materials.len(), 1);
+    assert_eq!(outcome.scene.materials[0].name, "Red");
+    assert_eq!(outcome.scene.materials[0].metallic_factor, 0.0);
+    assert_eq!(outcome.scene.materials[0].roughness_factor, 1.0);
 
     // Every imported position (and scene/mesh bound) is finite.
     for mesh in &outcome.scene.meshes {

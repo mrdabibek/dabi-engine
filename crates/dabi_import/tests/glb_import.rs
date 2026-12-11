@@ -166,6 +166,13 @@ fn single_triangle_u16_indices_imports() {
     assert_eq!(scene.materials.len(), 1);
     assert_eq!(scene.materials[0].name, "Mat");
     assert_eq!(scene.materials[0].base_color_factor, [1.0, 0.5, 0.25, 1.0]);
+    // This fixture's material omits metallicFactor/roughnessFactor:
+    // glTF imports take the glTF spec defaults (1.0, 1.0), NOT
+    // MaterialData's canonical serde defaults (0.0, 1.0) — the latter
+    // exist only for hand-authored legacy JSON (see MaterialData docs
+    // in dabi_asset_types).
+    assert_eq!(scene.materials[0].metallic_factor, 1.0);
+    assert_eq!(scene.materials[0].roughness_factor, 1.0);
 
     let mesh = &scene.meshes[0];
     assert_eq!(mesh.name, "Tri");
@@ -413,6 +420,83 @@ fn malformed_base_color_falls_back_with_diagnostic() {
             .diagnostics
             .iter()
             .any(|d| d.contains("baseColorFactor is malformed"))
+    );
+}
+
+#[test]
+fn metallic_and_roughness_factors_import_verbatim_when_present() {
+    let json = triangle_json(5123, 6, false).replace(
+        "\"baseColorFactor\":[1.0,0.5,0.25,1.0]",
+        "\"baseColorFactor\":[1.0,0.5,0.25,1.0],\"metallicFactor\":0.25,\"roughnessFactor\":0.6",
+    );
+    let glb = assemble(&json, Some(&triangle_bin_u16()));
+    let outcome = import_glb(&glb).expect("valid PBR factors must import");
+    assert_eq!(outcome.scene.materials[0].metallic_factor, 0.25);
+    assert_eq!(outcome.scene.materials[0].roughness_factor, 0.6);
+    assert!(
+        !outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("metallicFactor") || d.contains("roughnessFactor")),
+        "valid factors must not diagnose: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn malformed_metallic_roughness_fall_back_to_gltf_defaults() {
+    // Non-number metallic + out-of-range roughness: both take the
+    // glTF default 1.0 with per-field diagnostics (mirroring the
+    // baseColorFactor malformed policy).
+    let json = triangle_json(5123, 6, false).replace(
+        "\"baseColorFactor\":[1.0,0.5,0.25,1.0]",
+        "\"baseColorFactor\":[1.0,0.5,0.25,1.0],\"metallicFactor\":\"shiny\",\"roughnessFactor\":2.0",
+    );
+    let glb = assemble(&json, Some(&triangle_bin_u16()));
+    let outcome = import_glb(&glb).expect("malformed PBR factors must not fail the import");
+    assert_eq!(outcome.scene.materials[0].metallic_factor, 1.0);
+    assert_eq!(outcome.scene.materials[0].roughness_factor, 1.0);
+    assert!(
+        outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("metallicFactor is malformed")),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+    assert!(
+        outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("roughnessFactor is malformed")),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+
+    // Mixed: valid metallic is kept verbatim while a negative
+    // roughness falls back on its own. (Non-finite JSON numbers
+    // cannot be spelled in JSON text, so non-finite coverage is the
+    // same code path via the `is_finite` filter — serde_json parses
+    // no NaN/Infinity literals.)
+    let json = triangle_json(5123, 6, false).replace(
+        "\"baseColorFactor\":[1.0,0.5,0.25,1.0]",
+        "\"baseColorFactor\":[1.0,0.5,0.25,1.0],\"metallicFactor\":0.5,\"roughnessFactor\":-0.25",
+    );
+    let glb = assemble(&json, Some(&triangle_bin_u16()));
+    let outcome = import_glb(&glb).expect("mixed PBR factors must import");
+    assert_eq!(outcome.scene.materials[0].metallic_factor, 0.5);
+    assert_eq!(outcome.scene.materials[0].roughness_factor, 1.0);
+    assert!(
+        outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("roughnessFactor is malformed")),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
     );
 }
 

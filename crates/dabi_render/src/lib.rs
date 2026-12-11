@@ -3424,9 +3424,11 @@ impl SpriteRenderer {
 }
 
 /// Per-draw PBR material parameters for [`PbrMeshDraw`] (a
-/// function parameter in this slice, not scene material data:
-/// `dabi_asset_types::MaterialData` has no metallic/roughness
-/// fields yet, so callers supply them directly).
+/// function parameter at this layer; the editor/runtime hosts
+/// derive them per draw from `dabi_asset_types::MaterialData`
+/// (`base_color_factor`, `metallic_factor`, `roughness_factor`,
+/// `base_color_texture`) — see `dabi_editor`/`dabi_runtime`'s
+/// live-material-params helpers).
 ///
 /// Validation at draw time (see `validate_pbr_material`): finite
 /// `metallic`/`roughness` outside `0..=1` are **clamped** into
@@ -3459,6 +3461,44 @@ pub struct PbrMaterial<'a> {
     /// attribute exists but is not sampled), so a textured draw of
     /// a UV-less mesh renders exactly like the untextured one.
     pub texture: Option<&'a SpriteTexture>,
+}
+
+/// Normal matrix for a model/world matrix: the inverse-transpose of
+/// `model`, with only the upper 3x3 kept (embedded in a `Mat4` whose
+/// translation column/row are the identity basis `(0, 0, 0, 1)` / row,
+/// so `(normal_matrix * vec4(normal, 0)).xyz` in the shader is the
+/// correct world-space normal direction).
+///
+/// Under non-uniform scale this differs from naively transforming the
+/// normal by `model` itself: e.g. scale `(2, 1, 1)` maps the normal
+/// `(1, 1, 0)/√2` to `(0.5, 1, 0)/√2`-proportional direction
+/// `(0.354, 0.707, 0)` here, versus `(1.414, 0.707, 0)` for the naive
+/// transform (unit-tested with those exact values).
+///
+/// Singular models (e.g. a zero scale axis, where `model` has no
+/// inverse) fall back to [`Mat4::IDENTITY`], documented here and
+/// unit-tested: normals then pass through untransformed instead of
+/// poisoning the draw with infinities/NaNs from a singular inverse.
+/// The same fallback applies when `model` or its inverse-transpose
+/// contains a non-finite component.
+#[must_use]
+pub fn normal_matrix(model: &Mat4) -> Mat4 {
+    let Some(inverse) = model.try_inverse() else {
+        return Mat4::IDENTITY;
+    };
+    let transposed = inverse.transpose();
+    let cols = transposed.to_cols_array();
+    if cols.iter().any(|component| !component.is_finite()) {
+        return Mat4::IDENTITY;
+    }
+    // Embed the upper 3x3: columns 0..2 keep their xyz (w = 0), the
+    // translation column/row become the identity basis.
+    Mat4::from_cols_array(&[
+        cols[0], cols[1], cols[2], 0.0, //
+        cols[4], cols[5], cols[6], 0.0, //
+        cols[8], cols[9], cols[10], 0.0, //
+        0.0, 0.0, 0.0, 1.0,
+    ])
 }
 
 /// One non-skinned mesh in a PBR batch ([`PbrRenderer::draw_meshes_pbr`]
@@ -3740,6 +3780,61 @@ impl PbrRenderer {
         self.draw_meshes_pbr(&mut encoder, &view, draws)?;
 
         readback_texture(&self.device, &self.queue, encoder, &output, width, height)
+    }
+
+    /// Renders a batch of [`PbrMeshDraw`]s into a freshly created GPU
+    /// texture and returns that texture (no CPU readback):
+    /// [`OffscreenRenderer::render_meshes_texture`]'s PBR counterpart
+    /// for [`PbrRenderer`], used by hosts that display the result as
+    /// an image (the editor viewport texture) instead of reading
+    /// pixels back. The texture uses this renderer's
+    /// [`Self::target_format`] (offscreen [`TARGET_FORMAT`] for
+    /// [`Self::new`], the surface format for
+    /// [`Self::new_for_format`]) with
+    /// `RENDER_ATTACHMENT | TEXTURE_BINDING` usage, and the draws go
+    /// through [`Self::draw_meshes_pbr`] in one submitted pass. An
+    /// empty batch produces a pure clear-colour texture.
+    ///
+    /// `width`/`height` are validated exactly as in
+    /// [`Self::render_meshes_pbr_offscreen`] (non-zero and within
+    /// device limits, else [`RenderError::InvalidSize`] before any
+    /// texture is created). Per-draw validation is
+    /// [`Self::draw_meshes_pbr`]'s, applied before any recording;
+    /// on error no texture is returned (the created target is
+    /// simply dropped).
+    pub fn render_meshes_pbr_texture(
+        &self,
+        draws: &[PbrMeshDraw<'_>],
+        width: u32,
+        height: u32,
+    ) -> Result<wgpu::Texture, RenderError> {
+        validate_image_size(&self.device, width, height)?;
+
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dabi pbr viewport texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("dabi pbr viewport encoder"),
+            });
+        self.draw_meshes_pbr(&mut encoder, &view, draws)?;
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        Ok(texture)
     }
 }
 
@@ -5181,6 +5276,65 @@ mod tests {
             validate_pbr_material(&bad_factor),
             Err(RenderError::InvalidMesh(_))
         ));
+    }
+
+    #[test]
+    fn normal_matrix_non_uniform_scale_deviates_from_naive() {
+        use dabi_math::Vec3;
+        // Scale (2, 1, 1) + translation: the inverse-transpose is
+        // diag(0.5, 1, 1) (translation dropped), so the normal
+        // (1, 1, 0)/√2 ≈ (0.7071, 0.7071, 0) maps to
+        // (0.3536, 0.7071, 0) — ratio y/x = 2.0 — whereas the naive
+        // model * normal gives (1.4142, 0.7071, 0) — ratio 0.5. The
+        // two directions differ by ~37°, which is exactly why the
+        // inverse-transpose exists.
+        let model = Mat4::from_scale_rotation_translation(
+            Vec3::new(2.0, 1.0, 1.0),
+            dabi_math::Quat::IDENTITY,
+            Vec3::new(10.0, 20.0, 30.0),
+        );
+        let normals = normal_matrix(&model);
+        let inverse_sqrt2 = core::f32::consts::FRAC_1_SQRT_2;
+        let normal = Vec3::new(inverse_sqrt2, inverse_sqrt2, 0.0);
+        let transformed = normals.transform_vector3(normal);
+        assert!(
+            (transformed.x - 0.5 * inverse_sqrt2).abs() < 1e-6,
+            "normal_matrix x: got {}, want {}",
+            transformed.x,
+            0.5 * inverse_sqrt2
+        );
+        assert!(
+            (transformed.y - inverse_sqrt2).abs() < 1e-6,
+            "normal_matrix y: got {}, want {}",
+            transformed.y,
+            inverse_sqrt2
+        );
+        assert!(transformed.z.abs() < 1e-6);
+        // Naive model transform, for the pinned contrast: x doubles.
+        let naive = model.transform_vector3(normal);
+        assert!((naive.x - 2.0 * inverse_sqrt2).abs() < 1e-6);
+        assert!((naive.y - inverse_sqrt2).abs() < 1e-6);
+        // The embedded matrix carries no translation: column 3 is the
+        // identity basis and transforming a direction ignores it.
+        let cols = normals.to_cols_array();
+        assert_eq!([cols[3], cols[7], cols[11], cols[15]], [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!([cols[12], cols[13], cols[14]], [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn normal_matrix_singular_model_falls_back_to_identity() {
+        use dabi_math::Vec3;
+        // Zero X scale: no inverse exists, so the documented fallback
+        // is the identity (normals pass through untransformed) rather
+        // than infinities from a singular inverse.
+        let singular = Mat4::from_scale(Vec3::new(0.0, 1.0, 1.0));
+        assert_eq!(normal_matrix(&singular), Mat4::IDENTITY);
+        // Identity model: inverse-transpose is the identity.
+        assert_eq!(normal_matrix(&Mat4::IDENTITY), Mat4::IDENTITY);
+        // Pure translation: upper 3x3 is the identity, translation
+        // dropped — also the identity matrix.
+        let translated = Mat4::from_translation(Vec3::new(5.0, -3.0, 2.0));
+        assert_eq!(normal_matrix(&translated), Mat4::IDENTITY);
     }
 
     #[test]

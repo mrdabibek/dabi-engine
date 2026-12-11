@@ -210,7 +210,9 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | PBR pipeline v1 (`dabi_render`, metallic-roughness GGX) | VERIFIED (scoped) | white ceramic PBR 157 vs lambert 206 measured; metals near-black without IBL (documented); golden untouched |
 | Editor AI panel (ASK mode, read-only tools) | VERIFIED (headless logic) | worker-thread runner + channel polish; windowed click path IMPLEMENTED-UNVERIFIED; no network in tests |
 
-Workspace gate: 979 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| PBR wiring (material fields + GLB fill + editor/runtime PBR draws) | VERIFIED (headless) | Box glTF metallic 0.0 measured; skinned scenes stay lambert whole-frame (documented); runtime local decode (ctt wasm rejection workaround) |
+
+Workspace gate: 992 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,

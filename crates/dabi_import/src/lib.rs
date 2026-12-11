@@ -71,10 +71,20 @@
 //!   (out of bounds is a hard error at node parse) and stored in
 //!   `NodeData::skin`; the post-parse joint-range validation below reads
 //!   that same field.
-//! * Materials: name, `pbrMetallicRoughness.baseColorFactor`, and
+//! * Materials: name, `pbrMetallicRoughness.baseColorFactor`,
+//!   `pbrMetallicRoughness.metallicFactor` / `roughnessFactor` (stored
+//!   verbatim `f64`→`f32` when present and valid), and
 //!   `pbrMetallicRoughness.baseColorTexture` (bound into
 //!   `MaterialData::base_color_texture`); a present but malformed factor
-//!   falls back to opaque white with a diagnostic. A `baseColorTexture`
+//!   falls back to opaque white with a diagnostic. Metallic/roughness
+//!   fill rule (PBR wiring slice): absent fields — and malformed fields
+//!   (non-number, non-finite, or outside `0..=1`), each with a
+//!   diagnostic — take the **glTF spec defaults `(1.0, 1.0)`**, *not*
+//!   `MaterialData`'s canonical serde defaults `(0.0, 1.0)`: imported
+//!   content keeps its glTF meaning, while hand-authored legacy
+//!   `.dabiscene` JSON (which never passes through this importer) keeps
+//!   the canonical dielectric-rough defaults via serde. See
+//!   [`MaterialData`] docs in `dabi_asset_types`. A `baseColorTexture`
 //!   index out of bounds is a diagnostic plus `None`; `texCoord != 0` is a
 //!   diagnostic but the texture is still bound (only `TEXCOORD_0` UVs are
 //!   imported in Phase 2).
@@ -2054,6 +2064,43 @@ fn parse_base_color_texture(
     Some(texture_index)
 }
 
+/// Reads one glTF metallic/roughness factor field (`metallicFactor` /
+/// `roughnessFactor`) from a `pbrMetallicRoughness` object.
+///
+/// Fill rule (see the crate-level Materials bullet): absent → the glTF
+/// spec default `1.0` (both fields default to `1.0` in glTF) with **no**
+/// diagnostic; present and valid (a finite number in `0..=1`) → stored
+/// verbatim as `f64`→`f32`; present but malformed (non-number,
+/// non-finite, or outside `0..=1`) → diagnostic plus the glTF default
+/// `1.0` for that field, mirroring the `baseColorFactor` malformed
+/// policy. Never the `MaterialData` canonical serde defaults
+/// (`metallic 0.0`) — those exist only for hand-authored legacy JSON.
+// The f64 -> f32 narrowing is the documented store (validated finite
+// and in `0..=1` above, so no range information is lost beyond the
+// type's own precision — same precedent as `json_f32_array`).
+#[allow(clippy::cast_possible_truncation)]
+fn parse_pbr_factor_field(
+    pbr: &Map<String, Value>,
+    field_name: &'static str,
+    material_index: usize,
+    diagnostics: &mut Vec<String>,
+) -> f32 {
+    let Some(value) = pbr.get(field_name) else {
+        return 1.0;
+    };
+    if let Some(raw) = value
+        .as_f64()
+        .filter(|raw| raw.is_finite() && (0.0..=1.0).contains(raw))
+    {
+        raw as f32
+    } else {
+        diagnostics.push(format!(
+            "material {material_index} {field_name} is malformed; using glTF default 1"
+        ));
+        1.0
+    }
+}
+
 fn parse_materials(
     root: &Map<String, Value>,
     texture_count: usize,
@@ -2073,7 +2120,14 @@ fn parse_materials(
             diagnostics.push(format!(
                 "material {index} is not an object; using default material"
             ));
-            out.push(MaterialData::default());
+            // Imported-material defaults are the glTF spec defaults
+            // (metallic/roughness 1.0/1.0), not MaterialData's canonical
+            // serde defaults — see parse_pbr_factor_field.
+            out.push(MaterialData {
+                metallic_factor: 1.0,
+                roughness_factor: 1.0,
+                ..MaterialData::default()
+            });
             continue;
         };
         let name = match material_obj.get("name") {
@@ -2088,6 +2142,12 @@ fn parse_materials(
         };
         let mut base_color_factor = MaterialData::default().base_color_factor;
         let mut base_color_texture: Option<usize> = None;
+        // glTF spec defaults for absent fields (see the helper docs):
+        // imported materials NEVER take MaterialData's canonical serde
+        // defaults (metallic 0.0) — those are for hand-authored legacy
+        // JSON only.
+        let mut metallic_factor: f32 = 1.0;
+        let mut roughness_factor: f32 = 1.0;
         if let Some(pbr_value) = material_obj.get("pbrMetallicRoughness") {
             match pbr_value.as_object() {
                 Some(pbr) => {
@@ -2104,6 +2164,10 @@ fn parse_materials(
                             )),
                         }
                     }
+                    metallic_factor =
+                        parse_pbr_factor_field(pbr, "metallicFactor", index, diagnostics);
+                    roughness_factor =
+                        parse_pbr_factor_field(pbr, "roughnessFactor", index, diagnostics);
                     if let Some(texture_value) = pbr.get("baseColorTexture") {
                         base_color_texture = parse_base_color_texture(
                             texture_value,
@@ -2114,7 +2178,7 @@ fn parse_materials(
                     }
                 }
                 None => diagnostics.push(format!(
-                    "material {index} pbrMetallicRoughness is not an object; using default white"
+                    "material {index} pbrMetallicRoughness is not an object; using default white; metallic/roughness use glTF defaults (1, 1)"
                 )),
             }
         }
@@ -2122,6 +2186,8 @@ fn parse_materials(
             name,
             base_color_factor,
             base_color_texture,
+            metallic_factor,
+            roughness_factor,
         });
     }
     Ok(out)

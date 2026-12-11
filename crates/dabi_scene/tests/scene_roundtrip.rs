@@ -86,6 +86,8 @@ fn populated_scene(name: &str) -> CanonicalScene {
         name: "matte".to_string(),
         base_color_factor: [0.25, 0.5, 0.75, 1.0],
         base_color_texture: None,
+        metallic_factor: 0.0,
+        roughness_factor: 1.0,
     };
     CanonicalScene {
         name: name.to_string(),

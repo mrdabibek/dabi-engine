@@ -9,7 +9,8 @@ use std::io::Cursor;
 
 use dabi_asset_types::{ColorSpace, TextureData, TextureSource};
 use dabi_cook::{
-    AstcPreset, Bc7Effort, Compression, CookError, CookSettings, CookTarget, cook_key, cook_texture,
+    AstcPreset, Bc7Effort, Compression, CookError, CookSettings, CookTarget, cook_key,
+    cook_texture, decode_rgba8,
 };
 
 /// Encodes `pixel(x, y)` as an RGBA8 PNG and wraps it as an embedded
@@ -362,6 +363,42 @@ fn corrupt_and_empty_bytes_are_decode_errors() {
     let err = cook_texture(&empty, &CookSettings::default(), CookTarget::Desktop)
         .expect_err("empty bytes must not cook");
     assert!(matches!(err, CookError::Decode(_)), "{err:?}");
+}
+
+#[test]
+fn decode_rgba8_decodes_tiny_png_and_rejects_garbage() {
+    // 2x2 PNG with four distinct pixels, encoded by the same helper the
+    // cook tests use; decode_rgba8 must return the exact stored-space
+    // RGBA8 bytes in row-major order.
+    let tex = png_texture(2, 2, ColorSpace::SRgb, |x, y| {
+        [
+            u8::try_from(x * 100).expect("test x fits u8"),
+            u8::try_from(y * 100).expect("test y fits u8"),
+            7,
+            255,
+        ]
+    });
+    let TextureSource::Embedded { bytes, .. } = &tex.source else {
+        panic!("png_texture embeds its bytes");
+    };
+    let (width, height, rgba) = decode_rgba8(bytes).expect("tiny PNG must decode");
+    assert_eq!((width, height), (2, 2));
+    assert_eq!(
+        rgba,
+        vec![
+            0, 0, 7, 255, //
+            100, 0, 7, 255, //
+            0, 100, 7, 255, //
+            100, 100, 7, 255,
+        ]
+    );
+
+    // Empty and corrupt inputs are Decode errors (never a panic).
+    assert!(matches!(decode_rgba8(&[]), Err(CookError::Decode(_))));
+    assert!(matches!(
+        decode_rgba8(b"this is not a png"),
+        Err(CookError::Decode(_))
+    ));
 }
 
 #[test]
