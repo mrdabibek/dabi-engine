@@ -86,6 +86,8 @@ symphonia = { version = "=0.6.1", default-features = false, features = ["wav", "
 # Exact pins per runtime-UI probe (ADR-0012).
 taffy = "=0.16.1"
 cosmic-text = "=0.19.0"
+# Exact pin for the OpenAI-compatible provider client (feature-gated in dabi_ai_protocol).
+ureq = "=3.6.0"
 criterion = "0.8.2"
 
 [profile.dev]
