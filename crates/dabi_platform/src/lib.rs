@@ -1,8 +1,10 @@
 //! Dabi Engine platform (Tier 1): windowing and GPU capability detection.
 //!
 //! Phase 1 slice scope (honest): adapter enumeration, headless device
-//! creation, and a clear-only window demo. There is no render graph and
-//! no mesh rendering yet.
+//! creation, a clear-only window demo, and a reusable callback-driven
+//! windowed runner ([`run_windowed`]). Mesh drawing itself lives in
+//! higher tiers; callers (e.g. samples) wire it in through the draw
+//! callback. This Tier-1 crate does not depend on `dabi_render`.
 //!
 //! APIs were verified against the pinned sources of `wgpu` 31.0.1 and
 //! `winit` 0.30.13 in the local cargo registry (see the crate report):
@@ -17,8 +19,9 @@
 //! validation failures while acquiring a surface frame surface as
 //! `CurrentSurfaceTexture::Validation` (or a lost device), which this
 //! crate treats as fatal: the error is stashed, the event loop exits,
-//! `run_clear_window` returns it as `PlatformError::SurfaceCreateFailed`,
-//! and the `gpu_probe` example maps that to exit code 1. `Lost` and
+//! `run_clear_window`/`run_windowed` returns it as
+//! `PlatformError::SurfaceCreateFailed`, and the `gpu_probe` example
+//! maps that to exit code 1. `Lost` and
 //! `Outdated` frames are handled by reconfiguring the surface;
 //! `Timeout` and `Occluded` frames are skipped.
 
@@ -222,6 +225,30 @@ fn pick_present_mode(modes: &[wgpu::PresentMode]) -> Option<wgpu::PresentMode> {
     }
 }
 
+/// Per-frame context passed to the [`run_windowed`] draw callback.
+///
+/// All fields are borrowed only for the duration of one callback call;
+/// a callback must not retain them (the lifetimes enforce this). The
+/// callback may record draws into `view` (typically via its own command
+/// encoder) and must submit that work itself, but it must **not**
+/// present: the platform presents the acquired surface frame after the
+/// callback returns `Ok`. Returning `Err` skips the present, exits the
+/// loop, and makes [`run_windowed`] return that error.
+pub struct DrawContext<'a> {
+    /// Logical device owning the surface.
+    pub device: &'a wgpu::Device,
+    /// Queue paired with `device`.
+    pub queue: &'a wgpu::Queue,
+    /// View of the current surface texture to draw into.
+    pub view: &'a wgpu::TextureView,
+    /// Surface width in pixels (non-zero when the callback runs).
+    pub width: u32,
+    /// Surface height in pixels (non-zero when the callback runs).
+    pub height: u32,
+    /// Configured surface format (the first sRGB format offered).
+    pub format: wgpu::TextureFormat,
+}
+
 /// Solid dark-blue clear color used by the windowed demo.
 const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     r: 0.05,
@@ -230,10 +257,9 @@ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
-fn draw_clear(device: &wgpu::Device, queue: &wgpu::Queue, frame: wgpu::SurfaceTexture) {
-    let view = frame
-        .texture
-        .create_view(&wgpu::TextureViewDescriptor::default());
+/// Encodes and submits only the clear pass. Presenting is the caller's
+/// job ([`run_windowed`] presents after its callback returns `Ok`).
+fn draw_clear(device: &wgpu::Device, queue: &wgpu::Queue, view: &wgpu::TextureView) {
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("dabi clear encoder"),
     });
@@ -241,7 +267,7 @@ fn draw_clear(device: &wgpu::Device, queue: &wgpu::Queue, frame: wgpu::SurfaceTe
         let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("dabi clear pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
+                view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -253,7 +279,6 @@ fn draw_clear(device: &wgpu::Device, queue: &wgpu::Queue, frame: wgpu::SurfaceTe
         });
     }
     queue.submit(std::iter::once(encoder.finish()));
-    queue.present(frame);
 }
 
 enum FrameOutcome {
@@ -263,7 +288,7 @@ enum FrameOutcome {
     FatalValidation,
 }
 
-struct ClearWindowApp {
+struct WindowedApp<F> {
     title: String,
     window: Option<Arc<Window>>,
     surface: Option<wgpu::Surface<'static>>,
@@ -273,10 +298,14 @@ struct ClearWindowApp {
     present_mode: Option<wgpu::PresentMode>,
     alpha_mode: Option<wgpu::CompositeAlphaMode>,
     error: Option<PlatformError>,
+    draw: Option<F>,
 }
 
-impl ClearWindowApp {
-    fn new(title: &str) -> Self {
+impl<F> WindowedApp<F>
+where
+    F: FnMut(&DrawContext) -> Result<(), PlatformError>,
+{
+    fn new(title: &str, draw: F) -> Self {
         Self {
             title: title.to_owned(),
             window: None,
@@ -287,6 +316,7 @@ impl ClearWindowApp {
             present_mode: None,
             alpha_mode: None,
             error: None,
+            draw: Some(draw),
         }
     }
 
@@ -354,13 +384,46 @@ impl ClearWindowApp {
 
         match outcome {
             FrameOutcome::Draw(frame, suboptimal) => {
-                let (Some(device), Some(queue)) = (self.device.as_ref(), self.queue.as_ref())
-                else {
+                let Some(format) = self.surface_format else {
                     return;
                 };
-                draw_clear(device, queue, frame);
-                if suboptimal {
-                    self.configure(size);
+                let view = frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                // Take the callback out so it can run while `self.device`/
+                // `self.queue` are borrowed for the `DrawContext`.
+                let Some(mut draw) = self.draw.take() else {
+                    return;
+                };
+                let draw_result = {
+                    let (Some(device), Some(queue)) = (self.device.as_ref(), self.queue.as_ref())
+                    else {
+                        self.draw = Some(draw);
+                        return;
+                    };
+                    let ctx = DrawContext {
+                        device,
+                        queue,
+                        view: &view,
+                        width: size.width,
+                        height: size.height,
+                        format,
+                    };
+                    draw(&ctx)
+                };
+                self.draw = Some(draw);
+                match draw_result {
+                    Ok(()) => {
+                        if let Some(queue) = self.queue.as_ref() {
+                            queue.present(frame);
+                        }
+                        if suboptimal {
+                            self.configure(size);
+                        }
+                    }
+                    Err(error) => {
+                        self.fail(event_loop, error);
+                    }
                 }
             }
             FrameOutcome::Skip => {}
@@ -382,7 +445,10 @@ impl ClearWindowApp {
     }
 }
 
-impl ApplicationHandler for ClearWindowApp {
+impl<F> ApplicationHandler for WindowedApp<F>
+where
+    F: FnMut(&DrawContext) -> Result<(), PlatformError>,
+{
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() || self.error.is_some() {
             return;
@@ -514,18 +580,32 @@ impl ApplicationHandler for ClearWindowApp {
     }
 }
 
-/// Run a clear-only window titled `title`.
+/// Run a windowed loop titled `title`, invoking `draw` once per frame.
 ///
-/// The window clears to a solid dark-blue color. Esc or closing the
-/// window exits cleanly (`Ok`). Surface `Lost`/`Outdated` frames are
-/// recovered by reconfiguring; `Timeout`/`Occluded` frames are
-/// skipped. A fatal surface validation error (the `wgpu` 31 path for
-/// out-of-memory during frame acquisition) is returned as
-/// `PlatformError::SurfaceCreateFailed` after the loop exits.
-pub fn run_clear_window(title: &str) -> Result<(), PlatformError> {
+/// This runner owns surface configuration (first sRGB format,
+/// `Fifo` present mode preferred when offered), redraws on
+/// `RedrawRequested` and after `Resized`, and exits cleanly (`Ok`) on
+/// Esc or window close. Surface `Lost`/`Outdated` frames are recovered
+/// by reconfiguring; `Timeout`/`Occluded` frames are skipped; a
+/// `Suboptimal` frame is drawn and presented before reconfiguring.
+/// Zero-sized windows are never drawn. A fatal surface validation
+/// error (the `wgpu` 31 path for out-of-memory during frame
+/// acquisition) is returned as `PlatformError::SurfaceCreateFailed`
+/// after the loop exits.
+///
+/// Contract for `draw`: it must **not** present. It receives a
+/// [`DrawContext`] for the current frame, should record and submit its
+/// work before returning, and the platform presents the frame only
+/// after it returns `Ok`. If `draw` returns `Err`, the error is
+/// stashed, the loop exits, the frame is not presented, and
+/// `run_windowed` returns that error.
+pub fn run_windowed<F>(title: &str, draw: F) -> Result<(), PlatformError>
+where
+    F: FnMut(&DrawContext) -> Result<(), PlatformError>,
+{
     let event_loop =
         EventLoop::new().map_err(|error| PlatformError::WindowFailed(error.to_string()))?;
-    let mut app = ClearWindowApp::new(title);
+    let mut app = WindowedApp::new(title, draw);
     match event_loop.run_app(&mut app) {
         Ok(()) => {}
         Err(error) => {
@@ -539,6 +619,21 @@ pub fn run_clear_window(title: &str) -> Result<(), PlatformError> {
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+/// Run a clear-only window titled `title`.
+///
+/// Behavior is identical to the original clear-window demo: the window
+/// clears to a solid dark-blue color, Esc or closing exits cleanly
+/// (`Ok`), and surface loss/validation handling matches
+/// [`run_windowed`]. Implemented by delegating to `run_windowed` with a
+/// callback that encodes and submits only the clear pass; the platform
+/// then presents, exactly as the pre-refactor loop did.
+pub fn run_clear_window(title: &str) -> Result<(), PlatformError> {
+    run_windowed(title, |ctx| {
+        draw_clear(ctx.device, ctx.queue, ctx.view);
+        Ok(())
+    })
 }
 
 #[cfg(test)]

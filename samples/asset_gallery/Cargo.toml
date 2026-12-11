@@ -11,6 +11,7 @@ publish = false
 workspace = true
 
 [dependencies]
+wgpu.workspace = true
 dabi_platform = { path = "../../crates/dabi_platform" }
 dabi_asset_types = { path = "../../crates/dabi_asset_types" }
 dabi_import = { path = "../../crates/dabi_import" }

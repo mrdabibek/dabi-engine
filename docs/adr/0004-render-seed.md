@@ -1,8 +1,9 @@
 # ADR 0004 — Offscreen-first render seed for Phase 1
 
-Status: Accepted for Phase 1 (2026-12-11); runtime implementation pending
-sibling slice + lead verification (offscreen render is PLANNED in
-`docs/compatibility/adapter-matrix.md` until then).
+Status: Accepted for Phase 1 (2026-12-11); offscreen runtime VERIFIED by lead
+2026-12-11 (synthetic + imported Box.glb renders on RTX 3070/Vulkan, golden
+baselines #1/#2). Shader-error magenta fallback remains PLANNED — see
+`docs/research/shader-error-fallback-design.md`.
 Scope/gates: spec §7 (rendering, shader system line 277, capability tiers),
 §12.2 line 418 (GPU golden images), §13 Phase 1 gate (rendered imported
 mesh, golden image, shader-error fallback). Builds on ADR-0003.

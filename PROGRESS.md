@@ -55,16 +55,17 @@ Built by 4 parallel agents with disjoint ownership, integrated and re-verified b
 | `dabi_scene_types`/`dabi_scene` atomic save/load (.dabiscene v1 JSON) | VERIFIED | 15 tests; deterministic bytes, atomic replace, version hard-error |
 | Real Khronos Box.glb fixture (CC-BY-4.0) | VERIFIED | sha256 `ed52f719…` matches; import test (1 mesh/24 verts/12 tris); license verbatim in `fixtures/glb/` |
 | ADR-0004, golden protocol, adapter-matrix v1 | VERIFIED (delivered) | adapter-matrix updated with render evidence at integration |
-| Workspace gate (150 tests total) | VERIFIED | fmt/clippy -D warnings/test/check --locked all pass (lead run 2026-12-11) |
+| Imported-GLB end-to-end render (`samples/asset_gallery`) | VERIFIED | Box.glb → 3 red lambert face shades, 52549 non-clear px (golden #2); lead re-run after windowed refactor still identical |
+| Windowed mesh viewport (`run_windowed` callback loop + `draw_mesh` + `asset_gallery --window`) | IMPLEMENTED-UNVERIFIED | compiles/clippy/headless tests pass; GUI deliberately not launched — runtime (present/resize/Esc) pending user-desktop run |
+| Workspace gate (156 tests total) | VERIFIED | fmt/clippy -D warnings/test/check --locked all pass (lead run 2026-12-11) |
 
-Remaining Phase 1 gate: windowed viewport drawing a mesh, shader-error fallback
-(magenta policy), resize runtime test, automated golden comparison test.
-DONE since last revision: imported-GLB end-to-end render via `samples/asset_gallery`
-(Box.glb → 3 red lambert face shades on PPM, 52549 non-clear px, RTX 3070/Vulkan,
-lead-verified; golden #2 `fixtures/golden/box_headless_256.ppm`).
+Remaining Phase 1 gate: windowed runtime confirmation (user desktop run),
+shader-error fallback (magenta policy — design in
+`docs/research/shader-error-fallback-design.md`), resize runtime test,
+automated golden comparison test.
 
 ## Next action
 
-Windowed mesh viewport: surface render path in `dabi_render` + `asset_gallery
---window` mode (compiles; runtime on user desktop stays IMPLEMENTED-UNVERIFIED
-unless user confirms visually). Then Phase 2: FBX/OBJ importers + texture cook.
+Shader-error fallback implementation in `dabi_render` (error-scope +
+compilation-info validation, magenta fallback pipeline, tests with injected
+bad WGSL). Then Phase 2: OBJ/FBX importers.

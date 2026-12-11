@@ -1,10 +1,17 @@
 //! Dabi Engine renderer (Tier 3): first offscreen render slice.
 //!
 //! Phase 1 scope (honest): an unlit / lambert-lite single-mesh renderer with
-//! CPU readback. This is **not** PBR: there are no textures, no light
+//! CPU readback, plus [`draw_mesh`] which records the same fixed pipeline
+//! into a caller-supplied encoder/view (offscreen target or window
+//! surface). This is **not** PBR: there are no textures, no light
 //! objects, no depth buffer, and no material assets yet. A mesh is drawn
 //! with one fixed pipeline whose only inputs are an `MVP` matrix and a
 //! base color, supplied through a single uniform buffer per draw.
+//! Both paths share the single embedded `WGSL` and uniform layout via
+//! `create_mesh_pipeline`. [`draw_mesh`] creates its pipeline and its
+//! vertex/index/uniform buffers on every call — a known Phase-1
+//! per-frame allocation limitation; a pipeline/buffer cache is later
+//! work.
 //!
 //! # Verified `wgpu` 31.0.1 APIs
 //!
@@ -202,7 +209,8 @@ const UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(80) {
 /// `PBR`. A zero-length normal (importers substitute all-zero normals
 /// when a source omits them) falls back to `+Z` instead of normalizing a
 /// zero vector. `wgpu` validates this source when the pipeline is
-/// created in [`OffscreenRenderer::new`]; invalid `WGSL` is reported by
+/// created by `create_mesh_pipeline` (shared by
+/// [`OffscreenRenderer::new`] and [`draw_mesh`]); invalid `WGSL` is reported by
 /// `wgpu` validation at that point (this crate's shader is a fixed,
 /// valid string, so that path is exercised by the pipeline creation
 /// itself succeeding/failing loudly in `wgpu` logs, not by user input).
@@ -253,11 +261,10 @@ fn aligned_bytes_per_row(width: u32) -> Option<u32> {
     u32::try_from(aligned).ok()
 }
 
-/// Validates `mesh` and interleaves positions+normals for upload.
-///
-/// Empty `normals` means "unknown": every vertex gets a `+Z` normal
-/// (documented fallback, matching the shader's zero-normal fallback).
-fn build_vertices(mesh: &MeshData) -> Result<Vec<Vertex>, RenderError> {
+/// Validates `mesh` for drawing. Shared by the offscreen path
+/// ([`OffscreenRenderer::render_mesh`], via `build_vertices`) and by
+/// [`draw_mesh`], so both reject exactly the same meshes.
+fn validate_mesh(mesh: &MeshData) -> Result<(), RenderError> {
     if !mesh.indices.len().is_multiple_of(3) {
         return Err(RenderError::InvalidMesh(
             "index count must be a multiple of 3",
@@ -291,6 +298,16 @@ fn build_vertices(mesh: &MeshData) -> Result<Vec<Vertex>, RenderError> {
     {
         return Err(RenderError::InvalidMesh("normals must be finite"));
     }
+    Ok(())
+}
+
+/// Validates `mesh` (via [`validate_mesh`]) and interleaves
+/// positions+normals for upload.
+///
+/// Empty `normals` means "unknown": every vertex gets a `+Z` normal
+/// (documented fallback, matching the shader's zero-normal fallback).
+fn build_vertices(mesh: &MeshData) -> Result<Vec<Vertex>, RenderError> {
+    validate_mesh(mesh)?;
     let normal_at =
         |i: usize| -> [f32; 3] { mesh.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]) };
     let vertices = mesh
@@ -313,6 +330,162 @@ struct DrawData {
     index_count: u32,
 }
 
+/// The shared lambert-lite pipeline plus its uniform bind-group layout.
+///
+/// Single source of truth for both draw paths: the offscreen renderer
+/// builds one of these for [`TARGET_FORMAT`] at construction, while
+/// [`draw_mesh`] builds one per call for the caller's target `format`
+/// (offscreen `Rgba8UnormSrgb` or a surface format). Both use the one
+/// embedded [`SHADER_WGSL`] and the one [`Uniforms`] layout.
+struct MeshPipeline {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+}
+
+fn create_mesh_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> MeshPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("dabi lambert-lite shader"),
+        source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
+    });
+
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("dabi uniforms layout"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: Some(UNIFORM_BUFFER_SIZE),
+            },
+            count: None,
+        }],
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("dabi lambert-lite layout"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("dabi lambert-lite pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(VERTEX_LAYOUT)],
+        },
+        // Triangle list; cull_mode None (double-sided) for Phase 1 so
+        // winding order of imported/synthetic meshes cannot make a
+        // mesh vanish. No depth attachment/stencil in this slice.
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    MeshPipeline {
+        pipeline,
+        bind_group_layout,
+    }
+}
+
+fn upload_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &'static str,
+    bytes: &[u8],
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    // In-memory slice lengths always fit in `u64` on supported targets.
+    let size = u64::try_from(bytes.len()).expect("buffer length fits u64");
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buffer, 0, bytes);
+    buffer
+}
+
+/// Uploads vertex/index/uniform buffers and builds the bind group for
+/// one draw. Shared by the offscreen path and [`draw_mesh`]; `vertices`
+/// must already have passed [`validate_mesh`] (via `build_vertices`).
+#[allow(clippy::too_many_arguments)]
+fn prepare_draw(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bind_group_layout: &wgpu::BindGroupLayout,
+    vertices: &[Vertex],
+    indices: &[u32],
+    mvp: Mat4,
+    base_color: [f32; 4],
+) -> Result<DrawData, RenderError> {
+    let index_count = u32::try_from(indices.len())
+        .map_err(|_| RenderError::InvalidMesh("index count exceeds u32 range"))?;
+    let vertex_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi vertices",
+        bytemuck::cast_slice(vertices),
+        wgpu::BufferUsages::VERTEX,
+    );
+    let index_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi indices",
+        bytemuck::cast_slice(indices),
+        wgpu::BufferUsages::INDEX,
+    );
+    let uniforms = Uniforms {
+        mvp: mvp.to_cols_array(),
+        base_color,
+    };
+    let uniform_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi uniforms",
+        bytemuck::bytes_of(&uniforms),
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("dabi uniforms"),
+        layout: bind_group_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &uniform_buffer,
+                offset: 0,
+                size: Some(UNIFORM_BUFFER_SIZE),
+            }),
+        }],
+    });
+    Ok(DrawData {
+        vertex_buffer,
+        index_buffer,
+        bind_group,
+        index_count,
+    })
+}
+
 /// Offscreen renderer holding one lambert-lite pipeline.
 ///
 /// Created from a [`GpuDevice`]; the `wgpu` device/queue handles are
@@ -320,85 +493,28 @@ struct DrawData {
 pub struct OffscreenRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
+    mesh_pipeline: MeshPipeline,
 }
 
 impl OffscreenRenderer {
     /// Creates the renderer and its pipeline on `gpu`'s device.
     ///
-    /// The fixed embedded `WGSL` is validated by `wgpu` during pipeline
-    /// creation. In `wgpu` 31 `create_render_pipeline` returns a handle
-    /// directly (no `Result`), so shader/validation errors surface via
-    /// `wgpu`'s error reporting rather than a returned error here.
+    /// The pipeline comes from the shared `create_mesh_pipeline` (the
+    /// same `WGSL`/uniform layout [`draw_mesh`] uses), specialised to
+    /// the offscreen [`TARGET_FORMAT`]. The fixed embedded `WGSL` is
+    /// validated by `wgpu` during pipeline creation. In `wgpu` 31
+    /// `create_render_pipeline` returns a handle directly (no
+    /// `Result`), so shader/validation errors surface via `wgpu`'s
+    /// error reporting rather than a returned error here.
     #[must_use]
     pub fn new(gpu: &GpuDevice) -> Self {
         let device = gpu.device().clone();
         let queue = gpu.queue().clone();
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("dabi lambert-lite shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
-        });
-
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("dabi uniforms layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: Some(UNIFORM_BUFFER_SIZE),
-                },
-                count: None,
-            }],
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("dabi lambert-lite layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("dabi lambert-lite pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(VERTEX_LAYOUT)],
-            },
-            // Triangle list; cull_mode None (double-sided) for Phase 1 so
-            // winding order of imported/synthetic meshes cannot make a
-            // mesh vanish. No depth attachment/stencil in this slice.
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: TARGET_FORMAT,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-
+        let mesh_pipeline = create_mesh_pipeline(&device, TARGET_FORMAT);
         Self {
             device,
             queue,
-            pipeline,
-            bind_group_layout,
+            mesh_pipeline,
         }
     }
 
@@ -420,24 +536,6 @@ impl OffscreenRenderer {
         Ok(())
     }
 
-    fn upload_buffer(
-        &self,
-        label: &'static str,
-        bytes: &[u8],
-        usage: wgpu::BufferUsages,
-    ) -> wgpu::Buffer {
-        // In-memory slice lengths always fit in `u64` on supported targets.
-        let size = u64::try_from(bytes.len()).expect("buffer length fits u64");
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage: usage | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&buffer, 0, bytes);
-        buffer
-    }
-
     fn prepare_draw(
         &self,
         vertices: &[Vertex],
@@ -445,45 +543,15 @@ impl OffscreenRenderer {
         mvp: Mat4,
         base_color: [f32; 4],
     ) -> Result<DrawData, RenderError> {
-        let index_count = u32::try_from(indices.len())
-            .map_err(|_| RenderError::InvalidMesh("index count exceeds u32 range"))?;
-        let vertex_buffer = self.upload_buffer(
-            "dabi vertices",
-            bytemuck::cast_slice(vertices),
-            wgpu::BufferUsages::VERTEX,
-        );
-        let index_buffer = self.upload_buffer(
-            "dabi indices",
-            bytemuck::cast_slice(indices),
-            wgpu::BufferUsages::INDEX,
-        );
-        let uniforms = Uniforms {
-            mvp: mvp.to_cols_array(),
+        prepare_draw(
+            &self.device,
+            &self.queue,
+            &self.mesh_pipeline.bind_group_layout,
+            vertices,
+            indices,
+            mvp,
             base_color,
-        };
-        let uniform_buffer = self.upload_buffer(
-            "dabi uniforms",
-            bytemuck::bytes_of(&uniforms),
-            wgpu::BufferUsages::UNIFORM,
-        );
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("dabi uniforms"),
-            layout: &self.bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &uniform_buffer,
-                    offset: 0,
-                    size: Some(UNIFORM_BUFFER_SIZE),
-                }),
-            }],
-        });
-        Ok(DrawData {
-            vertex_buffer,
-            index_buffer,
-            bind_group,
-            index_count,
-        })
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -520,7 +588,7 @@ impl OffscreenRenderer {
                 multiview_mask: None,
             });
             if let Some(draw) = draw {
-                pass.set_pipeline(&self.pipeline);
+                pass.set_pipeline(&self.mesh_pipeline.pipeline);
                 pass.set_bind_group(0, &draw.bind_group, &[]);
                 pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
                 pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -714,6 +782,85 @@ impl OffscreenRenderer {
     }
 }
 
+/// Records a draw of `mesh` into the caller-supplied `encoder` for the
+/// target `view`.
+///
+/// This is the surface/offscreen-target counterpart of
+/// [`OffscreenRenderer::render_mesh`]: it uses the same shared
+/// `create_mesh_pipeline` pipeline (single embedded `WGSL`, single
+/// [`Uniforms`] layout) and the same [`validate_mesh`] validation, but
+/// it does not create a target texture, submit, or read back.
+///
+/// Contract and Phase-1 limitations:
+///
+/// * `format` must match `view`'s texture format (e.g.
+///   `Rgba8UnormSrgb` for an offscreen target, or the surface format
+///   reported by `dabi_platform`'s draw context for a window). A
+///   mismatch is a `wgpu` validation error at submit time, not a
+///   returned error here.
+/// * The pipeline, vertex/index/uniform buffers, and bind group are
+///   created on **every call** (no pipeline/buffer cache yet) — a known
+///   Phase-1 per-frame allocation inefficiency.
+/// * A render pass is begun with `LoadOp::Clear(CLEAR_COLOR)` /
+///   `StoreOp::Store`. An empty (or index-less) mesh records only that
+///   clear pass, matching `render_mesh`'s clear-only behaviour.
+/// * This function does **not** submit `encoder` and never presents;
+///   the caller owns the encoder, submits it, and (for a window)
+///   presents afterwards.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mesh(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    mesh: &MeshData,
+    mvp: Mat4,
+    base_color: [f32; 4],
+) -> Result<(), RenderError> {
+    let vertices = build_vertices(mesh)?;
+    let mesh_pipeline = create_mesh_pipeline(device, format);
+    let draw = if vertices.is_empty() || mesh.indices.is_empty() {
+        None
+    } else {
+        Some(prepare_draw(
+            device,
+            queue,
+            &mesh_pipeline.bind_group_layout,
+            &vertices,
+            &mesh.indices,
+            mvp,
+            base_color,
+        )?)
+    };
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("dabi mesh pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if let Some(draw) = draw.as_ref() {
+            pass.set_pipeline(&mesh_pipeline.pipeline);
+            pass.set_bind_group(0, &draw.bind_group, &[]);
+            pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
+            pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..draw.index_count, 0, 0..1);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,6 +899,18 @@ mod tests {
         mesh.normals = vec![[0.0, 0.0, 1.0]];
         assert!(matches!(
             build_vertices(&mesh),
+            Err(RenderError::InvalidMesh(_))
+        ));
+    }
+
+    #[test]
+    fn validate_mesh_accepts_triangle_and_rejects_bad_normals() {
+        // Shared by render_mesh (via build_vertices) and draw_mesh.
+        assert!(validate_mesh(&triangle_mesh()).is_ok());
+        let mut mesh = triangle_mesh();
+        mesh.normals = vec![[0.0, 0.0, 1.0]; 2];
+        assert!(matches!(
+            validate_mesh(&mesh),
             Err(RenderError::InvalidMesh(_))
         ));
     }

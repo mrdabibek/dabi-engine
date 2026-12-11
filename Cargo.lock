@@ -139,6 +139,7 @@ dependencies = [
  "dabi_platform",
  "dabi_render",
  "pollster",
+ "wgpu",
 ]
 
 [[package]]
