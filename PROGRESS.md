@@ -120,7 +120,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 
 | Editor node world transforms in viewport | VERIFIED (headless) | Box smoke unchanged 52549 (identity world), Fox unchanged 5300 (mesh node is root w/o TRS, lead-note verified by agent JSON parse); inspector edits now visible next frame |
 
-Workspace gate: 457 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Editor animation playback (samplers + posed viewport + transport) | VERIFIED (headless) | BoxAnimated two-time GPU renders differ 32566 px; Fox clips listed (skinning not evaluated, documented) |
+| Rapier physics probe (Phase 4) | VERIFIED (research) | ADR-0009 ACCEPTED: pin rapier3d =0.36.1 enhanced-determinism; drop settle y=-0.500070, same-host bit-determinism PASS; dual-glam (0.33 via glamx vs workspace 0.34) flagged for impl slice |
+
+Workspace gate: 468 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -129,8 +132,7 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Editor animation playback (AnimClip sampling applied to viewport pose +
-transport UI) and Rapier physics feasibility probe — parallel. GPU ASTC
-upload remains blocked (no Android device; TEXTURE_COMPRESSION_ASTC
-unverified, though SDK/NDK/JDK present). Windowed runtime still needs
-user-desktop confirmation.
+First `dabi_physics` slice (Tier-3 facade: cuboid drop + ECS sync + CCD tunnel
++ awake replay-hash). GPU ASTC upload remains blocked (no Android device;
+TEXTURE_COMPRESSION_ASTC unverified, though SDK/NDK/JDK present). Windowed
+runtime still needs user-desktop confirmation.

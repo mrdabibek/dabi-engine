@@ -1,0 +1,16 @@
+[package]
+name = "dabi_physics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine physics facade: Rapier behind own types (Tier 3)"
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_ecs = { path = "../dabi_ecs" }
+dabi_math = { path = "../dabi_math" }
+thiserror.workspace = true
+rapier3d.workspace = true

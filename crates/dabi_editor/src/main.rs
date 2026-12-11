@@ -174,6 +174,13 @@ struct EditorInner {
     /// refreshes the viewport. Set together with the other
     /// snapshots on attempt.
     viewport_last_world: Option<[f32; 16]>,
+    /// `(playing, time bits, clip_index)` at the last viewport render
+    /// attempt. While playing, `time` advances every frame (in
+    /// `draw_editor_ui`), so this snapshot changes each frame and
+    /// the posed texture re-renders; paused with a static time it
+    /// stays equal and no churn occurs. Set together with the other
+    /// snapshots on attempt.
+    viewport_last_playback: Option<(bool, u32, usize)>,
 }
 
 /// Snapshot of what the viewport draw depends on besides orbit and
@@ -230,6 +237,7 @@ impl EditorInner {
             viewport_last_generation: None,
             viewport_last_translation: None,
             viewport_last_world: None,
+            viewport_last_playback: None,
         }
     }
 
@@ -243,18 +251,24 @@ impl EditorInner {
     }
 
     /// Re-render the viewport texture iff the orbit angles, **the
-    /// loaded model**, or **the mesh node's transform** changed
-    /// since the last attempt: bits comparisons on `yaw`/`pitch`,
+    /// loaded model**, **the mesh node's transform**, or the
+    /// **animation playback snapshot** changed since the last
+    /// attempt: bits comparisons on `yaw`/`pitch`,
     /// `EditorState::model_generation`, the mesh node's local
-    /// translation snapshot, and its world-matrix snapshot (the
-    /// latter also catches ancestor edits). An Inspector
+    /// translation/world-matrix snapshots (the latter also catches
+    /// ancestor edits), and `(playing, time bits, clip_index)` — the
+    /// latter changes every frame while playing (time advances in
+    /// the UI pass) and on slider scrubs, and is stable while paused,
+    /// so an idle paused viewport does not churn. An Inspector
     /// translation edit made during one frame's UI pass therefore
     /// re-renders here on the next frame.
     ///
     /// On change: free the old egui texture id
     /// (`Renderer::free_texture`), render a fresh 640x480 texture via
-    /// `render_mesh_texture` at `dabi_editor::viewport_mvp` (mesh
-    /// node's world matrix applied, static pose), and register it
+    /// `render_mesh_texture` at `dabi_editor::viewport_mvp_posed`
+    /// (mesh node's posed world matrix from the active clip/time
+    /// snapshot taken here at frame start — pre-UI advance, so the
+    /// texture lags the UI transport by one frame), and register it
     /// with `register_native_texture(device, view, FilterMode::Linear)`
     /// (egui-wgpu 0.38, `renderer.rs:870`). Per-change cost: texture
     /// creation + a submitted mesh draw (pipeline + buffers recreated
@@ -269,6 +283,11 @@ impl EditorInner {
     fn refresh_viewport_texture(&mut self, device: &wgpu::Device) {
         let bits = (self.editor.yaw.to_bits(), self.editor.pitch.to_bits());
         let generation = self.editor.model_generation;
+        let playback = (
+            self.editor.playback.playing,
+            self.editor.playback.time.to_bits(),
+            self.editor.playback.clip_index,
+        );
         let snapshot = self.loaded.as_ref().map(mesh_node_snapshots);
         let transform_unchanged = match (
             self.viewport_last_translation,
@@ -283,6 +302,7 @@ impl EditorInner {
         };
         if self.viewport_last_bits == Some(bits)
             && self.viewport_last_generation == Some(generation)
+            && self.viewport_last_playback == Some(playback)
             && transform_unchanged
         {
             return;
@@ -292,6 +312,7 @@ impl EditorInner {
         }
         self.viewport_last_bits = Some(bits);
         self.viewport_last_generation = Some(generation);
+        self.viewport_last_playback = Some(playback);
         if let Some((translation, world_cols)) = snapshot {
             self.viewport_last_translation = Some(translation);
             self.viewport_last_world = Some(world_cols);
@@ -303,9 +324,15 @@ impl EditorInner {
                 return;
             };
             let mesh = loaded.viewport_mesh();
-            let mvp = dabi_editor::viewport_mvp(
+            // Frame-start snapshot (this refresh runs before the UI
+            // pass): the posed texture therefore applies the clip/
+            // time from the previous frame's UI advance (1-frame lag).
+            let clip = dabi_editor::active_clip(&loaded.scene, &self.editor);
+            let mvp = dabi_editor::viewport_mvp_posed(
                 &loaded.scene,
                 loaded,
+                clip,
+                self.editor.playback.time,
                 self.editor.yaw,
                 self.editor.pitch,
                 VIEWPORT_WIDTH as f32 / VIEWPORT_HEIGHT as f32,

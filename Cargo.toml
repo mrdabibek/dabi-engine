@@ -16,6 +16,7 @@ members = [
     "crates/dabi_import_worker",
     "crates/dabi_editor",
     "crates/dabi_cli",
+    "crates/dabi_physics",
     "samples/asset_gallery",
 ]
 
@@ -63,6 +64,8 @@ egui_dock = "0.23.0"
 # Exact pin per ASTC probe (docs/research/texture-astc-stage3-probe.md): vendored
 # astcenc C++ via cc (no cmake), safe encode API, better quality than basis route.
 ctt-astcenc = "=0.6.1"
+# Exact pin per Rapier probe (ADR-0009): enhanced-determinism only; simd8 incompatible with it.
+rapier3d = { version = "=0.36.1", features = ["enhanced-determinism"] }
 criterion = "0.8.2"
 
 [profile.dev]

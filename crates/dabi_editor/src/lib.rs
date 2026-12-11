@@ -9,8 +9,10 @@
 //! - [`draw_editor_ui`]: one `egui_dock` dock area (see
 //!   [`initial_dock_state`]) with four real tabs — **Viewport** (the
 //!   rendered mesh image with drag-to-orbit when the host supplies a
-//!   viewport texture id, otherwise an "unavailable" label, plus any
-//!   model-load error), **Hierarchy** (the loaded scene's node tree:
+//!   viewport texture id, otherwise an "unavailable" label, any
+//!   model-load error, and — above the image — the animation
+//!   transport: clip selector, Play/Pause, time slider, and time
+//!   label), **Hierarchy** (the loaded scene's node tree:
 //!   roots from [`hierarchy_roots`], recursive collapsing rows, click
 //!   to select into [`EditorState::selected_node`]), **Inspector**
 //!   (the heading, the real adapter summary passed in from
@@ -59,9 +61,11 @@
 //!   viewport applies the mesh node's world matrix (see
 //!   [`viewport_mvp`] / [`node_world_matrix`]) on its next refresh, so
 //!   translation edits on the mesh node or an ancestor are visible in
-//!   the viewport. Only the static imported node-TRS pose is applied:
-//!   animation channels are **not** applied (static pose only, no
-//!   skinning/morph evaluation in this slice). Rotation and scale are
+//!   the viewport. The viewport applies the active clip's sampled
+//!   mesh-node TRS pose ([`posed_local_matrices`] /
+//!   [`viewport_mvp_posed`], driven by the transport); skinning and
+//!   morph-weight evaluation are **not** applied (skinned meshes
+//!   render in bind pose, weights channels are skipped). Rotation and scale are
 //!   shown read-only (quaternion editing UI is deferred). Hierarchy rows
 //!   expand/collapse via `egui` collapsing headers (parent-row click
 //!   toggles **and** selects; leaf rows are `selectable_label`s);
@@ -101,7 +105,9 @@
 
 use std::path::{Path, PathBuf};
 
-use dabi_asset_types::{CanonicalScene, MeshData, NodeData};
+use dabi_asset_types::{
+    AnimClip, AnimOutputs, AnimPath, AnimSampler, CanonicalScene, Interpolation, MeshData, NodeData,
+};
 use dabi_math::{EulerRot, Mat4, Quat, Transform3, Vec3};
 
 /// Default viewport orbit yaw (radians), matching the sample fit
@@ -209,6 +215,24 @@ pub struct EditorState {
     /// tab the user closes is removed here and cannot be reopened in
     /// v1 (no reopen UI; restart restores all four tabs).
     pub dock_state: egui_dock::DockState<EditorTab>,
+    /// Animation transport state (clip selection + play/pause + time
+    /// in seconds); advanced per frame by [`advance_playback`] from
+    /// `draw_editor_ui` using egui's `predicted_dt`.
+    pub playback: PlaybackState,
+}
+
+/// Animation playback transport state. Pure data (seconds + indices);
+/// the scene's clips live in the loaded [`CanonicalScene`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PlaybackState {
+    /// Whether time advances automatically (looping, see
+    /// [`advance_playback`]). Starts paused.
+    pub playing: bool,
+    /// Current time in seconds within the active clip.
+    pub time: f32,
+    /// Index into the loaded scene's `animations`; clamped to range
+    /// at every use site (see [`active_clip`]).
+    pub clip_index: usize,
 }
 
 impl Default for EditorState {
@@ -245,6 +269,7 @@ impl EditorState {
             asset_entries: Vec::new(),
             model_generation: 0,
             dock_state: initial_dock_state(),
+            playback: PlaybackState::default(),
         }
     }
 
@@ -340,11 +365,21 @@ pub fn orbit_mvp(mesh: &MeshData, yaw: f32, pitch: f32, aspect: f32) -> Mat4 {
 /// and unit-tested.
 #[must_use]
 pub fn node_local_matrix(node: &NodeData) -> Mat4 {
+    trs_matrix(node.translation, node.rotation_xyzw, node.scale)
+}
+
+/// Build the local `T * R * S` matrix from raw TRS components: the
+/// stored quaternion `(x, y, z, w)` is normalized defensively (see
+/// [`node_local_matrix`]); a zero-length/near-zero/non-finite
+/// quaternion falls back to the identity rotation. Shared by the
+/// static pose and the animated ([`posed_local_matrices`]) path so
+/// both normalize identically.
+fn trs_matrix(translation: [f32; 3], rotation_xyzw: [f32; 4], scale: [f32; 3]) -> Mat4 {
     let raw = Quat::from_xyzw(
-        node.rotation_xyzw[0],
-        node.rotation_xyzw[1],
-        node.rotation_xyzw[2],
-        node.rotation_xyzw[3],
+        rotation_xyzw[0],
+        rotation_xyzw[1],
+        rotation_xyzw[2],
+        rotation_xyzw[3],
     );
     let length_squared = raw.length_squared();
     let rotation = if length_squared.is_finite() && length_squared > 1e-12 {
@@ -353,9 +388,9 @@ pub fn node_local_matrix(node: &NodeData) -> Mat4 {
         Quat::IDENTITY
     };
     Transform3 {
-        translation: Vec3::from(node.translation),
+        translation: Vec3::from(translation),
         rotation,
-        scale: Vec3::from(node.scale),
+        scale: Vec3::from(scale),
     }
     .to_matrix()
 }
@@ -396,7 +431,14 @@ pub fn node_world_matrix(scene: &CanonicalScene, node_idx: usize) -> Mat4 {
     if scene.nodes.get(node_idx).is_none() {
         return Mat4::IDENTITY;
     }
-    // Parent map, first parent in node order wins.
+    let locals: Vec<Mat4> = scene.nodes.iter().map(node_local_matrix).collect();
+    world_from_locals(scene, &locals, node_idx)
+}
+
+/// Parent map of `scene`: `parent_of[child]` is the **first** parent
+/// in node-index order listing that child (later parents ignored);
+/// out-of-range child indices are ignored. Roots map to `None`.
+fn parent_map(scene: &CanonicalScene) -> Vec<Option<usize>> {
     let mut parent_of: Vec<Option<usize>> = vec![None; scene.nodes.len()];
     for (parent_idx, node) in scene.nodes.iter().enumerate() {
         for &child in &node.children {
@@ -407,10 +449,25 @@ pub fn node_world_matrix(scene: &CanonicalScene, node_idx: usize) -> Mat4 {
             }
         }
     }
+    parent_of
+}
+
+/// World matrix of `node` from per-node local matrices (`locals`
+/// parallel to `scene.nodes`; a missing entry contributes identity):
+/// the root-first composition along the ancestor chain, with the
+/// same cycle rule as [`node_world_matrix`] (the walk stops just
+/// before revisiting a node, so each distinct ancestor's local
+/// applies exactly once) and the same out-of-range `node` identity
+/// fallback. Shared by the static and posed paths.
+fn world_from_locals(scene: &CanonicalScene, locals: &[Mat4], node: usize) -> Mat4 {
+    if scene.nodes.get(node).is_none() {
+        return Mat4::IDENTITY;
+    }
+    let parent_of = parent_map(scene);
     // Ancestor chain, node-first. `idx` stays in range: the start was
     // checked above and parents are only assigned in-range indices.
     let mut chain: Vec<usize> = Vec::new();
-    let mut current = Some(node_idx);
+    let mut current = Some(node);
     while let Some(idx) = current {
         if chain.contains(&idx) {
             break;
@@ -420,7 +477,9 @@ pub fn node_world_matrix(scene: &CanonicalScene, node_idx: usize) -> Mat4 {
     }
     let mut world = Mat4::IDENTITY;
     for &idx in chain.iter().rev() {
-        world *= node_local_matrix(&scene.nodes[idx]);
+        if let Some(local) = locals.get(idx) {
+            world *= *local;
+        }
     }
     world
 }
@@ -485,6 +544,406 @@ pub fn viewport_mvp(
         .map_or(Mat4::IDENTITY, |node| node_world_matrix(scene, node));
     let (world_min, world_max) = world_bounds(loaded.viewport_mesh(), world);
     orbit_mvp_bounds(world_min, world_max, yaw, pitch, aspect) * world
+}
+
+/// Locate the keyframe segment containing `t`: returns
+/// `(segment_start, fraction)` with `fraction` in `[0, 1]`, where
+/// `t` is clamped to `[times.first(), times.last()]` first (so
+/// out-of-range times sample the end values). A single-key sampler
+/// yields `(0, 0.0)`. Empty `times`, a non-finite `t`, or a reversed
+/// (`first > last`) range yield `None`. Linear scan (v1; key counts
+/// are small — documented cost, revisit if clips grow huge).
+/// `times` is assumed ascending (importer-validated).
+fn find_segment(times: &[f32], t: f32) -> Option<(usize, f32)> {
+    let first = *times.first()?;
+    let last = *times.last()?;
+    if !t.is_finite()
+        || first
+            .partial_cmp(&last)
+            .is_none_or(|order| order == core::cmp::Ordering::Greater)
+    {
+        return None;
+    }
+    if times.len() == 1 {
+        return Some((0, 0.0));
+    }
+    let clamped = t.clamp(first, last);
+    for (index, pair) in times.windows(2).enumerate() {
+        if clamped < pair[1] {
+            let dt = pair[1] - pair[0];
+            let fraction = if dt > 0.0 {
+                ((clamped - pair[0]) / dt).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            return Some((index, fraction));
+        }
+    }
+    // `clamped == last` (or a non-finite interior key): the endpoint
+    // of the final segment.
+    Some((times.len() - 2, 1.0))
+}
+
+/// Cubic Hermite component (glTF §3.11.2 / Appendix C): with
+/// `dt = t1 - t0` and normalized `u`, the value is
+/// `(2u³-3u²+1)·v0 + dt·(u³-2u²+u)·m0 + (-2u³+3u²)·v1 + dt·(u³-u²)·m1`,
+/// where `m0` is key `k`'s out-tangent and `m1` key `k+1`'s
+/// in-tangent (tangents are per-second slopes, scaled here by `dt`).
+fn hermite_component(v0: f32, m0: f32, v1: f32, m1: f32, dt: f32, u: f32) -> f32 {
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+    let h10 = u3 - 2.0 * u2 + u;
+    let h01 = -2.0 * u3 + 3.0 * u2;
+    let h11 = u3 - u2;
+    h00 * v0 + dt * h10 * m0 + h01 * v1 + dt * h11 * m1
+}
+
+/// Sample a flat component list: `flat` holds `comps` components per
+/// key (`3 × comps` per key for `CubicSpline`, laid out as
+/// in-tangent/value/out-tangent triples per glTF). Returns `None`
+/// on a count mismatch, empty `times`, or a bad segment (see
+/// [`find_segment`]).
+fn sample_flat(
+    times: &[f32],
+    interpolation: Interpolation,
+    flat: &[f32],
+    comps: usize,
+    t: f32,
+) -> Option<Vec<f32>> {
+    let (index, fraction) = find_segment(times, t)?;
+    let keys = times.len();
+    let expected = match interpolation {
+        Interpolation::CubicSpline => keys.checked_mul(3)?.checked_mul(comps)?,
+        Interpolation::Step | Interpolation::Linear => keys.checked_mul(comps)?,
+    };
+    if comps == 0 || flat.len() != expected {
+        return None;
+    }
+    let key_at = |key: usize| -> &[f32] {
+        // Indexing is in range by the validation above (flat length
+        // was checked against comps × keys for this interpolation).
+        &flat[key * comps..(key + 1) * comps]
+    };
+    match interpolation {
+        Interpolation::Step => {
+            // `fraction == 1.0` only at the clamped final time.
+            let key = if fraction >= 1.0 {
+                (index + 1).min(keys - 1)
+            } else {
+                index
+            };
+            Some(key_at(key).to_vec())
+        }
+        Interpolation::Linear => {
+            if keys == 1 {
+                return Some(key_at(0).to_vec());
+            }
+            let a = key_at(index);
+            let b = key_at(index + 1);
+            Some(
+                a.iter()
+                    .zip(b)
+                    .map(|(&x, &y)| x + (y - x) * fraction)
+                    .collect(),
+            )
+        }
+        Interpolation::CubicSpline => {
+            if keys == 1 {
+                // Value entry of the single in/value/out triple.
+                return Some(flat[comps..2 * comps].to_vec());
+            }
+            let dt = times[index + 1] - times[index];
+            let triple = |key: usize| -> (&[f32], &[f32], &[f32]) {
+                let base = key * 3 * comps;
+                (
+                    &flat[base..base + comps],
+                    &flat[base + comps..base + 2 * comps],
+                    &flat[base + 2 * comps..base + 3 * comps],
+                )
+            };
+            let (_, v0, m0) = triple(index);
+            let (m1, v1, _) = triple(index + 1);
+            Some(
+                (0..comps)
+                    .map(|c| hermite_component(v0[c], m0[c], v1[c], m1[c], dt, fraction))
+                    .collect(),
+            )
+        }
+    }
+}
+
+/// Normalize an `(x, y, z, w)` quaternion defensively: `None` for a
+/// zero-length, near-zero (`length² ≤ 1e-12`), or non-finite input
+/// (same rule as [`node_local_matrix`]).
+fn normalized_quat(xyzw: [f32; 4]) -> Option<Quat> {
+    let quat = Quat::from_xyzw(xyzw[0], xyzw[1], xyzw[2], xyzw[3]);
+    let length_squared = quat.length_squared();
+    if length_squared.is_finite() && length_squared > 1e-12 {
+        Some(quat.normalize())
+    } else {
+        None
+    }
+}
+
+/// Flatten `[[f32; 3]]` keyframes into the component layout
+/// [`sample_flat`] consumes.
+fn flatten3(values: &[[f32; 3]]) -> Vec<f32> {
+    values.iter().flatten().copied().collect()
+}
+
+/// Sample a translation sampler at `time` (seconds, clamped to the
+/// key range). `None` when `times` is empty, the outputs variant is
+/// not [`AnimOutputs::Translation`], or the output count does not
+/// match `times` (`times.len()` entries, `3 ×` for `CubicSpline`) —
+/// the importer validates, but the editor stays robust on its own.
+/// `LINEAR` lerps per component, `STEP` holds the segment's first
+/// key, `CUBICSPLINE` applies the glTF Hermite formula.
+#[must_use]
+pub fn sample_translation(sampler: &AnimSampler, time: f32) -> Option<[f32; 3]> {
+    let AnimOutputs::Translation(outputs) = &sampler.outputs else {
+        return None;
+    };
+    let flat = flatten3(outputs);
+    let translated = sample_flat(&sampler.times, sampler.interpolation, &flat, 3, time)?;
+    Some([translated[0], translated[1], translated[2]])
+}
+
+/// Sample a scale sampler at `time`; same rules as
+/// [`sample_translation`] (variant [`AnimOutputs::Scale`]).
+#[must_use]
+pub fn sample_scale(sampler: &AnimSampler, time: f32) -> Option<[f32; 3]> {
+    let AnimOutputs::Scale(outputs) = &sampler.outputs else {
+        return None;
+    };
+    let flat = flatten3(outputs);
+    let scaled = sample_flat(&sampler.times, sampler.interpolation, &flat, 3, time)?;
+    Some([scaled[0], scaled[1], scaled[2]])
+}
+
+/// Sample a rotation sampler at `time`, returning `(x, y, z, w)`.
+/// `LINEAR` slerps between the normalized endpoint quaternions
+/// (`Quat::slerp`, shortest arc; a non-normalizable endpoint yields
+/// `None`), `STEP` holds the segment's key verbatim (pose
+/// application normalizes it via [`trs_matrix`]), and
+/// `CUBICSPLINE` Hermite-interpolates per component then
+/// normalizes (`None` on a zero-length/non-finite result). Same
+/// empty/count/variant `None` rules as [`sample_translation`]
+/// (variant [`AnimOutputs::Rotation`]).
+#[must_use]
+pub fn sample_rotation(sampler: &AnimSampler, time: f32) -> Option<[f32; 4]> {
+    let AnimOutputs::Rotation(outputs) = &sampler.outputs else {
+        return None;
+    };
+    match sampler.interpolation {
+        Interpolation::Linear => {
+            let (index, fraction) = find_segment(&sampler.times, time)?;
+            if outputs.len() != sampler.times.len() {
+                return None;
+            }
+            let a = normalized_quat(outputs[index])?;
+            if sampler.times.len() == 1 {
+                return Some([a.x, a.y, a.z, a.w]);
+            }
+            let b = normalized_quat(outputs[index + 1])?;
+            let slerped = a.slerp(b, fraction);
+            Some([slerped.x, slerped.y, slerped.z, slerped.w])
+        }
+        Interpolation::Step => {
+            let (index, fraction) = find_segment(&sampler.times, time)?;
+            if outputs.len() != sampler.times.len() {
+                return None;
+            }
+            let key = if fraction >= 1.0 {
+                (index + 1).min(outputs.len() - 1)
+            } else {
+                index
+            };
+            Some(outputs[key])
+        }
+        Interpolation::CubicSpline => {
+            let flat: Vec<f32> = outputs.iter().flatten().copied().collect();
+            let hermite = sample_flat(&sampler.times, Interpolation::CubicSpline, &flat, 4, time)?;
+            let quat = normalized_quat([hermite[0], hermite[1], hermite[2], hermite[3]])?;
+            Some([quat.x, quat.y, quat.z, quat.w])
+        }
+    }
+}
+
+/// Sample a morph-weights sampler at `time`. The component count
+/// per key is derived from the flat outputs (`len / times.len()`,
+/// or `len / (3 × times.len())` for `CubicSpline`); a non-multiple
+/// or empty output yields `None`, as do the usual empty-times and
+/// wrong-variant ([`AnimOutputs::Weights`]) cases. Interpolation
+/// matches [`sample_translation`]. Note: pose application does not
+/// evaluate weights channels yet (morphs deferred) — this sampler
+/// is provided for completeness/testing.
+#[must_use]
+pub fn sample_weights(sampler: &AnimSampler, time: f32) -> Option<Vec<f32>> {
+    let AnimOutputs::Weights(outputs) = &sampler.outputs else {
+        return None;
+    };
+    let keys = sampler.times.len();
+    if keys == 0 || outputs.is_empty() {
+        return None;
+    }
+    let divisor = match sampler.interpolation {
+        Interpolation::CubicSpline => keys.checked_mul(3)?,
+        Interpolation::Step | Interpolation::Linear => keys,
+    };
+    if outputs.len() % divisor != 0 {
+        return None;
+    }
+    let comps = outputs.len() / divisor;
+    sample_flat(&sampler.times, sampler.interpolation, outputs, comps, time)
+}
+
+/// Clip duration in seconds: the maximum last-key time across its
+/// samplers (`0.0` for a clip with no sampler times).
+#[must_use]
+pub fn clip_duration(clip: &AnimClip) -> f32 {
+    let mut duration = 0.0_f32;
+    for sampler in &clip.samplers {
+        if let Some(&last) = sampler.times.last() {
+            duration = duration.max(last);
+        }
+    }
+    duration
+}
+
+/// Per-node local matrices of `scene` with `clip` sampled at
+/// `time` applied: each node's base TRS (from its [`NodeData`]) has
+/// every channel component overwritten by that channel's sampled
+/// value, in channel order (a later channel for the same
+/// `(node, path)` overwrites an earlier one; glTF forbids
+/// duplicates and the importer dedups first-wins, so this only
+/// matters for hand-built clips). Channels targeting an
+/// out-of-range node or sampler are skipped, as are `Weights`
+/// channels (morph evaluation deferred) and channels whose sampler
+/// samples to `None` (wrong outputs variant/count — the base
+/// component is kept). Skinning is **not** evaluated: joint nodes
+/// pose as plain hierarchy nodes, so skinned meshes (e.g. Fox)
+/// render in bind pose.
+#[must_use]
+pub fn posed_local_matrices(scene: &CanonicalScene, clip: &AnimClip, time: f32) -> Vec<Mat4> {
+    let mut translations: Vec<[f32; 3]> = scene.nodes.iter().map(|node| node.translation).collect();
+    let mut rotations: Vec<[f32; 4]> = scene.nodes.iter().map(|node| node.rotation_xyzw).collect();
+    let mut scales: Vec<[f32; 3]> = scene.nodes.iter().map(|node| node.scale).collect();
+    for channel in &clip.channels {
+        let Some(sampler) = clip.samplers.get(channel.sampler) else {
+            continue;
+        };
+        match channel.path {
+            AnimPath::Translation => {
+                if let (Some(slot), Some(value)) = (
+                    translations.get_mut(channel.target_node),
+                    sample_translation(sampler, time),
+                ) {
+                    *slot = value;
+                }
+            }
+            AnimPath::Rotation => {
+                if let (Some(slot), Some(value)) = (
+                    rotations.get_mut(channel.target_node),
+                    sample_rotation(sampler, time),
+                ) {
+                    *slot = value;
+                }
+            }
+            AnimPath::Scale => {
+                if let (Some(slot), Some(value)) = (
+                    scales.get_mut(channel.target_node),
+                    sample_scale(sampler, time),
+                ) {
+                    *slot = value;
+                }
+            }
+            AnimPath::Weights => {
+                // Morph weights are not evaluated in this slice.
+            }
+        }
+    }
+    translations
+        .iter()
+        .zip(&rotations)
+        .zip(&scales)
+        .map(|((translation, rotation), scale)| trs_matrix(*translation, *rotation, *scale))
+        .collect()
+}
+
+/// Hierarchy-aware viewport MVP with an optional animation pose —
+/// the posed generalization of [`viewport_mvp`]: with `clip ==
+/// None` the result is exactly [`viewport_mvp`]'s; with `Some`,
+/// the mesh node's world matrix is composed from
+/// [`posed_local_matrices`] at `time` (static local matrices are
+/// the per-node base pose of that same computation). The fit still
+/// uses the posed world bounds, so an animated node stays framed.
+/// Skinning/morph evaluation is deferred (see
+/// [`posed_local_matrices`]).
+///
+/// `aspect` is width/height and must be positive/finite (as in
+/// [`orbit_mvp`]).
+#[must_use]
+pub fn viewport_mvp_posed(
+    scene: &CanonicalScene,
+    loaded: &LoadedScene,
+    clip: Option<&AnimClip>,
+    time: f32,
+    yaw: f32,
+    pitch: f32,
+    aspect: f32,
+) -> Mat4 {
+    let Some(clip) = clip else {
+        return viewport_mvp(scene, loaded, yaw, pitch, aspect);
+    };
+    let locals = posed_local_matrices(scene, clip, time);
+    let world = find_mesh_node(scene, loaded.mesh_index).map_or(Mat4::IDENTITY, |node| {
+        world_from_locals(scene, &locals, node)
+    });
+    let (world_min, world_max) = world_bounds(loaded.viewport_mesh(), world);
+    orbit_mvp_bounds(world_min, world_max, yaw, pitch, aspect) * world
+}
+
+/// The currently selected clip of `scene` per `state`:
+/// `animations[state.playback.clip_index]` with the index clamped
+/// to the clip range at this use site (`None` when the scene has
+/// no clips).
+#[must_use]
+pub fn active_clip<'a>(scene: &'a CanonicalScene, state: &EditorState) -> Option<&'a AnimClip> {
+    let index = state
+        .playback
+        .clip_index
+        .min(scene.animations.len().saturating_sub(1));
+    scene.animations.get(index)
+}
+
+/// Advance the transport by `dt` seconds (the documented loop
+/// transport): no-op when paused, when the scene has no clips, or
+/// for a non-finite/negative `dt`. Otherwise `time += dt`, wrapping
+/// modulo [`clip_duration`] when it exceeds the duration (a
+/// zero-duration clip pins `time` to `0.0`).
+pub fn advance_playback(state: &mut EditorState, scene: &CanonicalScene, dt: f32) {
+    if !state.playback.playing || !dt.is_finite() || dt < 0.0 {
+        return;
+    }
+    let Some(clip) = active_clip(scene, state) else {
+        return;
+    };
+    let duration = clip_duration(clip);
+    if !matches!(
+        duration.partial_cmp(&0.0),
+        Some(core::cmp::Ordering::Greater)
+    ) {
+        state.playback.time = 0.0;
+        return;
+    }
+    state.playback.time += dt;
+    if state.playback.time > duration {
+        state.playback.time %= duration;
+    }
+    if !state.playback.time.is_finite() {
+        state.playback.time = 0.0;
+    }
 }
 
 /// A scene loaded for the editor: the full canonical scene (kept
@@ -891,8 +1350,99 @@ fn draw_selected_node_inspector(ui: &mut egui::Ui, scene: &mut CanonicalScene, i
     ui.label(
         "rotation/scale editing deferred (quaternion UI); \
          translation edits apply in the viewport via the mesh node's \
-         world matrix (static pose; animation not applied)",
+         world matrix (mesh-node animation applies; skinning not evaluated)",
     );
+}
+
+/// Display label for clip `index`: its name, or `#<index>` when
+/// unnamed (the `BoxAnimated` clip is unnamed upstream).
+fn clip_display_label(clip: &AnimClip, index: usize) -> String {
+    if clip.name.is_empty() {
+        format!("#{index}")
+    } else {
+        clip.name.clone()
+    }
+}
+
+/// Draw the Viewport tab's animation transport: clip selector
+/// (selecting resets `time` to 0), Play/Pause toggle, time slider
+/// (only for a positive-duration clip), and a formatted time
+/// label. `scene.animations` must be non-empty (caller checks);
+/// `playback.clip_index` is clamped to range here at the use site.
+fn draw_transport(ui: &mut egui::Ui, scene: &CanonicalScene, playback: &mut PlaybackState) {
+    let last = scene.animations.len() - 1;
+    playback.clip_index = playback.clip_index.min(last);
+    let duration = clip_duration(&scene.animations[playback.clip_index]);
+    ui.horizontal(|ui| {
+        let selected =
+            clip_display_label(&scene.animations[playback.clip_index], playback.clip_index);
+        egui::ComboBox::from_id_salt("anim_clip")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for (index, clip) in scene.animations.iter().enumerate() {
+                    let label = clip_display_label(clip, index);
+                    if ui
+                        .selectable_label(playback.clip_index == index, label)
+                        .clicked()
+                    {
+                        playback.clip_index = index;
+                        playback.time = 0.0;
+                    }
+                }
+            });
+        let play_label = if playback.playing { "Pause" } else { "Play" };
+        if ui.button(play_label).clicked() {
+            playback.playing = !playback.playing;
+        }
+        if duration > 0.0 {
+            ui.add(egui::Slider::new(
+                &mut playback.time,
+                0.0..=duration.max(0.001),
+            ));
+        }
+        ui.label(format!("{:.2} s", playback.time));
+    });
+}
+
+impl EditorViewer<'_> {
+    /// Draw the Viewport tab: load error, animation transport (when
+    /// a model is loaded), skinning-limitation note, then the
+    /// viewport image with drag-to-orbit (or the unavailable label).
+    fn draw_viewport_tab(&mut self, ui: &mut egui::Ui) {
+        // Disjoint field split: transport reads the loaded scene's
+        // clips while writing `state.playback`.
+        let Self {
+            state,
+            loaded,
+            viewport_texture,
+            ..
+        } = self;
+        if let Some(error) = &state.load_error {
+            ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
+        }
+        if let Some(loaded) = loaded.as_ref() {
+            if loaded.scene.animations.is_empty() {
+                ui.label("No animation clips in this model");
+            } else {
+                draw_transport(ui, &loaded.scene, &mut state.playback);
+            }
+            ui.label("Skinning not evaluated; mesh-node animation only");
+        }
+        match *viewport_texture {
+            Some(id) => {
+                let response = ui.add(
+                    egui::Image::new((id, egui::vec2(480.0, 360.0))).sense(egui::Sense::drag()),
+                );
+                let delta = response.drag_delta();
+                if delta != egui::Vec2::ZERO {
+                    apply_orbit_drag(state, delta.x, delta.y);
+                }
+            }
+            None => {
+                ui.label("Viewport texture unavailable");
+            }
+        }
+    }
 }
 
 impl egui_dock::TabViewer for EditorViewer<'_> {
@@ -917,24 +1467,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         match *tab {
             EditorTab::Viewport => {
-                if let Some(error) = &self.state.load_error {
-                    ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
-                }
-                match self.viewport_texture {
-                    Some(id) => {
-                        let response = ui.add(
-                            egui::Image::new((id, egui::vec2(480.0, 360.0)))
-                                .sense(egui::Sense::drag()),
-                        );
-                        let delta = response.drag_delta();
-                        if delta != egui::Vec2::ZERO {
-                            apply_orbit_drag(self.state, delta.x, delta.y);
-                        }
-                    }
-                    None => {
-                        ui.label("Viewport texture unavailable");
-                    }
-                }
+                self.draw_viewport_tab(ui);
             }
             EditorTab::Hierarchy => {
                 // Disjoint field split: the walker reads
@@ -1066,6 +1599,15 @@ pub fn draw_editor_ui(
     adapter_summary: &str,
     viewport_texture: Option<egui::TextureId>,
 ) {
+    // Advance animation playback before rendering content so the
+    // transport labels/slider show the new time this frame. The
+    // windowed host's viewport texture refresh uses the state
+    // snapshot at frame start (pre-UI advance), so the posed
+    // texture follows one frame later (documented 1-frame lag).
+    let dt = ctx.input(|input| input.predicted_dt);
+    if let Some(loaded) = loaded.as_ref() {
+        advance_playback(state, &loaded.scene, dt);
+    }
     ctx.request_repaint();
     ctx.root_ui(|ui| {
         // The viewer holds `&mut EditorState` while `DockArea` holds
@@ -1164,7 +1706,7 @@ fn viewport_nonclear_count(
 
 /// Run one real egui frame headlessly on a real GPU device and return a
 /// one-line summary of the form:
-/// `frames=1 shapes=N paint_jobs=M textures_updated=K renderer_ok=true viewport_nonclear=N adapter=<summary>`
+/// `frames=1 shapes=N paint_jobs=M textures_updated=K renderer_ok=true viewport_nonclear=N anim_clips=N adapter=<summary>`
 /// where `shapes` is the clipped-shape count before tessellation,
 /// `paint_jobs` the tessellated primitive count,
 /// `textures_updated` the number of `ImageDelta`s applied via
@@ -1214,6 +1756,7 @@ pub fn run_headless_smoke(model_path: &Path) -> Result<String, String> {
     );
     let ctx = egui::Context::default();
     let mut state = EditorState::new();
+    let anim_clips = loaded.scene.animations.len();
     // The single loaded slot the viewer receives (see `draw_editor_ui`).
     let mut loaded_slot = Some(loaded);
 
@@ -1310,12 +1853,13 @@ pub fn run_headless_smoke(model_path: &Path) -> Result<String, String> {
     drop(textures_delta);
 
     Ok(format!(
-        "frames={} shapes={} paint_jobs={} textures_updated={} renderer_ok=true viewport_nonclear={} adapter={}",
+        "frames={} shapes={} paint_jobs={} textures_updated={} renderer_ok=true viewport_nonclear={} anim_clips={} adapter={}",
         state.frame_count,
         shape_count,
         paint_job_count,
         textures_updated,
         viewport_nonclear,
+        anim_clips,
         adapter_summary
     ))
 }
@@ -2691,6 +3235,509 @@ mod tests {
         // Keep the registered texture alive until after the frame;
         // dropping it here mirrors the windowed host's replacement.
         renderer.free_texture(&texture_id);
+    }
+
+    fn box_animated_glb_path() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/glb/BoxAnimated.glb")
+    }
+
+    fn translation_sampler(
+        times: Vec<f32>,
+        interpolation: Interpolation,
+        outputs: Vec<[f32; 3]>,
+    ) -> AnimSampler {
+        AnimSampler {
+            times,
+            interpolation,
+            outputs: AnimOutputs::Translation(outputs),
+        }
+    }
+
+    fn assert_arr3_near(actual: [f32; 3], expected: [f32; 3], eps: f32, what: &str) {
+        for (a, e) in actual.iter().zip(expected) {
+            assert!(
+                (a - e).abs() <= eps,
+                "{what}: actual {actual:?}, expected {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sampler_linear_translation_clamps_ends_and_single_key() {
+        let sampler = translation_sampler(
+            vec![1.0, 3.0],
+            Interpolation::Linear,
+            vec![[0.0, 0.0, 0.0], [4.0, 2.0, -1.0]],
+        );
+        assert_arr3_near(
+            sample_translation(&sampler, 2.0).expect("midpoint"),
+            [2.0, 1.0, -0.5],
+            1e-6,
+            "linear midpoint",
+        );
+        // Clamped to the key range at both ends.
+        assert_eq!(sample_translation(&sampler, -5.0), Some([0.0, 0.0, 0.0]));
+        assert_eq!(sample_translation(&sampler, 99.0), Some([4.0, 2.0, -1.0]));
+        assert_eq!(sample_translation(&sampler, 1.0), Some([0.0, 0.0, 0.0]));
+        assert_eq!(sample_translation(&sampler, 3.0), Some([4.0, 2.0, -1.0]));
+
+        let single = translation_sampler(vec![2.0], Interpolation::Linear, vec![[1.0, 2.0, 3.0]]);
+        assert_eq!(sample_translation(&single, 0.0), Some([1.0, 2.0, 3.0]));
+        assert_eq!(sample_translation(&single, 8.0), Some([1.0, 2.0, 3.0]));
+
+        let empty = translation_sampler(vec![], Interpolation::Linear, vec![]);
+        assert_eq!(sample_translation(&empty, 0.0), None);
+        assert_eq!(sample_translation(&sampler, f32::NAN), None);
+    }
+
+    #[test]
+    fn sampler_step_holds_segment_key_until_next() {
+        let sampler = translation_sampler(
+            vec![0.0, 1.0, 2.0],
+            Interpolation::Step,
+            vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
+        );
+        assert_eq!(sample_translation(&sampler, 0.0), Some([0.0, 0.0, 0.0]));
+        assert_eq!(sample_translation(&sampler, 0.999), Some([0.0, 0.0, 0.0]));
+        assert_eq!(sample_translation(&sampler, 1.0), Some([10.0, 0.0, 0.0]));
+        assert_eq!(sample_translation(&sampler, 1.5), Some([10.0, 0.0, 0.0]));
+        assert_eq!(sample_translation(&sampler, 2.0), Some([20.0, 0.0, 0.0]));
+        assert_eq!(sample_translation(&sampler, 50.0), Some([20.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn sampler_cubic_hermite_zero_and_out_tangent_cases() {
+        // Two keys, values 0 -> 2 on X, zero tangents: the Hermite
+        // midpoint is smoothstep(0.5) * (v0 + v1) = 1.0.
+        let zero_tangents = translation_sampler(
+            vec![0.0, 1.0],
+            Interpolation::CubicSpline,
+            vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0], // key0 in/val/out
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0], // key1 in/val/out
+            ],
+        );
+        let mid = sample_translation(&zero_tangents, 0.5).expect("cubic midpoint");
+        assert!((mid[0] - 1.0).abs() < 1e-6, "cubic midpoint {mid:?} != 1.0");
+        assert_eq!(
+            sample_translation(&zero_tangents, 0.0),
+            Some([0.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            sample_translation(&zero_tangents, 1.0),
+            Some([2.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            sample_translation(&zero_tangents, -3.0),
+            Some([0.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            sample_translation(&zero_tangents, 9.0),
+            Some([2.0, 0.0, 0.0])
+        );
+
+        // Out-tangent of key0 = 2 (per second), dt = 1, u = 0.5:
+        // h10(0.5) = 0.125, so x = 0.5*0 + 1*0.125*2 + 0.5*2 + 0 = 1.25.
+        let out_tangent = translation_sampler(
+            vec![0.0, 1.0],
+            Interpolation::CubicSpline,
+            vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+            ],
+        );
+        let mid = sample_translation(&out_tangent, 0.5).expect("cubic out-tangent midpoint");
+        assert!(
+            (mid[0] - 1.25).abs() < 1e-6,
+            "cubic out-tangent midpoint {mid:?} != 1.25"
+        );
+    }
+
+    #[test]
+    fn sampler_rotation_slerp_step_and_cubic() {
+        let s45 = core::f32::consts::FRAC_1_SQRT_2;
+        // LINEAR: identity -> 180 deg about X; midpoint is 90 deg
+        // about X: (sin45, 0, 0, cos45).
+        let linear = AnimSampler {
+            times: vec![0.0, 1.0],
+            interpolation: Interpolation::Linear,
+            outputs: AnimOutputs::Rotation(vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0]]),
+        };
+        let mid = sample_rotation(&linear, 0.5).expect("slerp midpoint");
+        assert!((mid[0] - s45).abs() < 1e-5, "slerp mid x {mid:?}");
+        assert!(
+            mid[1].abs() < 1e-6 && mid[2].abs() < 1e-6,
+            "slerp mid yz {mid:?}"
+        );
+        assert!((mid[3] - s45).abs() < 1e-5, "slerp mid w {mid:?}");
+        assert_eq!(sample_rotation(&linear, 0.0), Some([0.0, 0.0, 0.0, 1.0]));
+
+        // STEP holds the key verbatim.
+        let step = AnimSampler {
+            interpolation: Interpolation::Step,
+            ..linear.clone()
+        };
+        assert_eq!(sample_rotation(&step, 0.9), Some([0.0, 0.0, 0.0, 1.0]));
+        assert_eq!(sample_rotation(&step, 1.0), Some([1.0, 0.0, 0.0, 0.0]));
+
+        // CUBICSPLINE: Hermite then normalize. Values (0,0,0,2) ->
+        // (0,0,0,4) with zero tangents give (0,0,0,3) at the
+        // midpoint, normalized to identity.
+        let cubic = AnimSampler {
+            times: vec![0.0, 1.0],
+            interpolation: Interpolation::CubicSpline,
+            outputs: AnimOutputs::Rotation(vec![
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 2.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 4.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ]),
+        };
+        let mid = sample_rotation(&cubic, 0.5).expect("cubic rotation midpoint");
+        assert!(
+            (mid[3] - 1.0).abs() < 1e-6,
+            "cubic rotation normalized {mid:?}"
+        );
+
+        // All-zero cubic values normalize to zero length -> None.
+        let zero = AnimSampler {
+            outputs: AnimOutputs::Rotation(vec![[0.0; 4]; 6]),
+            ..cubic.clone()
+        };
+        assert_eq!(sample_rotation(&zero, 0.5), None);
+    }
+
+    #[test]
+    fn sampler_weights_linear_step_cubic() {
+        let linear = AnimSampler {
+            times: vec![0.0, 2.0],
+            interpolation: Interpolation::Linear,
+            outputs: AnimOutputs::Weights(vec![0.0, 10.0, 2.0, 20.0]),
+        };
+        assert_eq!(sample_weights(&linear, 1.0), Some(vec![1.0, 15.0]));
+        let step = AnimSampler {
+            interpolation: Interpolation::Step,
+            ..linear.clone()
+        };
+        assert_eq!(sample_weights(&step, 1.5), Some(vec![0.0, 10.0]));
+        assert_eq!(sample_weights(&step, 2.0), Some(vec![2.0, 20.0]));
+        // Cubic, 2 components/key, zero tangents: midpoint averages.
+        let cubic = AnimSampler {
+            times: vec![0.0, 1.0],
+            interpolation: Interpolation::CubicSpline,
+            outputs: AnimOutputs::Weights(vec![
+                0.0, 0.0, 0.0, 10.0, 0.0, 0.0, // key0 in/val/out
+                0.0, 0.0, 2.0, 20.0, 0.0, 0.0, // key1 in/val/out
+            ]),
+        };
+        assert_eq!(sample_weights(&cubic, 0.5), Some(vec![1.0, 15.0]));
+    }
+
+    #[test]
+    fn samplers_reject_variant_and_count_mismatches() {
+        let rotation_sampler = AnimSampler {
+            times: vec![0.0, 1.0],
+            interpolation: Interpolation::Linear,
+            outputs: AnimOutputs::Rotation(vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0]]),
+        };
+        // Wrong outputs variant for the requested sampler shape.
+        assert_eq!(sample_translation(&rotation_sampler, 0.5), None);
+        assert_eq!(sample_scale(&rotation_sampler, 0.5), None);
+        assert_eq!(sample_weights(&rotation_sampler, 0.5), None);
+        let translation = translation_sampler(
+            vec![0.0, 1.0],
+            Interpolation::Linear,
+            vec![[0.0; 3], [1.0; 3]],
+        );
+        assert_eq!(sample_rotation(&translation, 0.5), None);
+
+        // Count mismatch: 2 times but 1 output.
+        let short = translation_sampler(vec![0.0, 1.0], Interpolation::Linear, vec![[0.0; 3]]);
+        assert_eq!(sample_translation(&short, 0.5), None);
+        // Cubic count mismatch: 2 times need 6 outputs, got 2.
+        let short_cubic = translation_sampler(
+            vec![0.0, 1.0],
+            Interpolation::CubicSpline,
+            vec![[0.0; 3], [1.0; 3]],
+        );
+        assert_eq!(sample_translation(&short_cubic, 0.5), None);
+        // Weights count not a multiple of the key count.
+        let weights = AnimSampler {
+            times: vec![0.0, 1.0],
+            interpolation: Interpolation::Linear,
+            outputs: AnimOutputs::Weights(vec![1.0, 2.0, 3.0]),
+        };
+        assert_eq!(sample_weights(&weights, 0.5), None);
+        // Scale sampling works on a Scale variant (same shape).
+        let scale_sampler = AnimSampler {
+            times: vec![0.0, 1.0],
+            interpolation: Interpolation::Linear,
+            outputs: AnimOutputs::Scale(vec![[1.0; 3], [3.0; 3]]),
+        };
+        assert_eq!(sample_scale(&scale_sampler, 0.5), Some([2.0, 2.0, 2.0]));
+    }
+
+    #[test]
+    fn posed_locals_and_duration_on_real_box_animated() {
+        let loaded = load_scene(&box_animated_glb_path()).expect("real BoxAnimated.glb must load");
+        let scene = &loaded.scene;
+        assert_eq!(scene.animations.len(), 1, "BoxAnimated clip count");
+        let clip = &scene.animations[0];
+        assert_eq!(clip.channels.len(), 2);
+        let duration = clip_duration(clip);
+        assert!(
+            (duration - 3.708_33).abs() < 1e-3,
+            "duration {duration} vs 3.70833 (manifest accessor fact)"
+        );
+
+        // t=0: node0 translation is the first key (0,0,0); node2
+        // rotation clamps to its first key (-0,-0,-0,-1) == identity.
+        let locals_start = posed_local_matrices(scene, clip, 0.0);
+        assert_eq!(locals_start.len(), scene.nodes.len());
+        let origin0 = locals_start[0].transform_point3(Vec3::ZERO);
+        assert!(origin0.y.abs() < 1e-6, "node0 y at t=0: {origin0:?}");
+        assert_vec3_near(
+            locals_start[2].transform_vector3(Vec3::Y),
+            [0.0, 1.0, 0.0],
+            1e-5,
+            "node2 rotation at t=0 is identity",
+        );
+
+        // t=1.25: node0 translation key is (0, 2.52, 0) (manifest:
+        // decoded output y = 2.5199999809265137).
+        let locals_raised = posed_local_matrices(scene, clip, 1.25);
+        let origin125 = locals_raised[0].transform_point3(Vec3::ZERO);
+        assert!(
+            origin125.y > 2.0,
+            "node0 y at t=1.25 must have risen: {origin125:?}"
+        );
+        assert!(
+            (origin125.y - 2.52).abs() < 1e-3,
+            "node0 y at t=1.25 pinned to manifested 2.52, got {}",
+            origin125.y
+        );
+
+        // t=2.5: node2 rotation key is (1,0,0,~0) = 180 deg about X,
+        // mapping +Y to -Y.
+        let locals_flipped = posed_local_matrices(scene, clip, 2.5);
+        assert_vec3_near(
+            locals_flipped[2].transform_vector3(Vec3::Y),
+            [0.0, -1.0, 0.0],
+            1e-3,
+            "node2 rotation at t=2.5 is 180 deg about X",
+        );
+
+        // t beyond the end clamps: node0 back to the last key y=0.
+        let locals_end = posed_local_matrices(scene, clip, 99.0);
+        let origin_end = locals_end[0].transform_point3(Vec3::ZERO);
+        assert!(
+            origin_end.y.abs() < 1e-6,
+            "node0 y clamped at end: {origin_end:?}"
+        );
+    }
+
+    #[test]
+    fn viewport_mvp_posed_none_clip_equals_static() {
+        let loaded = load_scene(&box_animated_glb_path()).expect("real BoxAnimated.glb must load");
+        let static_mvp = viewport_mvp(&loaded.scene, &loaded, DEFAULT_YAW, DEFAULT_PITCH, 1.0);
+        assert_eq!(
+            viewport_mvp_posed(
+                &loaded.scene,
+                &loaded,
+                None,
+                0.0,
+                DEFAULT_YAW,
+                DEFAULT_PITCH,
+                1.0
+            ),
+            static_mvp
+        );
+        // A Some clip changes the posed MVP (node0 rises/flips the
+        // inner box out of the outer one mid-clip).
+        let posed = viewport_mvp_posed(
+            &loaded.scene,
+            &loaded,
+            Some(&loaded.scene.animations[0]),
+            1.875,
+            DEFAULT_YAW,
+            DEFAULT_PITCH,
+            1.0,
+        );
+        assert_ne!(posed, static_mvp);
+    }
+
+    fn scene_with_clip(duration: f32) -> CanonicalScene {
+        CanonicalScene {
+            animations: vec![AnimClip {
+                name: "test".to_owned(),
+                channels: vec![],
+                samplers: vec![AnimSampler {
+                    times: vec![0.0, duration],
+                    interpolation: Interpolation::Linear,
+                    outputs: AnimOutputs::Translation(vec![[0.0; 3], [0.0; 3]]),
+                }],
+            }],
+            ..CanonicalScene::default()
+        }
+    }
+
+    #[test]
+    fn advance_playback_wraps_pauses_and_clamps_clip_index() {
+        let scene = scene_with_clip(2.0);
+        let mut state = EditorState::new();
+        // Paused: no-op.
+        state.playback.time = 1.9;
+        advance_playback(&mut state, &scene, 0.5);
+        assert_eq!(state.playback.time, 1.9);
+        // Playing: 1.9 + 0.5 wraps modulo 2.0 to ~0.4.
+        state.playback.playing = true;
+        advance_playback(&mut state, &scene, 0.5);
+        assert!(
+            (state.playback.time - 0.4).abs() < 1e-6,
+            "wrapped time {}",
+            state.playback.time
+        );
+        // Large dt wraps repeatedly.
+        advance_playback(&mut state, &scene, 5.0);
+        assert!(
+            (state.playback.time - 1.4).abs() < 1e-5,
+            "multi-wrap {}",
+            state.playback.time
+        );
+        // Negative/NaN dt: no-op.
+        advance_playback(&mut state, &scene, -1.0);
+        advance_playback(&mut state, &scene, f32::NAN);
+        assert!((state.playback.time - 1.4).abs() < 1e-5);
+
+        // Zero-duration clip pins time to 0 while playing.
+        let zero_scene = CanonicalScene {
+            animations: vec![AnimClip::default()],
+            ..CanonicalScene::default()
+        };
+        state.playback.time = 3.0;
+        advance_playback(&mut state, &zero_scene, 0.5);
+        assert_eq!(state.playback.time, 0.0);
+
+        // No clips: no-op (time retained).
+        state.playback.time = 1.25;
+        advance_playback(&mut state, &CanonicalScene::default(), 0.5);
+        assert_eq!(state.playback.time, 1.25);
+        assert_eq!(active_clip(&CanonicalScene::default(), &state), None);
+
+        // Stale clip_index clamps to the last clip at the use site.
+        state.playback.clip_index = 99;
+        assert!(active_clip(&scene, &state).is_some());
+        assert_eq!(
+            active_clip(&scene, &state).map(|clip| clip.name.as_str()),
+            Some("test")
+        );
+        // Fresh state defaults: paused at 0 on clip 0.
+        let fresh = EditorState::new();
+        assert!(!fresh.playback.playing);
+        assert_eq!(fresh.playback.time, 0.0);
+        assert_eq!(fresh.playback.clip_index, 0);
+    }
+
+    #[test]
+    fn viewport_transport_draws_box_animated_and_advances() {
+        // Viewport tab with the real animated fixture: transport
+        // executes (combo + play button + slider) without panic,
+        // and a playing state advances by predicted_dt (1/60
+        // default in egui's RawInput) during draw_editor_ui.
+        let mut loaded_slot =
+            Some(load_scene(&box_animated_glb_path()).expect("real BoxAnimated.glb must load"));
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Viewport]);
+        state.playback.playing = true;
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert!(
+            (state.playback.time - (1.0 / 60.0)).abs() < 1e-5,
+            "playing time must advance by predicted_dt, got {}",
+            state.playback.time
+        );
+
+        // Paused: time untouched by the draw.
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Viewport]);
+        state.playback.time = 1.0;
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert_eq!(state.playback.time, 1.0);
+    }
+
+    /// GPU proof that the posed MVP changes the rendered pixels:
+    /// `BoxAnimated`'s inner box (mesh 0, the viewport mesh) flips
+    /// 0->180 deg about X between t=1.25 and t=2.5 while node0
+    /// lifts it; at the mid-flip t=1.875 the silhouette/scale fit
+    /// differs from t=0. (At t=1.25 exactly the rotation is still
+    /// identity and the pure ancestor translation is cancelled by
+    /// the bounds fit, so t=1.875 is the differing time — measured
+    /// in-test below and asserted.) `NoAdapter` skip follows the
+    /// repo's GPU-test pattern.
+    #[test]
+    fn headless_posed_render_differs_between_times() {
+        let loaded = load_scene(&box_animated_glb_path()).expect("real BoxAnimated.glb must load");
+        let gpu = match pollster::block_on(dabi_platform::request_headless_device()) {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                eprintln!("skipping posed-render GPU test (no GPU): {error}");
+                return;
+            }
+        };
+        let device = gpu.device();
+        let queue = gpu.queue();
+        let renderer = dabi_render::OffscreenRenderer::new_from_handles(device, queue);
+        let clip = &loaded.scene.animations[0];
+        let render_at = |time: f32| {
+            renderer
+                .render_mesh(
+                    loaded.viewport_mesh(),
+                    viewport_mvp_posed(
+                        &loaded.scene,
+                        &loaded,
+                        Some(clip),
+                        time,
+                        DEFAULT_YAW,
+                        DEFAULT_PITCH,
+                        1.0,
+                    ),
+                    loaded.base_color,
+                    256,
+                    256,
+                )
+                .expect("posed render must succeed")
+        };
+        let image_start = render_at(0.0);
+        let image_mid_flip = render_at(1.875);
+        let clear = [63_u8, 97, 153, 255];
+        let count0 = image_start.non_clear_pixel_count(clear);
+        let count1875 = image_mid_flip.non_clear_pixel_count(clear);
+        let differing = image_start
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(image_mid_flip.rgba.as_chunks::<4>().0)
+            .filter(|(a, b)| a != b)
+            .count();
+        eprintln!(
+            "posed GPU evidence: t=0 nonclear={count0}, t=1.875 nonclear={count1875}, differing_pixels={differing}"
+        );
+        assert!(count0 > 0, "t=0 must render the inner box");
+        assert!(count1875 > 0, "t=1.875 must render the inner box");
+        assert!(
+            differing > 0,
+            "posed renders at t=0 vs t=1.875 must differ (nonclear {count0} vs {count1875})"
+        );
     }
 
     #[test]
