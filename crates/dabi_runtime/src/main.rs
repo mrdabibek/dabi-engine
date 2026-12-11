@@ -6,8 +6,9 @@
 //!   each frame (the pose drawn THIS frame, no lag), WASD/arrows
 //!   orbit, `Space` pauses/resumes, `R` resets the view, drawing
 //!   that frame's posed (and, for skinned meshes, GPU-skinned)
-//!   mesh directly into the surface via `dabi_render::draw_mesh` /
-//!   `draw_mesh_skinned`. When the scene carries audio, its first
+//!   mesh nodes directly into the surface via
+//!   `dabi_render::draw_meshes` (one clear, then every draw).
+//!   When the scene carries audio, its first
 //!   clip loops audibly through the default output device
 //!   (started at player setup; a missing/unusable/mismatched
 //!   device falls back to silence with a stderr warning — audio

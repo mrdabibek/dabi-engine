@@ -266,6 +266,12 @@ pub struct NodeData {
     pub scale: [f32; 3],
     /// Index into the scene's `meshes`, or `None` for a plain transform node.
     pub mesh: Option<usize>,
+    /// Index into the owning [`CanonicalScene`]'s `skins`, or `None` when
+    /// this node references no skin (the usual case for non-mesh nodes).
+    /// Additive `#[serde(default)]` field: node JSON written before this
+    /// field existed loads as `None` (multi-mesh slice).
+    #[serde(default)]
+    pub skin: Option<usize>,
     /// Indices into the scene's `nodes` for child nodes, in source order.
     pub children: Vec<usize>,
 }
@@ -280,6 +286,7 @@ impl Default for NodeData {
             rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
             scale: [1.0, 1.0, 1.0],
             mesh: None,
+            skin: None,
             children: Vec::new(),
         }
     }
@@ -481,6 +488,7 @@ mod tests {
         assert_eq!(node.rotation_xyzw, [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(node.scale, [1.0, 1.0, 1.0]);
         assert_eq!(node.mesh, None);
+        assert_eq!(node.skin, None);
         assert_eq!(node.children, Vec::<usize>::new());
     }
 
@@ -596,6 +604,26 @@ mod tests {
         assert_eq!(scene.skins, Vec::<SkinData>::new());
         assert_eq!(scene.audios, Vec::<AudioData>::new());
         assert_eq!(scene.audio_count(), 0);
+    }
+
+    #[test]
+    fn node_json_without_skin_loads_none_and_skin_roundtrips() {
+        // Node JSON written before `NodeData.skin` existed (no `skin` key)
+        // must load with `skin: None` (additive serde-default field).
+        let old_node_json = r#"{"name":"legacy-node","translation":[1.0,2.0,3.0],"rotation_xyzw":[0.0,0.0,0.0,1.0],"scale":[1.0,1.0,1.0],"mesh":0,"children":[1]}"#;
+        let node: NodeData =
+            serde_json::from_str(old_node_json).expect("legacy node JSON must load");
+        assert_eq!(node.name, "legacy-node");
+        assert_eq!(node.mesh, Some(0));
+        assert_eq!(node.skin, None);
+        assert_eq!(node.children, vec![1]);
+
+        let mut with_skin = node.clone();
+        with_skin.skin = Some(2);
+        let text = serde_json::to_string(&with_skin).expect("serialize");
+        let back: NodeData = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back, with_skin);
+        assert_eq!(back.skin, Some(2));
     }
 
     #[test]

@@ -65,11 +65,12 @@
 //!   `[0, 0, 0, 0]` indices/weights plus one aggregate diagnostic, and both
 //!   arrays stay empty when no usable primitive has `JOINTS_0`). See
 //!   [`read_primitive_skinning`] for component/normalization rules.
-//! * Nodes: name, TRS (with glTF defaults), mesh, children. A node `matrix`
-//!   is not imported (diagnostic; TRS fields are used instead). Node `skin`
-//!   indices are validated against the parsed skin table (out of bounds is
-//!   a hard error at node parse) and retained only for the post-parse
-//!   joint-range validation below — `NodeData` has no skin field.
+//! * Nodes: name, TRS (with glTF defaults), mesh, skin, children. A node
+//!   `matrix` is not imported (diagnostic; TRS fields are used instead).
+//!   Node `skin` indices are validated against the parsed skin table
+//!   (out of bounds is a hard error at node parse) and stored in
+//!   `NodeData::skin`; the post-parse joint-range validation below reads
+//!   that same field.
 //! * Materials: name, `pbrMetallicRoughness.baseColorFactor`, and
 //!   `pbrMetallicRoughness.baseColorTexture` (bound into
 //!   `MaterialData::base_color_texture`); a present but malformed factor
@@ -579,8 +580,8 @@ fn import_from_json(
     // validated at node parse; skin joint/skeleton indices are validated
     // against the JSON `nodes` array length (pre-parse).
     let skins = parse_skins(root, &buffer_set, json_node_count(root)?, &mut diagnostics)?;
-    let (nodes, node_skins) = parse_nodes(root, &mesh_map, skins.len(), &mut diagnostics)?;
-    validate_skinned_mesh_joints(&nodes, &node_skins, &meshes, &skins)?;
+    let nodes = parse_nodes(root, &mesh_map, skins.len(), &mut diagnostics)?;
+    validate_skinned_mesh_joints(&nodes, &meshes, &skins)?;
     // Animations are parsed after nodes so channel target nodes can be
     // validated against the canonical node table.
     let animations = parse_animations(root, &buffer_set, nodes.len(), &mut diagnostics)?;
@@ -2869,14 +2870,11 @@ fn parse_one_skin(
 /// regardless.
 fn validate_skinned_mesh_joints(
     nodes: &[NodeData],
-    node_skins: &[Option<usize>],
     meshes: &[MeshData],
     skins: &[SkinData],
 ) -> Result<(), ImportError> {
-    for (node_index, node) in nodes.iter().enumerate() {
-        let (Some(skin_index), Some(mesh_index)) =
-            (node_skins.get(node_index).copied().flatten(), node.mesh)
-        else {
+    for node in nodes {
+        let (Some(skin_index), Some(mesh_index)) = (node.skin, node.mesh) else {
             continue;
         };
         let (Some(skin), Some(mesh)) = (skins.get(skin_index), meshes.get(mesh_index)) else {
@@ -2895,21 +2893,20 @@ fn validate_skinned_mesh_joints(
     Ok(())
 }
 
-/// Parses nodes plus, in parallel, each node's raw `skin` index
-/// (`skin_count` is the already-parsed skins table length, so a
-/// `node.skin` out of bounds — or a non-integer `skin` — is a hard
-/// [`ImportError::InvalidJson`] here, mirroring the `node.mesh` policy;
-/// previously the `skin` field was silently ignored). The parallel
-/// skin list feeds [`validate_skinned_mesh_joints`]; `NodeData` itself
-/// has no skin field.
+/// Parses nodes, storing each node's validated `skin` index in
+/// `NodeData::skin` (`skin_count` is the already-parsed skins table
+/// length, so a `node.skin` out of bounds — or a non-integer `skin` —
+/// is a hard [`ImportError::InvalidJson`] here, mirroring the
+/// `node.mesh` policy; previously the `skin` field was validated then
+/// dropped). [`validate_skinned_mesh_joints`] reads the stored field.
 fn parse_nodes(
     root: &Map<String, Value>,
     mesh_map: &[Option<usize>],
     skin_count: usize,
     diagnostics: &mut Vec<String>,
-) -> Result<(Vec<NodeData>, Vec<Option<usize>>), ImportError> {
+) -> Result<Vec<NodeData>, ImportError> {
     let Some(nodes_value) = root.get("nodes") else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     };
     let Some(nodes) = nodes_value.as_array() else {
         return Err(ImportError::InvalidJson(
@@ -2918,7 +2915,6 @@ fn parse_nodes(
     };
     let node_count = nodes.len();
     let mut out = Vec::with_capacity(node_count);
-    let mut node_skins = Vec::with_capacity(node_count);
 
     for (node_index, entry) in nodes.iter().enumerate() {
         let Some(node_obj) = entry.as_object() else {
@@ -3005,11 +3001,11 @@ fn parse_nodes(
             rotation_xyzw,
             scale,
             mesh,
+            skin,
             children,
         });
-        node_skins.push(skin);
     }
-    Ok((out, node_skins))
+    Ok(out)
 }
 
 /// Parses one node's `skin` index: absent ⇒ `None`; a non-integer or

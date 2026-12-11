@@ -186,7 +186,9 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 
 | Editor material inspector + script panel | VERIFIED (headless logic) | material edits journal-integrated + live viewport color; script run via ScriptHost (separate world documented), logs in UI |
 
-Workspace gate: 840 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Multi-mesh rendering (`NodeData.skin` + editor/runtime every-mesh draws) | VERIFIED (headless) | Box/Fox smokes byte-identical (52549; 5300/5201 both apps); BoxAnimated viewport 34348→52456 (inner+outer) in editor AND runtime smokes; single union-fit camera, per-node skin via stored `node.skin`, `draw_meshes` first-Clear/rest-Load; golden byte-exact; windowed paths IMPLEMENTED-UNVERIFIED (no GUI) |
+
+Workspace gate: 850 tests pass, clippy -D warnings clean (2026-12-11, multi-mesh slice).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -195,8 +197,6 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Multi-mesh rendering (editor + runtime draw every mesh with per-node world
-pose; `NodeData.skin` stored by GLB importer) — next slice, then viewport
-gizmo-lite (axis drag handles). GPU ASTC upload remains blocked (no ARM
+Viewport gizmo-lite (axis drag handles) — next slice. GPU ASTC upload remains blocked (no ARM
 device; emulator translation only). Windowed runtime still needs
 user-desktop confirmation.

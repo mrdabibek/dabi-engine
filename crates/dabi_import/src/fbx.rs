@@ -1031,6 +1031,7 @@ fn convert_nodes(
             rotation_xyzw,
             scale,
             mesh: mesh_index,
+            skin: None,
             children,
         });
     }

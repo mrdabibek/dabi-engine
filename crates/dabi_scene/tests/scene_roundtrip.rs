@@ -79,6 +79,7 @@ fn populated_scene(name: &str) -> CanonicalScene {
         rotation_xyzw: [0.5, 0.5, 0.5, 0.5],
         scale: [2.0, 0.5, 1.0],
         mesh: Some(0),
+        skin: None,
         children: Vec::new(),
     };
     let material = MaterialData {

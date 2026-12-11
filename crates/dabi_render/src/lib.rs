@@ -33,6 +33,15 @@
 //! (`array<vec4<f32>>` example in the same file), and
 //! `VertexFormat::Uint32x4` (used in `wgpu/src/backend/webgpu.rs`).
 //!
+//! Multi-mesh slice (additive): [`MeshDraw`] batches drawn through
+//! [`draw_meshes`] / [`OffscreenRenderer::render_meshes_offscreen`] /
+//! [`OffscreenRenderer::render_meshes_texture`] record one clear then
+//! load the target for every later draw (via the additive
+//! [`draw_mesh_with_load`] / [`draw_mesh_skinned_with_load`], which
+//! [`draw_mesh`] / [`draw_mesh_skinned`] delegate to with `Clear`), so
+//! several meshes accumulate in one texture/encoder in caller order
+//! (painter's order; there is still no depth buffer).
+//!
 //! 2D sprite slice (additive, v1 single-quad draws): a textured quad
 //! drawn through [`SpriteRenderer`] / [`SpriteTexture`] (single draw
 //! via [`SpriteRenderer::draw_sprite`], or many draws in one pass via
@@ -1937,6 +1946,60 @@ impl OffscreenRenderer {
         )
     }
 
+    /// Renders a batch of [`MeshDraw`]s offscreen into one target and
+    /// reads the result back (multi-mesh counterpart of
+    /// [`Self::render_mesh`]): the draws are recorded through
+    /// [`draw_meshes`] (first draw clears, the rest load) into a fresh
+    /// `Rgba8UnormSrgb` target, then copied back exactly like
+    /// `render_mesh`'s readback tail. An empty batch produces a pure
+    /// [`CLEAR_COLOR`] image. Size validation as in `render_mesh`;
+    /// per-draw validation as in [`draw_meshes`] (all draws validated
+    /// before any recording). Per-draw pipeline/buffer creation cost
+    /// is [`draw_meshes`]'s, inherited here.
+    pub fn render_meshes_offscreen(
+        &self,
+        draws: &[MeshDraw<'_>],
+        width: u32,
+        height: u32,
+    ) -> Result<RenderedImage, RenderError> {
+        self.validate_size(width, height)?;
+        for draw in draws {
+            match draw.skin {
+                Some(joint_matrices) => validate_skinned_mesh(draw.mesh, joint_matrices)?,
+                None => validate_mesh(draw.mesh)?,
+            }
+        }
+        let output = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dabi offscreen multi-mesh target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TARGET_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = output.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("dabi offscreen multi-mesh encoder"),
+            });
+        draw_meshes(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &view,
+            TARGET_FORMAT,
+            draws,
+        )?;
+        readback_texture(&self.device, &self.queue, encoder, &output, width, height)
+    }
+
     /// Renders `mesh` into a freshly created GPU texture and returns
     /// that texture (no CPU readback).
     ///
@@ -2062,6 +2125,59 @@ impl OffscreenRenderer {
             mvp,
             base_color,
             joint_matrices,
+        )?;
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        Ok(texture)
+    }
+
+    /// Renders a batch of [`MeshDraw`]s into a freshly created GPU
+    /// texture and returns that texture (multi-mesh counterpart of
+    /// [`Self::render_mesh_texture`], no CPU readback): the draws go
+    /// through [`draw_meshes`] (first draw clears, the rest load) into
+    /// one `Rgba8UnormSrgb` texture with
+    /// `RENDER_ATTACHMENT | TEXTURE_BINDING` usage. Same ownership,
+    /// device, validation, and per-call cost contract as
+    /// `render_mesh_texture` (which see). An empty batch produces a
+    /// pure clear-colour texture. This is the editor viewport's
+    /// multi-mesh path: one texture per refresh carrying every mesh
+    /// node, instead of one texture per mesh.
+    pub fn render_meshes_texture(
+        &self,
+        draws: &[MeshDraw<'_>],
+        width: u32,
+        height: u32,
+    ) -> Result<wgpu::Texture, RenderError> {
+        self.validate_size(width, height)?;
+
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dabi multi-mesh viewport texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TARGET_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("dabi multi-mesh viewport encoder"),
+            });
+        draw_meshes(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &view,
+            TARGET_FORMAT,
+            draws,
         )?;
         self.queue.submit(std::iter::once(encoder.finish()));
 
@@ -2673,6 +2789,26 @@ impl SpriteRenderer {
     }
 }
 
+/// One mesh draw in a multi-mesh batch ([`draw_meshes`] /
+/// [`OffscreenRenderer::render_meshes_offscreen`] /
+/// [`OffscreenRenderer::render_meshes_texture`]): the mesh and its
+/// per-draw inputs. `skin` is `Some` exactly when the mesh must go
+/// through the GPU-skinning pipeline (the caller computed the joint
+/// matrices for that mesh, e.g. from its node's `skin`); the slice is
+/// borrowed, so owned skin matrices (editor/runtime scene logic) live
+/// in the caller's computed draws until the batch is recorded.
+#[derive(Debug, Clone, Copy)]
+pub struct MeshDraw<'a> {
+    /// Mesh to draw.
+    pub mesh: &'a MeshData,
+    /// Model-view-projection for this mesh.
+    pub mvp: Mat4,
+    /// Linear RGBA base colour for this mesh.
+    pub base_color: [f32; 4],
+    /// GPU skin matrices when skinned, else `None` (plain pipeline).
+    pub skin: Option<&'a [Mat4]>,
+}
+
 /// Records a draw of `mesh` into the caller-supplied `encoder` for the
 /// target `view`.
 ///
@@ -2713,6 +2849,38 @@ pub fn draw_mesh(
     mvp: Mat4,
     base_color: [f32; 4],
 ) -> Result<(), RenderError> {
+    draw_mesh_with_load(
+        device,
+        queue,
+        encoder,
+        view,
+        format,
+        mesh,
+        mvp,
+        base_color,
+        wgpu::LoadOp::Clear(CLEAR_COLOR),
+    )
+}
+
+/// Records a draw of `mesh` like [`draw_mesh`], but with the caller
+/// choosing the render pass `load` operation instead of always
+/// clearing. Additive for multi-mesh batches: [`draw_meshes`] passes
+/// `Clear(CLEAR_COLOR)` for the first draw and `Load` for the rest, so
+/// later meshes do not erase earlier ones. Same per-call
+/// pipeline/buffer creation and validation as [`draw_mesh`]; an empty
+/// (or index-less) mesh records only the pass with `load`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mesh_with_load(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    mesh: &MeshData,
+    mvp: Mat4,
+    base_color: [f32; 4],
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> Result<(), RenderError> {
     let vertices = build_vertices(mesh)?;
     let (mesh_pipeline, _diagnostics, _used_fallback) =
         build_pipeline_with_fallback(device, format, SHADER_WGSL);
@@ -2737,7 +2905,7 @@ pub fn draw_mesh(
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                    load,
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -2779,6 +2947,38 @@ pub fn draw_mesh_skinned(
     base_color: [f32; 4],
     joint_matrices: &[Mat4],
 ) -> Result<(), RenderError> {
+    draw_mesh_skinned_with_load(
+        device,
+        queue,
+        encoder,
+        view,
+        format,
+        mesh,
+        mvp,
+        base_color,
+        joint_matrices,
+        wgpu::LoadOp::Clear(CLEAR_COLOR),
+    )
+}
+
+/// Records a GPU-skinned draw like [`draw_mesh_skinned`], but with the
+/// caller choosing the render pass `load` operation (skinned
+/// counterpart of [`draw_mesh_with_load`]; [`draw_meshes`] uses `Load`
+/// for every draw after the first). Same per-call pipeline/buffer
+/// creation and validation as [`draw_mesh_skinned`].
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mesh_skinned_with_load(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    mesh: &MeshData,
+    mvp: Mat4,
+    base_color: [f32; 4],
+    joint_matrices: &[Mat4],
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> Result<(), RenderError> {
     validate_skinned_mesh(mesh, joint_matrices)?;
     let vertices = build_skinned_vertices(mesh)?;
     let (skinned_pipeline, _diagnostics, _used_fallback) =
@@ -2805,7 +3005,7 @@ pub fn draw_mesh_skinned(
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                    load,
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -2820,6 +3020,90 @@ pub fn draw_mesh_skinned(
             pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
             pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..draw.index_count, 0, 0..1);
+        }
+    }
+    Ok(())
+}
+
+/// Records a batch of [`MeshDraw`]s into the caller-supplied
+/// `encoder` for the target `view`, in slice order: the first draw
+/// begins its pass with `LoadOp::Clear(CLEAR_COLOR)` and every later
+/// draw with `LoadOp::Load`, so meshes accumulate in one target
+/// instead of each clearing the previous ones (no depth buffer, so
+/// later draws win where they overlap — same painter's-order rule as
+/// the sprite batch). An empty batch records only the clear pass.
+/// Does not submit.
+///
+/// Every draw is validated on the CPU before anything is recorded
+/// ([`validate_mesh`] for plain draws, [`validate_skinned_mesh`] for
+/// skinned ones), so an invalid mesh anywhere in the batch returns
+/// `Err` with the encoder untouched. Per-draw pipeline and
+/// vertex/index/uniform buffers are still created per draw (the
+/// Phase-1 per-call cost of [`draw_mesh`], documented there).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_meshes(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    draws: &[MeshDraw<'_>],
+) -> Result<(), RenderError> {
+    for draw in draws {
+        match draw.skin {
+            Some(joint_matrices) => validate_skinned_mesh(draw.mesh, joint_matrices)?,
+            None => validate_mesh(draw.mesh)?,
+        }
+    }
+    if draws.is_empty() {
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("dabi mesh batch clear pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        return Ok(());
+    }
+    for (index, draw) in draws.iter().enumerate() {
+        let load = if index == 0 {
+            wgpu::LoadOp::Clear(CLEAR_COLOR)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        match draw.skin {
+            Some(joint_matrices) => draw_mesh_skinned_with_load(
+                device,
+                queue,
+                encoder,
+                view,
+                format,
+                draw.mesh,
+                draw.mvp,
+                draw.base_color,
+                joint_matrices,
+                load,
+            )?,
+            None => draw_mesh_with_load(
+                device,
+                queue,
+                encoder,
+                view,
+                format,
+                draw.mesh,
+                draw.mvp,
+                draw.base_color,
+                load,
+            )?,
         }
     }
     Ok(())
@@ -3616,6 +3900,85 @@ mod tests {
         assert_eq!(texture.width(), 64);
         assert_eq!(texture.height(), 48);
         assert_eq!(texture.format(), TARGET_FORMAT);
+    }
+
+    #[test]
+    fn render_meshes_offscreen_draws_both_meshes_and_empty_batch_clears() {
+        let Some(gpu) = request_test_gpu() else {
+            return;
+        };
+        let renderer = OffscreenRenderer::new_from_handles(gpu.device(), gpu.queue());
+        let clear_image = renderer
+            .render_mesh(&MeshData::default(), Mat4::IDENTITY, [1.0; 4], 64, 64)
+            .expect("empty render gives the clear pixel");
+        let clear = clear_image.pixel(0, 0).expect("corner pixel");
+
+        // Empty batch: pure clear.
+        let empty = renderer
+            .render_meshes_offscreen(&[], 64, 64)
+            .expect("empty batch must render");
+        assert_eq!(empty.non_clear_pixel_count(clear), 0);
+
+        // Two disjoint triangles: if the second draw cleared again,
+        // the first (left) triangle would vanish.
+        let mut left = triangle_mesh();
+        left.positions = vec![[-0.9, -0.5, 0.0], [-0.1, -0.5, 0.0], [-0.5, 0.5, 0.0]];
+        let mut right = triangle_mesh();
+        right.positions = vec![[0.1, -0.5, 0.0], [0.9, -0.5, 0.0], [0.5, 0.5, 0.0]];
+        let draws = [
+            MeshDraw {
+                mesh: &left,
+                mvp: Mat4::IDENTITY,
+                base_color: [1.0, 0.0, 0.0, 1.0],
+                skin: None,
+            },
+            MeshDraw {
+                mesh: &right,
+                mvp: Mat4::IDENTITY,
+                base_color: [0.0, 0.0, 1.0, 1.0],
+                skin: None,
+            },
+        ];
+        let image = renderer
+            .render_meshes_offscreen(&draws, 64, 64)
+            .expect("two-mesh batch must render");
+        let left_centre = image.pixel(16, 32).expect("left pixel");
+        let right_centre = image.pixel(48, 32).expect("right pixel");
+        assert_ne!(left_centre, clear, "left triangle must be drawn");
+        assert_ne!(
+            right_centre, clear,
+            "right triangle must be drawn (not cleared away)"
+        );
+        assert_ne!(
+            left_centre, right_centre,
+            "draws must keep their own colours"
+        );
+
+        // One invalid mesh anywhere rejects the whole batch.
+        let mut bad = triangle_mesh();
+        bad.indices = vec![0, 1, 7];
+        let bad_draws = [
+            MeshDraw {
+                mesh: &left,
+                mvp: Mat4::IDENTITY,
+                base_color: [1.0, 0.0, 0.0, 1.0],
+                skin: None,
+            },
+            MeshDraw {
+                mesh: &bad,
+                mvp: Mat4::IDENTITY,
+                base_color: [0.0, 1.0, 0.0, 1.0],
+                skin: None,
+            },
+        ];
+        let result = renderer.render_meshes_offscreen(&bad_draws, 64, 64);
+        assert!(
+            matches!(result, Err(RenderError::InvalidMesh(_))),
+            "invalid second mesh must be InvalidMesh, got {result:?}"
+        );
+        // Zero size mirrors render_mesh's InvalidSize.
+        let result = renderer.render_meshes_offscreen(&draws, 0, 64);
+        assert!(matches!(result, Err(RenderError::InvalidSize { .. })));
     }
 
     #[test]

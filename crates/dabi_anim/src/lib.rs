@@ -549,6 +549,7 @@ mod tests {
             rotation_xyzw,
             scale,
             mesh,
+            skin: None,
             children,
         }
     }

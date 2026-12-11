@@ -183,14 +183,16 @@
 //!   model, or stopping PIE resumes auto-fit. The viewport applies
 //!   the active clip's sampled
 //!   mesh-node TRS pose ([`posed_local_matrices`] /
-//!   [`viewport_mvp_posed`], driven by the transport); when the
-//!   viewport mesh carries skinning data and the scene has skins,
-//!   the same pose locals feed [`skin_matrices`] and the mesh is
-//!   drawn through the GPU-skinning path
-//!   (`dabi_render::OffscreenRenderer::render_skinned_texture` in
-//!   the windowed host, `render_mesh_skinned` in the smoke test) —
-//!   v1 uses `skins[0]` (see [`viewport_active_skin`]: `NodeData`
-//!   carries no skin reference yet). Morph-weight evaluation is
+//!   [`viewport_mvp_posed`], driven by the transport); the viewport
+//!   now draws **every** mesh node (multi-mesh slice,
+//!   [`viewport_mesh_worlds`]: one union-fit orbit camera, per-mesh
+//!   MVP/colour/skin, recorded into one texture via
+//!   `dabi_render::draw_meshes`); when a mesh carries skinning data
+//!   and its node stores a `skin`, the same pose locals feed
+//!   [`skin_matrices`] for that node's skin and the mesh is drawn
+//!   through the GPU-skinning path (no first-skin fallback — legacy
+//!   scenes without a stored skin render bind pose). Morph-weight
+//!   evaluation is
 //!   still **not** applied (weights channels are skipped). Rotation and scale are
 //!   shown read-only (quaternion editing UI is deferred). When the
 //!   selected node's mesh carries a material, the Inspector also
@@ -200,13 +202,15 @@
 //!   the drag), and a read-only texture label
 //!   (`Texture: <name> (#idx)` or `Texture: none`). There is **no
 //!   texture-assignment UI in v1** (documented limitation): the
-//!   texture row is display-only. The windowed viewport derives its
-//!   draw color **live** from `scene.materials[mesh.material]` each
-//!   refresh ([`live_base_color`], falling back to the cached
-//!   [`LoadedScene::base_color`] when the mesh has no/invalid
-//!   material), and the host's refresh condition includes the
-//!   material-color bits ([`viewport_material_color_bits`], held in
-//!   `main.rs`'s `viewport_last_material_color`), so a material edit
+//!   texture row is display-only. The windowed viewport derives
+//!   each mesh's draw color **live** from
+//!   `scene.materials[mesh.material]` each refresh (primary-mesh
+//!   fallback to the cached [`LoadedScene::base_color`], white for
+//!   other meshes — see [`viewport_mesh_worlds`]), and the host's
+//!   refresh condition includes the per-draw signature
+//!   ([`draws_signature`]) plus the material-color bits
+//!   ([`viewport_material_color_bits`], held in `main.rs`'s
+//!   `viewport_last_material_color`), so a material edit
 //!   re-renders the viewport exactly like a transform edit. Material
 //!   editing is disabled (read-only) while PIE runs, like
 //!   translation. Hierarchy rows
@@ -856,10 +860,11 @@ pub fn viewport_world_per_pixel(loaded: &LoadedScene, scene: &CanonicalScene) ->
 /// `loaded.scene`'s contents (same two-borrow pattern as
 /// [`viewport_world_per_pixel`]).
 fn static_mesh_fit_centre(scene: &CanonicalScene, loaded: &LoadedScene) -> Option<[f32; 3]> {
-    let mesh = loaded.scene.meshes.get(loaded.mesh_index)?;
-    let world = find_mesh_node(scene, loaded.mesh_index)
-        .map_or(Mat4::IDENTITY, |node| node_world_matrix(scene, node));
-    let (min, max) = world_bounds(mesh, world);
+    // Multi-mesh: the frozen centre is now the static UNION centre
+    // over every drawn mesh (single-mesh scenes reduce to the old
+    // primary-mesh centre exactly), matching the union fit in
+    // `viewport_mesh_worlds` whose centre this freezes.
+    let (min, max) = static_union_bounds(scene, loaded)?;
     Some(effective_fit_centre(min, max, None))
 }
 
@@ -1305,6 +1310,328 @@ pub fn world_bounds(mesh: &MeshData, world: Mat4) -> ([f32; 3], [f32; 3]) {
     ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z])
 }
 
+/// One computed viewport draw (multi-mesh slice): everything the
+/// windowed host / headless smoke need to record one mesh node into
+/// the shared viewport target, before conversion to a borrowed
+/// `dabi_render::MeshDraw` (see [`render_mesh_draws`]). Skin matrices
+/// are owned here (computed per refresh from the pose); the render
+/// crate's draw type borrows them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshDraw {
+    /// Index into the scene's `meshes` drawn by this entry.
+    pub mesh_index: usize,
+    /// Scene node this draw came from (`None` only for the legacy
+    /// orphan-primary-mesh fallback entry, whose world is identity).
+    pub node_index: Option<usize>,
+    /// World matrix of the mesh node (posed/static per the clip, or
+    /// the PIE world for the PIE-conditioned entry).
+    pub world: Mat4,
+    /// `fit * world`: the union-fit MVP for this mesh (see
+    /// [`viewport_mesh_worlds`]).
+    pub mvp: Mat4,
+    /// GPU skin matrices for this mesh's node-resolved skin
+    /// (`node.skin`), when the mesh carries skinning data and the
+    /// node's skin resolves; else `None` (plain pipeline).
+    pub skin: Option<Vec<Mat4>>,
+    /// Live per-mesh base colour (see [`viewport_mesh_worlds`]).
+    pub base_color: [f32; 4],
+}
+
+/// Live base colour for one drawn mesh: its material's
+/// `base_color_factor` when `mesh.material` resolves, else the
+/// load-time cached [`LoadedScene::base_color`] for the primary
+/// (`loaded.mesh_index`) mesh — preserving [`live_base_color`]'s
+/// fallback exactly — and opaque white `[1, 1, 1, 1]` for every other
+/// mesh. `scene` must be `loaded.scene` (same two-borrow pattern as
+/// [`viewport_mvp`]), and `mesh_index` must be in range (callers
+/// check); out of range defensively yields the primary fallback.
+fn mesh_draw_base_color(
+    scene: &CanonicalScene,
+    loaded: &LoadedScene,
+    mesh_index: usize,
+) -> [f32; 4] {
+    let fallback = if mesh_index == loaded.mesh_index {
+        loaded.base_color
+    } else {
+        [1.0, 1.0, 1.0, 1.0]
+    };
+    scene
+        .meshes
+        .get(mesh_index)
+        .and_then(|mesh| mesh.material)
+        .and_then(|index| scene.materials.get(index))
+        .map_or(fallback, |material| material.base_color_factor)
+}
+
+/// Static union bounds over every mesh node's static world bounds
+/// (plus the legacy orphan-primary entry at identity when the primary
+/// mesh has no node but other mesh nodes exist) — the multi-mesh
+/// generalization of the single-mesh static bounds behind
+/// [`static_mesh_fit_centre`]. `None` when no mesh can be drawn.
+fn static_union_bounds(
+    scene: &CanonicalScene,
+    loaded: &LoadedScene,
+) -> Option<([f32; 3], [f32; 3])> {
+    let mut union: Option<([f32; 3], [f32; 3])> = None;
+    let primary_seen = scene.meshes.get(loaded.mesh_index).is_some()
+        && scene
+            .nodes
+            .iter()
+            .any(|node| node.mesh == Some(loaded.mesh_index));
+    let mut fold = |mesh_index: usize, world: Mat4| {
+        let Some(mesh) = scene.meshes.get(mesh_index) else {
+            return;
+        };
+        let (min, max) = world_bounds(mesh, world);
+        union = Some(match union {
+            None => (min, max),
+            Some((lo, hi)) => (
+                [lo[0].min(min[0]), lo[1].min(min[1]), lo[2].min(min[2])],
+                [hi[0].max(max[0]), hi[1].max(max[1]), hi[2].max(max[2])],
+            ),
+        });
+    };
+    for (node_index, node) in scene.nodes.iter().enumerate() {
+        if let Some(mesh_index) = node.mesh {
+            fold(mesh_index, node_world_matrix(scene, node_index));
+        }
+    }
+    if !primary_seen {
+        fold(loaded.mesh_index, Mat4::IDENTITY);
+    }
+    union
+}
+
+/// Shared multi-mesh draw computation behind [`viewport_mesh_worlds`]
+/// and [`pie_viewport_mesh_draws`]: one entry per node carrying a
+/// mesh (in node order), with the orphan-primary fallback described
+/// on [`static_union_bounds`], fitted by ONE orbit camera over the
+/// union of all entry world bounds. `pose_locals` supply every
+/// entry's world (static locals give the unposed path);
+/// `pie_override` replaces the world of its node with the PIE world
+/// and switches that entry's skin normalization to
+/// `static_locals` (the unposed locals, `Some` only on the PIE path).
+/// `camera_target` is the fit-centre override (`None` = union
+/// midpoint; the PIE path passes `None` by construction, preserving
+/// its ignore-the-frozen-target decision).
+#[allow(clippy::too_many_arguments)]
+fn compute_mesh_draws(
+    scene: &CanonicalScene,
+    loaded: &LoadedScene,
+    pose_locals: &[Mat4],
+    static_locals: Option<&[Mat4]>,
+    pie_override: Option<(usize, Mat4)>,
+    camera_target: Option<[f32; 3]>,
+    yaw: f32,
+    pitch: f32,
+    aspect: f32,
+) -> Vec<MeshDraw> {
+    // (node_index, mesh_index, world) per draw, in node order.
+    let mut entries: Vec<(Option<usize>, usize, Mat4)> = Vec::new();
+    for (node_index, node) in scene.nodes.iter().enumerate() {
+        let Some(mesh_index) = node.mesh else {
+            continue;
+        };
+        if scene.meshes.get(mesh_index).is_none() {
+            continue;
+        }
+        let world = match pie_override {
+            Some((pie_node, pie_world)) if pie_node == node_index => pie_world,
+            _ => world_from_locals(scene, pose_locals, node_index),
+        };
+        entries.push((Some(node_index), mesh_index, world));
+    }
+    if !entries
+        .iter()
+        .any(|(_, mesh_index, _)| *mesh_index == loaded.mesh_index)
+        && let Some(mesh) = scene.meshes.get(loaded.mesh_index)
+    {
+        let _ = mesh;
+        let (node_index, world) = match pie_override {
+            Some((pie_node, pie_world)) => (Some(pie_node), pie_world),
+            None => (None, Mat4::IDENTITY),
+        };
+        entries.push((node_index, loaded.mesh_index, world));
+    }
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    // One fit over the union of every entry's world bounds.
+    let mut union_min = [f32::INFINITY; 3];
+    let mut union_max = [f32::NEG_INFINITY; 3];
+    for (_, mesh_index, world) in &entries {
+        let mesh = &scene.meshes[*mesh_index];
+        let (min, max) = world_bounds(mesh, *world);
+        for axis in 0..3 {
+            union_min[axis] = union_min[axis].min(min[axis]);
+            union_max[axis] = union_max[axis].max(max[axis]);
+        }
+    }
+    let centre = effective_fit_centre(union_min, union_max, camera_target);
+    let fit = orbit_mvp_bounds_centered(union_min, union_max, centre, yaw, pitch, aspect);
+    entries
+        .into_iter()
+        .map(|(node_index, mesh_index, world)| {
+            let mesh = &scene.meshes[mesh_index];
+            let skin = if mesh.has_skinning() {
+                let node_skin = node_index
+                    .and_then(|index| scene.nodes.get(index))
+                    .and_then(|node| node.skin);
+                let skin_data = node_skin.and_then(|index| scene.skins.get(index));
+                skin_data.map(|skin_data| {
+                    let is_pie_entry =
+                        matches!(pie_override, Some((pie_node, _)) if Some(pie_node) == node_index);
+                    if is_pie_entry && let Some(static_locals) = static_locals {
+                        // PIE: normalize by the STATIC world of this
+                        // node (E12 composition), pose from the clip.
+                        let static_world = node_index.map_or(Mat4::IDENTITY, |index| {
+                            world_from_locals(scene, static_locals, index)
+                        });
+                        skin_matrices(scene, skin_data, pose_locals, static_world)
+                    } else {
+                        // Per-node correct: skin_matrices expects the
+                        // world of the node carrying this mesh.
+                        skin_matrices(scene, skin_data, pose_locals, world)
+                    }
+                })
+            } else {
+                None
+            };
+            MeshDraw {
+                mesh_index,
+                node_index,
+                world,
+                mvp: fit * world,
+                skin,
+                base_color: mesh_draw_base_color(scene, loaded, mesh_index),
+            }
+        })
+        .collect()
+}
+
+/// All viewport mesh draws for one frame (multi-mesh slice): one
+/// [`MeshDraw`] per scene node carrying a mesh, in node order, plus
+/// the legacy orphan-primary entry when `loaded.mesh_index` has no
+/// node (identity world, so a hand-built mesh-less-node scene still
+/// draws its primary mesh exactly as [`viewport_mvp`] did).
+///
+/// Each entry's `world` is composed from the posed locals
+/// ([`posed_local_matrices`] at `time` for `clip`, static locals
+/// otherwise) via [`world_from_locals`]; its `skin` resolves the
+/// node's own `NodeData::skin` (`scene.skins[node.skin]`) and is
+/// computed with that node's world when the mesh has skinning data,
+/// else `None` (a node without a stored skin draws its mesh
+/// unskinned — importers always store it; legacy saved scenes
+/// without the field render bind pose, a documented limitation).
+/// `base_color` is live per mesh (see `mesh_draw_base_color`).
+///
+/// Fit: ONE orbit camera over the UNION of all entries' world bounds
+/// (centre = [`effective_fit_centre`]`(union, camera_target)`, scale
+/// from the union extent); per mesh `mvp = fit * world`. With a
+/// single drawn mesh the union is that mesh's bounds, so the result
+/// is bit-identical to the pre-multi-mesh [`viewport_mvp_posed`]
+/// formula (unit-tested against the old formula for Box). There is
+/// no per-mesh camera in v1 (documented limitation).
+///
+/// `scene` must be `loaded.scene` (the usual two-borrow pattern).
+/// `aspect` is width/height and must be positive/finite (as in
+/// [`viewport_mvp`]).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn viewport_mesh_worlds(
+    scene: &CanonicalScene,
+    loaded: &LoadedScene,
+    camera_target: Option<[f32; 3]>,
+    clip: Option<&AnimClip>,
+    time: f32,
+    yaw: f32,
+    pitch: f32,
+    aspect: f32,
+) -> Vec<MeshDraw> {
+    let locals: Vec<Mat4> = match clip {
+        Some(clip) => posed_local_matrices(scene, clip, time),
+        None => scene.nodes.iter().map(node_local_matrix).collect(),
+    };
+    compute_mesh_draws(
+        scene,
+        loaded,
+        &locals,
+        None,
+        None,
+        camera_target,
+        yaw,
+        pitch,
+        aspect,
+    )
+}
+
+/// Deterministic bit-pattern signature of a [`MeshDraw`] batch: the
+/// windowed host's multi-mesh refresh key. Concatenates, per draw in
+/// order, the mesh/node indices, world and MVP column bits, base
+/// colour bits, and skin presence/length/matrix bits — so ANY change
+/// to any drawn mesh's transform, colour, or pose (including a
+/// non-primary mesh node's Inspector edit or animation) changes the
+/// signature, while an unchanged frame reproduces it exactly
+/// (`NaN` components compare by bits, like the other snapshots).
+/// Pure; unit-tested.
+#[must_use]
+pub fn draws_signature(draws: &[MeshDraw]) -> Vec<u32> {
+    fn as_u32(value: usize) -> u32 {
+        u32::try_from(value).unwrap_or(u32::MAX)
+    }
+    let mut signature = Vec::with_capacity(1 + draws.len() * 42);
+    signature.push(as_u32(draws.len()));
+    for draw in draws {
+        signature.push(as_u32(draw.mesh_index));
+        signature.push(match draw.node_index {
+            None => 0,
+            Some(index) => as_u32(index).saturating_add(1),
+        });
+        signature.extend(draw.world.to_cols_array().map(f32::to_bits));
+        signature.extend(draw.mvp.to_cols_array().map(f32::to_bits));
+        signature.extend(draw.base_color.map(f32::to_bits));
+        match &draw.skin {
+            None => signature.push(0),
+            Some(matrices) => {
+                signature.push(1);
+                signature.push(as_u32(matrices.len()));
+                for matrix in matrices {
+                    signature.extend(matrix.to_cols_array().map(f32::to_bits));
+                }
+            }
+        }
+    }
+    signature
+}
+
+/// Converts computed editor draws into borrowed render-crate draws
+/// for [`dabi_render::draw_meshes`] / the offscreen multi-mesh
+/// renderers: mesh references from `scene` (draws whose mesh index
+/// is out of range are skipped defensively; draws built by
+/// [`viewport_mesh_worlds`] always resolve), skin slices borrowed
+/// from `draws` (which must outlive the recording, as every caller
+/// here guarantees by keeping the computed batch in scope).
+#[must_use]
+pub fn render_mesh_draws<'a>(
+    scene: &'a CanonicalScene,
+    draws: &'a [MeshDraw],
+) -> Vec<dabi_render::MeshDraw<'a>> {
+    draws
+        .iter()
+        .filter_map(|draw| {
+            scene
+                .meshes
+                .get(draw.mesh_index)
+                .map(|mesh| dabi_render::MeshDraw {
+                    mesh,
+                    mvp: draw.mvp,
+                    base_color: draw.base_color,
+                    skin: draw.skin.as_deref(),
+                })
+        })
+        .collect()
+}
+
 /// Hierarchy-aware viewport MVP: the mesh-local [`orbit_mvp`] fit
 /// generalized to the mesh node's world transform,
 /// `P * T(0,0,-2.4) * R_yxz(yaw, pitch) * S(fit) * T(-centre) * World`,
@@ -1338,11 +1665,27 @@ pub fn viewport_mvp(
     pitch: f32,
     aspect: f32,
 ) -> Mat4 {
-    let world = find_mesh_node(scene, loaded.mesh_index)
-        .map_or(Mat4::IDENTITY, |node| node_world_matrix(scene, node));
-    let (world_min, world_max) = world_bounds(loaded.viewport_mesh(), world);
-    let centre = effective_fit_centre(world_min, world_max, camera_target);
-    orbit_mvp_bounds_centered(world_min, world_max, centre, yaw, pitch, aspect) * world
+    // Multi-mesh delegation (minimal breakage): the primary mesh's
+    // union-fit MVP. Single-mesh scenes are bit-identical to the
+    // pre-multi formula; multi-mesh scenes now fit the union (see
+    // `viewport_mesh_worlds` docs).
+    let draws = viewport_mesh_worlds(scene, loaded, camera_target, None, 0.0, yaw, pitch, aspect);
+    draws
+        .iter()
+        .find(|draw| draw.mesh_index == loaded.mesh_index)
+        .map_or_else(
+            || {
+                orbit_mvp_bounds_centered(
+                    [0.0; 3],
+                    [0.0; 3],
+                    effective_fit_centre([0.0; 3], [0.0; 3], camera_target),
+                    yaw,
+                    pitch,
+                    aspect,
+                )
+            },
+            |draw| draw.mvp,
+        )
 }
 
 /// Hierarchy-aware viewport MVP with an optional animation pose —
@@ -1375,25 +1718,39 @@ pub fn viewport_mvp_posed(
     pitch: f32,
     aspect: f32,
 ) -> Mat4 {
-    let Some(clip) = clip else {
-        return viewport_mvp(scene, loaded, camera_target, yaw, pitch, aspect);
-    };
-    let locals = posed_local_matrices(scene, clip, time);
-    let world = find_mesh_node(scene, loaded.mesh_index).map_or(Mat4::IDENTITY, |node| {
-        world_from_locals(scene, &locals, node)
-    });
-    let (world_min, world_max) = world_bounds(loaded.viewport_mesh(), world);
-    let centre = effective_fit_centre(world_min, world_max, camera_target);
-    orbit_mvp_bounds_centered(world_min, world_max, centre, yaw, pitch, aspect) * world
+    // Multi-mesh delegation (minimal breakage): the primary mesh's
+    // union-fit posed MVP from `viewport_mesh_worlds`. With
+    // `clip == None` that builder uses the static locals, so the
+    // result equals `viewport_mvp`'s exactly as before; single-mesh
+    // scenes are bit-identical to the pre-multi formula (union of
+    // one), multi-mesh scenes fit the union instead (documented
+    // change; the full batch is `viewport_mesh_worlds`).
+    let draws = viewport_mesh_worlds(scene, loaded, camera_target, clip, time, yaw, pitch, aspect);
+    draws
+        .iter()
+        .find(|draw| draw.mesh_index == loaded.mesh_index)
+        .map_or_else(
+            || {
+                orbit_mvp_bounds_centered(
+                    [0.0; 3],
+                    [0.0; 3],
+                    effective_fit_centre([0.0; 3], [0.0; 3], camera_target),
+                    yaw,
+                    pitch,
+                    aspect,
+                )
+            },
+            |draw| draw.mvp,
+        )
 }
 
-/// The skin the viewport draws `mesh` with, when skinning applies:
-/// `scene.skins[0]` provided the mesh carries skinning data
-/// (`mesh.has_skinning()`), else `None`.
+/// Legacy single-mesh skin helper: `scene.skins[0]` provided the
+/// mesh carries skinning data (`mesh.has_skinning()`), else `None`.
 ///
-/// **v1 limitation (documented):** `NodeData` has no skin reference
-/// field, so the editor cannot yet resolve the skin a mesh node
-/// actually references; it always uses the first skin. That is
+/// **Superseded (multi-mesh slice):** new draw paths resolve each
+/// mesh node's own `NodeData::skin` per node (see
+/// [`viewport_mesh_worlds`]); this first-skin helper remains only for
+/// compatibility callers/tests that hold no node context. It is
 /// exact for single-skin models (Fox has exactly one skin).
 #[must_use]
 pub fn viewport_active_skin<'a>(
@@ -1407,7 +1764,9 @@ pub fn viewport_active_skin<'a>(
     }
 }
 
-/// Skin matrices for the viewport mesh of `loaded`: pose locals from
+/// Legacy single-mesh skin matrices for the viewport mesh of
+/// `loaded` (explicit `skin` argument, first-mesh-node world):
+/// pose locals from
 /// `clip` sampled at `time` ([`posed_local_matrices`]) when a clip is
 /// given, else the scene's static locals; the mesh node's world
 /// matrix from those same locals ([`find_mesh_node`] →
@@ -1646,8 +2005,10 @@ pub fn pie_mesh_world(pie: &PieWorld) -> Mat4 {
 
 /// Viewport MVP for PIE playback with an optional animation pose,
 /// plus skin matrices when the viewport mesh is skinned (`Some`
-/// exactly when [`viewport_active_skin`] applies), with the mesh
-/// node's world overridden by the PIE entity's world:
+/// exactly when the PIE node's stored `node.skin` resolves), with
+/// the mesh node's world overridden by the PIE entity's world.
+/// (This combined doc heads [`pie_viewport_mesh_draws`]; the
+/// single-mesh [`pie_viewport_mvp_posed`] below delegates to it.)
 ///
 /// - `mvp = orbit_fit(world_bounds(mesh, pie_world)) * pie_world`
 ///   (via [`orbit_mvp_bounds`]; fit centre/scale follow the
@@ -1661,9 +2022,9 @@ pub fn pie_mesh_world(pie: &PieWorld) -> Mat4 {
 ///   frozen target (see [`handle_pie_requests`]) so the static
 ///   view re-centres afterwards.
 /// - Skin matrices are
-///   `skin_matrices(scene, skins[0], pose_locals, static_mesh_world)`
-///   whenever the mesh has skinning data and the scene has skins
-///   (see [`viewport_active_skin`]): `pose_locals` are the clip
+///   `skin_matrices(scene, skins[node.skin], pose_locals, static_mesh_world)`
+///   whenever the mesh has skinning data and the node's skin
+///   resolves: `pose_locals` are the clip
 ///   pose at `time` ([`posed_local_matrices`], static locals when
 ///   `clip` is `None`), while the normalization reference is the
 ///   **static** (unposed) mesh-node world
@@ -1685,11 +2046,61 @@ pub fn pie_mesh_world(pie: &PieWorld) -> Mat4 {
 /// Remaining v1 limits: the PIE rigid body is the mesh node only
 /// (one ball proxy from [`build_pie`]; joints keep their clip
 /// pose and are not simulated), the fit uses the unposed mesh
-/// bounds through `pie_world`, and only `skins[0]` is used (see
-/// [`viewport_active_skin`]).
+/// bounds through `pie_world`, and each mesh's skin is its node's
+/// stored `node.skin` (no first-skin fallback).
 ///
 /// `aspect` is width/height and must be positive/finite (as in
 /// [`orbit_mvp`]).
+/// All PIE viewport draws (multi-mesh slice): like
+/// [`viewport_mesh_worlds`], but the PIE mesh node's world is
+/// overridden by the simulated [`PieWorld::pie_mesh_world`] (its
+/// skin, resolved from that node's `NodeData::skin`, is normalized
+/// by the STATIC world of that node — the E12 composition in
+/// [`pie_viewport_mvp_posed`]'s docs — while joint pose locals still
+/// come from `clip`/`time`); every other mesh node keeps its
+/// posed/static world and its own node-resolved skin. The single
+/// orbit fit covers the union of all entries' bounds (the PIE
+/// entry's bounds through `pie_world`) and ignores
+/// [`EditorState::camera_target`] exactly as the single-mesh PIE fit
+/// did. Single-mesh scenes reduce bit-identically to the old
+/// `pie_viewport_mvp_posed` formula (union of one).
+///
+/// `aspect` is width/height and must be positive/finite (as in
+/// [`pie_viewport_mvp_posed`]).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn pie_viewport_mesh_draws(
+    scene: &CanonicalScene,
+    loaded: &LoadedScene,
+    pie: &PieWorld,
+    clip: Option<&AnimClip>,
+    time: f32,
+    yaw: f32,
+    pitch: f32,
+    aspect: f32,
+) -> Vec<MeshDraw> {
+    let static_locals: Vec<Mat4> = scene.nodes.iter().map(node_local_matrix).collect();
+    let pose_locals: Vec<Mat4> = match clip {
+        Some(clip) => posed_local_matrices(scene, clip, time),
+        None => static_locals.clone(),
+    };
+    compute_mesh_draws(
+        scene,
+        loaded,
+        &pose_locals,
+        Some(&static_locals),
+        Some((pie.mesh_node, pie.pie_mesh_world())),
+        None,
+        yaw,
+        pitch,
+        aspect,
+    )
+}
+
+/// Single-mesh PIE viewport MVP + skin matrices (legacy signature):
+/// delegates to [`pie_viewport_mesh_draws`] and returns the primary
+/// mesh's entry. See that function's docs (and the combined PIE
+/// composition docs above it) for the algebra and limits.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn pie_viewport_mvp_posed(
@@ -1702,22 +2113,25 @@ pub fn pie_viewport_mvp_posed(
     pitch: f32,
     aspect: f32,
 ) -> (Mat4, Option<Vec<Mat4>>) {
-    let pie_world = pie.pie_mesh_world();
-    let (world_min, world_max) = world_bounds(loaded.viewport_mesh(), pie_world);
-    let mvp = orbit_mvp_bounds(world_min, world_max, yaw, pitch, aspect) * pie_world;
-    let skin = viewport_active_skin(scene, loaded.viewport_mesh()).map(|skin| {
-        let static_locals: Vec<Mat4> = scene.nodes.iter().map(node_local_matrix).collect();
-        let pose_locals = match clip {
-            Some(clip) => posed_local_matrices(scene, clip, time),
-            None => static_locals.clone(),
-        };
-        let static_mesh_world = find_mesh_node(scene, loaded.mesh_index)
-            .map_or(Mat4::IDENTITY, |node| {
-                world_from_locals(scene, &static_locals, node)
-            });
-        skin_matrices(scene, skin, &pose_locals, static_mesh_world)
-    });
-    (mvp, skin)
+    // Multi-mesh delegation (minimal breakage): the primary mesh's
+    // entry from `pie_viewport_mesh_draws`. Single-mesh scenes are
+    // bit-identical to the pre-multi formula (including the static-
+    // world skin normalization, now keyed on the PIE node's own
+    // `node.skin`); multi-mesh scenes fit the union and draw every
+    // mesh through the batch path in the host.
+    let draws = pie_viewport_mesh_draws(scene, loaded, pie, clip, time, yaw, pitch, aspect);
+    draws
+        .iter()
+        .find(|draw| draw.mesh_index == loaded.mesh_index)
+        .map_or_else(
+            || {
+                (
+                    orbit_mvp_bounds([0.0; 3], [0.0; 3], yaw, pitch, aspect),
+                    None,
+                )
+            },
+            |draw| (draw.mvp, draw.skin.clone()),
+        )
 }
 
 /// Viewport MVP for PIE playback, plus skin matrices when the
@@ -1859,14 +2273,16 @@ pub fn advance_playback(state: &mut EditorState, scene: &CanonicalScene, dt: f32
 
 /// A scene loaded for the editor: the full canonical scene (kept
 /// whole so Hierarchy/Inspector operate on the real node tree, not a
-/// discarded-mesh copy), the index of the first mesh the viewport
-/// draws, and that mesh's resolved base color.
+/// discarded-mesh copy), the primary-mesh index the legacy
+/// single-mesh helpers draw (the multi-mesh viewport draws every
+/// mesh node; see [`viewport_mesh_worlds`]), and that mesh's
+/// resolved base color.
 #[derive(Debug, Clone)]
 pub struct LoadedScene {
     /// The full imported scene (nodes, meshes, materials, …).
     pub scene: CanonicalScene,
-    /// Index into `scene.meshes` of the mesh the viewport renders
-    /// (always `0` from [`load_scene`] / [`load_scene_file`], which
+    /// Index into `scene.meshes` of the primary mesh (always `0`
+    /// from [`load_scene`] / [`load_scene_file`], which
     /// error on mesh-less scenes, so this is a valid index for
     /// values they return).
     pub mesh_index: usize,
@@ -4388,44 +4804,47 @@ fn viewport_nonclear_count(
     queue: &wgpu::Queue,
 ) -> Result<usize, String> {
     let mesh_renderer = dabi_render::OffscreenRenderer::new_from_handles(device, queue);
-    let mesh = loaded.viewport_mesh();
+    // Multi-mesh path (static pose, auto-fit): every mesh node in
+    // one offscreen target. Single-mesh scenes are pixel-identical
+    // to the old single `render_mesh` proof (union fit of one).
+    let draws = viewport_mesh_worlds(
+        &loaded.scene,
+        loaded,
+        None,
+        None,
+        0.0,
+        DEFAULT_YAW,
+        DEFAULT_PITCH,
+        1.0,
+    );
+    let render_draws = render_mesh_draws(&loaded.scene, &draws);
     mesh_renderer
-        .render_mesh(
-            mesh,
-            viewport_mvp(&loaded.scene, loaded, None, DEFAULT_YAW, DEFAULT_PITCH, 1.0),
-            live_base_color(loaded),
-            256,
-            256,
-        )
+        .render_meshes_offscreen(&render_draws, 256, 256)
         .map(|image| image.non_clear_pixel_count([63, 97, 153, 255]))
         .map_err(|error| format!("viewport render: {error}"))
 }
 
 /// Posed-skinned counterpart of [`viewport_nonclear_count`]: when
-/// the viewport mesh is skinned, the scene has a skin
-/// ([`viewport_active_skin`]) and at least one clip, render it at
-/// `t = clip_duration(clip0) * 0.5` with [`viewport_skin_matrices`]
-/// via `render_mesh_skinned` and count non-clear pixels exactly as
+/// any posed draw is skinned (a mesh with skinning data whose node
+/// stores a `skin`) and the scene has at least one clip, render the
+/// whole posed batch at `t = clip_duration(clip0) * 0.5` via
+/// `render_meshes_offscreen` and count non-clear pixels exactly as
 /// [`viewport_nonclear_count`] does. Models without skinned
-/// geometry/skins/clips report `0` (no render attempted) — the
-/// summary field is always printed for format stability.
+/// draws/clips report `0` (no render attempted) — the summary field
+/// is always printed for format stability.
 fn skin_nonclear_count(
     loaded: &LoadedScene,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
 ) -> Result<usize, String> {
-    let mesh = loaded.viewport_mesh();
-    let Some(skin) = viewport_active_skin(&loaded.scene, mesh) else {
-        return Ok(0);
-    };
     let Some(clip) = loaded.scene.animations.first() else {
         return Ok(0);
     };
     let time = clip_duration(clip) * 0.5;
-    let mesh_renderer = dabi_render::OffscreenRenderer::new_from_handles(device, queue);
-    let joint_matrices = viewport_skin_matrices(&loaded.scene, loaded, skin, Some(clip), time);
-    // Auto-fit (`None`), same as `viewport_nonclear_count`.
-    let mvp = viewport_mvp_posed(
+    // Posed multi-mesh draws at half clip 0 (auto-fit, same as
+    // `viewport_nonclear_count`): any skinned draw makes the whole
+    // posed batch the proof; scenes without skinned draws report 0.
+    let draws = viewport_mesh_worlds(
         &loaded.scene,
         loaded,
         None,
@@ -4435,15 +4854,13 @@ fn skin_nonclear_count(
         DEFAULT_PITCH,
         1.0,
     );
+    if !draws.iter().any(|draw| draw.skin.is_some()) {
+        return Ok(0);
+    }
+    let mesh_renderer = dabi_render::OffscreenRenderer::new_from_handles(device, queue);
+    let render_draws = render_mesh_draws(&loaded.scene, &draws);
     mesh_renderer
-        .render_mesh_skinned(
-            mesh,
-            &joint_matrices,
-            mvp,
-            live_base_color(loaded),
-            256,
-            256,
-        )
+        .render_meshes_offscreen(&render_draws, 256, 256)
         .map(|image| image.non_clear_pixel_count([63, 97, 153, 255]))
         .map_err(|error| format!("skin render: {error}"))
 }
@@ -4942,6 +5359,7 @@ mod tests {
             rotation_xyzw,
             scale,
             mesh,
+            skin: None,
             children,
         }
     }
@@ -6847,6 +7265,283 @@ mod tests {
             1.0,
         );
         assert_ne!(posed, static_mvp);
+    }
+
+    /// Two unit-cube meshes on nodes offset ±3 in x (multi-mesh tests).
+    fn two_offset_loaded() -> LoadedScene {
+        let mut mesh_a = cube_mesh_with_bounds([-0.5; 3], [0.5; 3]);
+        mesh_a.name = "a".to_owned();
+        let mut mesh_b = cube_mesh_with_bounds([-0.5; 3], [0.5; 3]);
+        mesh_b.name = "b".to_owned();
+        LoadedScene {
+            scene: CanonicalScene {
+                nodes: vec![
+                    trs_node(
+                        "na",
+                        [-3.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                        [1.0; 3],
+                        Some(0),
+                        vec![],
+                    ),
+                    trs_node(
+                        "nb",
+                        [3.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                        [1.0; 3],
+                        Some(1),
+                        vec![],
+                    ),
+                ],
+                meshes: vec![mesh_a, mesh_b],
+                ..CanonicalScene::default()
+            },
+            mesh_index: 0,
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            source_path: PathBuf::from("two-offset.dabiscene"),
+        }
+    }
+
+    #[test]
+    fn viewport_mesh_worlds_union_fit_frames_both_meshes() {
+        let loaded = two_offset_loaded();
+        let draws = viewport_mesh_worlds(&loaded.scene, &loaded, None, None, 0.0, 0.0, 0.0, 1.0);
+        assert_eq!(draws.len(), 2);
+        assert_eq!(draws[0].mesh_index, 0);
+        assert_eq!(draws[1].mesh_index, 1);
+        assert_eq!(draws[0].node_index, Some(0));
+        assert_eq!(draws[1].node_index, Some(1));
+        for draw in &draws {
+            // Project the mesh-LOCAL centre (mvp already includes
+            // this node's world, which places it at x = ±3).
+            let clip = draw.mvp * dabi_math::Vec4::new(0.0, 0.0, 0.0, 1.0);
+            assert!(clip.w > 0.0, "centre must be in front: {clip:?}");
+            let ndc = clip.truncate() / clip.w;
+            assert!(
+                (-1.0..=1.0).contains(&ndc.x) && (-1.0..=1.0).contains(&ndc.y),
+                "both mesh centres must be framed by the union fit, got {ndc}",
+            );
+        }
+    }
+
+    #[test]
+    fn viewport_mesh_worlds_single_mesh_matches_old_formula_for_box() {
+        let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let draws = viewport_mesh_worlds(
+            &loaded.scene,
+            &loaded,
+            None,
+            None,
+            0.0,
+            DEFAULT_YAW,
+            DEFAULT_PITCH,
+            1.0,
+        );
+        assert_eq!(draws.len(), 1);
+        // Pre-multi-mesh viewport_mvp formula, written out by hand:
+        let world = node_world_matrix(
+            &loaded.scene,
+            find_mesh_node(&loaded.scene, loaded.mesh_index).expect("Box mesh node"),
+        );
+        let (world_min, world_max) = world_bounds(loaded.viewport_mesh(), world);
+        let centre = effective_fit_centre(world_min, world_max, None);
+        let expected = orbit_mvp_bounds_centered(
+            world_min,
+            world_max,
+            centre,
+            DEFAULT_YAW,
+            DEFAULT_PITCH,
+            1.0,
+        ) * world;
+        assert_eq!(draws[0].mvp, expected);
+        assert_eq!(
+            viewport_mvp(
+                &loaded.scene,
+                &loaded,
+                None,
+                DEFAULT_YAW,
+                DEFAULT_PITCH,
+                1.0
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn viewport_mesh_worlds_resolves_skin_per_mesh_node() {
+        // Real Fox: one mesh, node stores skin 0, draw is skinned.
+        let fox = load_scene(&fox_glb_path()).expect("real Fox.glb must load");
+        let fox_node = find_mesh_node(&fox.scene, fox.mesh_index).expect("Fox mesh node");
+        assert_eq!(fox.scene.nodes[fox_node].skin, Some(0));
+        let fox_draws = viewport_mesh_worlds(
+            &fox.scene,
+            &fox,
+            None,
+            None,
+            0.0,
+            DEFAULT_YAW,
+            DEFAULT_PITCH,
+            1.0,
+        );
+        assert_eq!(fox_draws.len(), 1);
+        let fox_skin = fox_draws[0]
+            .skin
+            .as_ref()
+            .expect("Fox draw must be skinned");
+        assert_eq!(fox_skin.len(), fox.scene.skins[0].joints.len());
+
+        // Synthetic two-skin scene: each draw uses ITS node's skin.
+        let identity16 = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let skinned_mesh = |name: &str| {
+            let mut mesh = cube_mesh_with_bounds([-0.5; 3], [0.5; 3]);
+            mesh.name = name.to_owned();
+            mesh.joint_indices = vec![[0, 0, 0, 0]; mesh.positions.len()];
+            mesh.joint_weights = vec![[1.0, 0.0, 0.0, 0.0]; mesh.positions.len()];
+            mesh
+        };
+        let mut node_a = trs_node(
+            "na",
+            [0.0; 3],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0; 3],
+            Some(0),
+            vec![],
+        );
+        node_a.skin = Some(1);
+        let mut node_b = trs_node(
+            "nb",
+            [2.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0; 3],
+            Some(1),
+            vec![],
+        );
+        node_b.skin = Some(0);
+        let loaded = LoadedScene {
+            scene: CanonicalScene {
+                nodes: vec![node_a, node_b],
+                meshes: vec![skinned_mesh("a"), skinned_mesh("b")],
+                skins: vec![
+                    SkinData {
+                        joints: vec![0],
+                        inverse_bind_matrices: vec![identity16],
+                        ..SkinData::default()
+                    },
+                    SkinData {
+                        joints: vec![0, 1],
+                        inverse_bind_matrices: vec![identity16, identity16],
+                        ..SkinData::default()
+                    },
+                ],
+                ..CanonicalScene::default()
+            },
+            mesh_index: 0,
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            source_path: PathBuf::from("two-skins.dabiscene"),
+        };
+        let draws = viewport_mesh_worlds(&loaded.scene, &loaded, None, None, 0.0, 0.0, 0.0, 1.0);
+        assert_eq!(draws.len(), 2);
+        assert_eq!(draws[0].skin.as_ref().expect("draw a skinned").len(), 2);
+        assert_eq!(draws[1].skin.as_ref().expect("draw b skinned").len(), 1);
+    }
+
+    #[test]
+    fn draws_signature_changes_on_second_mesh_node_edit() {
+        let loaded = two_offset_loaded();
+        let make = |loaded: &LoadedScene| {
+            draws_signature(&viewport_mesh_worlds(
+                &loaded.scene,
+                loaded,
+                None,
+                None,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            ))
+        };
+        let before = make(&loaded);
+        assert_eq!(make(&loaded), before, "unchanged scene must keep signature");
+        let mut edited = loaded.clone();
+        edited.scene.nodes[1].translation = [3.5, 0.0, 0.0];
+        assert_ne!(
+            make(&edited),
+            before,
+            "translating the SECOND mesh node must change the signature"
+        );
+    }
+
+    #[test]
+    fn headless_box_animated_multi_mesh_covers_both_boxes() {
+        let loaded = load_scene(&box_animated_glb_path()).expect("real BoxAnimated.glb must load");
+        let gpu = match pollster::block_on(dabi_platform::request_headless_device()) {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                eprintln!("skipping BoxAnimated multi-mesh GPU test (no GPU): {error}");
+                return;
+            }
+        };
+        let renderer = dabi_render::OffscreenRenderer::new_from_handles(gpu.device(), gpu.queue());
+        let draws = viewport_mesh_worlds(
+            &loaded.scene,
+            &loaded,
+            None,
+            None,
+            0.0,
+            DEFAULT_YAW,
+            DEFAULT_PITCH,
+            1.0,
+        );
+        assert_eq!(draws.len(), 2, "BoxAnimated must draw inner + outer");
+        let names: Vec<&str> = draws
+            .iter()
+            .map(|draw| loaded.scene.meshes[draw.mesh_index].name.as_str())
+            .collect();
+        assert_eq!(names, ["inner_box", "outer_box"]);
+
+        let clear_image = renderer
+            .render_mesh(&MeshData::default(), Mat4::IDENTITY, [1.0; 4], 256, 256)
+            .expect("empty render gives the clear pixel");
+        let clear = clear_image.pixel(0, 0).expect("corner pixel");
+
+        let render_draws = render_mesh_draws(&loaded.scene, &draws);
+        let multi = renderer
+            .render_meshes_offscreen(&render_draws, 256, 256)
+            .expect("multi-mesh render")
+            .non_clear_pixel_count(clear);
+
+        // Old single-mesh path (pre-multi formula, first mesh only):
+        let world = node_world_matrix(
+            &loaded.scene,
+            find_mesh_node(&loaded.scene, loaded.mesh_index).expect("inner mesh node"),
+        );
+        let (world_min, world_max) = world_bounds(loaded.viewport_mesh(), world);
+        let old_mvp = orbit_mvp_bounds_centered(
+            world_min,
+            world_max,
+            effective_fit_centre(world_min, world_max, None),
+            DEFAULT_YAW,
+            DEFAULT_PITCH,
+            1.0,
+        ) * world;
+        let single = renderer
+            .render_mesh(
+                loaded.viewport_mesh(),
+                old_mvp,
+                live_base_color(&loaded),
+                256,
+                256,
+            )
+            .expect("single-mesh render")
+            .non_clear_pixel_count(clear);
+        eprintln!("BoxAnimated coverage: multi={multi}, single(inner-only)={single}");
+        assert!(single > 0, "inner-only render must cover pixels");
+        assert!(
+            multi > single,
+            "both boxes must cover more than inner-only ({multi} vs {single})"
+        );
     }
 
     fn scene_with_clip(duration: f32) -> CanonicalScene {

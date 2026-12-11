@@ -18,10 +18,11 @@
 //!   material base color, mirroring the editor's load semantics.
 //! - [`PlaybackState`]: clip selection + play/pause + looping time,
 //!   advanced per frame by [`PlaybackState::advance`].
-//! - [`runtime_mvp`]: hierarchy-aware, posed bounds-fit MVP plus the
-//!   GPU skin matrices (`skins[0]` when the mesh carries skinning,
-//!   the editor's documented v1 first-skin rule: `NodeData` has no
-//!   skin reference yet).
+//! - [`runtime_mesh_draws`]: hierarchy-aware, posed union-fit draws
+//!   for EVERY mesh node (per-mesh MVP/colour, GPU skin matrices
+//!   from that node's stored `NodeData::skin` when the mesh carries
+//!   skinning); [`runtime_mvp`] remains as the primary-mesh
+//!   compatibility wrapper.
 //! - [`run_headless_smoke`]: one static offscreen render plus (for
 //!   skinned/clipped scenes) one posed-skinned render on a real
 //!   headless GPU device, counted against the clear bytes.
@@ -54,7 +55,9 @@
 //! while audio is present the windowed player also busy-repaints
 //! so chunks keep being pushed). Morph-weight evaluation is not
 //! applied (`dabi_anim` samples weights but pose application skips
-//! them). Only the first mesh and first skin are drawn. The windowed
+//! them). Every mesh node is drawn with its own node's skin; a
+//! skinned mesh whose node stores no skin (legacy saved scenes)
+//! renders in bind pose through the plain pipeline. The windowed
 //! path is IMPLEMENTED-UNVERIFIED on desktop: it compiles and shares
 //! the headless-verified pieces, but no GUI window was launched
 //! during development/testing.
@@ -84,8 +87,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use dabi_anim::{
-    clip_duration, find_mesh_node, node_local_matrix, posed_local_matrices, skin_matrices,
-    world_from_locals,
+    clip_duration, node_local_matrix, posed_local_matrices, skin_matrices, world_from_locals,
 };
 use dabi_asset_types::{AnimClip, AudioSource, CanonicalScene, MeshData};
 use dabi_audio::AudioSink;
@@ -685,42 +687,30 @@ fn player_callbacks(
             }
             apply_runtime_input(playback, orbit, input);
             let aspect = aspect_ratio(ctx.width, ctx.height);
-            let (mvp, skin) = runtime_mvp(&loaded.scene, loaded, playback, orbit, aspect);
-            let Some(mesh) = loaded.mesh() else {
+            let draws = runtime_mesh_draws(&loaded.scene, loaded, playback, orbit, aspect);
+            if draws.is_empty() {
                 input.begin_frame();
                 return Err(dabi_platform::PlatformError::SurfaceCreateFailed(
                     "runtime scene mesh missing".to_owned(),
                 ));
-            };
-            let base_color = loaded.base_color;
+            }
+            let render_draws = render_mesh_draws(&loaded.scene, &draws);
             let mut encoder = ctx
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("dabi_runtime encoder"),
                 });
-            let draw_result = match &skin {
-                Some(joint_matrices) => dabi_render::draw_mesh_skinned(
-                    ctx.device,
-                    ctx.queue,
-                    &mut encoder,
-                    ctx.view,
-                    ctx.format,
-                    mesh,
-                    mvp,
-                    base_color,
-                    joint_matrices,
-                ),
-                None => dabi_render::draw_mesh(
-                    ctx.device,
-                    ctx.queue,
-                    &mut encoder,
-                    ctx.view,
-                    ctx.format,
-                    mesh,
-                    mvp,
-                    base_color,
-                ),
-            };
+            // One encoder, one clear (first draw), every mesh node
+            // accumulated in caller order — skinned draws route
+            // through the skinned pipeline inside `draw_meshes`.
+            let draw_result = dabi_render::draw_meshes(
+                ctx.device,
+                ctx.queue,
+                &mut encoder,
+                ctx.view,
+                ctx.format,
+                &render_draws,
+            );
             draw_result.map_err(|error| {
                 dabi_platform::PlatformError::SurfaceCreateFailed(format!("runtime draw: {error}"))
             })?;
@@ -1008,21 +998,175 @@ fn world_bounds(mesh: &MeshData, world: Mat4) -> ([f32; 3], [f32; 3]) {
     ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z])
 }
 
-/// The posed/skinned MVP composition shared by [`runtime_mvp`] and
-/// the headless smoke's static (`clip == None`) render:
+/// One computed runtime draw (multi-mesh slice): the runtime-owned
+/// counterpart of the editor's computed draw — mesh/node indices,
+/// world and union-fit MVP, owned GPU skin matrices (resolved from
+/// the node's stored `skin`), and live per-mesh base colour. Convert
+/// with [`render_mesh_draws`] to borrowed `dabi_render::MeshDraw`s
+/// for [`dabi_render::draw_meshes`] / the offscreen multi-mesh
+/// renderers (the owned skins must outlive the recording).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshDraw {
+    /// Index into the scene's `meshes` drawn by this entry.
+    pub mesh_index: usize,
+    /// Scene node this draw came from (`None` only for the legacy
+    /// orphan-primary-mesh fallback entry at identity world).
+    pub node_index: Option<usize>,
+    /// World matrix of the mesh node (posed or static).
+    pub world: Mat4,
+    /// `fit * world` with the single union orbit fit.
+    pub mvp: Mat4,
+    /// GPU skin matrices from this node's `NodeData::skin` when the
+    /// mesh carries skinning data and the skin resolves, else `None`.
+    pub skin: Option<Vec<Mat4>>,
+    /// Per-mesh base colour (material factor; primary-mesh fallback
+    /// is `loaded.base_color`, white otherwise).
+    pub base_color: [f32; 4],
+}
+
+/// Per-mesh base colour for runtime draws: the mesh material's
+/// factor when it resolves, else `loaded.base_color` for the primary
+/// mesh (preserving the load-time resolution), white otherwise.
+fn mesh_draw_base_color(
+    scene: &CanonicalScene,
+    loaded: &LoadedRuntimeScene,
+    mesh_index: usize,
+) -> [f32; 4] {
+    let fallback = if mesh_index == loaded.mesh_index {
+        loaded.base_color
+    } else {
+        [1.0, 1.0, 1.0, 1.0]
+    };
+    scene
+        .meshes
+        .get(mesh_index)
+        .and_then(|mesh| mesh.material)
+        .and_then(|index| scene.materials.get(index))
+        .map_or(fallback, |material| material.base_color_factor)
+}
+
+/// Converts computed runtime draws into borrowed render-crate draws
+/// (runtime counterpart of the editor's conversion): mesh references
+/// from `scene` (out-of-range mesh indices skipped defensively),
+/// skin slices borrowed from `draws`, which must outlive recording.
+#[must_use]
+pub fn render_mesh_draws<'a>(
+    scene: &'a CanonicalScene,
+    draws: &'a [MeshDraw],
+) -> Vec<dabi_render::MeshDraw<'a>> {
+    draws
+        .iter()
+        .filter_map(|draw| {
+            scene
+                .meshes
+                .get(draw.mesh_index)
+                .map(|mesh| dabi_render::MeshDraw {
+                    mesh,
+                    mvp: draw.mvp,
+                    base_color: draw.base_color,
+                    skin: draw.skin.as_deref(),
+                })
+        })
+        .collect()
+}
+
+/// Posed multi-mesh draws for an explicit clip/time (shared by
+/// [`runtime_mesh_draws`], the compatibility [`runtime_mvp`], and
+/// the headless smoke):
 ///
 /// - pose locals: [`posed_local_matrices`] for `clip` at `time`,
 ///   else the static per-node locals ([`node_local_matrix`]);
-/// - mesh-node world: [`world_from_locals`] over those locals
-///   (identity when no node references `loaded.mesh_index`);
-/// - MVP: the bounds fit ([`orbit_mvp_bounds`]) over the world
-///   bounds of the drawn mesh, times the mesh-node world — so an
-///   animated node stays framed;
-/// - skin matrices: [`skin_matrices`] for `skins[0]` (the
-///   documented v1 first-skin rule) when the drawn mesh carries
-///   skinning data, else `None`. The mesh-node world passed in is
-///   the same posed world the MVP applies, because the skin
-///   matrices are relative to mesh-node space.
+/// - one draw per node carrying a mesh, in node order, its world
+///   from [`world_from_locals`] over those locals — plus the legacy
+///   orphan-primary entry at identity when `loaded.mesh_index` has
+///   no node (so a node-less primary mesh still draws as the old
+///   single-mesh path drew it);
+/// - ONE bounds fit ([`orbit_mvp_bounds`]) over the UNION of all
+///   entries' world bounds, times each entry's world — so animated
+///   nodes stay framed under a single camera;
+/// - skin matrices per entry from that node's stored
+///   `NodeData::skin` via [`skin_matrices`] with that node's world
+///   (the mesh-node space the matrices are relative to) when the
+///   mesh carries skinning data, else `None`.
+fn runtime_mesh_draws_with_pose(
+    scene: &CanonicalScene,
+    loaded: &LoadedRuntimeScene,
+    clip: Option<&AnimClip>,
+    time: f32,
+    orbit: OrbitState,
+    aspect: f32,
+) -> Vec<MeshDraw> {
+    let locals: Vec<Mat4> = match clip {
+        Some(clip) => posed_local_matrices(scene, clip, time),
+        None => scene.nodes.iter().map(node_local_matrix).collect(),
+    };
+    let mut entries: Vec<(Option<usize>, usize, Mat4)> = Vec::new();
+    for (node_index, node) in scene.nodes.iter().enumerate() {
+        let Some(mesh_index) = node.mesh else {
+            continue;
+        };
+        if scene.meshes.get(mesh_index).is_none() {
+            continue;
+        }
+        entries.push((
+            Some(node_index),
+            mesh_index,
+            world_from_locals(scene, &locals, node_index),
+        ));
+    }
+    if !entries
+        .iter()
+        .any(|(_, mesh_index, _)| *mesh_index == loaded.mesh_index)
+        && scene.meshes.get(loaded.mesh_index).is_some()
+    {
+        entries.push((None, loaded.mesh_index, Mat4::IDENTITY));
+    }
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let mut union_min = [f32::INFINITY; 3];
+    let mut union_max = [f32::NEG_INFINITY; 3];
+    for (_, mesh_index, world) in &entries {
+        let (min, max) = world_bounds(&scene.meshes[*mesh_index], *world);
+        for axis in 0..3 {
+            union_min[axis] = union_min[axis].min(min[axis]);
+            union_max[axis] = union_max[axis].max(max[axis]);
+        }
+    }
+    let fit = orbit_mvp_bounds(union_min, union_max, orbit.yaw, orbit.pitch, aspect);
+    entries
+        .into_iter()
+        .map(|(node_index, mesh_index, world)| {
+            let mesh = &scene.meshes[mesh_index];
+            let skin = if mesh.has_skinning() {
+                let node_skin = node_index
+                    .and_then(|index| scene.nodes.get(index))
+                    .and_then(|node| node.skin);
+                node_skin
+                    .and_then(|index| scene.skins.get(index))
+                    .map(|skin_data| skin_matrices(scene, skin_data, &locals, world))
+            } else {
+                None
+            };
+            MeshDraw {
+                mesh_index,
+                node_index,
+                world,
+                mvp: fit * world,
+                skin,
+                base_color: mesh_draw_base_color(scene, loaded, mesh_index),
+            }
+        })
+        .collect()
+}
+
+/// Compatibility single-mesh composition: the primary
+/// (`loaded.mesh_index`) entry of [`runtime_mesh_draws_with_pose`]
+/// as `(mvp, skin)`. Single-mesh scenes are bit-identical to the
+/// pre-multi-mesh formula (union of one); multi-mesh scenes now
+/// return the primary mesh's union-fit MVP and its node-resolved
+/// skin. Empty-draw scenes (no resolvable mesh) fall back to the
+/// zero-bounds fit at identity, as the old `mesh == None` path did.
 fn runtime_mvp_with_pose(
     scene: &CanonicalScene,
     loaded: &LoadedRuntimeScene,
@@ -1031,38 +1175,33 @@ fn runtime_mvp_with_pose(
     orbit: OrbitState,
     aspect: f32,
 ) -> (Mat4, Option<Vec<Mat4>>) {
-    let locals: Vec<Mat4> = match clip {
-        Some(clip) => posed_local_matrices(scene, clip, time),
-        None => scene.nodes.iter().map(node_local_matrix).collect(),
-    };
-    let world = find_mesh_node(scene, loaded.mesh_index).map_or(Mat4::IDENTITY, |node| {
-        world_from_locals(scene, &locals, node)
-    });
-    let mesh = loaded.mesh();
-    let (world_min, world_max) =
-        mesh.map_or(([0.0; 3], [0.0; 3]), |mesh| world_bounds(mesh, world));
-    let mvp = orbit_mvp_bounds(world_min, world_max, orbit.yaw, orbit.pitch, aspect) * world;
-    let skin = match mesh {
-        Some(mesh) if mesh.has_skinning() => scene
-            .skins
-            .first()
-            .map(|skin| skin_matrices(scene, skin, &locals, world)),
-        _ => None,
-    };
-    (mvp, skin)
+    let draws = runtime_mesh_draws_with_pose(scene, loaded, clip, time, orbit, aspect);
+    draws
+        .iter()
+        .find(|draw| draw.mesh_index == loaded.mesh_index)
+        .map_or_else(
+            || {
+                (
+                    orbit_mvp_bounds([0.0; 3], [0.0; 3], orbit.yaw, orbit.pitch, aspect),
+                    None,
+                )
+            },
+            |draw| (draw.mvp, draw.skin.clone()),
+        )
 }
 
-/// Runtime-player MVP plus GPU skin matrices for one frame: the
-/// playback's active clip ([`PlaybackState::active_clip`]) posed
-/// at `playback.time` (static pose when the scene has no clips),
-/// fitted by [`orbit`] over the drawn mesh's world bounds.
+/// Runtime-player MVP plus GPU skin matrices for one frame
+/// (compatibility wrapper): the playback's active clip
+/// ([`PlaybackState::active_clip`]) posed at `playback.time`
+/// (static pose when the scene has no clips), fitted by [`orbit`]
+/// over the union of drawn meshes' world bounds. Delegates to
+/// [`runtime_mesh_draws`] and returns the primary mesh's entry —
+/// prefer that batch API for new code (it draws every mesh).
 ///
 /// `scene` must be `loaded.scene` (the caller passes the same
-/// scene under two borrows); the drawn mesh and its index come
-/// from `loaded`. The returned skin matrices are `Some` only when
-/// the drawn mesh carries skinning data and the scene has a skin
-/// (`skins[0]`, v1 first-skin rule) — draw those frames through
-/// the skinned pipeline and the rest through the plain one.
+/// scene under two borrows). The returned skin matrices are `Some`
+/// only when the primary mesh carries skinning data and its node
+/// stores a resolving `skin`.
 ///
 /// `aspect` is width/height and must be positive/finite (callers
 /// pass `1.0` for square targets or `width/height` for a window).
@@ -1076,6 +1215,31 @@ pub fn runtime_mvp(
 ) -> (Mat4, Option<Vec<Mat4>>) {
     let clip = playback.active_clip(scene);
     runtime_mvp_with_pose(scene, loaded, clip, playback.time, *orbit, aspect)
+}
+
+/// Every runtime-player draw for one frame (multi-mesh): the
+/// playback's active clip ([`PlaybackState::active_clip`]) posed at
+/// `playback.time` (static pose when the scene has no clips), one
+/// entry per mesh node under a single union orbit fit — see
+/// `runtime_mesh_draws_with_pose` for the composition. Convert with
+/// [`render_mesh_draws`] and record through
+/// `dabi_render::draw_meshes` (windowed) or
+/// `OffscreenRenderer::render_meshes_offscreen` (smoke).
+///
+/// `scene` must be `loaded.scene` (the caller passes the same scene
+/// under two borrows). `aspect` is width/height and must be
+/// positive/finite (callers pass `1.0` for square targets or
+/// `width/height` for a window).
+#[must_use]
+pub fn runtime_mesh_draws(
+    scene: &CanonicalScene,
+    loaded: &LoadedRuntimeScene,
+    playback: &PlaybackState,
+    orbit: &OrbitState,
+    aspect: f32,
+) -> Vec<MeshDraw> {
+    let clip = playback.active_clip(scene);
+    runtime_mesh_draws_with_pose(scene, loaded, clip, playback.time, *orbit, aspect)
 }
 
 /// The runtime player's default keyboard map: context `"runtime"`
@@ -1178,14 +1342,14 @@ pub fn apply_runtime_input(state: &mut PlaybackState, orbit: &mut OrbitState, in
 /// (`audio_frames`/`audio_nonzero`, both `0` when the scene has no
 /// audio; the fields are always printed for format stability);
 /// then all-real-GPU work: request a headless device via
-/// `dabi_platform`; render the drawn mesh offscreen at 256x256
-/// through [`dabi_render::OffscreenRenderer::render_mesh`] at the
-/// static pose (no clip) and default orbit, counting pixels
+/// `dabi_platform`; render every mesh node offscreen at 256x256
+/// through [`dabi_render::OffscreenRenderer::render_meshes_offscreen`]
+/// at the static pose (no clip) and default orbit, counting pixels
 /// differing from the clear bytes `[63, 97, 153, 255]` (the sRGB
-/// encoding of `dabi_render`'s clear color); when the mesh is
-/// skinned and the scene has skins + clips, additionally render
-/// it posed-skinned at half of clip 0's duration
-/// (`skin_nonclear`, `0` when not applicable).
+/// encoding of `dabi_render`'s clear color); when any posed draw is
+/// skinned and the scene has clips, additionally render the posed
+/// batch at half of clip 0's duration (`skin_nonclear`, `0` when
+/// not applicable).
 ///
 /// Errors are strings prefixed with the failing stage
 /// (`load model: …`, `audio: …`, `device: …`, `viewport render: …`,
@@ -1221,28 +1385,31 @@ pub fn run_headless_smoke(path: &Path) -> Result<String, String> {
     let renderer = dabi_render::OffscreenRenderer::new(&gpu);
 
     let orbit = OrbitState::default();
-    let mesh = loaded.mesh().ok_or_else(|| "no meshes".to_owned())?;
+    if loaded.mesh().is_none() {
+        return Err("no meshes".to_owned());
+    }
 
-    // Static proof: the clip-less pose at the default orbit.
-    let (static_mvp, _static_skin) =
-        runtime_mvp_with_pose(&loaded.scene, &loaded, None, 0.0, orbit, 1.0);
+    // Static proof: the clip-less pose at the default orbit, every
+    // mesh node in one offscreen target (single-mesh scenes are
+    // pixel-identical to the old single `render_mesh` proof).
+    let static_draws = runtime_mesh_draws_with_pose(&loaded.scene, &loaded, None, 0.0, orbit, 1.0);
+    let static_render_draws = render_mesh_draws(&loaded.scene, &static_draws);
     let viewport_nonclear = renderer
-        .render_mesh(mesh, static_mvp, loaded.base_color, 256, 256)
+        .render_meshes_offscreen(&static_render_draws, 256, 256)
         .map(|image| image.non_clear_pixel_count([63, 97, 153, 255]))
         .map_err(|error| format!("viewport render: {error}"))?;
 
-    // Posed-skinned proof when applicable (0 otherwise).
+    // Posed-skinned proof when applicable (0 otherwise): the whole
+    // posed batch at half clip 0 when any draw is skinned.
     let mut skin_nonclear = 0_usize;
-    if mesh.has_skinning()
-        && !loaded.scene.skins.is_empty()
-        && let Some(clip) = loaded.scene.animations.first()
-    {
+    if let Some(clip) = loaded.scene.animations.first() {
         let time = clip_duration(clip) * 0.5;
-        let (posed_mvp, skin_matrices) =
-            runtime_mvp_with_pose(&loaded.scene, &loaded, Some(clip), time, orbit, 1.0);
-        if let Some(joint_matrices) = skin_matrices.as_ref() {
+        let posed_draws =
+            runtime_mesh_draws_with_pose(&loaded.scene, &loaded, Some(clip), time, orbit, 1.0);
+        if posed_draws.iter().any(|draw| draw.skin.is_some()) {
+            let posed_render_draws = render_mesh_draws(&loaded.scene, &posed_draws);
             skin_nonclear = renderer
-                .render_mesh_skinned(mesh, joint_matrices, posed_mvp, loaded.base_color, 256, 256)
+                .render_meshes_offscreen(&posed_render_draws, 256, 256)
                 .map(|image| image.non_clear_pixel_count([63, 97, 153, 255]))
                 .map_err(|error| format!("skin render: {error}"))?;
         }
@@ -1883,6 +2050,88 @@ mod tests {
             walk_skin, rest_skin,
             "Walk t=0.35 pose must differ from rest"
         );
+    }
+
+    #[test]
+    fn runtime_mesh_draws_box_animated_has_both_meshes() {
+        let loaded =
+            load_scene_any(&box_animated_glb_path()).expect("real BoxAnimated.glb must load");
+        let playback = PlaybackState {
+            playing: false,
+            time: 0.0,
+            clip_index: 0,
+        };
+        let draws = runtime_mesh_draws(
+            &loaded.scene,
+            &loaded,
+            &playback,
+            &OrbitState::default(),
+            1.0,
+        );
+        assert_eq!(draws.len(), 2, "inner_box and outer_box must both draw");
+        let names: Vec<&str> = draws
+            .iter()
+            .map(|draw| loaded.scene.meshes[draw.mesh_index].name.as_str())
+            .collect();
+        assert_eq!(names, ["inner_box", "outer_box"]);
+        assert!(draws.iter().all(|draw| draw.skin.is_none()));
+    }
+
+    #[test]
+    fn runtime_mesh_draws_fox_skin_from_node() {
+        let loaded = load_scene_any(&fox_glb_path()).expect("real Fox.glb must load");
+        let node = loaded
+            .scene
+            .nodes
+            .iter()
+            .find(|node| node.mesh == Some(0))
+            .expect("Fox mesh node");
+        assert_eq!(node.skin, Some(0));
+        let playback = PlaybackState {
+            playing: false,
+            time: 0.0,
+            clip_index: 0,
+        };
+        let draws = runtime_mesh_draws(
+            &loaded.scene,
+            &loaded,
+            &playback,
+            &OrbitState::default(),
+            1.0,
+        );
+        assert_eq!(draws.len(), 1);
+        let skin = draws[0].skin.as_ref().expect("Fox draw must be skinned");
+        assert_eq!(skin.len(), loaded.scene.skins[0].joints.len());
+    }
+
+    #[test]
+    fn runtime_mesh_draws_box_matches_old_single_formula() {
+        let loaded = load_scene_any(&box_glb_path()).expect("real Box.glb must load");
+        let orbit = OrbitState::default();
+        let playback = PlaybackState {
+            playing: false,
+            time: 0.0,
+            clip_index: 0,
+        };
+        let draws = runtime_mesh_draws(&loaded.scene, &loaded, &playback, &orbit, 1.0);
+        assert_eq!(draws.len(), 1);
+        // Pre-multi-mesh runtime_mvp_with_pose formula, by hand:
+        let locals: Vec<Mat4> = loaded.scene.nodes.iter().map(node_local_matrix).collect();
+        let node = loaded
+            .scene
+            .nodes
+            .iter()
+            .position(|node| node.mesh == Some(loaded.mesh_index))
+            .expect("Box mesh node");
+        let world = world_from_locals(&loaded.scene, &locals, node);
+        let mesh = loaded.mesh().expect("Box mesh");
+        let (world_min, world_max) = world_bounds(mesh, world);
+        let expected = orbit_mvp_bounds(world_min, world_max, orbit.yaw, orbit.pitch, 1.0) * world;
+        assert_eq!(draws[0].mvp, expected);
+        // The compatibility wrapper returns the same primary entry.
+        let (compat_mvp, compat_skin) = runtime_mvp(&loaded.scene, &loaded, &playback, &orbit, 1.0);
+        assert_eq!(compat_mvp, expected);
+        assert_eq!(compat_skin, None);
     }
 
     fn count_after(summary: &str, field: &str) -> usize {

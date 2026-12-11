@@ -1584,6 +1584,14 @@ fn skinned_triangle_imports_skin_and_joint_attributes() {
     assert_eq!(mesh.joint_indices, vec![[0, 1, 0, 0]; 3]);
     assert_eq!(mesh.joint_weights, vec![[0.7, 0.3, 0.0, 0.0]; 3]);
     assert!(mesh.has_skinning());
+    // The validated node skin index is stored on the node (not dropped):
+    // the skinned mesh node references skin 0.
+    let skinned_node = scene
+        .nodes
+        .iter()
+        .find(|node| node.mesh == Some(0))
+        .expect("a node must reference the skinned mesh");
+    assert_eq!(skinned_node.skin, Some(0));
     assert!(
         outcome.report.diagnostics.is_empty(),
         "diagnostics: {:?}",

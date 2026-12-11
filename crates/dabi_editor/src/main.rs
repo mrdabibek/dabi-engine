@@ -302,6 +302,14 @@ struct EditorInner {
     /// after a material edit at an unchanged orbit. Set together
     /// with the other snapshots on attempt.
     viewport_last_material_color: Option<[u32; 4]>,
+    /// Multi-mesh draw signature (`dabi_editor::draws_signature`)
+    /// at the last viewport render attempt: covers EVERY drawn mesh
+    /// node's world/MVP/colour/skin bits, so an edit or animation
+    /// touching a non-primary mesh node re-renders even when the
+    /// first-mesh snapshots above are unchanged. Computed from the
+    /// current frame's draws before the gate (v1 cost: pose/skin
+    /// math per frame, accepted/documented). Set on attempt.
+    viewport_last_draws_signature: Option<Vec<u32>>,
     /// Lazily created Luau `ScriptHost` for the Assets-tab Script
     /// panel (see `dabi_editor::execute_script_request`). Owned
     /// **here**, outside `editor` state: `ScriptHost` owns a Lua
@@ -380,6 +388,7 @@ impl EditorInner {
             viewport_last_pie_world: None,
             viewport_last_camera_target: None,
             viewport_last_material_color: None,
+            viewport_last_draws_signature: None,
             script_host: None,
         }
     }
@@ -420,29 +429,34 @@ impl EditorInner {
     /// visibly offset around the frozen centre instead of being
     /// re-centred away (the PIE path still ignores the centre).
     ///
+    /// The multi-mesh signature snapshot
+    /// (`dabi_editor::draws_signature` over
+    /// `dabi_editor::viewport_mesh_worlds`, or
+    /// `dabi_editor::pie_viewport_mesh_draws` while PIE runs) gates
+    /// alongside the others above, so edits/animation on ANY mesh
+    /// node re-render (pose/skin math runs per frame to compute it;
+    /// idle frames skip only the GPU re-render).
+    ///
     /// On change: free the old egui texture id
     /// (`Renderer::free_texture`), render a fresh 640x480 texture via
-    /// `render_mesh_texture` (or `render_skinned_texture` with
-    /// `dabi_editor::viewport_skin_matrices` joint matrices when the
-    /// mesh is skinned and the scene has skins) at `dabi_editor::viewport_mvp_posed`
-    /// (mesh node's posed world matrix from the active clip/time
-    /// snapshot taken here at frame start — pre-UI advance, so the
+    /// `render_meshes_texture` with every computed draw converted by
+    /// `dabi_editor::render_mesh_draws` (first draw clears, the rest
+    /// load — one texture carrying all mesh nodes; clip/time
+    /// snapshot taken here at frame start, pre-UI advance, so the
     /// texture lags the UI transport by one frame). While PIE is
-    /// active the mesh-node world in that MVP is replaced by the
-    /// PIE world's via `dabi_editor::pie_viewport_mvp_posed`,
-    /// using the same clip/time snapshot for the joint pose
-    /// (skin matrices normalized by the static mesh-node world,
-    /// so the PIE rigid motion moves skinned vertices). Register
-    /// the result with
-    /// `register_native_texture(device, view, FilterMode::Linear)`
-    /// (egui-wgpu 0.38, `renderer.rs:870`). Per-change cost: texture
-    /// creation + a submitted mesh draw (pipeline + buffers recreated
-    /// inside `draw_mesh`, no cache in this slice) + sampler/bind-group
-    /// creation — paid once per drag frame, model swap, or transform
-    /// edit, never on idle frames. On render failure the previous
-    /// texture (if any) stays registered and the error is logged to
-    /// stderr; no retry until the orbit, generation, transform, or
-    /// fit-centre snapshot changes again.
+    /// active the PIE mesh node's world is replaced by the PIE
+    /// world's (skin normalized by its static world, so the PIE
+    /// rigid motion moves skinned vertices). Register the result
+    /// with `register_native_texture(device, view,
+    /// FilterMode::Linear)` (egui-wgpu 0.38, `renderer.rs:870`).
+    /// Per-change cost: texture creation + a submitted multi-mesh
+    /// draw (pipeline + buffers recreated per draw inside
+    /// `dabi_render::draw_meshes`, no cache in this slice) +
+    /// sampler/bind-group creation — paid once per drag frame,
+    /// model swap, or transform edit, never on idle frames. On
+    /// render failure the previous texture (if any) stays registered
+    /// and the error is logged to stderr; no retry until a snapshot
+    /// changes again.
     // 640/480 are exact in f32 (far below 2^24).
     // Long on purpose: snapshot gate + PIE/posed/skinned render
     // branching read top-to-bottom in one place (same precedent as
@@ -505,6 +519,49 @@ impl EditorInner {
             Some(current) => self.viewport_last_material_color == Some(current),
             None => false,
         };
+        // Multi-mesh draws for this frame (frame-start snapshot:
+        // clip/time from the previous frame's UI advance, so the
+        // posed texture lags the transport by one frame, as before).
+        // Computed BEFORE the gate so its signature can gate the
+        // refresh — v1 cost accepted (pose/skin math per frame);
+        // idle frames then skip only the GPU texture re-render.
+        // PIE active: the PIE mesh node's world comes from the
+        // simulated ECS entity (skin normalized by its static world
+        // so the PIE rigid motion moves skinned vertices — see
+        // `dabi_editor::pie_viewport_mesh_draws`); other mesh nodes
+        // keep their posed/static worlds. The PIE path ignores the
+        // frozen fit centre exactly as the single-mesh path did.
+        let aspect = VIEWPORT_WIDTH as f32 / VIEWPORT_HEIGHT as f32;
+        let computed_draws = self.document.loaded.as_ref().map(|loaded| {
+            let clip = dabi_editor::active_clip(&loaded.scene, &self.editor);
+            match (&self.pie, self.editor.pie_active) {
+                (Some(pie), true) => dabi_editor::pie_viewport_mesh_draws(
+                    &loaded.scene,
+                    loaded,
+                    pie,
+                    clip,
+                    self.editor.playback.time,
+                    self.editor.yaw,
+                    self.editor.pitch,
+                    aspect,
+                ),
+                _ => dabi_editor::viewport_mesh_worlds(
+                    &loaded.scene,
+                    loaded,
+                    self.editor.camera_target,
+                    clip,
+                    self.editor.playback.time,
+                    self.editor.yaw,
+                    self.editor.pitch,
+                    aspect,
+                ),
+            }
+        });
+        let draws_signature = computed_draws.as_deref().map(dabi_editor::draws_signature);
+        let draws_unchanged = matches!(
+            (self.viewport_last_draws_signature.as_deref(), draws_signature.as_deref()),
+            (Some(last), Some(current)) if last == current
+        );
         if self.viewport_last_bits == Some(bits)
             && self.viewport_last_generation == Some(generation)
             && self.viewport_last_playback == Some(playback)
@@ -512,6 +569,7 @@ impl EditorInner {
             && pie_unchanged
             && camera_target_unchanged
             && material_color_unchanged
+            && draws_unchanged
         {
             return;
         }
@@ -524,114 +582,24 @@ impl EditorInner {
         self.viewport_last_pie_world = pie_world;
         self.viewport_last_camera_target = Some(camera_target);
         self.viewport_last_material_color = material_color;
+        self.viewport_last_draws_signature = draws_signature;
         if let Some((translation, world_cols)) = snapshot {
             self.viewport_last_translation = Some(translation);
             self.viewport_last_world = Some(world_cols);
         }
         // Scoped immutable borrows produce an owned texture; the
-        // &mut registration below happens after they end.
+        // &mut registration below happens after they end. Per-mesh
+        // live colours and skins are already in `computed_draws`, so
+        // Inspector material/transform edits (any mesh node) show on
+        // this refresh without a model reload.
         let rendered = {
-            let (Some(loaded), Some(mesh_renderer)) = (&self.document.loaded, &self.mesh_renderer)
+            let (Some(loaded), Some(mesh_renderer), Some(draws)) =
+                (&self.document.loaded, &self.mesh_renderer, &computed_draws)
             else {
                 return;
             };
-            let mesh = loaded.viewport_mesh();
-            // Live-derived draw color (E15): re-derived from
-            // `scene.materials[mesh.material]` every refresh, with
-            // the load-time cached `loaded.base_color` only as the
-            // no-material fallback — so Inspector material edits
-            // show without a model reload.
-            let base_color = dabi_editor::live_base_color(loaded);
-            // Frame-start snapshot (this refresh runs before the UI
-            // pass): the posed texture therefore applies the clip/
-            // time from the previous frame's UI advance (1-frame lag).
-            let clip = dabi_editor::active_clip(&loaded.scene, &self.editor);
-            // PIE active: the mesh world comes from the simulated
-            // ECS entity instead of the scene hierarchy (joint
-            // pose from the same clip/time snapshot, skin
-            // normalized by the static mesh-node world so the PIE
-            // rigid motion moves skinned vertices — see
-            // `dabi_editor::pie_viewport_mvp_posed`). The PIE
-            // snapshot in the refresh condition above is what
-            // re-renders as the body moves.
-            let pie_render = match (&self.pie, self.editor.pie_active) {
-                (Some(pie), true) => Some(dabi_editor::pie_viewport_mvp_posed(
-                    &loaded.scene,
-                    loaded,
-                    pie,
-                    clip,
-                    self.editor.playback.time,
-                    self.editor.yaw,
-                    self.editor.pitch,
-                    VIEWPORT_WIDTH as f32 / VIEWPORT_HEIGHT as f32,
-                )),
-                _ => None,
-            };
-            match pie_render {
-                Some((mvp, Some(joint_matrices))) => mesh_renderer.render_skinned_texture(
-                    mesh,
-                    &joint_matrices,
-                    mvp,
-                    base_color,
-                    VIEWPORT_WIDTH,
-                    VIEWPORT_HEIGHT,
-                ),
-                Some((mvp, None)) => mesh_renderer.render_mesh_texture(
-                    mesh,
-                    mvp,
-                    base_color,
-                    VIEWPORT_WIDTH,
-                    VIEWPORT_HEIGHT,
-                ),
-                None => {
-                    // Static/posed path uses the frozen fit centre
-                    // when set (auto-fit midpoint when `None`); the
-                    // PIE branch above deliberately ignores it.
-                    let mvp = dabi_editor::viewport_mvp_posed(
-                        &loaded.scene,
-                        loaded,
-                        self.editor.camera_target,
-                        clip,
-                        self.editor.playback.time,
-                        self.editor.yaw,
-                        self.editor.pitch,
-                        VIEWPORT_WIDTH as f32 / VIEWPORT_HEIGHT as f32,
-                    );
-                    // Skinned meshes take the GPU-skinning path:
-                    // joint matrices from the same pose locals/
-                    // clip/time as the MVP above (mesh-node-space
-                    // relative), uploaded per refresh — the playback
-                    // snapshot in the refresh condition above already
-                    // re-renders when the pose changes. Non-skinned
-                    // meshes keep the plain path.
-                    match dabi_editor::viewport_active_skin(&loaded.scene, mesh) {
-                        Some(skin) => {
-                            let joint_matrices = dabi_editor::viewport_skin_matrices(
-                                &loaded.scene,
-                                loaded,
-                                skin,
-                                clip,
-                                self.editor.playback.time,
-                            );
-                            mesh_renderer.render_skinned_texture(
-                                mesh,
-                                &joint_matrices,
-                                mvp,
-                                base_color,
-                                VIEWPORT_WIDTH,
-                                VIEWPORT_HEIGHT,
-                            )
-                        }
-                        None => mesh_renderer.render_mesh_texture(
-                            mesh,
-                            mvp,
-                            base_color,
-                            VIEWPORT_WIDTH,
-                            VIEWPORT_HEIGHT,
-                        ),
-                    }
-                }
-            }
+            let render_draws = dabi_editor::render_mesh_draws(&loaded.scene, draws);
+            mesh_renderer.render_meshes_texture(&render_draws, VIEWPORT_WIDTH, VIEWPORT_HEIGHT)
         };
         match rendered {
             Ok(texture) => {
