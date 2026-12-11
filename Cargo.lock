@@ -130,6 +130,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "asset_gallery"
+version = "0.1.0"
+dependencies = [
+ "dabi_asset_types",
+ "dabi_import",
+ "dabi_math",
+ "dabi_platform",
+ "dabi_render",
+ "pollster",
+]
+
+[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

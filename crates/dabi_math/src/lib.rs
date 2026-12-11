@@ -45,7 +45,7 @@
 
 /// Re-exported `glam` 3D vector (also the 2D case via `z = 0`). See the crate
 /// docs for the coordinate convention.
-pub use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
+pub use glam::{EulerRot, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 
 /// Clamps `x` to the range `[0.0, 1.0]`.
 #[inline]

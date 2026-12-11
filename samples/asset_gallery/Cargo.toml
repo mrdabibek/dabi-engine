@@ -1,0 +1,19 @@
+[package]
+name = "asset_gallery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine sample (Tier 6 app): GLB import -> offscreen render"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_platform = { path = "../../crates/dabi_platform" }
+dabi_asset_types = { path = "../../crates/dabi_asset_types" }
+dabi_import = { path = "../../crates/dabi_import" }
+dabi_render = { path = "../../crates/dabi_render" }
+dabi_math = { path = "../../crates/dabi_math" }
+pollster.workspace = true

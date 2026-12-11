@@ -11,6 +11,7 @@ members = [
     "crates/dabi_scene_types",
     "crates/dabi_render",
     "crates/dabi_scene",
+    "samples/asset_gallery",
 ]
 
 [workspace.package]

@@ -57,12 +57,14 @@ Built by 4 parallel agents with disjoint ownership, integrated and re-verified b
 | ADR-0004, golden protocol, adapter-matrix v1 | VERIFIED (delivered) | adapter-matrix updated with render evidence at integration |
 | Workspace gate (150 tests total) | VERIFIED | fmt/clippy -D warnings/test/check --locked all pass (lead run 2026-12-11) |
 
-Remaining Phase 1 gate: rendered IMPORTED mesh (end-to-end GLB→render via a
-Tier-6 samples binary — synthetic-mesh render is verified, GLB→pixels is next),
-windowed viewport drawing a mesh, shader-error fallback (magenta policy), resize
-runtime test, automated golden comparison.
+Remaining Phase 1 gate: windowed viewport drawing a mesh, shader-error fallback
+(magenta policy), resize runtime test, automated golden comparison test.
+DONE since last revision: imported-GLB end-to-end render via `samples/asset_gallery`
+(Box.glb → 3 red lambert face shades on PPM, 52549 non-clear px, RTX 3070/Vulkan,
+lead-verified; golden #2 `fixtures/golden/box_headless_256.ppm`).
 
 ## Next action
 
-Samples binary (`asset_gallery`): Box.glb → import → bounds-fit MVP → offscreen
-render → PPM evidence. Then windowed mesh viewport in the samples app.
+Windowed mesh viewport: surface render path in `dabi_render` + `asset_gallery
+--window` mode (compiles; runtime on user desktop stays IMPLEMENTED-UNVERIFIED
+unless user confirms visually). Then Phase 2: FBX/OBJ importers + texture cook.
