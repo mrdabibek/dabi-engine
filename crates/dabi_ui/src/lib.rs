@@ -10,10 +10,13 @@
 //!
 //! Slice-2 scope, honestly: layout + shaping + atlas + offscreen
 //! pixels, plus pointer hit-testing, button press/click events, and
-//! keyboard focus over buttons (see [`UiState`], [`hit_test`]).
-//! Still deferred: text input / IME, localization, themes, and
-//! virtualized lists. Pointer input is left-button only in v1 and
-//! focus is buttons-only (see [`PointerEvent`] / [`UiKey`]).
+//! keyboard focus over buttons and text inputs (see [`UiState`],
+//! [`hit_test`], [`apply_key_to_tree`]).
+//! Text input is end-cursor only in v1: no caret movement keys, no
+//! selection, no IME/composition (still deferred per ADR-0012 §6).
+//! Still deferred: IME, localization, themes, and virtualized lists.
+//! Pointer input is left-button only in v1 (see [`PointerEvent`] /
+//! [`UiKey`]).
 //!
 //! Performance (v1, documented): the free functions
 //! ([`compute_layout`], [`prepare_draws`], [`render_to_image`]) create
@@ -56,6 +59,31 @@ pub const BUTTON_FOCUS_OUTLINE_COLOR: [f32; 4] = [0.4, 0.6, 1.0, 1.0];
 /// Focus outline thickness in px, drawn *inside* the button rect
 /// edges (after the background, before the label glyphs).
 pub const BUTTON_FOCUS_OUTLINE_THICKNESS: f32 = 2.0;
+
+/// Font size (px) used to measure/draw `TextInput` text in v1
+/// (`Element::TextInput` carries no font size of its own; mirrors
+/// [`BUTTON_FONT_SIZE`]).
+pub const TEXT_INPUT_FONT_SIZE: f32 = 16.0;
+
+/// Base `TextInput` background color (linear RGBA sprite-tint
+/// space), drawn as a [`UiDraw::SolidRect`] behind the text.
+/// Focus only adds the accent outline (same color/thickness as
+/// buttons — see [`BUTTON_FOCUS_OUTLINE_COLOR`]).
+pub const TEXT_INPUT_BG_COLOR: [f32; 4] = [0.15, 0.15, 0.18, 1.0];
+
+/// Color of a `TextInput`'s value glyphs (linear RGBA).
+pub const TEXT_INPUT_TEXT_COLOR: [f32; 4] = [0.9, 0.9, 0.9, 1.0];
+
+/// Color of a `TextInput`'s placeholder glyphs, shown only while
+/// the value is empty (linear RGBA; dimmer than the value color).
+pub const TEXT_INPUT_PLACEHOLDER_COLOR: [f32; 4] = [0.5, 0.5, 0.55, 1.0];
+
+/// Color of the focused `TextInput` caret (linear RGBA).
+pub const TEXT_INPUT_CARET_COLOR: [f32; 4] = [0.9, 0.9, 0.9, 1.0];
+
+/// Caret width in px for a focused `TextInput`. Caret height is
+/// one line (`TEXT_INPUT_FONT_SIZE * 1.25`).
+pub const TEXT_INPUT_CARET_WIDTH: f32 = 2.0;
 
 /// Line-height factor for shaped text: `line_height = font_size * 1.25`
 /// (the probe's 24px/30px metrics ratio).
@@ -155,6 +183,13 @@ pub enum ElementKind {
         /// Opaque caller id of the button element.
         id: u32,
     },
+    /// `Element::TextInput`, carrying the input's opaque `id` so
+    /// focus/key handling can resolve an edit target from a
+    /// [`ComputedLayout`] alone.
+    TextInput {
+        /// Opaque caller id of the text-input element.
+        id: u32,
+    },
 }
 
 /// One node of the retained UI tree.
@@ -202,6 +237,35 @@ pub enum Element {
         /// Opaque caller id surfaced in [`UiEvent::Clicked`].
         id: u32,
     },
+    /// A single-line text input: a solid background
+    /// ([`TEXT_INPUT_BG_COLOR`], plus the button focus outline
+    /// while focused) with its `value` glyphs drawn in
+    /// [`TEXT_INPUT_TEXT_COLOR`] at [`TEXT_INPUT_FONT_SIZE`] — or,
+    /// while `value` is empty, its `placeholder` in
+    /// [`TEXT_INPUT_PLACEHOLDER_COLOR`]. A focused input draws an
+    /// end-of-text caret ([`TEXT_INPUT_CARET_COLOR`]).
+    ///
+    /// Editing is end-cursor only in v1 (documented): characters
+    /// append at the end, `Backspace` pops the last character, and
+    /// there are no caret-movement/selection keys and no IME or
+    /// composition (deferred per ADR-0012 §6). Edits flow through
+    /// [`apply_key_to_tree`], which mutates `value` in the tree
+    /// (the tree — not [`UiState`] — owns the text) and emits
+    /// [`UiEvent::TextChanged`] / [`UiEvent::TextSubmitted`].
+    TextInput {
+        /// Layout style of this text input.
+        style: LayoutStyle,
+        /// Opaque caller id surfaced in the text events.
+        id: u32,
+        /// Current editable text (mutated by [`apply_key_to_tree`]).
+        value: String,
+        /// Hint text shown while `value` is empty. Also drives the
+        /// auto width when `style.width` is `None` (see
+        /// `compute_layout` docs): measured width is the wider of
+        /// `value` and `placeholder`, so an empty input with a
+        /// placeholder still has a visible, clickable rect.
+        placeholder: String,
+    },
 }
 
 impl Element {
@@ -212,7 +276,8 @@ impl Element {
             Self::Container { style, .. }
             | Self::Text { style, .. }
             | Self::Image { style, .. }
-            | Self::Button { style, .. } => style,
+            | Self::Button { style, .. }
+            | Self::TextInput { style, .. } => style,
         }
     }
 
@@ -224,6 +289,7 @@ impl Element {
             Self::Text { .. } => ElementKind::Text,
             Self::Image { .. } => ElementKind::Image,
             Self::Button { id, .. } => ElementKind::Button { id: *id },
+            Self::TextInput { id, .. } => ElementKind::TextInput { id: *id },
         }
     }
 }
@@ -290,6 +356,26 @@ impl ComputedRect {
             _ => None,
         }
     }
+
+    /// The `TextInput` id of this rect, or `None` for
+    /// non-text-input rects.
+    #[must_use]
+    pub fn text_input_id(&self) -> Option<u32> {
+        match self.kind {
+            ElementKind::TextInput { id } => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Whether this rect takes keyboard focus (`Button` and
+    /// `TextInput` kinds; Tab order is pre-order among these).
+    #[must_use]
+    pub fn is_focusable(&self) -> bool {
+        matches!(
+            self.kind,
+            ElementKind::Button { .. } | ElementKind::TextInput { .. }
+        )
+    }
 }
 
 /// A pointer event in UI pixels (root-relative, Y down). Left button
@@ -320,26 +406,39 @@ pub enum PointerEvent {
     },
 }
 
-/// A keyboard key relevant to UI focus/activation (v1 set only).
-/// Text input / IME keys are deferred, not modelled here.
+/// A keyboard key relevant to UI focus/activation/editing (v1 set
+/// only). IME/composition keys are deferred, not modelled here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiKey {
-    /// Move focus to the next button (wrapping).
+    /// Move focus to the next focusable rect (button or text
+    /// input), wrapping.
     Tab,
-    /// Move focus to the previous button (wrapping).
+    /// Move focus to the previous focusable rect, wrapping.
     ShiftTab,
-    /// Activate the focused button.
+    /// Activate the focused button, or submit the focused text
+    /// input (see [`apply_key_to_tree`]).
     Enter,
-    /// Activate the focused button. V1 simplification: activation
-    /// happens directly on this key event (no key-up semantics).
+    /// Activate the focused button — unless a text input is
+    /// focused, in which case it edits as `Char(' ')` (text-input
+    /// precedence; see [`apply_key_to_tree`]). V1 simplification:
+    /// activation happens directly on this key event (no key-up
+    /// semantics).
     Space,
     /// Clear focus and any pressed-button state.
     Escape,
+    /// A character key. Appends to the focused text input in
+    /// [`apply_key_to_tree`] when `!c.is_control()`; control
+    /// characters are ignored there. No-op without a text input.
+    Char(char),
+    /// Delete the last character of the focused text input (the
+    /// cursor is always at the end in v1). No-op without a text
+    /// input, and no event when the value is already empty.
+    Backspace,
 }
 
-/// An event emitted by [`UiState`] interaction handling. `Clicked`
-/// is the only event kind in v1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// An event emitted by interaction handling ([`UiState`] /
+/// [`apply_key_to_tree`] / [`UiRenderer`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiEvent {
     /// The button with this opaque id was clicked (pointer
     /// press-in/release-in on the same button, or Enter/Space
@@ -347,6 +446,24 @@ pub enum UiEvent {
     Clicked {
         /// Opaque id of the clicked `Element::Button`.
         id: u32,
+    },
+    /// The text input with this opaque id changed value (a
+    /// character was appended or the last character popped). The
+    /// tree element already holds `value`; this event mirrors it
+    /// for the caller's convenience.
+    TextChanged {
+        /// Opaque id of the edited `Element::TextInput`.
+        id: u32,
+        /// The input's new full value after the edit.
+        value: String,
+    },
+    /// Enter was pressed in the focused text input. The value is
+    /// unchanged; single-line inputs do not insert a newline.
+    TextSubmitted {
+        /// Opaque id of the submitted `Element::TextInput`.
+        id: u32,
+        /// The input's value at submission.
+        value: String,
     },
 }
 
@@ -359,8 +476,8 @@ pub enum UiEvent {
 pub struct UiState {
     /// Pre-order rect index under the pointer, if any.
     pub hovered: Option<usize>,
-    /// Pre-order rect index holding keyboard focus (buttons only
-    /// in v1), if any.
+    /// Pre-order rect index holding keyboard focus (buttons and
+    /// text inputs in v1), if any.
     pub focused: Option<usize>,
     /// Opaque id of the button currently pressed, if any.
     pub pressed_button: Option<u32>,
@@ -397,8 +514,11 @@ impl UiState {
     /// - `Moved`: `hovered = hit_test(..)`; pressed unchanged.
     /// - `Pressed`: `hovered = hit_test(..)`; pressing a `Button`
     ///   sets `pressed_button` to its id **and** focuses its rect
-    ///   (click focuses, documented); pressing anywhere else
-    ///   clears `pressed_button` (a new press supersedes).
+    ///   (click focuses, documented); pressing a `TextInput`
+    ///   focuses its rect with `pressed_button = None` (text
+    ///   inputs focus but never press); pressing anywhere else
+    ///   clears `pressed_button` (a new press supersedes) and
+    ///   leaves focus unchanged.
     /// - `Released`: `hovered = hit_test(..)`; if a button was
     ///   pressed and the release hits a `Button` with the **same**
     ///   id, emits [`UiEvent::Clicked`]; `pressed_button` is
@@ -412,17 +532,16 @@ impl UiState {
             PointerEvent::Pressed { x, y } => {
                 let hit = hit_test(layout, x, y);
                 self.hovered = hit;
-                let pressed = hit
-                    .and_then(|index| layout.rects.get(index))
-                    .and_then(ComputedRect::button_id);
-                match pressed {
-                    Some(id) => {
-                        self.pressed_button = Some(id);
-                        self.focused = hit;
-                    }
-                    None => {
-                        self.pressed_button = None;
-                    }
+                let hit_rect = hit.and_then(|index| layout.rects.get(index));
+                if hit_rect.is_some_and(|rect| rect.text_input_id().is_some()) {
+                    // Text inputs focus on press but never press.
+                    self.focused = hit;
+                    self.pressed_button = None;
+                } else if let Some(id) = hit_rect.and_then(ComputedRect::button_id) {
+                    self.pressed_button = Some(id);
+                    self.focused = hit;
+                } else {
+                    self.pressed_button = None;
                 }
                 None
             }
@@ -447,14 +566,21 @@ impl UiState {
     /// pressed state and returning [`UiEvent::Clicked`] when
     /// Enter/Space activates the focused button.
     ///
-    /// Semantics (v1, focus = buttons only):
-    /// - `Tab` / `ShiftTab`: focus the next / previous `Button`
-    ///   rect in pre-order, wrapping; from `None` (or a stale /
-    ///   non-button focus) `Tab` takes the first button and
-    ///   `ShiftTab` the last. With no buttons, focus becomes `None`.
+    /// This tree-less handler owns no element values, so text
+    /// editing keys need [`apply_key_to_tree`] instead:
+    ///
+    /// - `Tab` / `ShiftTab`: focus the next / previous focusable
+    ///   rect (button or text input) in pre-order, wrapping; from
+    ///   `None` (or a stale / non-focusable focus) `Tab` takes the
+    ///   first focusable and `ShiftTab` the last. With no
+    ///   focusables, focus becomes `None`.
     /// - `Enter` / `Space`: if the focused rect is a `Button`,
     ///   emits `Clicked` with its id (Space acts on the key event
-    ///   directly — no key-up modelling in v1).
+    ///   directly — no key-up modelling in v1). On a focused text
+    ///   input both return `None` here (no tree to read/submit);
+    ///   [`apply_key_to_tree`] gives them their editing meaning.
+    /// - `Char` / `Backspace`: always `None` here (no tree to
+    ///   edit); use [`apply_key_to_tree`].
     /// - `Escape`: clears `focused` and `pressed_button`.
     pub fn handle_key(&mut self, layout: &ComputedLayout, key: UiKey) -> Option<UiEvent> {
         match key {
@@ -463,35 +589,126 @@ impl UiState {
                 self.pressed_button = None;
                 None
             }
+            UiKey::Char(_) | UiKey::Backspace => None,
             UiKey::Enter | UiKey::Space => self
                 .focused
                 .and_then(|index| layout.rects.get(index))
                 .and_then(ComputedRect::button_id)
                 .map(|id| UiEvent::Clicked { id }),
             UiKey::Tab | UiKey::ShiftTab => {
-                let buttons: Vec<usize> = layout
+                let focusables: Vec<usize> = layout
                     .rects
                     .iter()
                     .enumerate()
-                    .filter_map(|(index, rect)| rect.button_id().map(|_| index))
+                    .filter_map(|(index, rect)| rect.is_focusable().then_some(index))
                     .collect();
-                if buttons.is_empty() {
+                if focusables.is_empty() {
                     self.focused = None;
                     return None;
                 }
                 let forward = key == UiKey::Tab;
                 let current = self
                     .focused
-                    .and_then(|focus| buttons.iter().position(|&button| button == focus));
+                    .and_then(|focus| focusables.iter().position(|&item| item == focus));
                 self.focused = Some(match current {
-                    Some(position) if forward => buttons[(position + 1) % buttons.len()],
-                    Some(position) => buttons[(position + buttons.len() - 1) % buttons.len()],
-                    None if forward => buttons[0],
-                    None => buttons[buttons.len() - 1],
+                    Some(position) if forward => focusables[(position + 1) % focusables.len()],
+                    Some(position) => {
+                        focusables[(position + focusables.len() - 1) % focusables.len()]
+                    }
+                    None if forward => focusables[0],
+                    None => focusables[focusables.len() - 1],
                 });
                 None
             }
         }
+    }
+}
+
+/// Finds the `value` of the first `Element::TextInput` with `id`
+/// in pre-order, if any. Duplicate ids resolve to the first match
+/// (documented; ids are caller-owned opaque values).
+fn find_text_input_mut(element: &mut Element, id: u32) -> Option<&mut String> {
+    match element {
+        Element::TextInput {
+            id: element_id,
+            value,
+            ..
+        } if *element_id == id => Some(value),
+        Element::Container { children, .. } => children
+            .iter_mut()
+            .find_map(|child| find_text_input_mut(child, id)),
+        _ => None,
+    }
+}
+
+/// Applies a keyboard key to `state` **and** the retained tree
+/// `root` (the tree owns text values; [`UiState`] does not), and
+/// returns the resulting [`UiEvent`], if any.
+///
+/// Focus precedence (documented): when the focused rect is a
+/// `TextInput`, editing keys take the text path — `Char(c)` with
+/// `!c.is_control()` appends `c` at the end (the cursor is always
+/// at the end in v1; there are no caret-movement keys),
+/// `Backspace` pops the last character, `Space` appends `' '`
+/// (it does **not** activate a button), and `Enter` emits
+/// [`UiEvent::TextSubmitted`] with the unchanged value.
+/// `Tab`/`ShiftTab`/`Escape` keep their usual focus semantics.
+/// In every other case (focused button, no focus, stale focus)
+/// the key delegates to [`UiState::handle_key`], so `Space`/
+/// `Enter` still click a focused button and `Char`/`Backspace`
+/// are no-ops there.
+///
+/// A focused text-input id that no longer exists in `root` (stale
+/// focus after a tree change) yields `None` for editing keys —
+/// never a panic — and leaves the tree untouched.
+pub fn apply_key_to_tree(
+    state: &mut UiState,
+    root: &mut Element,
+    layout: &ComputedLayout,
+    key: UiKey,
+) -> Option<UiEvent> {
+    let focused_text_input = state
+        .focused
+        .and_then(|index| layout.rects.get(index))
+        .and_then(ComputedRect::text_input_id);
+    let Some(id) = focused_text_input else {
+        return state.handle_key(layout, key);
+    };
+    let text_char = match key {
+        UiKey::Char(c) if !c.is_control() => Some(c),
+        UiKey::Space => Some(' '),
+        _ => None,
+    };
+    if let Some(c) = text_char {
+        let value = find_text_input_mut(root, id)?;
+        value.push(c);
+        return Some(UiEvent::TextChanged {
+            id,
+            value: value.clone(),
+        });
+    }
+    match key {
+        UiKey::Backspace => {
+            let value = find_text_input_mut(root, id)?;
+            if value.pop().is_some() {
+                Some(UiEvent::TextChanged {
+                    id,
+                    value: value.clone(),
+                })
+            } else {
+                None
+            }
+        }
+        UiKey::Enter => {
+            let value = find_text_input_mut(root, id)?;
+            Some(UiEvent::TextSubmitted {
+                id,
+                value: value.clone(),
+            })
+        }
+        // Char(control) and Tab/ShiftTab/Escape: focus semantics
+        // (or no-op for control characters) live in handle_key.
+        _ => state.handle_key(layout, key),
     }
 }
 
@@ -809,20 +1026,21 @@ fn validate_element(element: &Element, depth: usize) -> Result<(), UiError> {
                 ));
             }
         }
-        Element::Image { .. } | Element::Button { .. } => {}
+        Element::Image { .. } | Element::Button { .. } | Element::TextInput { .. } => {}
     }
     Ok(())
 }
 
 /// Context attached to every taffy node: how a leaf measures itself.
-/// `Text`/`Button` leaves are measured by shaping with cosmic-text;
-/// everything else measures as zero content (its size comes from
-/// style / flex sizing).
+/// `Text`/`Button`/`TextInput` leaves are measured by shaping with
+/// cosmic-text; everything else measures as zero content (its size
+/// comes from style / flex sizing).
 #[derive(Debug, Clone)]
 enum LeafMeasure {
     Empty,
     Text { text: String, font_size: f32 },
     Button { label: String },
+    TextInput { value: String, placeholder: String },
 }
 
 /// Converts one [`LayoutStyle`] to a `taffy::Style` (private: taffy
@@ -921,6 +1139,20 @@ fn build_taffy_tree(
                 },
             )
             .map_err(|e| UiError::Layout(format!("taffy button leaf creation failed: {e}"))),
+        Element::TextInput {
+            style,
+            value,
+            placeholder,
+            ..
+        } => tree
+            .new_leaf_with_context(
+                to_taffy_style(style, is_root),
+                LeafMeasure::TextInput {
+                    value: value.clone(),
+                    placeholder: placeholder.clone(),
+                },
+            )
+            .map_err(|e| UiError::Layout(format!("taffy text input leaf creation failed: {e}"))),
     }
 }
 
@@ -1094,8 +1326,41 @@ fn compute_layout_with_fonts(
                     let Some(measure) = context.as_deref() else {
                         return taffy::Size::ZERO;
                     };
+                    // Text inputs are single-line (v1): height is
+                    // always one line, and the measured width is the
+                    // wider of value/placeholder shaping (so an empty
+                    // input with a placeholder gets a visible rect
+                    // when style.width is None; both empty measures
+                    // width 0 — documented caveat — but height stays
+                    // one line). `style.width`, when set, overrides
+                    // this measured width in taffy as usual.
+                    if let LeafMeasure::TextInput { value, placeholder } = measure {
+                        let wrap = match available.width {
+                            AvailableSpace::Definite(w) => w,
+                            AvailableSpace::MinContent | AvailableSpace::MaxContent => {
+                                known.width.unwrap_or(fallback_width).max(0.0)
+                            }
+                        };
+                        let value_width = if value.is_empty() {
+                            0.0
+                        } else {
+                            measure_text(fonts, value, TEXT_INPUT_FONT_SIZE, wrap).0
+                        };
+                        let placeholder_width = if placeholder.is_empty() {
+                            0.0
+                        } else {
+                            measure_text(fonts, placeholder, TEXT_INPUT_FONT_SIZE, wrap).0
+                        };
+                        return taffy::Size {
+                            width: value_width.max(placeholder_width),
+                            height: TEXT_INPUT_FONT_SIZE * LINE_HEIGHT_FACTOR,
+                        };
+                    }
                     let (text, font_size) = match measure {
-                        LeafMeasure::Empty => return taffy::Size::ZERO,
+                        // TextInput returned above; kept for exhaustiveness.
+                        LeafMeasure::Empty | LeafMeasure::TextInput { .. } => {
+                            return taffy::Size::ZERO;
+                        }
                         LeafMeasure::Text { text, font_size } => (text.as_str(), *font_size),
                         LeafMeasure::Button { label } => (label.as_str(), BUTTON_FONT_SIZE),
                     };
@@ -1127,7 +1392,10 @@ fn compute_layout_with_fonts(
 /// [`UiRenderer::compute_layout`] for repeated layouts. Text leaves
 /// are measured by shaping with cosmic-text at the wrap width
 /// taffy offers (the layout width), so wrapped height follows the
-/// shaped line count.
+/// shaped line count. `TextInput` leaves are single-line: height
+/// is one line and auto width is the wider of the value and
+/// placeholder shaping (an input with both empty measures width
+/// 0; give it `style.width` if it must be clickable then).
 ///
 /// # Errors
 ///
@@ -1147,7 +1415,10 @@ fn count_elements(element: &Element) -> usize {
         Element::Container { children, .. } => {
             1 + children.iter().map(count_elements).sum::<usize>()
         }
-        Element::Text { .. } | Element::Image { .. } | Element::Button { .. } => 1,
+        Element::Text { .. }
+        | Element::Image { .. }
+        | Element::Button { .. }
+        | Element::TextInput { .. } => 1,
     }
 }
 
@@ -1231,6 +1502,88 @@ fn button_bg_color(state: &UiState, rect_index: usize, id: u32) -> [f32; 4] {
     ]
 }
 
+/// Emits the four inside-edge focus outline rects for `rect`
+/// (shared by buttons and text inputs; corners overlap
+/// intentionally — they are the same opaque color).
+fn emit_focus_outline(draws: &mut Vec<UiDraw>, rect: &ComputedRect) {
+    let t = BUTTON_FOCUS_OUTLINE_THICKNESS;
+    let edge = |dst: [f32; 4]| UiDraw::SolidRect {
+        dst,
+        color: BUTTON_FOCUS_OUTLINE_COLOR,
+    };
+    draws.push(edge([rect.x, rect.y, rect.width, t]));
+    draws.push(edge([rect.x, rect.y + rect.height - t, rect.width, t]));
+    draws.push(edge([rect.x, rect.y, t, rect.height]));
+    draws.push(edge([rect.x + rect.width - t, rect.y, t, rect.height]));
+}
+
+/// Emits one text input's draws: background, focus outline
+/// (focused only — see [`emit_focus_outline`]), displayed glyphs
+/// (value when non-empty, else dimmer placeholder), and the
+/// end-of-value caret (focused only). Like `Text`/`Button` leaves
+/// in v1, glyphs start at the rect's top-left (layout padding is
+/// not re-applied here) and nothing is clipped to the rect.
+#[allow(clippy::too_many_arguments)]
+fn emit_text_input_draws(
+    value: &str,
+    placeholder: &str,
+    state: &UiState,
+    rect_index: usize,
+    rect: &ComputedRect,
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    atlas: &mut GlyphAtlas,
+    draws: &mut Vec<UiDraw>,
+) -> Result<(), UiError> {
+    if rect.width > 0.0 && rect.height > 0.0 {
+        draws.push(UiDraw::SolidRect {
+            dst: [rect.x, rect.y, rect.width, rect.height],
+            color: TEXT_INPUT_BG_COLOR,
+        });
+        if state.focused == Some(rect_index) {
+            emit_focus_outline(draws, rect);
+        }
+    }
+    let (displayed, color) = if value.is_empty() {
+        (placeholder, TEXT_INPUT_PLACEHOLDER_COLOR)
+    } else {
+        (value, TEXT_INPUT_TEXT_COLOR)
+    };
+    emit_text_draws(
+        fonts,
+        swash,
+        atlas,
+        displayed,
+        TEXT_INPUT_FONT_SIZE,
+        color,
+        rect,
+        draws,
+    )?;
+    if state.focused == Some(rect_index) && rect.width > 0.0 && rect.height > 0.0 {
+        // Caret sits after the *value* only (never after the
+        // placeholder): at the end of the value's shaped width,
+        // or at the text start when empty. The cursor is always
+        // at the end in v1.
+        let caret_width = if value.is_empty() {
+            0.0
+        } else {
+            measure_text(fonts, value, TEXT_INPUT_FONT_SIZE, rect.width).0
+        };
+        let caret_height = TEXT_INPUT_FONT_SIZE * LINE_HEIGHT_FACTOR;
+        let caret_y = rect.y + ((rect.height - caret_height).max(0.0) * 0.5);
+        draws.push(UiDraw::SolidRect {
+            dst: [
+                rect.x + caret_width,
+                caret_y,
+                TEXT_INPUT_CARET_WIDTH,
+                caret_height,
+            ],
+            color: TEXT_INPUT_CARET_COLOR,
+        });
+    }
+    Ok(())
+}
+
 /// Pre-order walk pairing elements with layout rects, emitting
 /// draws. `index` advances in lockstep with [`count_elements`].
 #[allow(clippy::too_many_arguments)]
@@ -1288,15 +1641,7 @@ fn walk_for_draws(
                     color: button_bg_color(state, rect_index, *id),
                 });
                 if state.focused == Some(rect_index) {
-                    let t = BUTTON_FOCUS_OUTLINE_THICKNESS;
-                    let edge = |dst: [f32; 4]| UiDraw::SolidRect {
-                        dst,
-                        color: BUTTON_FOCUS_OUTLINE_COLOR,
-                    };
-                    draws.push(edge([rect.x, rect.y, rect.width, t]));
-                    draws.push(edge([rect.x, rect.y + rect.height - t, rect.width, t]));
-                    draws.push(edge([rect.x, rect.y, t, rect.height]));
-                    draws.push(edge([rect.x + rect.width - t, rect.y, t, rect.height]));
+                    emit_focus_outline(draws, &rect);
                 }
             }
             emit_text_draws(
@@ -1310,6 +1655,19 @@ fn walk_for_draws(
                 draws,
             )?;
         }
+        Element::TextInput {
+            value, placeholder, ..
+        } => emit_text_input_draws(
+            value,
+            placeholder,
+            state,
+            rect_index,
+            &rect,
+            fonts,
+            swash,
+            atlas,
+            draws,
+        )?,
     }
     Ok(())
 }
@@ -1642,14 +2000,16 @@ impl UiRenderer {
     }
 
     /// Handles a keyboard key against [`last_layout`](Self::last_layout)
-    /// (see [`UiState::handle_key`]). With no layout yet, returns
-    /// `None` and leaves [`state`](Self::state) untouched.
-    pub fn handle_key(&mut self, key: UiKey) -> Option<UiEvent> {
+    /// and the retained `tree` (see [`apply_key_to_tree`]; the
+    /// tree is required because it owns text-input values). With
+    /// no layout yet, returns `None` and leaves
+    /// [`state`](Self::state) and `tree` untouched.
+    pub fn handle_key(&mut self, tree: &mut Element, key: UiKey) -> Option<UiEvent> {
         let Self {
             state, last_layout, ..
         } = self;
         match last_layout {
-            Some(layout) => state.handle_key(layout, key),
+            Some(layout) => apply_key_to_tree(state, tree, layout, key),
             None => None,
         }
     }
@@ -2366,6 +2726,8 @@ mod tests {
             UiKey::Enter,
             UiKey::Space,
             UiKey::Escape,
+            UiKey::Char('a'),
+            UiKey::Backspace,
         ] {
             assert_eq!(
                 state.handle_key(&layout, key),
@@ -2391,6 +2753,61 @@ mod tests {
         }
     }
 
+    fn text_input_root(style: LayoutStyle, value: &str, placeholder: &str) -> Element {
+        Element::TextInput {
+            style,
+            id: 5,
+            value: value.to_owned(),
+            placeholder: placeholder.to_owned(),
+        }
+    }
+
+    /// Container + button 1 (idx 1) + text input 5 (idx 2) +
+    /// button 2 (idx 3), for mixed focus/edit tests.
+    fn mixed_tree_with(input_id: u32, input_value: &str) -> Element {
+        Element::Container {
+            style: LayoutStyle {
+                width: Some(400.0),
+                height: Some(200.0),
+                ..LayoutStyle::default()
+            },
+            children: vec![
+                Element::Button {
+                    style: styled(Some(80.0), Some(30.0)),
+                    label: "A".to_owned(),
+                    id: 1,
+                },
+                Element::TextInput {
+                    style: styled(Some(160.0), Some(32.0)),
+                    id: input_id,
+                    value: input_value.to_owned(),
+                    placeholder: "Type here".to_owned(),
+                },
+                Element::Button {
+                    style: styled(Some(80.0), Some(30.0)),
+                    label: "B".to_owned(),
+                    id: 2,
+                },
+            ],
+        }
+    }
+
+    fn mixed_tree() -> Element {
+        mixed_tree_with(5, "")
+    }
+
+    /// Synthetic mixed layout matching [`mixed_tree`] indices.
+    fn mixed_focus_layout() -> ComputedLayout {
+        ComputedLayout {
+            rects: vec![
+                test_rect(0.0, 0.0, 400.0, 200.0, ElementKind::Container),
+                test_rect(0.0, 0.0, 80.0, 30.0, ElementKind::Button { id: 1 }),
+                test_rect(100.0, 40.0, 160.0, 32.0, ElementKind::TextInput { id: 5 }),
+                test_rect(0.0, 80.0, 80.0, 30.0, ElementKind::Button { id: 2 }),
+            ],
+        }
+    }
+
     fn solid_rects(draws: &[UiDraw]) -> Vec<(usize, [f32; 4], [f32; 4])> {
         draws
             .iter()
@@ -2404,14 +2821,14 @@ mod tests {
 
     #[test]
     fn renderer_pointer_without_layout_is_none_and_delegates_after_layout() {
-        let root = button_tree();
+        let mut root = button_tree();
         let mut ui = UiRenderer::new();
         // No layout yet: handlers return None and do not touch state.
         assert_eq!(
             ui.handle_pointer(PointerEvent::Pressed { x: 5.0, y: 5.0 }),
             None
         );
-        assert_eq!(ui.handle_key(UiKey::Tab), None);
+        assert_eq!(ui.handle_key(&mut root, UiKey::Tab), None);
         assert_eq!(ui.state, UiState::default());
 
         let layout = ui
@@ -2434,9 +2851,9 @@ mod tests {
             Some(UiEvent::Clicked { id: 42 })
         );
         // Single button: Tab wraps onto itself; Escape clears focus.
-        assert_eq!(ui.handle_key(UiKey::Tab), None);
+        assert_eq!(ui.handle_key(&mut root, UiKey::Tab), None);
         assert_eq!(ui.state.focused, Some(1));
-        assert_eq!(ui.handle_key(UiKey::Escape), None);
+        assert_eq!(ui.handle_key(&mut root, UiKey::Escape), None);
         assert_eq!(ui.state.focused, None);
 
         // prepare_draws also stores the layout it was given.
@@ -2628,5 +3045,619 @@ mod tests {
             .pixel(probe_x, probe_y)
             .expect("focused interior pixel");
         assert_eq!(focused_interior, hovered);
+    }
+
+    #[test]
+    fn text_input_layout_measures_placeholder_value_or_fixed_width() {
+        // Auto width, empty value: placeholder drives a visible
+        // rect; height is one line (16 * 1.25 = 20).
+        let root = text_input_root(LayoutStyle::default(), "", "Type here");
+        let layout = compute_layout(&root, 400.0, 200.0).expect("placeholder layout");
+        let rect = layout.rects[0];
+        eprintln!("placeholder-measured input rect: {rect:?}");
+        assert_eq!(rect.kind, ElementKind::TextInput { id: 5 });
+        assert_eq!(rect.text_input_id(), Some(5));
+        assert_eq!(rect.button_id(), None);
+        assert!(rect.is_focusable());
+        assert!(
+            (rect.height - 20.0).abs() <= 1.0,
+            "single-line height must be 20, got {}",
+            rect.height
+        );
+        assert!(
+            rect.width > 30.0 && rect.width < 400.0,
+            "placeholder-shaped width must be positive and within available, got {}",
+            rect.width
+        );
+        let placeholder_width = rect.width;
+
+        // A longer value widens the auto rect beyond the placeholder.
+        let root = text_input_root(
+            LayoutStyle::default(),
+            "Type here and considerably more text",
+            "Type",
+        );
+        let layout = compute_layout(&root, 400.0, 200.0).expect("value layout");
+        assert!(
+            layout.rects[0].width > placeholder_width,
+            "longer value ({}) must out-measure placeholder width ({placeholder_width})",
+            layout.rects[0].width
+        );
+
+        // Both empty + auto: width 0 (documented caveat), height
+        // still one line.
+        let root = text_input_root(LayoutStyle::default(), "", "");
+        let layout = compute_layout(&root, 400.0, 200.0).expect("empty layout");
+        assert!(
+            layout.rects[0].width.abs() <= 1.0,
+            "empty value+placeholder must measure width 0, got {}",
+            layout.rects[0].width
+        );
+        assert!(
+            (layout.rects[0].height - 20.0).abs() <= 1.0,
+            "empty input height must still be one line, got {}",
+            layout.rects[0].height
+        );
+
+        // Fixed style width wins over either measured string.
+        for value in ["", "Type here and considerably more text"] {
+            let root = text_input_root(styled(Some(160.0), None), value, "Type here");
+            let layout = compute_layout(&root, 400.0, 200.0).expect("fixed layout");
+            assert!(
+                (layout.rects[0].width - 160.0).abs() <= 1.0,
+                "fixed width 160 must win for value {value:?}, got {}",
+                layout.rects[0].width
+            );
+        }
+    }
+
+    #[test]
+    fn keyboard_tab_traverses_mixed_focusables_in_preorder() {
+        let layout = mixed_focus_layout();
+        let mut state = UiState::default();
+        // Tab: None -> button1 -> input -> button2 -> wrap.
+        for expected_focus in [Some(1), Some(2), Some(3), Some(1)] {
+            assert_eq!(state.handle_key(&layout, UiKey::Tab), None);
+            assert_eq!(state.focused, expected_focus);
+        }
+        // ShiftTab reverses, wrapping from first to last.
+        for expected_focus in [Some(3), Some(2), Some(1), Some(3)] {
+            assert_eq!(state.handle_key(&layout, UiKey::ShiftTab), None);
+            assert_eq!(state.focused, expected_focus);
+        }
+        // Tree-less handle_key never edits/clicks on a focused
+        // text input (apply_key_to_tree owns those semantics).
+        state.focused = Some(2);
+        for key in [
+            UiKey::Enter,
+            UiKey::Space,
+            UiKey::Char('x'),
+            UiKey::Backspace,
+        ] {
+            assert_eq!(
+                state.handle_key(&layout, key),
+                None,
+                "{key:?} on tree-less text focus must not emit"
+            );
+        }
+    }
+
+    #[test]
+    fn pointer_press_text_input_focuses_without_pressing() {
+        let layout = mixed_focus_layout();
+        let mut state = UiState::default();
+        // Press the input (centre 180,56): focuses, never presses.
+        assert_eq!(
+            state.handle_pointer(&layout, PointerEvent::Pressed { x: 180.0, y: 56.0 }),
+            None
+        );
+        assert_eq!(state.hovered, Some(2));
+        assert_eq!(state.focused, Some(2), "press must focus the input");
+        assert_eq!(
+            state.pressed_button, None,
+            "text inputs must not set pressed_button"
+        );
+        // Release on the input: no click event for text inputs.
+        assert_eq!(
+            state.handle_pointer(&layout, PointerEvent::Released { x: 180.0, y: 56.0 }),
+            None
+        );
+        assert_eq!(state.pressed_button, None);
+        assert_eq!(state.focused, Some(2));
+
+        // Buttons still press/click as before (U4 regression).
+        assert_eq!(
+            state.handle_pointer(&layout, PointerEvent::Pressed { x: 40.0, y: 15.0 }),
+            None
+        );
+        assert_eq!(state.pressed_button, Some(1));
+        assert_eq!(state.focused, Some(1));
+        assert_eq!(
+            state.handle_pointer(&layout, PointerEvent::Released { x: 40.0, y: 15.0 }),
+            Some(UiEvent::Clicked { id: 1 })
+        );
+    }
+
+    #[test]
+    fn apply_key_to_tree_edits_focused_text_input_at_end() {
+        fn value_of(root: &mut Element) -> String {
+            find_text_input_mut(root, 5)
+                .expect("mixed tree input")
+                .clone()
+        }
+        let mut root = mixed_tree();
+        let layout = compute_layout(&root, 400.0, 200.0).expect("mixed layout");
+        assert_eq!(layout.rects[2].kind, ElementKind::TextInput { id: 5 });
+        let mut state = UiState::default();
+
+        // Tab via the tree path: button1 -> input.
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Tab),
+            None
+        );
+        assert_eq!(state.focused, Some(1));
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Tab),
+            None
+        );
+        assert_eq!(state.focused, Some(2));
+
+        // Control characters are ignored (no IME in v1).
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Char('\n')),
+            None
+        );
+        assert_eq!(value_of(&mut root), "");
+
+        // Char appends at the end, emitting the full new value.
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Char('h')),
+            Some(UiEvent::TextChanged {
+                id: 5,
+                value: "h".to_owned()
+            })
+        );
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Char('i')),
+            Some(UiEvent::TextChanged {
+                id: 5,
+                value: "hi".to_owned()
+            })
+        );
+        assert_eq!(value_of(&mut root), "hi");
+
+        // Space on a focused text input edits (precedence over
+        // button activation — there is no button focus here).
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Space),
+            Some(UiEvent::TextChanged {
+                id: 5,
+                value: "hi ".to_owned()
+            })
+        );
+
+        // Backspace pops the last char; empty pop emits nothing.
+        for expected in ["hi", "h", ""] {
+            assert_eq!(
+                apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Backspace),
+                Some(UiEvent::TextChanged {
+                    id: 5,
+                    value: expected.to_owned()
+                })
+            );
+            assert_eq!(value_of(&mut root), expected);
+        }
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Backspace),
+            None,
+            "backspace on empty must not emit"
+        );
+        assert_eq!(value_of(&mut root), "");
+
+        // Rebuild "hi", then Enter submits without changing it.
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Char('h')),
+            Some(UiEvent::TextChanged {
+                id: 5,
+                value: "h".to_owned()
+            })
+        );
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Char('i')),
+            Some(UiEvent::TextChanged {
+                id: 5,
+                value: "hi".to_owned()
+            })
+        );
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Enter),
+            Some(UiEvent::TextSubmitted {
+                id: 5,
+                value: "hi".to_owned()
+            })
+        );
+        assert_eq!(value_of(&mut root), "hi", "submit must not mutate");
+
+        // Escape clears focus; further chars have no target.
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Escape),
+            None
+        );
+        assert_eq!(state.focused, None);
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Char('x')),
+            None
+        );
+        assert_eq!(value_of(&mut root), "hi");
+    }
+
+    #[test]
+    fn apply_key_to_tree_space_clicks_button_and_char_is_noop_there() {
+        let mut root = mixed_tree();
+        let layout = compute_layout(&root, 400.0, 200.0).expect("mixed layout");
+        let mut state = UiState::default();
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Tab),
+            None
+        );
+        assert_eq!(state.focused, Some(1), "first focusable is button 1");
+
+        // Regression (U4): Space/Enter on a focused *button* click.
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Space),
+            Some(UiEvent::Clicked { id: 1 })
+        );
+        assert_eq!(
+            apply_key_to_tree(&mut state, &mut root, &layout, UiKey::Enter),
+            Some(UiEvent::Clicked { id: 1 })
+        );
+        // Char/Backspace with button focus have no text target.
+        for key in [UiKey::Char('x'), UiKey::Backspace] {
+            assert_eq!(
+                apply_key_to_tree(&mut state, &mut root, &layout, key),
+                None,
+                "{key:?} on button focus must not emit"
+            );
+        }
+        assert_eq!(
+            find_text_input_mut(&mut root, 5)
+                .expect("mixed tree input")
+                .as_str(),
+            "",
+            "button-focused keys must not edit the unfocused input"
+        );
+    }
+
+    #[test]
+    fn apply_key_to_tree_stale_text_focus_is_none_without_panic() {
+        // Layout resolves focused id 5, but this tree only has id 99.
+        let layout = compute_layout(&mixed_tree(), 400.0, 200.0).expect("mixed layout");
+        let mut root = mixed_tree_with(99, "keep");
+        let mut state = UiState {
+            focused: Some(2),
+            ..UiState::default()
+        };
+        for key in [
+            UiKey::Char('x'),
+            UiKey::Space,
+            UiKey::Backspace,
+            UiKey::Enter,
+        ] {
+            assert_eq!(
+                apply_key_to_tree(&mut state, &mut root, &layout, key),
+                None,
+                "{key:?} with stale input id must not emit"
+            );
+        }
+        assert_eq!(
+            find_text_input_mut(&mut root, 99)
+                .expect("stale tree input")
+                .as_str(),
+            "keep",
+            "stale-focus edits must leave the tree untouched"
+        );
+
+        // Out-of-range stale focus index: also None, no panic.
+        state.focused = Some(999);
+        for key in [
+            UiKey::Char('x'),
+            UiKey::Space,
+            UiKey::Backspace,
+            UiKey::Enter,
+        ] {
+            assert_eq!(
+                apply_key_to_tree(&mut state, &mut root, &layout, key),
+                None,
+                "{key:?} with out-of-range focus must not emit"
+            );
+        }
+    }
+
+    #[test]
+    fn renderer_handle_key_without_layout_leaves_tree_untouched_then_edits() {
+        let mut root = mixed_tree();
+        let mut ui = UiRenderer::new();
+        assert_eq!(ui.handle_key(&mut root, UiKey::Char('h')), None);
+        assert_eq!(
+            find_text_input_mut(&mut root, 5)
+                .expect("mixed tree input")
+                .as_str(),
+            "",
+            "no-layout key handling must not edit the tree"
+        );
+        ui.compute_layout(&root, 400.0, 200.0)
+            .expect("mixed layout");
+        assert_eq!(ui.handle_key(&mut root, UiKey::Tab), None);
+        assert_eq!(ui.handle_key(&mut root, UiKey::Tab), None);
+        assert_eq!(ui.state.focused, Some(2));
+        assert_eq!(
+            ui.handle_key(&mut root, UiKey::Char('h')),
+            Some(UiEvent::TextChanged {
+                id: 5,
+                value: "h".to_owned()
+            })
+        );
+        assert_eq!(
+            find_text_input_mut(&mut root, 5)
+                .expect("mixed tree input")
+                .as_str(),
+            "h"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn prepare_text_input_placeholder_value_focus_and_caret() {
+        let style = styled(Some(200.0), Some(40.0));
+        let root = text_input_root(style, "", "Type here");
+        let layout = compute_layout(&root, 400.0, 200.0).expect("input layout");
+        let rect = layout.rects[0];
+
+        // Unfocused + empty value: bg + dim placeholder glyphs only
+        // (no outline, no caret).
+        let mut atlas = GlyphAtlas::new();
+        let draws = prepare_draws(&root, &layout, &UiState::default(), &mut atlas)
+            .expect("unfocused draws");
+        let solids = solid_rects(&draws);
+        assert_eq!(solids.len(), 1, "unfocused input emits only its bg");
+        assert_dst_near(
+            solids[0].1,
+            [rect.x, rect.y, rect.width, rect.height],
+            "input bg dst",
+        );
+        assert_color_near(solids[0].2, TEXT_INPUT_BG_COLOR, "input bg color");
+        let glyph_colors: Vec<[f32; 4]> = draws
+            .iter()
+            .filter_map(|draw| match *draw {
+                UiDraw::TextGlyph { color, .. } => Some(color),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !glyph_colors.is_empty(),
+            "placeholder 'Type here' must produce glyph draws"
+        );
+        assert!(
+            glyph_colors
+                .iter()
+                .all(|color| *color == TEXT_INPUT_PLACEHOLDER_COLOR),
+            "empty value glyphs must use the placeholder color, got {glyph_colors:?}"
+        );
+
+        // Focused + empty: bg + 4 outline edges + caret at text start.
+        let focused_state = UiState {
+            focused: Some(0),
+            ..UiState::default()
+        };
+        let draws =
+            prepare_draws(&root, &layout, &focused_state, &mut atlas).expect("focused draws");
+        let solids = solid_rects(&draws);
+        assert_eq!(
+            solids.len(),
+            6,
+            "focused empty input emits bg + 4 outline + caret"
+        );
+        assert_color_near(solids[0].2, TEXT_INPUT_BG_COLOR, "focused bg color");
+        let t = BUTTON_FOCUS_OUTLINE_THICKNESS;
+        for (solid, expected_dst) in solids[1..5].iter().zip([
+            [rect.x, rect.y, rect.width, t],
+            [rect.x, rect.y + rect.height - t, rect.width, t],
+            [rect.x, rect.y, t, rect.height],
+            [rect.x + rect.width - t, rect.y, t, rect.height],
+        ]) {
+            assert_dst_near(solid.1, expected_dst, "input focus outline dst");
+            assert_color_near(
+                solid.2,
+                BUTTON_FOCUS_OUTLINE_COLOR,
+                "input focus outline color",
+            );
+        }
+        let caret = solids
+            .iter()
+            .find(|(_, _, color)| *color == TEXT_INPUT_CARET_COLOR)
+            .expect("focused input must draw a caret");
+        eprintln!("empty-value caret dst: {:?}", caret.1);
+        assert!(
+            (caret.1[0] - rect.x).abs() <= 1.0,
+            "empty-value caret must sit at text start x={}, got {}",
+            rect.x,
+            caret.1[0]
+        );
+        assert!(
+            (caret.1[2] - TEXT_INPUT_CARET_WIDTH).abs() <= 1.0 && (caret.1[3] - 20.0).abs() <= 1.0,
+            "caret must be 2x20 (font 16*1.25), got {:?}",
+            caret.1
+        );
+
+        // Focused + value "Hi": bright value glyphs, caret after text.
+        let root = text_input_root(style, "Hi", "Type here");
+        let layout = compute_layout(&root, 400.0, 200.0).expect("value layout");
+        let rect = layout.rects[0];
+        let draws = prepare_draws(&root, &layout, &focused_state, &mut atlas).expect("value draws");
+        let glyph_colors: Vec<[f32; 4]> = draws
+            .iter()
+            .filter_map(|draw| match *draw {
+                UiDraw::TextGlyph { color, .. } => Some(color),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !glyph_colors.is_empty()
+                && glyph_colors
+                    .iter()
+                    .all(|color| *color == TEXT_INPUT_TEXT_COLOR),
+            "value glyphs must use the text color, got {glyph_colors:?}"
+        );
+        let solids = solid_rects(&draws);
+        let caret = solids
+            .iter()
+            .find(|(_, _, color)| *color == TEXT_INPUT_CARET_COLOR)
+            .expect("focused value input must draw a caret");
+        eprintln!("value caret dst: {:?} (rect {rect:?})", caret.1);
+        assert!(
+            caret.1[0] > rect.x + 5.0 && caret.1[0] < rect.x + rect.width,
+            "caret must sit after 'Hi' inside the rect, got x={} rect {rect:?}",
+            caret.1[0]
+        );
+        assert!(
+            (caret.1[2] - TEXT_INPUT_CARET_WIDTH).abs() <= 1.0 && (caret.1[3] - 20.0).abs() <= 1.0,
+            "caret must be 2x20, got {:?}",
+            caret.1
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn gpu_text_input_value_placeholder_brightness_and_focus_outline() {
+        let Some(gpu) = request_gpu() else {
+            return;
+        };
+        let renderer = SpriteRenderer::new_with_blend(
+            gpu.device(),
+            gpu.queue(),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            SpriteBlend::Alpha,
+        );
+        assert!(
+            !renderer.shader_fallback_active(),
+            "sprite WGSL must not fall back"
+        );
+        let clear_image = renderer
+            .render_sprites(&[], 400, 200)
+            .expect("clear reference render");
+        let clear = clear_image.pixel(0, 0).expect("clear pixel");
+
+        let input_tree = |value: &str, placeholder: &str| Element::Container {
+            style: LayoutStyle {
+                width: Some(400.0),
+                height: Some(200.0),
+                ..LayoutStyle::default()
+            },
+            children: vec![Element::TextInput {
+                style: styled(Some(200.0), Some(40.0)),
+                id: 5,
+                value: value.to_owned(),
+                placeholder: placeholder.to_owned(),
+            }],
+        };
+        let value_root = input_tree("HiHi", "Type here");
+        let placeholder_root = input_tree("", "Hi");
+
+        let mut ui = UiRenderer::new();
+        let layout = ui
+            .compute_layout(&value_root, 400.0, 200.0)
+            .expect("input layout");
+        let rect = layout.rects[1];
+        assert_eq!(rect.kind, ElementKind::TextInput { id: 5 });
+        let render = |ui: &mut UiRenderer, root: &Element| {
+            ui.render_to_image(
+                root,
+                400.0,
+                200.0,
+                &[],
+                &renderer,
+                gpu.device(),
+                gpu.queue(),
+            )
+            .expect("text input render")
+        };
+        // Mean RGB brightness over the input rect (bg identical in
+        // both renders; value glyphs are brighter *and* more
+        // numerous than the placeholder's, so ordering is robust).
+        let mean_brightness = |image: &RenderedImage| -> f64 {
+            let x0 = rect.x.max(0.0) as u32;
+            let y0 = rect.y.max(0.0) as u32;
+            let x1 = (rect.x + rect.width).min(400.0) as u32;
+            let y1 = (rect.y + rect.height).min(200.0) as u32;
+            let mut sum: u64 = 0;
+            let mut count: u64 = 0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let pixel = image.pixel(x, y).expect("input pixel");
+                    sum += u64::from(pixel[0]) + u64::from(pixel[1]) + u64::from(pixel[2]);
+                    count += 1;
+                }
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let mean = sum as f64 / count.max(1) as f64;
+            mean
+        };
+
+        // Value render: non-clear pixels + brightness inside rect.
+        let value_image = render(&mut ui, &value_root);
+        let x0 = rect.x.max(0.0) as u32;
+        let y0 = rect.y.max(0.0) as u32;
+        let x1 = (rect.x + rect.width).min(400.0) as u32;
+        let y1 = (rect.y + rect.height).min(200.0) as u32;
+        let mut non_clear = 0_usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if value_image.pixel(x, y).expect("input pixel") != clear {
+                    non_clear += 1;
+                }
+            }
+        }
+        let value_brightness = mean_brightness(&value_image);
+        eprintln!(
+            "gpu text input value: non_clear_in_rect={non_clear} mean_brightness={value_brightness:.2} rect={rect:?}"
+        );
+        assert!(
+            non_clear > 0,
+            "value text input must draw pixels inside its rect, got 0"
+        );
+
+        // Placeholder-only render: present but dimmer.
+        let placeholder_image = render(&mut ui, &placeholder_root);
+        let placeholder_brightness = mean_brightness(&placeholder_image);
+        eprintln!("gpu text input placeholder: mean_brightness={placeholder_brightness:.2}");
+        assert!(
+            placeholder_brightness < value_brightness,
+            "placeholder render ({placeholder_brightness:.2}) must be dimmer than value render ({value_brightness:.2})"
+        );
+
+        // Focused: top outline edge near the accent color range
+        // (same ranges as the button focus GPU test).
+        ui.state.focused = Some(1);
+        let focus_image = render(&mut ui, &value_root);
+        let outline_x = (rect.x + rect.width - 5.0) as u32;
+        let outline_y = (rect.y + 1.0) as u32;
+        let outline = focus_image
+            .pixel(outline_x, outline_y)
+            .expect("focus outline pixel");
+        eprintln!("text input focus outline at ({outline_x},{outline_y}): {outline:?}");
+        assert!(
+            (150..=190).contains(&i32::from(outline[0])),
+            "focus outline red must be in sRGB range for linear 0.4, got {outline:?}"
+        );
+        assert!(
+            (185..=220).contains(&i32::from(outline[1])),
+            "focus outline green must be in sRGB range for linear 0.6, got {outline:?}"
+        );
+        assert!(
+            outline[2] >= 240,
+            "focus outline blue must be near 255 for linear 1.0, got {outline:?}"
+        );
+        assert_eq!(outline[3], 255);
     }
 }

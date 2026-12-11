@@ -14,4 +14,9 @@ dabi_asset_types = { path = "../dabi_asset_types" }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# `ufbx` (C via cc) has no wasm sysroot on the host, so it is
+# target-gated OFF for wasm (ADR-0013): `import_fbx` there returns a
+# documented error and GLB/OBJ/WAV paths are unaffected. The workspace
+# pin (=0.11.7) is unchanged; desktop builds link it exactly as before.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 ufbx.workspace = true

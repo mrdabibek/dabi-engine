@@ -21,3 +21,15 @@ pollster.workspace = true
 # never enable it; feature unification applies it only for android.
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { workspace = true, features = ["android-native-activity"] }
+
+# Web (ADR-0013): the `webgl` feature enables wgpu's WebGL2 fallback
+# backend target-scoped on wasm only (desktop feature sets unchanged),
+# so a browser without a real WebGPU adapter can still render reduced-
+# compatibility. Versions verified on crates.io 2026-12-11:
+# wasm-bindgen-futures 0.4.80 (latest), web-sys 0.3.107 (latest);
+# exact pins match the `wasm-bindgen =0.2.130` CLI generation in
+# tools/build_web.sh and the scratch probe in docs/research/web-wasm-probe.md.
+[target.'cfg(target_family = "wasm")'.dependencies]
+wgpu = { workspace = true, features = ["webgl"] }
+wasm-bindgen-futures = "=0.4.80"
+web-sys = { version = "=0.3.107", default-features = false, features = ["HtmlCanvasElement"] }

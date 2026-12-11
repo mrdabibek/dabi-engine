@@ -176,6 +176,9 @@
 //!
 //! [`import_fbx`] loads an in-memory FBX (binary or ASCII) through the
 //! official `ufbx` crate pinned at `=0.11.7` (bundling ufbx C 0.24.0; see
+//! (wasm targets: the C sysroot is absent, so `import_fbx` returns
+//! [`ImportError::InvalidAccessor`]`("fbx unsupported on wasm target")`
+//! and cooked GLB/`.dabipak` content is the web path — ADR-0013.)
 //! `docs/research/fbx-ufbx-probe.md`), calling only its safe wrappers
 //! (`load_memory` and friends — never the `*_raw` unsafe functions, so this
 //! crate's `#![forbid(unsafe_code)]` holds) and copying all data out of the
@@ -221,8 +224,33 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 mod audio;
+#[cfg(not(target_family = "wasm"))]
 mod fbx;
 mod obj;
+
+/// FBX importer stub for the wasm target (ADR-0013 cooked-content
+/// slice): the `ufbx` C sources need a wasm C sysroot this toolchain
+/// does not have, so on wasm `import_fbx` is a documented hard error
+/// rather than a missing symbol. The web runtime loads cooked
+/// `.dabipak`/GLB bytes (byte-based paths are unaffected); desktop
+/// keeps the real `ufbx` implementation in `fbx.rs`.
+#[cfg(target_family = "wasm")]
+mod fbx {
+    use crate::{ImportError, ImportOutcome};
+
+    /// Scene name assigned to every FBX import (kept identical to
+    /// the desktop `fbx` module so public paths do not move).
+    pub const FBX_SCENE_NAME: &str = "fbx_import";
+
+    /// Wasm stub: FBX import is unsupported on this target (no
+    /// `ufbx` C sysroot — see the module docs above). Load cooked
+    /// content instead.
+    pub fn import_fbx(_bytes: &[u8]) -> Result<ImportOutcome, ImportError> {
+        Err(ImportError::InvalidAccessor(
+            "fbx unsupported on wasm target",
+        ))
+    }
+}
 
 pub use audio::import_wav;
 pub use fbx::{FBX_SCENE_NAME, import_fbx};

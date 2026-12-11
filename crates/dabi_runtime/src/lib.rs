@@ -72,6 +72,15 @@
 //! `dabi_platform::run_windowed_full_android`, with auto-orbit on
 //! (no keyboard on device) so the cube visibly rotates. Evidence and
 //! limits: `docs/research/android-apk-slice.md`.
+//!
+//! Web entry (Phase 6 slice, `cfg(target_family = "wasm")` only,
+//! ADR-0013): the same cdylib exports `wasm_start`
+//! (`#[wasm_bindgen(start)]`), which loads the same embedded demo
+//! scene and runs the same callbacks through
+//! `dabi_platform::spawn_windowed_wasm` on the shell's
+//! `#dabi-canvas`. Audio on wasm is the silent `NullSink` (offline
+//! decode still runs; no `AudioContext` in slice 1). Evidence and
+//! limits: `docs/research/web-wasm-probe.md`, ADR-0013.
 
 // `deny`, not the usual `forbid`: the Android `android_main` entry
 // below must use `#[unsafe(no_mangle)]` (edition 2024), which
@@ -84,7 +93,15 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+/// Frame-clock instant for the player `dt`. `std::time::Instant::
+/// now()` panics on `wasm32-unknown-unknown` (std
+/// `sys/time/unsupported.rs` — reproduced in the first headless
+/// web run), so wasm aliases the drop-in `web_time::Instant`
+/// (same semantics for `now()`/`elapsed()`).
+#[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
+#[cfg(target_family = "wasm")]
+use web_time::Instant;
 
 use dabi_anim::{
     clip_duration, node_local_matrix, posed_local_matrices, skin_matrices, world_from_locals,
@@ -445,33 +462,58 @@ pub const fn audio_rate_compatible(source_rate: u32, sink_rate: u32) -> bool {
 /// audio must never crash the player (ADR-0011 safe silent
 /// fallback).
 fn open_audio_sink(audio: &RuntimeAudio) -> Box<dyn AudioSink> {
-    let silent = || {
+    // Wasm (ADR-0013 slice 1): always the silent sink. Browsers gate
+    // `AudioContext` behind user gestures and cpal's wasm runtime
+    // behavior is unprobed; the offline decode/mix above still runs,
+    // its chunks are simply discarded. A WebAudio sink is a named
+    // follow-up probe, not a silent cpal attempt.
+    #[cfg(target_family = "wasm")]
+    {
+        return Box::new(dabi_audio::NullSink::new(
+            audio.source_rate,
+            audio.source_channels,
+        ));
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let silent = || {
+            Box::new(dabi_audio::NullSink::new(
+                audio.source_rate,
+                audio.source_channels,
+            )) as Box<dyn AudioSink>
+        };
+        match dabi_audio::open_default_sink() {
+            Ok(sink) => {
+                if audio_rate_compatible(audio.source_rate, sink.sample_rate())
+                    && sink.channels() == audio.source_channels
+                {
+                    Box::new(sink)
+                } else {
+                    eprintln!(
+                        "dabi_runtime: audio device format mismatch (clip {} Hz/{} ch, device {} Hz/{} ch); playing silent (no resampler in v1)",
+                        audio.source_rate,
+                        audio.source_channels,
+                        sink.sample_rate(),
+                        sink.channels()
+                    );
+                    silent()
+                }
+            }
+            Err(error) => {
+                eprintln!("dabi_runtime: audio output unavailable ({error}); playing silent");
+                silent()
+            }
+        }
+    }
+    // Unreachable on wasm (early return above); present so the
+    // cfg'd-out desktop block still leaves a typed tail expression.
+    #[cfg(target_family = "wasm")]
+    #[allow(unreachable_code)]
+    {
         Box::new(dabi_audio::NullSink::new(
             audio.source_rate,
             audio.source_channels,
         )) as Box<dyn AudioSink>
-    };
-    match dabi_audio::open_default_sink() {
-        Ok(sink) => {
-            if audio_rate_compatible(audio.source_rate, sink.sample_rate())
-                && sink.channels() == audio.source_channels
-            {
-                Box::new(sink)
-            } else {
-                eprintln!(
-                    "dabi_runtime: audio device format mismatch (clip {} Hz/{} ch, device {} Hz/{} ch); playing silent (no resampler in v1)",
-                    audio.source_rate,
-                    audio.source_channels,
-                    sink.sample_rate(),
-                    sink.channels()
-                );
-                silent()
-            }
-        }
-        Err(error) => {
-            eprintln!("dabi_runtime: audio output unavailable ({error}); playing silent");
-            silent()
-        }
     }
 }
 
@@ -762,7 +804,7 @@ pub fn run_windowed_loaded_scene(
 /// the same importer as a file load. Clearly a placeholder for
 /// "APK boots and renders", not shipped game content — v1 packages
 /// no assets into the APK (see `docs/research/android-apk-slice.md`).
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_family = "wasm"))]
 pub fn embedded_demo_scene() -> Result<LoadedRuntimeScene, String> {
     load_scene_from_glb_bytes(
         include_bytes!("../../../fixtures/glb/Box.glb"),
@@ -827,6 +869,63 @@ pub extern "C" fn android_main(app: winit::platform::android::activity::AndroidA
             eprintln!("dabi_runtime: android embedded demo load failed: {error}");
         }
     }
+}
+
+/// Web entry point (ADR-0013 slice 1, `cfg(target_family = "wasm")`
+/// only): invoked by the `wasm-bindgen --target web` glue's `init()`
+/// (the `start` hook). Finds the shell's `#dabi-canvas` element,
+/// loads the same embedded boot-smoke scene as Android (auto-orbit
+/// on: no hover/keyboard assumptions), and hands the shared player
+/// callbacks to `dabi_platform::spawn_windowed_wasm`, which awaits
+/// GPU setup in `spawn_local` and drives winit via `spawn_app`.
+/// Fetch-packaged content (`fetch()` bytes →
+/// [`load_scene_from_pak`]) is the follow-up; slice 1 proves the
+/// embedded-demo path end to end in a real browser.
+#[cfg(target_family = "wasm")]
+#[wasm_bindgen::prelude::wasm_bindgen(start)]
+pub fn wasm_start() {
+    // Panic hook: on wasm a panic unwinds into a bare JS
+    // `RuntimeError: unreachable` trap with no location, so surface
+    // the Rust panic message/location on console.error first.
+    std::panic::set_hook(Box::new(|info| {
+        web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!(
+            "dabi_runtime panic: {info}"
+        )));
+    }));
+    wasm_bindgen_futures::spawn_local(async {
+        if let Err(error) = wasm_main() {
+            web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!(
+                "dabi_runtime wasm: {error}"
+            )));
+        }
+    });
+}
+
+/// Synchronous body of [`wasm_start`] (canvas lookup + embedded
+/// scene + platform spawn); errors are reported by the caller.
+#[cfg(target_family = "wasm")]
+fn wasm_main() -> Result<(), String> {
+    use wasm_bindgen::JsCast;
+    let document = web_sys::window()
+        .and_then(|window| window.document())
+        .ok_or("no DOM document")?;
+    let canvas_element = document
+        .query_selector("#dabi-canvas")
+        .map_err(|error| format!("canvas lookup failed: {error:?}"))?
+        .ok_or("no #dabi-canvas element in page shell")?;
+    let canvas: web_sys::HtmlCanvasElement = canvas_element
+        .dyn_into()
+        .map_err(|_| "#dabi-canvas is not an HtmlCanvasElement".to_owned())?;
+    let loaded = embedded_demo_scene()?;
+    let (exit_flag, draw, events) = player_callbacks(loaded, 0, true);
+    dabi_platform::spawn_windowed_wasm(
+        canvas,
+        "Dabi Runtime (embedded Box demo)",
+        draw,
+        events,
+        exit_flag,
+    );
+    Ok(())
 }
 
 /// Animation playback state. Pure data (seconds + indices); the

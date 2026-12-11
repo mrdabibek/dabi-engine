@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Dabi Runtime — web (embedded demo)</title>
+<style>
+  body { background: #111; color: #eee; font-family: sans-serif; margin: 8px; }
+  canvas { display: block; background: #000; }
+  #status { margin-bottom: 6px; }
+</style>
+</head>
+<body>
+<div id="status">PENDING</div>
+<!-- The Rust wasm entry looks the canvas up by this exact id
+     (document.query_selector("#dabi-canvas") in dabi_runtime). -->
+<canvas id="dabi-canvas" width="800" height="600"></canvas>
+<script type="module">
+import init from "./pkg/dabi_runtime.js";
+
+const status = document.getElementById("status");
+window.addEventListener("error", (e) => {
+  status.textContent = "ERR " + (e.message || e.error || "unknown error");
+});
+
+init()
+  .then(() => { status.textContent = "INIT-OK (render proof is the canvas pixels; see tools/build_web.sh --verify)"; })
+  .catch((e) => {
+    status.textContent = "INIT-ERR " + e;
+    console.error(e);
+  });
+</script>
+</body>
+</html>

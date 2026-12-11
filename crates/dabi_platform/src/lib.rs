@@ -163,8 +163,53 @@ impl GpuDevice {
     }
 }
 
-fn new_instance() -> wgpu::Instance {
-    wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle())
+/// Create the [`wgpu::Instance`] every setup path funnels through.
+///
+/// On wasm this is `wgpu::util::new_instance_with_webgpu_detection`
+/// (wgpu 30.0.2 `src/util/init.rs`): it is **async** because WebGPU
+/// support can only be established by actually requesting an adapter
+/// through a JS promise (`is_browser_webgpu_supported`). With
+/// `BROWSER_WEBGPU` left in the descriptor and `navigator.gpu`
+/// present but unusable, a synchronous instance would only ever
+/// create WebGPU adapters and the WebGL2 fallback would never engage
+/// (the trap probed in `docs/research/web-wasm-probe.md` §6.2).
+/// Non-wasm targets keep the synchronous descriptor unchanged.
+#[allow(clippy::unused_async)] // only the wasm branch awaits (detection)
+async fn create_instance() -> wgpu::Instance {
+    #[cfg(target_family = "wasm")]
+    {
+        wgpu::util::new_instance_with_webgpu_detection(
+            wgpu::InstanceDescriptor::new_without_display_handle(),
+        )
+        .await
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle())
+    }
+}
+
+/// Required device limits for an adapter on `backend`.
+///
+/// The GL backend (desktop OpenGL / WebGL2 in the browser) rejects
+/// [`wgpu::Limits::default()`] — WebGL2 has no compute units, so e.g.
+/// `max_compute_workgroups_per_dimension = 65535` is out of range
+/// (probed verbatim in `docs/research/web-wasm-probe.md` §6.2). GL
+/// therefore gets [`wgpu::Limits::downlevel_webgl2_defaults()`]
+/// (wgpu-types 30.0.2 `src/limits.rs`); every other backend keeps
+/// the previous `Limits::default()` request, so non-GL desktop
+/// behavior is unchanged.
+fn limits_for_backend(backend: wgpu::Backend) -> wgpu::Limits {
+    if backend == wgpu::Backend::Gl {
+        wgpu::Limits::downlevel_webgl2_defaults()
+    } else {
+        wgpu::Limits::default()
+    }
+}
+
+/// [`limits_for_backend`] for a concrete adapter's info.
+fn limits_for_adapter(info: &wgpu::AdapterInfo) -> wgpu::Limits {
+    limits_for_backend(info.backend)
 }
 
 async fn device_from_adapter(
@@ -176,7 +221,7 @@ async fn device_from_adapter(
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("dabi device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
+            required_limits: limits_for_adapter(&adapter.get_info()),
             ..Default::default()
         })
         .await
@@ -194,7 +239,13 @@ async fn device_from_adapter(
 /// The returned reports have `is_surface_compatible == false` because
 /// headless enumeration has no surface to test against.
 pub fn enumerate_adapters() -> Result<Vec<AdapterReport>, PlatformError> {
-    let instance = new_instance();
+    // On non-wasm the instance future resolves immediately. On wasm
+    // this synchronous API cannot await WebGPU detection (and its
+    // `pollster` park cannot complete against JS-promise futures);
+    // wasm callers must use [`request_headless_device`] from a
+    // `spawn_local` task or [`spawn_windowed_wasm`]. Documented, not
+    // silently faked.
+    let instance = pollster::block_on(create_instance());
     let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
     Ok(adapters
         .iter()
@@ -207,7 +258,7 @@ pub fn enumerate_adapters() -> Result<Vec<AdapterReport>, PlatformError> {
 ///
 /// Returns `PlatformError::NoAdapter` when no adapter exists.
 pub async fn request_headless_device() -> Result<GpuDevice, PlatformError> {
-    let instance = new_instance();
+    let instance = create_instance().await;
     let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
     let adapter = adapters
         .into_iter()
@@ -297,6 +348,30 @@ enum FrameOutcome {
     FatalValidation,
 }
 
+/// GPU setup pre-created by [`spawn_windowed_wasm`]'s async task and
+/// injected into [`WindowedApp`] before the winit loop starts.
+///
+/// `resumed()` on wasm cannot `pollster::block_on` adapter/device
+/// futures (they resolve through JS promises needing event-loop
+/// turns on the single browser main thread — see the wasm entry
+/// docs), so the instance/adapter/device are created there instead
+/// and consumed here once the window (and thus the surface) exists.
+/// The `adapter` is kept alive for the surface-capability query in
+/// `resumed()`; the `instance` is the one the surface is created
+/// from, matching the adapter's origin.
+#[cfg(target_family = "wasm")]
+struct PrecreatedGpu {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    // Created from the canvas in the async setup and reused as-is
+    // in `resumed()` (see `create_precreated_gpu` for why the
+    // surface must exist before the adapter can be requested).
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    report: AdapterReport,
+}
+
 struct WindowedApp<'a, F, E> {
     title: String,
     window: Option<Arc<Window>>,
@@ -311,6 +386,20 @@ struct WindowedApp<'a, F, E> {
     draw: Option<F>,
     events: Option<E>,
     exit_flag: &'a Cell<bool>,
+    /// Page-shell `<canvas>` handed to winit via
+    /// `WindowAttributesExtWebSys::with_canvas` in `resumed()`
+    /// (wasm-only; `None` on every other target means winit creates
+    /// the window itself).
+    #[cfg(target_family = "wasm")]
+    canvas: Option<web_sys::HtmlCanvasElement>,
+    /// Async-precreated GPU setup consumed by the first `resumed()`
+    /// (wasm-only, see [`PrecreatedGpu`]).
+    #[cfg(target_family = "wasm")]
+    precreated: Option<PrecreatedGpu>,
+    /// The instance that produced the precreated surface/adapter/
+    /// device, kept alive for the app's lifetime (wasm-only).
+    #[cfg(target_family = "wasm")]
+    instance: Option<wgpu::Instance>,
 }
 
 impl<'a, F, E> WindowedApp<'a, F, E>
@@ -333,10 +422,21 @@ where
             draw: Some(draw),
             events: Some(events),
             exit_flag,
+            #[cfg(target_family = "wasm")]
+            canvas: None,
+            #[cfg(target_family = "wasm")]
+            precreated: None,
+            #[cfg(target_family = "wasm")]
+            instance: None,
         }
     }
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, error: PlatformError) {
+        // On wasm the app is owned by winit's `spawn_app` closure, so
+        // a stashed error can never be returned to a caller after the
+        // loop exits; log it instead of dropping it silently.
+        #[cfg(target_family = "wasm")]
+        eprintln!("dabi_platform: {error:?}");
         if self.error.is_none() {
             self.error = Some(error);
         }
@@ -476,16 +576,28 @@ where
     F: FnMut(&DrawContext) -> Result<(), PlatformError>,
     E: FnMut(&WindowEvent, &Window),
 {
+    // Length is the desktop/wasm setup convergence: both target
+    // setups funnel into the shared surface-config tail below, and
+    // splitting them further would scatter that tail.
+    #[allow(clippy::too_many_lines)]
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() || self.error.is_some() {
             return;
         }
 
-        let window = match event_loop.create_window(
-            Window::default_attributes()
-                .with_title(self.title.clone())
-                .with_inner_size(PhysicalSize::new(800, 600)),
-        ) {
+        #[allow(unused_mut)] // mutated only by the wasm canvas branch below
+        let mut window_attributes = Window::default_attributes()
+            .with_title(self.title.clone())
+            .with_inner_size(PhysicalSize::new(800, 600));
+        // Wasm: back the winit window with the page shell's canvas
+        // (winit 0.30.13 `platform::web::WindowAttributesExtWebSys::
+        // with_canvas`, taking `Option<HtmlCanvasElement>`).
+        #[cfg(target_family = "wasm")]
+        if let Some(canvas) = self.canvas.take() {
+            use winit::platform::web::WindowAttributesExtWebSys;
+            window_attributes = window_attributes.with_canvas(Some(canvas));
+        }
+        let window = match event_loop.create_window(window_attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => {
                 self.fail(event_loop, PlatformError::WindowFailed(error.to_string()));
@@ -493,44 +605,96 @@ where
             }
         };
 
-        let instance = new_instance();
-        let surface = match instance.create_surface(Arc::clone(&window)) {
-            Ok(surface) => surface,
-            Err(error) => {
-                self.fail(
-                    event_loop,
-                    PlatformError::SurfaceCreateFailed(error.to_string()),
-                );
-                return;
-            }
-        };
+        // GPU setup converges here: desktop/Android resolve via
+        // `pollster::block_on` exactly as before; wasm consumes the
+        // async-precreated setup (see `PrecreatedGpu`) and only then
+        // creates the surface from its instance.
+        let (surface, adapter, device, queue, report) = {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let instance = pollster::block_on(create_instance());
+                let surface = match instance.create_surface(Arc::clone(&window)) {
+                    Ok(surface) => surface,
+                    Err(error) => {
+                        self.fail(
+                            event_loop,
+                            PlatformError::SurfaceCreateFailed(error.to_string()),
+                        );
+                        return;
+                    }
+                };
 
-        let adapter =
-            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })) {
-                Ok(adapter) => adapter,
-                Err(error) => {
+                let adapter = match pollster::block_on(instance.request_adapter(
+                    &wgpu::RequestAdapterOptions {
+                        compatible_surface: Some(&surface),
+                        ..Default::default()
+                    },
+                )) {
+                    Ok(adapter) => adapter,
+                    Err(error) => {
+                        eprintln!(
+                            "dabi_platform: no adapter compatible with the window surface: {error}"
+                        );
+                        self.fail(event_loop, PlatformError::NoAdapter);
+                        return;
+                    }
+                };
+
+                let is_surface_compatible = adapter.is_surface_supported(&surface);
+                let gpu = match pollster::block_on(device_from_adapter(
+                    &adapter,
+                    is_surface_compatible,
+                )) {
+                    Ok(gpu) => gpu,
+                    Err(error) => {
+                        self.fail(event_loop, error);
+                        return;
+                    }
+                };
+                eprintln!("dabi_platform: {}", gpu.report().summary());
+                let report = gpu.report().clone();
+                let GpuDevice { device, queue, .. } = gpu;
+                (surface, adapter, device, queue, report)
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                let Some(precreated) = self.precreated.take() else {
+                    self.fail(
+                        event_loop,
+                        PlatformError::WindowFailed(
+                            "wasm window resumed without precreated GPU setup; \
+                             enter through spawn_windowed_wasm"
+                                .to_owned(),
+                        ),
+                    );
+                    return;
+                };
+                let PrecreatedGpu {
+                    instance,
+                    adapter,
+                    surface,
+                    device,
+                    queue,
+                    mut report,
+                } = precreated;
+                // Keep the instance that produced the surface/adapter/device
+                // alive for the app's lifetime (stored wasm-only).
+                self.instance = Some(instance);
+                // The adapter was requested without a surface (the
+                // window did not exist yet in the async setup), so
+                // compatibility is only decidable now.
+                if !adapter.is_surface_supported(&surface) {
                     eprintln!(
-                        "dabi_platform: no adapter compatible with the window surface: {error}"
+                        "dabi_platform: precreated adapter is not compatible with the window surface"
                     );
                     self.fail(event_loop, PlatformError::NoAdapter);
                     return;
                 }
-            };
-
-        let is_surface_compatible = adapter.is_surface_supported(&surface);
-        let gpu = match pollster::block_on(device_from_adapter(&adapter, is_surface_compatible)) {
-            Ok(gpu) => gpu,
-            Err(error) => {
-                self.fail(event_loop, error);
-                return;
+                report.is_surface_compatible = true;
+                eprintln!("dabi_platform: {}", report.summary());
+                (surface, adapter, device, queue, report)
             }
         };
-        eprintln!("dabi_platform: {}", gpu.report().summary());
-        let report = gpu.report().clone();
-        let GpuDevice { device, queue, .. } = gpu;
 
         let capabilities = surface.get_capabilities(&adapter);
         let Some(format) = pick_srgb_format(&capabilities.formats) else {
@@ -752,6 +916,129 @@ where
     run_windowed_on_loop(event_loop, title, draw, events, exit_flag)
 }
 
+/// Create instance + surface + adapter + device with real
+/// `.await`s (no `pollster::block_on` — its thread-park loop can
+/// never complete against JS-promise futures on the browser's
+/// single main thread).
+///
+/// The surface is created from the canvas **first**: wgpu-hal's
+/// GLES-web backend only exposes adapters with a surface hint —
+/// `enumerate_adapters(None)` returns an empty vec
+/// (`wgpu-hal-30.0.2/src/gles/web.rs`), so a surface-less request
+/// finds no WebGL2 adapter at all (hit live in the first headless
+/// run: `No available adapters.`). The surface is carried into
+/// `resumed()` and reused as the window's surface, so the canvas
+/// gets exactly one WebGL context, created here.
+#[cfg(target_family = "wasm")]
+async fn create_precreated_gpu(
+    canvas: web_sys::HtmlCanvasElement,
+) -> Result<PrecreatedGpu, PlatformError> {
+    let instance = create_instance().await;
+    let surface = instance
+        .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+        .map_err(|error| {
+            eprintln!("dabi_platform: wasm surface creation failed: {error}");
+            PlatformError::SurfaceCreateFailed(error.to_string())
+        })?;
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::None,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })
+        .await
+        .map_err(|error| {
+            eprintln!("dabi_platform: no adapter available on wasm: {error}");
+            PlatformError::NoAdapter
+        })?;
+    let is_surface_compatible = adapter.is_surface_supported(&surface);
+    let gpu = device_from_adapter(&adapter, is_surface_compatible).await?;
+    let GpuDevice {
+        device,
+        queue,
+        report,
+    } = gpu;
+    Ok(PrecreatedGpu {
+        instance,
+        adapter,
+        surface,
+        device,
+        queue,
+        report,
+    })
+}
+
+/// Spawn the windowed loop on wasm (ADR-0013), backed by the page
+/// shell's `canvas` element.
+///
+/// Entry contract, verified against the winit 0.30.13 sources
+/// (`src/platform/web.rs`, `src/platform_impl/web/event_loop/`):
+/// `EventLoop::run_app` on web **never returns** — its runner throws
+/// a JS exception to unwind (documented at `event_loop.rs`); the
+/// supported non-throwing entry is
+/// `EventLoopExtWebSys::spawn_app(app)`, which takes the handler by
+/// value, requires it `'static`, returns immediately, and lets the
+/// browser's own event loop drive redraws. This function therefore:
+///
+/// 1. `wasm_bindgen_futures::spawn_local`s an async task that
+///    awaits instance detection + adapter + device
+///    ([`create_precreated_gpu`]) — no `pollster::block_on` anywhere
+///    on this path;
+/// 2. builds the same [`WindowedApp`] the desktop runner uses, with
+///    the canvas stored for `WindowAttributesExtWebSys::with_canvas`
+///    and the precreated GPU injected for `resumed()` to consume;
+/// 3. hands the app to `EventLoop::new().spawn_app(app)`.
+///
+/// `exit_flag` is taken as an owned `Rc<Cell<bool>>` (not the desktop
+/// `&Cell<bool>)` because `spawn_app` requires a `'static` handler:
+/// the `Rc` is deliberately leaked (`Box::leak`) so the app can hold
+/// a `&'static Cell<bool>` for the page lifetime — one bounded leak
+/// per spawn, documented rather than hidden. Draw/event semantics,
+/// Esc/close handling, and error stashing/logging (`fail` logs on
+/// wasm, since a `spawn_app`-owned app's stashed error is
+/// unreachable after exit) otherwise match [`run_windowed_full`].
+///
+/// Failures before `spawn_app` (no adapter, device request failed,
+/// event-loop creation failed) are reported on `console.error` via
+/// `eprintln!` and no window loop starts.
+#[cfg(target_family = "wasm")]
+pub fn spawn_windowed_wasm<F, E>(
+    canvas: web_sys::HtmlCanvasElement,
+    title: &str,
+    draw: F,
+    events: E,
+    exit_flag: std::rc::Rc<Cell<bool>>,
+) where
+    F: FnMut(&DrawContext) -> Result<(), PlatformError> + 'static,
+    E: FnMut(&WindowEvent, &Window) + 'static,
+{
+    let title = title.to_owned();
+    wasm_bindgen_futures::spawn_local(async move {
+        use winit::platform::web::EventLoopExtWebSys;
+        let precreated = match create_precreated_gpu(canvas.clone()).await {
+            Ok(precreated) => precreated,
+            Err(error) => {
+                eprintln!("dabi_platform: wasm GPU setup failed: {error:?}");
+                return;
+            }
+        };
+        // Deliberate, bounded leak (see docs): `spawn_app` needs a
+        // `'static` handler, and the exit flag must outlive the app.
+        let leaked_flag: &'static std::rc::Rc<Cell<bool>> = Box::leak(Box::new(exit_flag));
+        let exit_flag: &'static Cell<bool> = leaked_flag;
+        let mut app = WindowedApp::new(&title, draw, events, exit_flag);
+        app.canvas = Some(canvas);
+        app.precreated = Some(precreated);
+        match EventLoop::new() {
+            Ok(event_loop) => event_loop.spawn_app(app),
+            Err(error) => {
+                eprintln!("dabi_platform: wasm event loop creation failed: {error}");
+            }
+        }
+    });
+}
+
 /// Run a clear-only window titled `title`.
 ///
 /// Behavior is identical to the original clear-window demo: the window
@@ -831,6 +1118,40 @@ mod tests {
             Some(wgpu::PresentMode::Mailbox)
         );
         assert_eq!(pick_present_mode(&[]), None);
+    }
+
+    #[test]
+    fn limits_for_backend_gl_uses_webgl2_defaults() {
+        // The probed WebGL2 trap: Limits::default() is rejected by
+        // the GL backend (no compute units), downlevel is accepted.
+        assert_eq!(
+            limits_for_backend(wgpu::Backend::Gl),
+            wgpu::Limits::downlevel_webgl2_defaults()
+        );
+        assert_eq!(
+            limits_for_adapter(&wgpu::AdapterInfo::new(
+                wgpu::DeviceType::Cpu,
+                wgpu::Backend::Gl
+            )),
+            wgpu::Limits::downlevel_webgl2_defaults()
+        );
+    }
+
+    #[test]
+    fn limits_for_backend_non_gl_keeps_default() {
+        for backend in [
+            wgpu::Backend::Vulkan,
+            wgpu::Backend::Metal,
+            wgpu::Backend::Dx12,
+            wgpu::Backend::BrowserWebGpu,
+            wgpu::Backend::Noop,
+        ] {
+            assert_eq!(
+                limits_for_backend(backend),
+                wgpu::Limits::default(),
+                "backend {backend:?} must keep Limits::default()"
+            );
+        }
     }
 
     #[test]
