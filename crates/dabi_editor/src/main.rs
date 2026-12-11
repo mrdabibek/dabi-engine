@@ -7,7 +7,10 @@
 //!   model at `--model` (default `fixtures/glb/Box.glb` relative to
 //!   the current working directory) is loaded before the window loop
 //!   and rendered into the egui viewport (fixed 640x480 texture,
-//!   drag-to-orbit; re-rendered only when the orbit angles change).
+//!   drag-to-orbit; re-rendered only when the orbit angles or the
+//!   loaded model change). The Assets tab starts in that model's
+//!   parent directory (`fixtures/glb` for the default), refreshed
+//!   once at startup; clicking an entry loads that `.glb` in place.
 //! - `--headless-smoke [--model <path>]`: one real egui frame on a
 //!   headless GPU device plus the offscreen viewport render proof
 //!   (see `dabi_editor::run_headless_smoke`); prints the summary line
@@ -21,8 +24,8 @@
 //! screenshot is the spec §9 proof step, pending authorization.
 //!
 //! V1 limitations (documented in the lib crate docs): docking is
-//! real but in-memory only (three tabs — Viewport/Hierarchy/Inspector
-//! — in one `egui_dock` area; a closed tab cannot be reopened until restart),
+//! real but in-memory only (four tabs — Viewport/Hierarchy/Inspector/
+//! Assets — in one `egui_dock` area; a closed tab cannot be reopened until restart),
 //! busy repaint (the draw callback re-requests a redraw after every
 //! presented frame, on top of egui's per-frame `request_repaint`),
 //! Esc-to-exit owned by the platform after event forwarding, and only
@@ -32,7 +35,7 @@
 //! in-window `egui::Window`s).
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 
@@ -45,8 +48,9 @@ const DEFAULT_MODEL: &str = "fixtures/glb/Box.glb";
 
 /// Windowed viewport texture size in pixels (fixed v1; displayed at
 /// 480x360 in the UI). The texture is recreated only when the orbit
-/// angles change — per-change cost is a new texture, a full
-/// `draw_mesh` pipeline/buffer creation, and egui texture
+/// angles or the loaded model (`EditorState::model_generation`)
+/// change — per-change cost is a new texture, a full `draw_mesh`
+/// pipeline/buffer creation, and egui texture
 /// deregistration/registration (see `refresh_viewport_texture`).
 const VIEWPORT_WIDTH: u32 = 640;
 const VIEWPORT_HEIGHT: u32 = 480;
@@ -64,6 +68,16 @@ enum Mode {
 
 fn default_model() -> PathBuf {
     PathBuf::from(DEFAULT_MODEL)
+}
+
+/// Initial Assets-tab directory for `model`: its parent directory
+/// (`fixtures/glb/Box.glb` → `fixtures/glb`), or `"."` when the model
+/// path has no parent or an empty one (`Box.glb` → `"."`).
+fn initial_asset_dir(model: &Path) -> String {
+    match model.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_string_lossy().into_owned(),
+        _ => ".".to_owned(),
+    }
 }
 
 fn parse_args(args: &[String]) -> Result<Mode, ()> {
@@ -109,13 +123,14 @@ struct EditorInner {
     adapter_summary: String,
     viewport_info_initialized: bool,
     /// Scene loaded before the window loop (`None` on load failure,
-    /// with `editor.load_error` set). Windowed path only. Owned here,
-    /// **separately** from `editor` state: each frame `draw_frame`
-    /// splits the borrows of the two fields (`editor` mutably for UI
-    /// state, `scene` mutably for Hierarchy/Inspector) into
+    /// with `editor.load_error` set), replaced in place by Assets-tab
+    /// clicks. Windowed path only. Owned here, **separately** from
+    /// `editor` state: each frame `draw_frame` splits the borrows of
+    /// the two fields (`editor` mutably for UI state, `loaded`
+    /// mutably for Hierarchy/Inspector/Assets) into
     /// `draw_editor_ui` — disjoint fields of one struct, so the
     /// closure can hold both at once with no clone.
-    scene: Option<dabi_editor::LoadedScene>,
+    loaded: Option<dabi_editor::LoadedScene>,
     /// Lazy viewport mesh renderer, created once on the first
     /// frame's shared device/queue (the platform serves one device
     /// for the window's lifetime, same assumption as the lazy egui
@@ -135,22 +150,37 @@ struct EditorInner {
     /// on attempt (success or failure) so a failing render is not
     /// retried every frame — it retries on the next orbit change.
     viewport_last_bits: Option<(u32, u32)>,
+    /// `EditorState::model_generation` at the last viewport render
+    /// attempt. Compared alongside the orbit bits: an Assets-tab
+    /// click that successfully replaces the loaded scene bumps the
+    /// generation, which must re-render even at an unchanged orbit.
+    /// Set together with `viewport_last_bits` on attempt.
+    viewport_last_generation: Option<u64>,
 }
 
 impl EditorInner {
-    fn new() -> Self {
+    /// Fresh host state for `model_path`: the editor state is seeded
+    /// with the model's parent directory as the Assets-tab directory
+    /// (see [`initial_asset_dir`]) and refreshed once here, before
+    /// the first frame, so the tab lists the initial model's
+    /// neighbours without a manual Refresh.
+    fn new(model_path: &Path) -> Self {
+        let mut editor = dabi_editor::EditorState::new();
+        editor.asset_dir_text = initial_asset_dir(model_path);
+        dabi_editor::refresh_assets(&mut editor);
         Self {
-            editor: dabi_editor::EditorState::new(),
+            editor,
             egui_ctx: egui::Context::default(),
             egui_state: None,
             renderer: None,
             adapter_summary: String::new(),
             viewport_info_initialized: false,
-            scene: None,
+            loaded: None,
             mesh_renderer: None,
             viewport_texture_id: None,
             viewport_wgpu_texture: None,
             viewport_last_bits: None,
+            viewport_last_generation: None,
         }
     }
 
@@ -163,8 +193,9 @@ impl EditorInner {
         }
     }
 
-    /// Re-render the viewport texture iff the orbit angles changed
-    /// since the last attempt (bits comparison on `yaw`/`pitch`).
+    /// Re-render the viewport texture iff the orbit angles **or the
+    /// loaded model** changed since the last attempt (bits comparison
+    /// on `yaw`/`pitch`, plus `EditorState::model_generation`).
     ///
     /// On change: free the old egui texture id
     /// (`Renderer::free_texture`), render a fresh 640x480 texture via
@@ -173,25 +204,29 @@ impl EditorInner {
     /// (egui-wgpu 0.38, `renderer.rs:870`). Per-change cost: texture
     /// creation + a submitted mesh draw (pipeline + buffers recreated
     /// inside `draw_mesh`, no cache in this slice) + sampler/bind-group
-    /// creation — paid once per drag frame, never on idle frames.
-    /// On render failure the previous texture (if any) stays registered
-    /// and the error is logged to stderr; no retry until the orbit
-    /// changes again.
+    /// creation — paid once per drag frame or model swap, never on
+    /// idle frames. On render failure the previous texture (if any)
+    /// stays registered and the error is logged to stderr; no retry
+    /// until the orbit or generation changes again.
     // 640/480 are exact in f32 (far below 2^24).
     #[allow(clippy::cast_precision_loss)]
     fn refresh_viewport_texture(&mut self, device: &wgpu::Device) {
         let bits = (self.editor.yaw.to_bits(), self.editor.pitch.to_bits());
-        if self.viewport_last_bits == Some(bits) {
+        let generation = self.editor.model_generation;
+        if self.viewport_last_bits == Some(bits)
+            && self.viewport_last_generation == Some(generation)
+        {
             return;
         }
-        if self.scene.is_none() || self.mesh_renderer.is_none() {
+        if self.loaded.is_none() || self.mesh_renderer.is_none() {
             return;
         }
         self.viewport_last_bits = Some(bits);
+        self.viewport_last_generation = Some(generation);
         // Scoped immutable borrows produce an owned texture; the
         // &mut registration below happens after they end.
         let rendered = {
-            let (Some(loaded), Some(mesh_renderer)) = (&self.scene, &self.mesh_renderer) else {
+            let (Some(loaded), Some(mesh_renderer)) = (&self.loaded, &self.mesh_renderer) else {
                 return;
             };
             let mesh = loaded.viewport_mesh();
@@ -367,16 +402,18 @@ fn draw_frame(
     inner.ensure_egui_state(ctx.window);
     inner.ensure_renderer(ctx.device, ctx.format);
     inner.ensure_mesh_renderer(ctx.device, ctx.queue);
-    // Re-render the viewport texture iff the orbit changed since the
-    // last attempt (a drag in the previous frame's UI pass shows up
-    // here; busy repaint presents it on the next frame).
+    // Re-render the viewport texture iff the orbit or the loaded
+    // model changed since the last attempt (a drag or an Assets-tab
+    // load in the previous frame's UI pass shows up here; busy
+    // repaint presents it on the next frame).
     inner.refresh_viewport_texture(ctx.device);
     let viewport_texture = inner.viewport_texture_id;
 
-    // Disjoint field split: `editor` (UI state) and `scene` (loaded
-    // document) are separate fields, so both can be borrowed mutably
-    // at once below — `scene` into Hierarchy/Inspector editing via
-    // `draw_editor_ui`, `editor` for the rest of frame bookkeeping.
+    // Disjoint field split: `editor` (UI state) and `loaded` (loaded
+    // document slot) are separate fields, so both can be borrowed
+    // mutably at once below — `loaded` into Hierarchy/Inspector
+    // editing and Assets load replacement via `draw_editor_ui`,
+    // `editor` for the rest of frame bookkeeping.
     let EditorInner {
         editor,
         egui_ctx,
@@ -384,7 +421,7 @@ fn draw_frame(
         renderer,
         adapter_summary,
         viewport_info_initialized,
-        scene,
+        loaded,
         ..
     } = &mut *inner;
 
@@ -406,15 +443,8 @@ fn draw_frame(
         state.take_egui_input(ctx.window)
     };
 
-    let mut scene_arg = scene.as_mut().map(|loaded| &mut loaded.scene);
     let output = egui_ctx.run_pass(raw_input, |inner_ctx| {
-        dabi_editor::draw_editor_ui(
-            inner_ctx,
-            editor,
-            scene_arg.as_deref_mut(),
-            adapter_summary,
-            viewport_texture,
-        );
+        dabi_editor::draw_editor_ui(inner_ctx, editor, loaded, adapter_summary, viewport_texture);
     });
     editor.frame_count += 1;
     editor.clamp_clear_color();
@@ -472,12 +502,17 @@ fn draw_frame(
 /// Windowed shell. Event forwarding happens before platform handling
 /// (platform docs): egui-winit sees every event first; Esc/close exit
 /// stays platform-owned afterwards.
-fn run_window(model_path: &std::path::Path) -> Result<(), String> {
-    let mut initial = EditorInner::new();
+fn run_window(model_path: &Path) -> Result<(), String> {
+    // `EditorInner::new` also seeds + refreshes the Assets-tab
+    // directory from `model_path` (its parent dir) before first frame.
+    let mut initial = EditorInner::new(model_path);
     // Load before opening the window: failure keeps the shell usable
-    // with the error shown in the UI (no viewport texture).
+    // with the error shown in the UI (no viewport texture). This
+    // initial load is not a *replacement*, so `model_generation`
+    // stays 0; the first viewport render is still triggered because
+    // `viewport_last_generation` starts as `None`.
     match dabi_editor::load_scene(model_path) {
-        Ok(loaded) => initial.scene = Some(loaded),
+        Ok(loaded) => initial.loaded = Some(loaded),
         Err(error) => initial.editor.load_error = Some(error),
     }
     let shared = Rc::new(RefCell::new(initial));
@@ -544,7 +579,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_MODEL, Mode, parse_args};
+    use super::{DEFAULT_MODEL, Mode, initial_asset_dir, parse_args};
     use std::path::PathBuf;
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -553,6 +588,21 @@ mod tests {
 
     fn default_model() -> PathBuf {
         PathBuf::from(DEFAULT_MODEL)
+    }
+
+    #[test]
+    fn initial_asset_dir_uses_model_parent() {
+        // Default model parent (the documented seeding), absolute
+        // parent, and the bare-filename fallback to ".".
+        assert_eq!(
+            initial_asset_dir(&PathBuf::from(DEFAULT_MODEL)),
+            "fixtures/glb"
+        );
+        assert_eq!(
+            initial_asset_dir(&PathBuf::from("/tmp/models/Fox.glb")),
+            "/tmp/models"
+        );
+        assert_eq!(initial_asset_dir(&PathBuf::from("Box.glb")), ".");
     }
 
     #[test]

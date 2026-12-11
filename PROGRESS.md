@@ -116,7 +116,9 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | Editor Hierarchy + Inspector (real nodes, translation edit) | VERIFIED (headless) | smoke shapes=33 viewport 52549; Box/Fox hierarchy tests; node transforms not yet applied in viewport |
 | Android toolchain discovery (lead, 2026-12-11) | VERIFIED (presence) | `~/Android/Sdk` EXISTS: platforms 34–37, build-tools 36/37, NDK 28.2.13676358, JDK 21 — doctor only probes env vars (documented contract); rust `aarch64-linux-android` target NOT installed yet |
 
-Workspace gate: 441 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Editor asset browser (GLB listing + click-to-load) | VERIFIED (headless) | smoke shapes=40; replace-keeps-old-on-error semantics tested |
+
+Workspace gate: 447 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -125,8 +127,9 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Editor asset browser (directory listing + click-to-load GLB replaces scene) —
-next editor workflow slice. Then node-transform application in viewport.
+Node-transform application in editor viewport (world matrices from hierarchy;
+inspector translation edits become visible). Windowed runtime still needs
+user-desktop confirmation.
 GPU ASTC upload remains blocked (no Android device; TEXTURE_COMPRESSION_ASTC
 unverified, though SDK/NDK/JDK present). Windowed editor runtime still needs
 user-desktop confirmation.

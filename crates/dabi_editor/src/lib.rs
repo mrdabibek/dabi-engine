@@ -7,18 +7,21 @@
 //!   viewport orbit angles (`yaw`/`pitch`), and an optional model-load
 //!   error shown in the UI.
 //! - [`draw_editor_ui`]: one `egui_dock` dock area (see
-//!   [`initial_dock_state`]) with three real tabs — **Viewport** (the
+//!   [`initial_dock_state`]) with four real tabs — **Viewport** (the
 //!   rendered mesh image with drag-to-orbit when the host supplies a
 //!   viewport texture id, otherwise an "unavailable" label, plus any
 //!   model-load error), **Hierarchy** (the loaded scene's node tree:
 //!   roots from [`hierarchy_roots`], recursive collapsing rows, click
-//!   to select into [`EditorState::selected_node`]), and **Inspector**
+//!   to select into [`EditorState::selected_node`]), **Inspector**
 //!   (the heading, the real adapter summary passed in from
 //!   `dabi_platform`, RGB sliders bound to
 //!   [`EditorState::clear_color`], the frame counter, a working
 //!   "Reset clear color" button, and — for the selected node — its
 //!   name/mesh/rotation/scale read-only labels plus translation
-//!   sliders that edit the scene node's translation directly). See
+//!   sliders that edit the scene node's translation directly), and
+//!   **Assets** (a directory of `.glb` files from [`list_glb_assets`]:
+//!   editable directory text + Refresh, a selectable entry list, and
+//!   click-to-load via [`load_scene`] / [`try_replace_model`]). See
 //!   [`apply_orbit_drag`] / [`orbit_mvp`] for the viewport orbit.
 //! - [`load_scene`]: GLB-only v1 scene loading (other formats arrive
 //!   worker-converted to GLB; see `dabi_import_worker`) returning the
@@ -41,9 +44,13 @@
 //! Explicitly deferred (documented, not stubbed):
 //! - **Viewport size/orbit**: the windowed viewport texture is a
 //!   fixed 640x480 (displayed at 480x360) re-rendered only when the
-//!   orbit angles change (per-change cost: new texture + pipeline via
-//!   `dabi_render::draw_mesh` + egui texture registration — see
-//!   `main.rs`); orbiting is drag-only in v1 (no wheel zoom/pan).
+//!   orbit angles or the loaded model change
+//!   ([`EditorState::model_generation`]; per-change cost: new texture +
+//!   pipeline via `dabi_render::draw_mesh` + egui texture registration —
+//!   see `main.rs`); orbiting is drag-only in v1 (no wheel zoom/pan).
+//! - **Asset browser (v1 limits)**: GLB files only, no thumbnails, no
+//!   delete/rename; the asset directory is manual text (hosts seed it
+//!   from the initial model path, then the user edits it in the tab).
 //! - **Hierarchy/Inspector editing limits (documented, wired data)**: the
 //!   Inspector edits the selected node's `translation` in the loaded
 //!   scene directly (real scene data, mutated in place), but the
@@ -57,8 +64,8 @@
 //!   "(cycle)", depth capped at [`HIERARCHY_MAX_DEPTH`]) even though
 //!   importers validate their output.
 //! - **Docking (real, in-memory only)**: [`EditorState::dock_state`]
-//!   starts as [`initial_dock_state`] — Viewport, Hierarchy and
-//!   Inspector as tabs of one leaf (Viewport active first); users can drag/split/undock
+//!   starts as [`initial_dock_state`] — Viewport, Hierarchy, Inspector
+//!   and Assets as tabs of one leaf (Viewport active first); users can drag/split/undock
 //!   tabs via `egui_dock` 0.23 (its MIT-only license is recorded in
 //!   ADR-0008). The layout is **not persisted**: a restart returns to
 //!   the initial state. Closing a tab removes it from the dock state
@@ -86,7 +93,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use dabi_asset_types::{CanonicalScene, MeshData, NodeData};
 use dabi_math::{EulerRot, Mat4, Quat, Vec3};
@@ -119,20 +126,23 @@ pub enum EditorTab {
     /// Heading, adapter summary, clear-color sliders, frame counter,
     /// and the selected node's properties.
     Inspector,
+    /// Directory of `.glb` files; clicking an entry loads that scene.
+    Assets,
 }
 
-/// Fresh dock layout: all three tabs in the main surface's root leaf,
-/// in the order `[Viewport, Hierarchy, Inspector]`. `egui_dock`'s
-/// `Tree::new` makes tab index 0 active, so the Viewport content shows
-/// first and Hierarchy/Inspector are one tab click (or drag/split)
-/// away. In-memory only: nothing persists this layout across restarts
-/// (v1 documented limitation, see crate docs).
+/// Fresh dock layout: all four tabs in the main surface's root leaf,
+/// in the order `[Viewport, Hierarchy, Inspector, Assets]`.
+/// `egui_dock`'s `Tree::new` makes tab index 0 active, so the Viewport
+/// content shows first and Hierarchy/Inspector/Assets are one tab
+/// click (or drag/split) away. In-memory only: nothing persists this
+/// layout across restarts (v1 documented limitation, see crate docs).
 #[must_use]
 pub fn initial_dock_state() -> egui_dock::DockState<EditorTab> {
     egui_dock::DockState::new(vec![
         EditorTab::Viewport,
         EditorTab::Hierarchy,
         EditorTab::Inspector,
+        EditorTab::Assets,
     ])
 }
 
@@ -165,15 +175,33 @@ pub struct EditorState {
     /// scene's `nodes`), shown/edited in the Inspector. `None` until
     /// the user clicks a hierarchy row. The scene itself is **not**
     /// owned here (double-ownership would need cloning per frame):
-    /// the host passes `&mut CanonicalScene` into
-    /// [`draw_editor_ui`] alongside this state (see its docs for the
-    /// borrow split). A stale index (scene replaced/shrunk) is
-    /// rendered as "no selection" by the Inspector, never panicked.
+    /// the host passes `&mut Option<LoadedScene>` (the single loaded
+    /// slot) into [`draw_editor_ui`] alongside this state (see its
+    /// docs for the borrow split). A stale index (scene replaced/
+    /// shrunk) is rendered as "no selection" by the Inspector, never
+    /// panicked. [`try_replace_model`] clears it on a successful
+    /// load replacement, because indices belong to the old scene.
     pub selected_node: Option<usize>,
+    /// Asset-browser directory text, edited by the Assets tab's
+    /// `TextEdit` and read by [`refresh_assets`]. Hosts seed it (the
+    /// windowed host from the initial model's parent directory; see
+    /// `main.rs`); [`EditorState::new`] leaves it empty, which the
+    /// Assets tab shows alongside "No .glb assets in this directory".
+    pub asset_dir_text: String,
+    /// `.glb` files found by the last [`refresh_assets`] call, in
+    /// [`list_glb_assets`] order (file name ascending). Empty until
+    /// the host (or the Assets tab's Refresh button) refreshes.
+    pub asset_entries: Vec<AssetEntry>,
+    /// Count of successful model-load replacements applied through
+    /// [`try_replace_model`] (starts at 0, `+1` per success, wrapping
+    /// at `u64::MAX` rather than panicking). The windowed host watches
+    /// it — alongside the yaw/pitch bits — to re-render the viewport
+    /// texture after an Assets-tab click swaps the loaded scene.
+    pub model_generation: u64,
     /// Dock layout (tabs/splits/windows), mutated by `egui_dock` while
     /// [`draw_editor_ui`] runs. Starts as [`initial_dock_state`]; a
     /// tab the user closes is removed here and cannot be reopened in
-    /// v1 (no reopen UI; restart restores all three tabs).
+    /// v1 (no reopen UI; restart restores all four tabs).
     pub dock_state: egui_dock::DockState<EditorTab>,
 }
 
@@ -207,6 +235,9 @@ impl EditorState {
             pitch: DEFAULT_PITCH,
             load_error: None,
             selected_node: None,
+            asset_dir_text: String::new(),
+            asset_entries: Vec::new(),
+            model_generation: 0,
             dock_state: initial_dock_state(),
         }
     }
@@ -336,6 +367,105 @@ pub fn load_scene(path: &Path) -> Result<LoadedScene, String> {
     })
 }
 
+/// One `.glb` file listed by the Assets tab (see [`list_glb_assets`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetEntry {
+    /// Full path (`dir.join(file_name)` shape); the path
+    /// [`load_scene`] is called with when the entry is clicked.
+    pub path: PathBuf,
+    /// Bare file name (e.g. `"Box.glb"`), used for sorting and labels.
+    pub file_name: String,
+    /// File size in bytes from metadata; `0` when metadata could not
+    /// be read for a listed file (see [`list_glb_assets`]).
+    pub size_bytes: u64,
+}
+
+/// List the `.glb` assets directly inside `dir` (non-recursive), for
+/// the Assets tab. Pure filesystem read: no GPU/UI access.
+///
+/// Rules:
+/// - Files only (`Path::is_file`, which follows symlinks): a
+///   directory named `x.glb` is ignored, as are other non-files.
+/// - Extension must be exactly `glb`, case-insensitive (`.GLB`
+///   counts); non-UTF-8 extensions are skipped.
+/// - Sorted by `file_name` ascending (plain `String` order).
+/// - `size_bytes` comes from `std::fs::metadata`; if metadata fails
+///   for a listed file (e.g. it vanished between `read_dir` and the
+///   stat), the size falls back to `0` — documented, never panics.
+/// - An unreadable/missing `dir` yields an empty `Vec` (documented):
+///   the Assets tab then shows the directory text plus its
+///   "No .glb assets in this directory" label. Individual unreadable
+///   directory entries are likewise skipped.
+#[must_use]
+pub fn list_glb_assets(dir: &Path) -> Vec<AssetEntry> {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_glb = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("glb"));
+        if !is_glb {
+            continue;
+        }
+        let size_bytes = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
+        entries.push(AssetEntry {
+            file_name: entry.file_name().to_string_lossy().into_owned(),
+            path,
+            size_bytes,
+        });
+    }
+    entries.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    entries
+}
+
+/// Refresh `state.asset_entries` from `state.asset_dir_text`
+/// (see [`list_glb_assets`]): the Assets tab's Refresh button and the
+/// windowed host at startup both call exactly this.
+pub fn refresh_assets(state: &mut EditorState) {
+    state.asset_entries = list_glb_assets(Path::new(&state.asset_dir_text));
+}
+
+/// Apply one Assets-tab load attempt to the single loaded slot.
+///
+/// On `Ok(new_loaded)`: the slot is **replaced** (`*slot = Some(...)`),
+/// `selected_node` is cleared (its index belonged to the old scene),
+/// `model_generation` increments by 1 (wrapping at `u64::MAX`), and
+/// any previous `load_error` is cleared — the windowed host's
+/// viewport-texture refresh keys off that generation bump.
+///
+/// On `Err(error)`: the previous scene in the slot is **retained**
+/// untouched (and `selected_node`/`model_generation` stay as they
+/// were); only `load_error` is set to the error text, which the
+/// Viewport and Assets tabs both show. Pure logic over the slot +
+/// state, factored out of the tab so it is unit-testable headlessly.
+pub fn try_replace_model(
+    state: &mut EditorState,
+    slot: &mut Option<LoadedScene>,
+    result: Result<LoadedScene, String>,
+) {
+    match result {
+        Ok(new_loaded) => {
+            *slot = Some(new_loaded);
+            state.selected_node = None;
+            state.model_generation = state.model_generation.wrapping_add(1);
+            state.load_error = None;
+        }
+        Err(error) => {
+            state.load_error = Some(error);
+        }
+    }
+}
+
 /// Maximum depth the Hierarchy tab expands (roots are depth 0).
 /// Defensive bound for malformed/cyclic node graphs: nodes at this
 /// depth render as leaves (their children are not expanded).
@@ -419,22 +549,29 @@ fn flatten_hierarchy_into(
 /// [`draw_editor_ui`]; `adapter_summary` is cloned from the host's
 /// `&str` parameter per frame (acceptable v1 cost: one short string).
 ///
-/// Ownership/borrow design for the scene: the loaded
-/// [`CanonicalScene`] is owned by the **host** (`main.rs`'s inner
-/// struct, alongside — not inside — `EditorState`), and
-/// [`draw_editor_ui`] passes `Option<&mut CanonicalScene>` through
-/// this viewer per frame. `state` and `scene` are disjoint fields,
-/// so tab code can destructure `self` (`let Self { state, scene, .. }`)
-/// and hand `&scene.nodes` plus `&mut state.selected_node` to the
+/// Ownership/borrow design for the scene: the single loaded slot
+/// (`Option<LoadedScene>`, whole scene + viewport mesh index + base
+/// color) is owned by the **host** (`main.rs`'s inner struct,
+/// alongside — not inside — `EditorState`), and [`draw_editor_ui`]
+/// passes `&mut Option<LoadedScene>` through this viewer per frame.
+/// Holding the whole slot (not just `&mut CanonicalScene`) is what
+/// lets the Assets tab *replace* the loaded model on click via
+/// [`try_replace_model`]. `state` and `loaded` are disjoint fields,
+/// so tab code can destructure `self`
+/// (`let Self { state, loaded, .. }`) and hand
+/// `&loaded.scene.nodes` plus `&mut state.selected_node` to the
 /// hierarchy walker, or copy `selected_node` (a `Copy` index) before
-/// borrowing `scene` mutably for Inspector edits — no clone of mesh
+/// borrowing `loaded` mutably for Inspector edits — no clone of mesh
 /// or scene data is needed per frame.
 pub struct EditorViewer<'a> {
-    /// Editor state mutated by tab content (sliders, orbit, reset).
+    /// Editor state mutated by tab content (sliders, orbit, reset,
+    /// asset directory/entries, load errors, generation counter).
     pub state: &'a mut EditorState,
-    /// Loaded scene mutated/read by Hierarchy + Inspector tabs
-    /// (`None` when no model loaded — tabs then show a label).
-    pub scene: Option<&'a mut CanonicalScene>,
+    /// The single loaded-scene slot read/edited by Hierarchy +
+    /// Inspector and replaced by Assets (`None` when no model loaded
+    /// — tabs then show a label, and a failed Assets load keeps the
+    /// previous value untouched).
+    pub loaded: &'a mut Option<LoadedScene>,
     /// Real adapter summary from `dabi_platform`'s report, owned for
     /// the frame (see type docs).
     pub adapter_summary: String,
@@ -591,6 +728,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
             EditorTab::Viewport => "Viewport".into(),
             EditorTab::Hierarchy => "Hierarchy".into(),
             EditorTab::Inspector => "Inspector".into(),
+            EditorTab::Assets => "Assets".into(),
         }
     }
 
@@ -617,12 +755,14 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
                 }
             }
             EditorTab::Hierarchy => {
-                // Disjoint field split: the walker reads `scene.nodes`
-                // while writing the selection into `state`.
-                let Self { state, scene, .. } = self;
-                match scene.as_deref_mut() {
-                    Some(scene) => {
-                        draw_hierarchy_tab(ui, &scene.nodes, &mut state.selected_node);
+                // Disjoint field split: the walker reads
+                // `loaded.scene.nodes` (via `loaded.as_ref()`) while
+                // writing the selection into `state` — the two viewer
+                // fields are disjoint, so both borrows coexist.
+                let Self { state, loaded, .. } = self;
+                match loaded.as_ref() {
+                    Some(loaded) => {
+                        draw_hierarchy_tab(ui, &loaded.scene.nodes, &mut state.selected_node);
                     }
                     None => {
                         ui.label("No scene loaded");
@@ -651,15 +791,50 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
                 ui.label(format!("frame: {}", self.state.frame_count));
                 ui.separator();
                 // `selected_node` is a Copy index: copy it out first,
-                // then borrow the scene mutably for the edit below
-                // (no simultaneous state+scene borrow needed).
+                // then borrow the loaded slot mutably for the edit
+                // below (no simultaneous state+loaded borrow needed).
                 let selected = self.state.selected_node;
-                match (selected, self.scene.as_deref_mut()) {
-                    (Some(index), Some(scene)) => {
-                        draw_selected_node_inspector(ui, scene, index);
+                match (selected, self.loaded.as_mut()) {
+                    (Some(index), Some(loaded)) => {
+                        draw_selected_node_inspector(ui, &mut loaded.scene, index);
                     }
                     _ => {
                         ui.label("Select a node in Hierarchy");
+                    }
+                }
+            }
+            EditorTab::Assets => {
+                // Disjoint field split: `state` (dir text, entries,
+                // errors, generation) and `loaded` (the slot a click
+                // replaces) are borrowed side by side; the clicked
+                // path is copied out of the entry list first, so the
+                // load + `try_replace_model` below run after the
+                // entries borrow has ended.
+                let Self { state, loaded, .. } = self;
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.asset_dir_text)
+                        .hint_text("directory with .glb files"),
+                );
+                if ui.button("Refresh").clicked() {
+                    refresh_assets(state);
+                }
+                ui.label(format!("Directory: {}", state.asset_dir_text));
+                if let Some(error) = &state.load_error {
+                    ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
+                }
+                if state.asset_entries.is_empty() {
+                    ui.label("No .glb assets in this directory");
+                } else {
+                    let mut clicked_path: Option<PathBuf> = None;
+                    for entry in &state.asset_entries {
+                        let label = format!("{} ({} bytes)", entry.file_name, entry.size_bytes);
+                        if ui.selectable_label(false, label).clicked() {
+                            clicked_path = Some(entry.path.clone());
+                        }
+                    }
+                    if let Some(path) = clicked_path {
+                        let result = load_scene(&path);
+                        try_replace_model(state, loaded, result);
                     }
                 }
             }
@@ -681,13 +856,15 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
 }
 
 /// Draw the Phase-3 shell UI for one frame as a `egui_dock` dock area
-/// with the three [`EditorTab`] tabs (see [`EditorViewer`] for tab
-/// content). `scene` is the host-owned loaded scene (`None` when no
-/// model loaded or in contexts without one): Hierarchy reads its
-/// node tree and Inspector edits the selected node's translation
-/// through it — passed per frame so no scene clone is taken and the
-/// `EditorState` stays pure UI state (hosts that own both fields of
-/// an inner struct split the borrows there; see [`EditorViewer`]).
+/// with the four [`EditorTab`] tabs (see [`EditorViewer`] for tab
+/// content). `loaded` is the host-owned single loaded slot
+/// (`None` when no model loaded or in contexts without one):
+/// Hierarchy reads its scene's node tree, Inspector edits the
+/// selected node's translation through it, and Assets replaces it on
+/// a successful click-load ([`try_replace_model`]) — passed per frame
+/// so no scene clone is taken and the `EditorState` stays pure UI
+/// state (hosts that own both fields of an inner struct split the
+/// borrows there; see [`EditorViewer`]).
 /// The dock id is set explicitly to
 /// `Id::unique("dabi_main_dock")` — a deterministic hash stable
 /// across frames — rather than relying on `DockArea::new`'s default
@@ -703,7 +880,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
 pub fn draw_editor_ui(
     ctx: &egui::Context,
     state: &mut EditorState,
-    scene: Option<&mut CanonicalScene>,
+    loaded: &mut Option<LoadedScene>,
     adapter_summary: &str,
     viewport_texture: Option<egui::TextureId>,
 ) {
@@ -719,7 +896,7 @@ pub fn draw_editor_ui(
         {
             let mut viewer = EditorViewer {
                 state: &mut *state,
-                scene,
+                loaded: &mut *loaded,
                 adapter_summary: adapter_summary.to_owned(),
                 viewport_texture,
             };
@@ -836,7 +1013,7 @@ fn viewport_nonclear_count(
 // once, inline, so the smoke proof reads top-to-bottom.
 #[allow(clippy::too_many_lines)]
 pub fn run_headless_smoke(model_path: &Path) -> Result<String, String> {
-    let mut loaded = load_scene(model_path).map_err(|error| format!("load model: {error}"))?;
+    let loaded = load_scene(model_path).map_err(|error| format!("load model: {error}"))?;
 
     let gpu = pollster::block_on(dabi_platform::request_headless_device())
         .map_err(|error| format!("adapter: {error}"))?;
@@ -854,6 +1031,8 @@ pub fn run_headless_smoke(model_path: &Path) -> Result<String, String> {
     );
     let ctx = egui::Context::default();
     let mut state = EditorState::new();
+    // The single loaded slot the viewer receives (see `draw_editor_ui`).
+    let mut loaded_slot = Some(loaded);
 
     let raw_input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
@@ -867,7 +1046,7 @@ pub fn run_headless_smoke(model_path: &Path) -> Result<String, String> {
         draw_editor_ui(
             inner_ctx,
             &mut state,
-            Some(&mut loaded.scene),
+            &mut loaded_slot,
             &adapter_summary,
             None,
         );
@@ -978,6 +1157,9 @@ mod tests {
         assert_eq!(state.pitch, 0.5);
         assert_eq!(state.load_error, None);
         assert_eq!(state.selected_node, None);
+        assert_eq!(state.asset_dir_text, "");
+        assert_eq!(state.asset_entries, Vec::new());
+        assert_eq!(state.model_generation, 0);
     }
 
     #[test]
@@ -991,7 +1173,8 @@ mod tests {
             vec![
                 EditorTab::Viewport,
                 EditorTab::Hierarchy,
-                EditorTab::Inspector
+                EditorTab::Inspector,
+                EditorTab::Assets
             ]
         );
     }
@@ -1009,7 +1192,8 @@ mod tests {
                 vec![
                     EditorTab::Viewport,
                     EditorTab::Hierarchy,
-                    EditorTab::Inspector
+                    EditorTab::Inspector,
+                    EditorTab::Assets
                 ]
             );
         }
@@ -1156,6 +1340,175 @@ mod tests {
         );
     }
 
+    /// Unique temp directory for asset-listing tests, removed
+    /// best-effort on drop (pid + clock + counter; no `tempfile`
+    /// dependency in this slice — same pattern as `dabi_assets` tests).
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock is after the Unix epoch")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "dabi_editor_{label}_{}_{nanos}_{n}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create unique temp dir for test");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn list_glb_assets_filters_sorts_and_sizes() {
+        let dir = TempDir::new("list_glb");
+        // Two .glb files (one uppercase extension), a .txt decoy, and a
+        // directory whose name ends in .glb (must be ignored: not a file).
+        std::fs::write(dir.path.join("zeta.glb"), b"12345").expect("write zeta.glb");
+        std::fs::write(dir.path.join("Alpha.GLB"), b"abc").expect("write Alpha.GLB");
+        std::fs::write(dir.path.join("notes.txt"), b"not a model").expect("write notes.txt");
+        std::fs::create_dir(dir.path.join("folder.glb")).expect("create folder.glb dir");
+
+        let entries = list_glb_assets(&dir.path);
+        let names: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry.file_name.as_str())
+            .collect();
+        // Sorted by file_name ascending: "Alpha.GLB" < "zeta.glb".
+        assert_eq!(names, vec!["Alpha.GLB", "zeta.glb"]);
+        let sizes: Vec<u64> = entries.iter().map(|entry| entry.size_bytes).collect();
+        assert_eq!(sizes, vec![3, 5]);
+        for entry in &entries {
+            assert_eq!(entry.path, dir.path.join(&entry.file_name));
+            assert!(
+                entry.path.is_file(),
+                "listed path must be a file: {:?}",
+                entry.path
+            );
+        }
+
+        // Unreadable/missing directory: documented empty Vec.
+        assert_eq!(
+            list_glb_assets(&dir.path.join("__missing_dir__")),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn refresh_assets_updates_entries_from_dir_text() {
+        let dir = TempDir::new("refresh_assets");
+        std::fs::write(dir.path.join("b.glb"), b"bb").expect("write b.glb");
+        std::fs::write(dir.path.join("a.glb"), b"a").expect("write a.glb");
+
+        let mut state = EditorState::new();
+        assert_eq!(state.asset_entries, Vec::new());
+        state.asset_dir_text = dir.path.to_string_lossy().into_owned();
+        refresh_assets(&mut state);
+        let names: Vec<&str> = state
+            .asset_entries
+            .iter()
+            .map(|entry| entry.file_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["a.glb", "b.glb"]);
+        assert_eq!(state.asset_entries[0].size_bytes, 1);
+        assert_eq!(state.asset_entries[1].size_bytes, 2);
+
+        // Pointing the text at a missing directory clears the list.
+        state.asset_dir_text = dir
+            .path
+            .join("__missing_dir__")
+            .to_string_lossy()
+            .into_owned();
+        refresh_assets(&mut state);
+        assert_eq!(state.asset_entries, Vec::new());
+    }
+
+    #[test]
+    fn try_replace_model_ok_replaces_and_bumps_generation() {
+        // Real fixtures distinguish old (Box: 2 nodes) from new
+        // (Fox: 26 nodes) slot contents.
+        let mut slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        let mut state = EditorState::new();
+        state.selected_node = Some(1);
+        state.load_error = Some("previous failure".to_owned());
+        assert_eq!(state.model_generation, 0);
+
+        let fox = load_scene(&fox_glb_path()).expect("real Fox.glb must load");
+        try_replace_model(&mut state, &mut slot, Ok(fox));
+
+        let loaded = slot.as_ref().expect("slot must stay populated");
+        assert_eq!(loaded.scene.nodes.len(), 26);
+        assert_eq!(state.selected_node, None);
+        assert_eq!(state.load_error, None);
+        assert_eq!(state.model_generation, 1);
+    }
+
+    #[test]
+    fn try_replace_model_err_keeps_previous_scene_and_sets_error() {
+        let mut slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        let mut state = EditorState::new();
+        state.selected_node = Some(1);
+
+        try_replace_model(
+            &mut state,
+            &mut slot,
+            Err("read X.glb: fake failure".to_owned()),
+        );
+
+        // Previous scene retained untouched; only the error is recorded.
+        let loaded = slot.as_ref().expect("slot must keep the previous scene");
+        assert_eq!(loaded.scene.nodes.len(), 2);
+        assert_eq!(loaded.viewport_mesh().name, "Mesh");
+        assert_eq!(state.selected_node, Some(1));
+        assert_eq!(state.model_generation, 0);
+        assert_eq!(
+            state.load_error.as_deref(),
+            Some("read X.glb: fake failure")
+        );
+    }
+
+    #[test]
+    fn assets_tab_draws_populated_dir_without_panic() {
+        // Dummy .glb contents are fine here: with no click input the
+        // tab only lists entries (click-to-load is covered at the
+        // `try_replace_model` + `load_scene` level above).
+        let dir = TempDir::new("assets_tab");
+        std::fs::write(dir.path.join("one.glb"), b"one").expect("write one.glb");
+        std::fs::write(dir.path.join("two.glb"), b"two!").expect("write two.glb");
+
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Assets]);
+        state.asset_dir_text = dir.path.to_string_lossy().into_owned();
+        refresh_assets(&mut state);
+        assert_eq!(state.asset_entries.len(), 2);
+
+        let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        draw_one_frame(&mut state, &mut loaded_slot);
+        // No click input in this pass: nothing loaded or replaced.
+        assert_eq!(state.model_generation, 0);
+        assert_eq!(
+            loaded_slot
+                .as_ref()
+                .expect("slot untouched")
+                .scene
+                .nodes
+                .len(),
+            2
+        );
+    }
+
     fn node_helper(name: &str, children: Vec<usize>) -> NodeData {
         NodeData {
             name: name.to_owned(),
@@ -1164,10 +1517,10 @@ mod tests {
         }
     }
 
-    /// Run one pure-egui frame with `state`/`scene` and assert the UI
+    /// Run one pure-egui frame with `state`/`loaded` and assert the UI
     /// really produced shapes (same proof style as the other
     /// `draw_editor_ui` tests: headless draw executes, no panic).
-    fn draw_one_frame(state: &mut EditorState, mut scene: Option<&mut CanonicalScene>) {
+    fn draw_one_frame(state: &mut EditorState, loaded: &mut Option<LoadedScene>) {
         let ctx = egui::Context::default();
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -1181,7 +1534,7 @@ mod tests {
             draw_editor_ui(
                 inner_ctx,
                 state,
-                scene.as_deref_mut(),
+                loaded,
                 "Test Adapter (fake) backend=test",
                 None,
             );
@@ -1291,7 +1644,7 @@ mod tests {
         // terminate, never panic. Pure draw proof (no click input):
         // selection-on-click is egui widget behavior bound in
         // render_hierarchy_node, exercised by a user drag/click.
-        let mut scene = CanonicalScene {
+        let scene = CanonicalScene {
             nodes: vec![
                 node_helper("zero", vec![1, 99]),
                 node_helper("", vec![0, 1]),
@@ -1300,9 +1653,14 @@ mod tests {
             ],
             ..CanonicalScene::default()
         };
+        let mut loaded_slot = Some(LoadedScene {
+            scene,
+            mesh_index: 0,
+            base_color: [1.0, 1.0, 1.0, 1.0],
+        });
         let mut state = EditorState::new();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Hierarchy]);
-        draw_one_frame(&mut state, Some(&mut scene));
+        draw_one_frame(&mut state, &mut loaded_slot);
         // No click input in this pass: selection untouched.
         assert_eq!(state.selected_node, None);
     }
@@ -1312,41 +1670,44 @@ mod tests {
         // Hierarchy with no scene: "No scene loaded" label path.
         let mut state = EditorState::new();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Hierarchy]);
-        draw_one_frame(&mut state, None);
+        draw_one_frame(&mut state, &mut None);
 
         // Inspector with a real Box scene + selection: node section
         // (name/mesh/rotation/scale labels + translation sliders
         // bound to the scene node) draws; with no drag input the
         // translation binding leaves the values untouched this frame.
-        let mut loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
-        loaded.scene.nodes[1].translation = [0.25, -0.5, 2.0];
+        let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        loaded_slot.as_mut().expect("just loaded").scene.nodes[1].translation = [0.25, -0.5, 2.0];
         let mut state = EditorState::new();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
         state.selected_node = Some(1);
-        draw_one_frame(&mut state, Some(&mut loaded.scene));
+        draw_one_frame(&mut state, &mut loaded_slot);
         assert_eq!(state.selected_node, Some(1));
-        assert_eq!(loaded.scene.nodes[1].translation, [0.25, -0.5, 2.0]);
+        assert_eq!(
+            loaded_slot.as_ref().expect("just loaded").scene.nodes[1].translation,
+            [0.25, -0.5, 2.0]
+        );
 
         // Stale selection index: falls back to the select-a-node
         // label instead of panicking.
         let mut state = EditorState::new();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
         state.selected_node = Some(99);
-        draw_one_frame(&mut state, Some(&mut loaded.scene));
+        draw_one_frame(&mut state, &mut loaded_slot);
         assert_eq!(state.selected_node, Some(99));
 
         // Inspector with selection but no scene: same fallback label.
         let mut state = EditorState::new();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
         state.selected_node = Some(0);
-        draw_one_frame(&mut state, None);
+        draw_one_frame(&mut state, &mut None);
 
         // Real Fox hierarchy (26 nodes incl. the joint chain) draws
         // as the active Hierarchy tab.
-        let mut fox = load_scene(&fox_glb_path()).expect("real Fox.glb must load");
+        let mut fox_slot = Some(load_scene(&fox_glb_path()).expect("real Fox.glb must load"));
         let mut state = EditorState::new();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Hierarchy]);
-        draw_one_frame(&mut state, Some(&mut fox.scene));
+        draw_one_frame(&mut state, &mut fox_slot);
         assert_eq!(state.selected_node, None);
     }
 
@@ -1408,11 +1769,12 @@ mod tests {
             time: Some(0.0),
             ..Default::default()
         };
+        let mut loaded_slot: Option<LoadedScene> = None;
         let output = ctx.run_pass(raw_input, |inner_ctx| {
             draw_editor_ui(
                 inner_ctx,
                 &mut state,
-                None,
+                &mut loaded_slot,
                 "Test Adapter (fake) backend=test",
                 None,
             );
@@ -1455,11 +1817,12 @@ mod tests {
             time: Some(0.0),
             ..Default::default()
         };
+        let mut loaded_slot: Option<LoadedScene> = None;
         let output = ctx.run_pass(raw_input, |inner_ctx| {
             draw_editor_ui(
                 inner_ctx,
                 &mut state,
-                None,
+                &mut loaded_slot,
                 "Test Adapter (fake) backend=test",
                 Some(egui::TextureId::User(999_001)),
             );
@@ -1486,7 +1849,7 @@ mod tests {
     #[test]
     fn headless_viewport_texture_registers_and_renders() {
         use std::future::Future;
-        let mut loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
         let mesh = loaded.viewport_mesh();
         let gpu = match pollster::block_on(dabi_platform::request_headless_device()) {
             Ok(gpu) => gpu,
@@ -1518,6 +1881,7 @@ mod tests {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let texture_id = renderer.register_native_texture(device, &view, wgpu::FilterMode::Linear);
 
+        let mut loaded_slot = Some(loaded);
         let ctx = egui::Context::default();
         let mut state = EditorState::new();
         let raw_input = egui::RawInput {
@@ -1532,7 +1896,7 @@ mod tests {
             draw_editor_ui(
                 inner_ctx,
                 &mut state,
-                Some(&mut loaded.scene),
+                &mut loaded_slot,
                 "Test Adapter (fake) backend=test",
                 Some(texture_id),
             );
