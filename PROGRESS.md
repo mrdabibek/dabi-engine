@@ -223,7 +223,8 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-AI panel interactive approvals (runner approver callback → UI Approve/Reject →
-stage-plan execution; mutation tools remain journal-on-main-thread future).
-GPU ASTC upload remains blocked (no ARM device; emulator translation only).
-Windowed runtime still needs user-desktop confirmation.
+AI mutation execution (approved `transaction.apply` ops execute on main
+thread via journal, result bridged back to worker) and PBR ACES tonemapping
++ exposure in `dabi_render` — parallel. GPU ASTC upload remains blocked (no
+ARM device; emulator translation only). Windowed runtime still needs
+user-desktop confirmation.
