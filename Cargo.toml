@@ -8,6 +8,7 @@ members = [
     "crates/dabi_asset_types",
     "crates/dabi_render_graph",
     "crates/dabi_import",
+    "crates/dabi_assets",
     "crates/dabi_scene_types",
     "crates/dabi_render",
     "crates/dabi_scene",
@@ -41,6 +42,7 @@ pollster = "1.0.3"
 # Exact pin: ufbx-rust 0.11.7 bundles ufbx C 0.24.0 (probe: docs/research/fbx-ufbx-probe.md).
 # 0.Y.Z upstream may break per minor — never float this without a re-probe.
 ufbx = "=0.11.7"
+sha2 = "0.11.3"
 criterion = "0.8.2"
 
 [profile.dev]
