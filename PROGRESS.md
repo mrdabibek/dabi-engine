@@ -159,7 +159,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | Sprite batching (`draw_sprites` single pass) + platformer GPU tiles | VERIFIED (headless) | golden still byte-exact; CPU composite removed |
 | `dabi export` (cook→.dabipak) + runtime load-from-pack | VERIFIED | lead re-run: pak smoke viewport_nonclear=52549; manifest types canonicalized in scene_types (editor duplicate parser = documented debt) |
 
-Workspace gate: 704 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| PIE skinning normalization fix | VERIFIED | proof-first: pre-fix delta error 2.0000064 → post-fix 9.98e-6; rest delta 1.0e-5 |
+| Audio probe (cpal/symphonia) | VERIFIED (research) | ADR-0011 ACCEPTED with MPL linking condition (unmodified dep + NOTICE); cpal enumeration/build silent PASS, symphonia decode exact incl. FLAC=WAV checksum |
+
+Workspace gate: 706 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -168,7 +171,7 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-PIE skinning normalization fix (bind-pose joints follow PIE rigid motion) +
-audio (cpal) feasibility probe — parallel. GPU ASTC upload remains blocked
+First `dabi_audio` slice (symphonia decode + offline mixer + RT ring +
+optional cpal sink building silent streams). GPU ASTC upload remains blocked
 (no ARM device; emulator translation only). Windowed runtime still needs
 user-desktop confirmation.

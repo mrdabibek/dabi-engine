@@ -186,7 +186,13 @@
 //!   `EditorState`, because `PhysicsWorld` is not `Clone`;
 //!   [`handle_pie_requests`] applies the previous UI pass's flags
 //!   to that slot at the start of the next frame (1-frame
-//!   transitions, like the existing viewport refresh lag).
+//!   transitions, like the existing viewport refresh lag). For a
+//!   skinned mesh the PIE viewport ([`pie_viewport_mvp_posed`])
+//!   normalizes skin matrices by the static mesh-node world and
+//!   carries `pie_world` as the MVP model factor, so the rigid
+//!   PIE motion moves skinned vertices while the clip's joint
+//!   pose still applies; the rigid body itself remains the mesh
+//!   node only (joints are not simulated).
 //!
 //! The windowed runtime path (in `main.rs`) is
 //! IMPLEMENTED-UNVERIFIED: it compiles and shares the headless-verified
@@ -984,8 +990,9 @@ impl PieWorld {
     ///
     /// Animation playback is independent: this never touches the
     /// transport, so a playing clip keeps sampling while physics
-    /// steps (the mesh node's animated pose is overridden by the
-    /// PIE world in the viewport — see [`pie_viewport_mvp`]).
+    /// steps (the mesh node's world is overridden by the PIE
+    /// world in the viewport while joints keep the clip pose —
+    /// see [`pie_viewport_mvp_posed`]).
     pub fn step_pie(&mut self, dt: f32) {
         let dt = if dt.is_finite() {
             dt.clamp(0.0, PIE_MAX_FRAME_DT)
@@ -1030,22 +1037,86 @@ pub fn pie_mesh_world(pie: &PieWorld) -> Mat4 {
     pie.pie_mesh_world()
 }
 
-/// Viewport MVP for PIE playback, plus skin matrices when the
-/// viewport mesh is skinned (`Some` exactly when
-/// [`viewport_active_skin`] applies), with the mesh node's world
-/// overridden by the PIE entity's world:
+/// Viewport MVP for PIE playback with an optional animation pose,
+/// plus skin matrices when the viewport mesh is skinned (`Some`
+/// exactly when [`viewport_active_skin`] applies), with the mesh
+/// node's world overridden by the PIE entity's world:
 ///
 /// - `mvp = orbit_fit(world_bounds(mesh, pie_world)) * pie_world`
 ///   (via [`orbit_mvp_bounds`]; fit centre/scale follow the
-///   simulated bounds, so a falling mesh stays framed).
-/// - Skin matrices use the **static** locals
-///   ([`node_local_matrix`] per node): the animation clip pose is
-///   **not** applied to joints in PIE v1 (documented limitation —
-///   joints render at bind pose while the mesh-node world is the
-///   physics pose). They are computed as
-///   `skin_matrices(scene, skins[0], static_locals, pie_world)`
+///   simulated bounds, so a falling mesh stays framed). The
+///   `pie_world` factor at the head of the MVP is the rigid model
+///   transform the skinning below is composed *under*.
+/// - Skin matrices are
+///   `skin_matrices(scene, skins[0], pose_locals, static_mesh_world)`
 ///   whenever the mesh has skinning data and the scene has skins
-///   (see [`viewport_active_skin`]).
+///   (see [`viewport_active_skin`]): `pose_locals` are the clip
+///   pose at `time` ([`posed_local_matrices`], static locals when
+///   `clip` is `None`), while the normalization reference is the
+///   **static** (unposed) mesh-node world
+///   (`world_from_locals(static_locals, mesh_node)`, identity when
+///   no node references the mesh).
+///
+/// Algebra (shader: `clip = mvp · Σ wᵢ·skinᵢ · v`): the world
+/// point is `pie_world · static_mesh_world⁻¹ · joint_world(pose) ·
+/// IBM · v`, so the PIE rigid delta actually moves skinned
+/// vertices. (Normalizing by `pie_world` instead — the pre-fix
+/// composition — cancelled it exactly:
+/// `pie_world · pie_world⁻¹ · joint · IBM`.) At rest
+/// (`pie_world == static_mesh_world`) the composition reduces to
+/// `joint_world(pose) · IBM · v`, exactly the static posed path's
+/// pre-fit result (`posed_mesh_world · posed_mesh_world⁻¹ · …`),
+/// and with `clip == None` the skin matrices are the static
+/// path's, bit for bit.
+///
+/// Remaining v1 limits: the PIE rigid body is the mesh node only
+/// (one ball proxy from [`build_pie`]; joints keep their clip
+/// pose and are not simulated), the fit uses the unposed mesh
+/// bounds through `pie_world`, and only `skins[0]` is used (see
+/// [`viewport_active_skin`]).
+///
+/// `aspect` is width/height and must be positive/finite (as in
+/// [`orbit_mvp`]).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn pie_viewport_mvp_posed(
+    scene: &CanonicalScene,
+    loaded: &LoadedScene,
+    pie: &PieWorld,
+    clip: Option<&AnimClip>,
+    time: f32,
+    yaw: f32,
+    pitch: f32,
+    aspect: f32,
+) -> (Mat4, Option<Vec<Mat4>>) {
+    let pie_world = pie.pie_mesh_world();
+    let (world_min, world_max) = world_bounds(loaded.viewport_mesh(), pie_world);
+    let mvp = orbit_mvp_bounds(world_min, world_max, yaw, pitch, aspect) * pie_world;
+    let skin = viewport_active_skin(scene, loaded.viewport_mesh()).map(|skin| {
+        let static_locals: Vec<Mat4> = scene.nodes.iter().map(node_local_matrix).collect();
+        let pose_locals = match clip {
+            Some(clip) => posed_local_matrices(scene, clip, time),
+            None => static_locals.clone(),
+        };
+        let static_mesh_world = find_mesh_node(scene, loaded.mesh_index)
+            .map_or(Mat4::IDENTITY, |node| {
+                world_from_locals(scene, &static_locals, node)
+            });
+        skin_matrices(scene, skin, &pose_locals, static_mesh_world)
+    });
+    (mvp, skin)
+}
+
+/// Viewport MVP for PIE playback, plus skin matrices when the
+/// viewport mesh is skinned (`Some` exactly when
+/// [`viewport_active_skin`] applies), with the mesh node's world
+/// overridden by the PIE entity's world. The no-clip form of
+/// [`pie_viewport_mvp_posed`]: joints render at bind pose
+/// (static locals), normalized by the static mesh-node world so
+/// the returned MVP's `pie_world` model factor moves skinned
+/// vertices rigidly with the simulated body. Use
+/// [`pie_viewport_mvp_posed`] to keep a playing clip's joint pose
+/// during PIE.
 ///
 /// `aspect` is width/height and must be positive/finite (as in
 /// [`orbit_mvp`]).
@@ -1058,14 +1129,7 @@ pub fn pie_viewport_mvp(
     pitch: f32,
     aspect: f32,
 ) -> (Mat4, Option<Vec<Mat4>>) {
-    let pie_world = pie.pie_mesh_world();
-    let (world_min, world_max) = world_bounds(loaded.viewport_mesh(), pie_world);
-    let mvp = orbit_mvp_bounds(world_min, world_max, yaw, pitch, aspect) * pie_world;
-    let skin = viewport_active_skin(scene, loaded.viewport_mesh()).map(|skin| {
-        let static_locals: Vec<Mat4> = scene.nodes.iter().map(node_local_matrix).collect();
-        skin_matrices(scene, skin, &static_locals, pie_world)
-    });
-    (mvp, skin)
+    pie_viewport_mvp_posed(scene, loaded, pie, None, 0.0, yaw, pitch, aspect)
 }
 
 /// Apply the Viewport tab's pending PIE requests to the host-owned
@@ -5383,6 +5447,44 @@ mod tests {
         &scene.skins[0]
     }
 
+    /// Overwrite a PIE world's mesh transform with `world`
+    /// (decomposed back to a `Transform3`).
+    fn set_pie_world_for_test(pie: &mut PieWorld, world: Mat4) {
+        let (scale, rotation, translation) = world.to_scale_rotation_translation();
+        pie.ecs
+            .insert(
+                pie.mesh_entity,
+                Transform3 {
+                    translation,
+                    rotation,
+                    scale,
+                },
+            )
+            .expect("set PIE mesh transform");
+    }
+
+    /// Shader blend on the CPU: `Σ wᵢ · mats[jᵢ] · v` for one vertex.
+    fn blended_skinned_point(mats: &[Mat4], mesh: &MeshData, vertex: usize) -> Vec3 {
+        let point = Vec3::from(mesh.positions[vertex]);
+        let mut blended = Vec3::ZERO;
+        for influence in 0..4 {
+            let weight = mesh.joint_weights[vertex][influence];
+            if weight != 0.0 {
+                let joint = mesh.joint_indices[vertex][influence] as usize;
+                blended += mats[joint].transform_point3(point) * weight;
+            }
+        }
+        blended
+    }
+
+    /// First vertex whose largest skin weight is effectively 1.
+    fn fox_fully_weighted_vertex(mesh: &MeshData) -> usize {
+        mesh.joint_weights
+            .iter()
+            .position(|weights| weights.iter().copied().fold(0.0_f32, f32::max) >= 0.999)
+            .expect("Fox has a fully-weighted vertex")
+    }
+
     #[test]
     fn fox_rest_skin_matrices_cancel_to_identity() {
         // CPU-side math evidence for the glTF convention used by
@@ -5905,8 +6007,10 @@ mod tests {
 
         // Fox (skinned, mesh node at the root): build_pie succeeds
         // and pie_viewport_mvp yields skins[0] matrices from the
-        // static locals normalized by the PIE world (PIE v1 does
-        // not apply the clip pose to joints — see fn docs).
+        // static locals normalized by the STATIC mesh-node world
+        // (not pie_world — normalizing by pie_world would cancel
+        // the PIE rigid delta against the MVP's pie_world factor;
+        // see pie_viewport_mvp_posed docs).
         let fox = load_scene(&fox_glb_path()).expect("real Fox.glb must load");
         let fox_pie = build_pie(&fox.scene, &fox).expect("Fox PIE must build");
         assert_eq!(
@@ -5919,10 +6023,195 @@ mod tests {
         let mats = mats.expect("Fox PIE must yield skin matrices");
         assert_eq!(mats.len(), 24);
         let static_locals: Vec<Mat4> = fox.scene.nodes.iter().map(node_local_matrix).collect();
+        let static_mesh_world = world_from_locals(&fox.scene, &static_locals, fox_pie.mesh_node);
         assert_eq!(
             mats,
-            skin_matrices(&fox.scene, skin, &static_locals, fox_pie.pie_mesh_world()),
-            "PIE skin matrices are the static-locals skins normalized by pie_world"
+            skin_matrices(&fox.scene, skin, &static_locals, static_mesh_world),
+            "PIE skin matrices are the static-locals skins normalized by the static mesh world"
+        );
+    }
+
+    /// Matrix-level PIE skinning proof on real Fox: with the PIE
+    /// world set exactly to the static mesh-node world, the
+    /// skinned world point (`pie_world · Σ w·skin·v`, the model
+    /// factor carried by the returned MVP times the shader blend)
+    /// must equal the static world point (`static_world · v`); with
+    /// the PIE world translated by `(2, 0, 0)` on top of the static
+    /// world, the same point must move by exactly `(2, 0, 0)` for a
+    /// fully-weighted vertex. Writes the measured deltas so a
+    /// failure here shows whether the rigid delta is absent.
+    #[test]
+    fn pie_skinning_rest_identity_and_rigid_translation_delta() {
+        let loaded = load_scene(&fox_glb_path()).expect("real Fox.glb must load");
+        let scene = &loaded.scene;
+        let mesh = loaded.viewport_mesh();
+        let skin = fox_skin(scene);
+        let vertex = fox_fully_weighted_vertex(mesh);
+        eprintln!(
+            "pie skinning evidence: vertex={vertex} weights0={:?} weights={:?} position={:?}",
+            mesh.joint_weights[0], mesh.joint_weights[vertex], mesh.positions[vertex]
+        );
+
+        let static_locals: Vec<Mat4> = scene.nodes.iter().map(node_local_matrix).collect();
+        let mesh_node = find_mesh_node(scene, loaded.mesh_index).expect("Fox mesh node");
+        let static_world = world_from_locals(scene, &static_locals, mesh_node);
+        let bind_point = Vec3::from(mesh.positions[vertex]);
+        let static_point = static_world.transform_point3(bind_point);
+
+        // Rest: PIE world == static mesh world.
+        let mut pie = build_pie(scene, &loaded).expect("Fox PIE must build");
+        set_pie_world_for_test(&mut pie, static_world);
+        let (mvp, mats) = pie_viewport_mvp(scene, &loaded, &pie, DEFAULT_YAW, DEFAULT_PITCH, 1.0);
+        let mats = mats.expect("Fox PIE must yield skin matrices");
+        let pie_world = pie.pie_mesh_world();
+        let (pie_min, pie_max) = world_bounds(mesh, pie_world);
+        assert_eq!(
+            mvp,
+            orbit_mvp_bounds(pie_min, pie_max, DEFAULT_YAW, DEFAULT_PITCH, 1.0) * pie_world,
+            "PIE MVP model factor must be pie_world ahead of skinning"
+        );
+        assert_eq!(
+            mats,
+            viewport_skin_matrices(scene, &loaded, skin, None, 0.0),
+            "at rest PIE skin matrices must equal the static-path matrices"
+        );
+        let rest_point = pie_world.transform_point3(blended_skinned_point(&mats, mesh, vertex));
+        let rest_delta = (rest_point - static_point).length();
+        eprintln!(
+            "pie skinning rest evidence: static={static_point:?} rest={rest_point:?} delta={rest_delta}"
+        );
+        assert!(
+            rest_delta <= 1e-4,
+            "rest skinned point must equal static point within 1e-4, delta {rest_delta}"
+        );
+
+        // Rigid delta: PIE world = T(2,0,0) * static world.
+        let shifted_world = Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)) * static_world;
+        set_pie_world_for_test(&mut pie, shifted_world);
+        let (mvp, mats) = pie_viewport_mvp(scene, &loaded, &pie, DEFAULT_YAW, DEFAULT_PITCH, 1.0);
+        let mats = mats.expect("Fox PIE must yield skin matrices");
+        let pie_world = pie.pie_mesh_world();
+        let (pie_min, pie_max) = world_bounds(mesh, pie_world);
+        assert_eq!(
+            mvp,
+            orbit_mvp_bounds(pie_min, pie_max, DEFAULT_YAW, DEFAULT_PITCH, 1.0) * pie_world,
+            "PIE MVP model factor must be pie_world ahead of skinning"
+        );
+        let shifted_point = pie_world.transform_point3(blended_skinned_point(&mats, mesh, vertex));
+        let expected = static_point + Vec3::new(2.0, 0.0, 0.0);
+        let delta_error = (shifted_point - expected).length();
+        let observed_delta = shifted_point - static_point;
+        eprintln!(
+            "pie skinning delta evidence: static={static_point:?} shifted={shifted_point:?} observed_delta={observed_delta:?} error_vs_expected={delta_error}"
+        );
+        assert!(
+            delta_error <= 1e-4,
+            "PIE rigid +2x must move the skinned point by (2,0,0), error {delta_error}, observed {observed_delta:?}"
+        );
+    }
+
+    /// Posed PIE skinning on real Fox: with a clip pose, the PIE
+    /// world set to the static mesh world must reproduce the
+    /// static posed path's world point (joint clip pose applied,
+    /// mesh-node world cancelling either way), and the same pose
+    /// under a `(2, 0, 0)`-shifted PIE world must move by exactly
+    /// that delta — clip pose and rigid PIE motion compose.
+    #[test]
+    fn pie_posed_skinning_matches_static_posed_and_shifts() {
+        let loaded = load_scene(&fox_glb_path()).expect("real Fox.glb must load");
+        let scene = &loaded.scene;
+        let mesh = loaded.viewport_mesh();
+        let skin = fox_skin(scene);
+        let walk = scene
+            .animations
+            .iter()
+            .find(|clip| clip.name == "Walk")
+            .expect("Fox Walk clip by name");
+        let time = 0.35;
+        let vertex = fox_fully_weighted_vertex(mesh);
+
+        let static_locals: Vec<Mat4> = scene.nodes.iter().map(node_local_matrix).collect();
+        let mesh_node = find_mesh_node(scene, loaded.mesh_index).expect("Fox mesh node");
+        let static_world = world_from_locals(scene, &static_locals, mesh_node);
+        let posed_locals = posed_local_matrices(scene, walk, time);
+        let posed_world = world_from_locals(scene, &posed_locals, mesh_node);
+        let posed_matrices = skin_matrices(scene, skin, &posed_locals, static_world);
+        let static_bind = skin_matrices(scene, skin, &static_locals, static_world);
+        let pose_dev = posed_matrices
+            .iter()
+            .zip(&static_bind)
+            .flat_map(|(posed, bind)| {
+                posed
+                    .to_cols_array()
+                    .into_iter()
+                    .zip(bind.to_cols_array())
+                    .map(|(a, b)| (a - b).abs())
+            })
+            .fold(0.0_f32, f32::max);
+        eprintln!("pie posed evidence: pose_max_dev_from_bind={pose_dev}");
+        assert!(
+            pose_dev > 1e-6,
+            "Walk pose at {time}s must move some joint matrix, dev {pose_dev}"
+        );
+        // Static posed path world point (posed mesh world times the
+        // posed-path skin blend normalized by that same world).
+        let static_posed_mats = viewport_skin_matrices(scene, &loaded, skin, Some(walk), time);
+        let static_posed_point =
+            posed_world.transform_point3(blended_skinned_point(&static_posed_mats, mesh, vertex));
+
+        let mut pie = build_pie(scene, &loaded).expect("Fox PIE must build");
+        set_pie_world_for_test(&mut pie, static_world);
+        let (_mvp, mats) = pie_viewport_mvp_posed(
+            scene,
+            &loaded,
+            &pie,
+            Some(walk),
+            time,
+            DEFAULT_YAW,
+            DEFAULT_PITCH,
+            1.0,
+        );
+        let mats = mats.expect("Fox PIE must yield skin matrices");
+        assert_eq!(
+            mats, posed_matrices,
+            "posed PIE skins are the posed-locals skins normalized by the static mesh world"
+        );
+        let rest_point = pie
+            .pie_mesh_world()
+            .transform_point3(blended_skinned_point(&mats, mesh, vertex));
+        let rest_delta = (rest_point - static_posed_point).length();
+        eprintln!(
+            "pie posed rest evidence: static_posed={static_posed_point:?} pie_rest={rest_point:?} delta={rest_delta}"
+        );
+        assert!(
+            rest_delta <= 1e-4,
+            "posed PIE at rest must equal the static posed point within 1e-4, delta {rest_delta}"
+        );
+
+        let shifted_world = Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)) * static_world;
+        set_pie_world_for_test(&mut pie, shifted_world);
+        let (_mvp, mats) = pie_viewport_mvp_posed(
+            scene,
+            &loaded,
+            &pie,
+            Some(walk),
+            time,
+            DEFAULT_YAW,
+            DEFAULT_PITCH,
+            1.0,
+        );
+        let mats = mats.expect("Fox PIE must yield skin matrices");
+        let shifted_point = pie
+            .pie_mesh_world()
+            .transform_point3(blended_skinned_point(&mats, mesh, vertex));
+        let expected = static_posed_point + Vec3::new(2.0, 0.0, 0.0);
+        let delta_error = (shifted_point - expected).length();
+        eprintln!(
+            "pie posed delta evidence: shifted={shifted_point:?} expected={expected:?} error={delta_error}"
+        );
+        assert!(
+            delta_error <= 1e-4,
+            "posed PIE +2x must move the posed point by (2,0,0), error {delta_error}"
         );
     }
 

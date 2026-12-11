@@ -383,10 +383,12 @@ impl EditorInner {
     /// (mesh node's posed world matrix from the active clip/time
     /// snapshot taken here at frame start — pre-UI advance, so the
     /// texture lags the UI transport by one frame). While PIE is
-    /// active the mesh-node world in that MVP (and the skin
-    /// normalization situation) is replaced by the PIE world's via
-    /// `dabi_editor::pie_viewport_mvp`, using the same clip/time
-    /// snapshot. Register the result with
+    /// active the mesh-node world in that MVP is replaced by the
+    /// PIE world's via `dabi_editor::pie_viewport_mvp_posed`,
+    /// using the same clip/time snapshot for the joint pose
+    /// (skin matrices normalized by the static mesh-node world,
+    /// so the PIE rigid motion moves skinned vertices). Register
+    /// the result with
     /// `register_native_texture(device, view, FilterMode::Linear)`
     /// (egui-wgpu 0.38, `renderer.rs:870`). Per-change cost: texture
     /// creation + a submitted mesh draw (pipeline + buffers recreated
@@ -464,16 +466,20 @@ impl EditorInner {
             // time from the previous frame's UI advance (1-frame lag).
             let clip = dabi_editor::active_clip(&loaded.scene, &self.editor);
             // PIE active: the mesh world comes from the simulated
-            // ECS entity instead of the scene hierarchy (PIE v1
-            // skinning uses static locals — see
-            // `dabi_editor::pie_viewport_mvp`). The PIE snapshot
-            // in the refresh condition above is what re-renders
-            // as the body moves.
+            // ECS entity instead of the scene hierarchy (joint
+            // pose from the same clip/time snapshot, skin
+            // normalized by the static mesh-node world so the PIE
+            // rigid motion moves skinned vertices — see
+            // `dabi_editor::pie_viewport_mvp_posed`). The PIE
+            // snapshot in the refresh condition above is what
+            // re-renders as the body moves.
             let pie_render = match (&self.pie, self.editor.pie_active) {
-                (Some(pie), true) => Some(dabi_editor::pie_viewport_mvp(
+                (Some(pie), true) => Some(dabi_editor::pie_viewport_mvp_posed(
                     &loaded.scene,
                     loaded,
                     pie,
+                    clip,
+                    self.editor.playback.time,
                     self.editor.yaw,
                     self.editor.pitch,
                     VIEWPORT_WIDTH as f32 / VIEWPORT_HEIGHT as f32,
@@ -739,7 +745,7 @@ fn draw_frame(
     // an Inspector translation edit, or a moving PIE body in this
     // frame's step shows up here; busy repaint presents it on
     // the next frame). While PIE is active the refresh uses
-    // `pie_viewport_mvp` instead of the posed path.
+    // `pie_viewport_mvp_posed` instead of the posed path.
     inner.refresh_viewport_texture(ctx.device);
     let viewport_texture = inner.viewport_texture_id;
 

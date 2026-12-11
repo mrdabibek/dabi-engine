@@ -22,6 +22,7 @@ members = [
     "crates/dabi_jobs",
     "crates/dabi_anim",
     "crates/dabi_runtime",
+    "crates/dabi_audio",
     "samples/asset_gallery",
     "samples/action_3d",
     "samples/platformer_2d",
@@ -75,6 +76,10 @@ ctt-astcenc = "=0.6.1"
 rapier3d = { version = "=0.36.1", features = ["enhanced-determinism"] }
 # Exact pin per Luau probe (ADR-0010): vendored Luau 0.748, no JIT/vector4 by default.
 mlua = { version = "=0.12.3", default-features = false, features = ["luau", "vendored", "send"] }
+# Exact pins per audio probe (ADR-0011): cpal opt-in in dabi_audio; symphonia MPL-2.0
+# used as unmodified external dep only (see dabi_audio NOTICE.md).
+cpal = "=0.18.2"
+symphonia = { version = "=0.6.1", default-features = false, features = ["wav", "pcm", "ogg", "vorbis", "flac", "mp3"] }
 criterion = "0.8.2"
 
 [profile.dev]

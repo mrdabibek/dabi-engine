@@ -1,0 +1,20 @@
+[package]
+name = "dabi_audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine audio: decode + offline mixer + RT ring sink (Tier 3)"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+cpal = ["dep:cpal"]
+cpal-pipewire = ["cpal", "cpal/pipewire"]
+
+[dependencies]
+thiserror.workspace = true
+symphonia.workspace = true
+cpal = { workspace = true, optional = true }
