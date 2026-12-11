@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use dabi_asset_types::{ColorSpace, TextureData, TextureSource};
+use dabi_asset_types::{AudioData, AudioSource, ColorSpace, TextureData, TextureSource};
 use dabi_assets::{CookKey, PackReader};
 use dabi_cli::{CliCommand, ExportTarget, parse_args, run_export, run_new, starter_scene};
 
@@ -20,6 +20,38 @@ const TINY_PNG_2X2_RED: [u8; 73] = [
     0, 0, 253, 212, 154, 115, 0, 0, 0, 16, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 68, 12,
     16, 10, 0, 31, 238, 3, 253, 139, 95, 20, 212, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
 ];
+
+/// Hand-built minimal WAV (s16 mono 22050 Hz, 11025 frames of zero
+/// samples): export stores audio verbatim and never decodes, so the
+/// sample content is irrelevant — only the exact bytes matter.
+fn tiny_wav_bytes() -> Vec<u8> {
+    let mut fmt = Vec::new();
+    fmt.extend_from_slice(&1u16.to_le_bytes());
+    fmt.extend_from_slice(&1u16.to_le_bytes());
+    fmt.extend_from_slice(&22050u32.to_le_bytes());
+    fmt.extend_from_slice(&44100u32.to_le_bytes());
+    fmt.extend_from_slice(&2u16.to_le_bytes());
+    fmt.extend_from_slice(&16u16.to_le_bytes());
+    let data = vec![0u8; 22050];
+
+    let mut chunks = Vec::new();
+    for (id, body) in [(b"fmt " as &[u8], &fmt), (b"data" as &[u8], &data)] {
+        chunks.extend_from_slice(id);
+        let size = u32::try_from(body.len()).expect("tiny wav chunk fits u32");
+        chunks.extend_from_slice(&size.to_le_bytes());
+        chunks.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            chunks.push(0);
+        }
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    let riff_size = u32::try_from(4 + chunks.len()).expect("tiny wav fits u32");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(&chunks);
+    out
+}
 
 /// `KTX2` file identifier (`«KTX 20»` + `\xBB\r\n\x1A\n` framing).
 const KTX2_MAGIC: [u8; 12] = [
@@ -135,6 +167,11 @@ fn export_starter_project_desktop_writes_scene_and_manifest() {
         serde_json::json!([]),
         "starter scene has no textures: {manifest}"
     );
+    assert_eq!(
+        manifest["audios"],
+        serde_json::json!([]),
+        "starter scene has no audios: {manifest}"
+    );
     let scene_key_hex = manifest["scene_key"].as_str().expect("scene_key string");
     let scene_key = CookKey::from_hex(scene_key_hex).expect("scene_key is a cook key");
     let scene_payload = reader
@@ -239,6 +276,117 @@ fn export_external_texture_is_rejected() {
         !project.join("dist/assets.dabipak").exists(),
         "no pack may be written when a texture blocks the export"
     );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn export_project_with_embedded_audio_passthrough_verbatim() {
+    let base = temp_dir("audio_passthrough");
+    let project = base.join("game_audio");
+    run_new(&project).expect("run_new scaffolds");
+
+    let wav = tiny_wav_bytes();
+    let mut scene = starter_scene();
+    scene.audios.push(AudioData {
+        name: "tone".to_owned(),
+        source: AudioSource::Embedded {
+            bytes: wav.clone(),
+            mime: Some("audio/wav".to_owned()),
+        },
+        sample_rate: Some(22050),
+        channels: Some(1),
+        duration_secs: Some(0.5),
+    });
+    let scene_path = project.join("scenes/main.dabiscene");
+    dabi_scene::save_scene(&scene_path, &scene).expect("scene with audio saves");
+
+    let out_dir = base.join("bundle");
+    let summary =
+        run_export(&project, ExportTarget::Desktop, Some(&out_dir)).expect("audio export");
+    assert_eq!(summary.entry_count, 3, "scene + audio + manifest");
+
+    let pak_path = out_dir.join("assets.dabipak");
+    let bytes = open_pack(&pak_path);
+    let reader = PackReader::open(&bytes).expect("pack opens");
+    assert_eq!(reader.len(), 3);
+
+    let manifest_payload = reader
+        .get(&manifest_key("desktop"))
+        .expect("manifest entry reads")
+        .expect("manifest entry present for desktop key");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(manifest_payload).expect("manifest entry parses");
+    let audios = manifest["audios"].as_array().expect("audios array");
+    assert_eq!(audios.len(), 1);
+    assert_eq!(audios[0]["source_index"], 0);
+    assert_eq!(
+        audios[0]["bytes"].as_u64().expect("audio byte count"),
+        u64::try_from(wav.len()).expect("wav length fits u64")
+    );
+    let audio_key =
+        CookKey::from_hex(audios[0]["key"].as_str().expect("audio key")).expect("key parses");
+    // The documented passthrough key scheme.
+    assert_eq!(
+        audio_key,
+        CookKey::compute(
+            &wav,
+            "dabi_audio_passthrough",
+            "1",
+            "format=source",
+            1,
+            "desktop"
+        )
+    );
+    let audio_payload = reader
+        .get(&audio_key)
+        .expect("audio entry reads")
+        .expect("audio entry present");
+    assert_eq!(
+        audio_payload,
+        wav.as_slice(),
+        "audio entry must be the source bytes verbatim"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn export_external_audio_is_rejected_before_writing() {
+    let base = temp_dir("external_audio");
+    let project = base.join("game_ext_audio");
+    run_new(&project).expect("run_new scaffolds");
+
+    let mut scene = starter_scene();
+    scene.audios.push(AudioData {
+        name: "missing".to_owned(),
+        source: AudioSource::External {
+            relative_path: "audio/missing.wav".to_owned(),
+        },
+        sample_rate: None,
+        channels: None,
+        duration_secs: None,
+    });
+    let scene_path = project.join("scenes/main.dabiscene");
+    dabi_scene::save_scene(&scene_path, &scene).expect("scene with external audio saves");
+
+    let out_dir = base.join("bundle");
+    let error = run_export(&project, ExportTarget::Desktop, Some(&out_dir))
+        .expect_err("external audio must block export");
+    assert_eq!(
+        error,
+        "external audio not cookable: audio/missing.wav (audio 0)"
+    );
+    assert!(
+        !out_dir.join("assets.dabipak").exists(),
+        "no pack may be written when audio blocks the export"
+    );
+    let out_empty_or_absent = !out_dir.exists()
+        || std::fs::read_dir(&out_dir)
+            .expect("out dir reads")
+            .next()
+            .is_none();
+    assert!(out_empty_or_absent, "out dir must be absent or empty");
 
     let _ = std::fs::remove_dir_all(&base);
 }

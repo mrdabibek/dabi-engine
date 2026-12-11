@@ -161,6 +161,92 @@ fn inspect_obj_sibling_mtl_is_picked_up() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Hand-built minimal WAV: s16 mono 22050 Hz, 11025 frames of
+/// zero samples (0.5 s). Header-only import never decodes, so zero
+/// samples are a faithful fixture.
+fn tiny_wav_bytes() -> Vec<u8> {
+    let mut fmt = Vec::new();
+    fmt.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    fmt.extend_from_slice(&1u16.to_le_bytes()); // channels
+    fmt.extend_from_slice(&22050u32.to_le_bytes()); // sample rate
+    fmt.extend_from_slice(&44100u32.to_le_bytes()); // byte rate
+    fmt.extend_from_slice(&2u16.to_le_bytes()); // block align
+    fmt.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    let data = vec![0u8; 22050]; // 11025 s16 frames
+
+    let mut chunks = Vec::new();
+    for (id, body) in [(b"fmt " as &[u8], &fmt), (b"data" as &[u8], &data)] {
+        chunks.extend_from_slice(id);
+        let size = u32::try_from(body.len()).expect("tiny wav chunk fits u32");
+        chunks.extend_from_slice(&size.to_le_bytes());
+        chunks.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            chunks.push(0);
+        }
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    let riff_size = u32::try_from(4 + chunks.len()).expect("tiny wav fits u32");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(&chunks);
+    out
+}
+
+#[test]
+fn inspect_wav_summary_fields_and_human() {
+    let dir = temp_dir("inspect_wav");
+    let wav_path = dir.join("tone.wav");
+    std::fs::write(&wav_path, tiny_wav_bytes()).expect("write wav");
+
+    let summary = run_inspect(&wav_path).expect("wav inspects");
+    assert_eq!(summary.format, "wav");
+    assert_eq!(summary.meshes, 0);
+    assert_eq!(summary.nodes, 0);
+    assert_eq!(summary.vertices, 0);
+    assert_eq!(summary.triangles, 0);
+    assert_eq!(summary.materials, 0);
+    assert_eq!(summary.textures, 0);
+    assert_eq!(summary.animations, 0);
+    assert_eq!(summary.skins, 0);
+    assert_eq!(summary.audios, 1);
+    assert_eq!(summary.audio_sample_rate, Some(22050));
+    assert_eq!(summary.audio_channels, Some(1));
+    let duration = summary.audio_duration_secs.expect("duration derived");
+    assert!((duration - 0.5).abs() < 1e-6, "duration {duration}");
+    assert_eq!(summary.diagnostics, Vec::<String>::new());
+
+    let human = render_inspect_human(&summary);
+    assert!(human.contains("audios: 1"), "{human}");
+    assert!(human.contains("audio_sample_rate: 22050"), "{human}");
+    assert!(human.contains("audio_channels: 1"), "{human}");
+    assert!(human.contains("audio_duration_secs: 0.5"), "{human}");
+
+    let json = summary.to_json_pretty();
+    assert!(json.contains("\"audios\": 1"), "{json}");
+    let back: InspectSummary = serde_json::from_str(&json).expect("JSON parses back");
+    assert_eq!(back, summary);
+
+    // Mesh summaries keep the legacy line set (no audio lines).
+    let box_summary = run_inspect(&fixture("glb/Box.glb")).expect("Box.glb");
+    assert_eq!(box_summary.audios, 0);
+    assert!(!render_inspect_human(&box_summary).contains("audio_"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inspect_summary_legacy_json_loads_with_audio_defaults() {
+    // JSON written before the audio fields existed.
+    let old_json = r#"{"path":"x.glb","format":"glb","meshes":1,"nodes":1,"vertices":3,"triangles":1,"materials":0,"textures":0,"animations":0,"skins":0,"diagnostics":[]}"#;
+    let summary: InspectSummary =
+        serde_json::from_str(old_json).expect("legacy summary JSON must load");
+    assert_eq!(summary.audios, 0);
+    assert_eq!(summary.audio_sample_rate, None);
+    assert_eq!(summary.audio_channels, None);
+    assert_eq!(summary.audio_duration_secs, None);
+}
+
 #[test]
 fn inspect_unknown_extension_and_missing_file_err() {
     let dir = temp_dir("inspect_errs");

@@ -94,6 +94,7 @@ fn populated_scene(name: &str) -> CanonicalScene {
         textures: Vec::new(),
         animations: Vec::new(),
         skins: Vec::new(),
+        audios: Vec::new(),
     }
 }
 

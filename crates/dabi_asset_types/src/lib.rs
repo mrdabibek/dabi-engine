@@ -20,6 +20,9 @@
 //! base-color factors. Phase 2 (ADR-0005, additive `#[serde(default)]`
 //! fields so `.dabiscene` v1 stays loadable): per-mesh UVs + material
 //! binding, scene textures, glTF-shaped animations, skin representation.
+//! Audio slice (ADR-0011 Decision 5, likewise additive): scene audios
+//! carrying encoded source bytes plus header-derived metadata; decoding
+//! happens at runtime load in `dabi_audio`, never at import.
 //! Importers must report still-unrepresented source data (morphs, cameras,
 //! lights, sampler state) as diagnostics rather than silently dropping it
 //! (spec §6.3). Downgrade note: old binaries reading new JSON silently drop
@@ -179,6 +182,45 @@ pub struct TextureData {
     pub color_space: ColorSpace,
 }
 
+/// Where an audio clip's encoded data lives (mirrors [`TextureSource`];
+/// ADR-0011 Decision 5: source bytes are stored, decoding is a runtime
+/// concern in `dabi_audio`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AudioSource {
+    /// Encoded audio bytes copied out of the source at import time
+    /// (e.g. a whole WAV file; stored verbatim in the pack).
+    Embedded {
+        /// Raw encoded audio bytes as stored in the source.
+        bytes: Vec<u8>,
+        /// Source MIME type when known (`"audio/wav"` for WAV imports).
+        mime: Option<String>,
+    },
+    /// Path relative to the scene/source root; never fetched by import.
+    External {
+        /// Relative path recorded from the source, unresolved.
+        relative_path: String,
+    },
+}
+
+/// A canonical audio clip (ADR-0011): encoded bytes plus header-derived
+/// metadata. The optional fields are `Some` when an importer could read
+/// them from the container header without decoding (WAV import does);
+/// full decode validation (frame caps, codec support) is deferred to
+/// `dabi_audio` at runtime load.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioData {
+    /// Audio name (empty when the source provides none; WAV is unnamed).
+    pub name: String,
+    /// Where the encoded audio data lives.
+    pub source: AudioSource,
+    /// Sample rate in Hz when known from the header.
+    pub sample_rate: Option<u32>,
+    /// Channel count when known from the header.
+    pub channels: Option<u16>,
+    /// Duration in seconds when derivable from the header.
+    pub duration_secs: Option<f32>,
+}
+
 /// A canonical material: only the glTF-style PBR base-color factor is
 /// represented in this Phase 1 slice. Maps not yet represented (metallic /
 /// roughness factors and textures from the source) are reported by importers
@@ -268,6 +310,10 @@ pub struct CanonicalScene {
     /// All canonical skins (ADR-0005 representation; execution deferred).
     #[serde(default)]
     pub skins: Vec<SkinData>,
+    /// All canonical audio clips (ADR-0011; encoded bytes + header
+    /// metadata, decoded at runtime by `dabi_audio`).
+    #[serde(default)]
+    pub audios: Vec<AudioData>,
 }
 
 /// Which node property an [`AnimChannel`] animates (ADR-0005; glTF paths).
@@ -407,6 +453,13 @@ impl CanonicalScene {
     pub fn skin_count(&self) -> usize {
         self.skins.len()
     }
+
+    /// Number of audio clips (ADR-0011).
+    #[inline]
+    #[must_use]
+    pub fn audio_count(&self) -> usize {
+        self.audios.len()
+    }
 }
 
 #[cfg(test)]
@@ -514,6 +567,7 @@ mod tests {
         assert_eq!(scene.texture_count(), 0);
         assert_eq!(scene.animation_count(), 0);
         assert_eq!(scene.skin_count(), 0);
+        assert_eq!(scene.audio_count(), 0);
     }
 
     #[test]
@@ -540,6 +594,8 @@ mod tests {
         assert_eq!(scene.textures, Vec::<TextureData>::new());
         assert_eq!(scene.animations, Vec::<AnimClip>::new());
         assert_eq!(scene.skins, Vec::<SkinData>::new());
+        assert_eq!(scene.audios, Vec::<AudioData>::new());
+        assert_eq!(scene.audio_count(), 0);
     }
 
     #[test]
@@ -568,5 +624,34 @@ mod tests {
         let text = serde_json::to_string(&scene).expect("serialize");
         let back: CanonicalScene = serde_json::from_str(&text).expect("deserialize");
         assert_eq!(back, scene);
+    }
+
+    #[test]
+    fn audio_fields_roundtrip_both_source_variants() {
+        let mut scene = CanonicalScene::default();
+        scene.audios.push(AudioData {
+            name: "tone".into(),
+            source: AudioSource::Embedded {
+                bytes: vec![82, 73, 70, 70, 36, 0, 0, 0],
+                mime: Some("audio/wav".into()),
+            },
+            sample_rate: Some(22050),
+            channels: Some(1),
+            duration_secs: Some(0.5),
+        });
+        scene.audios.push(AudioData {
+            name: String::new(),
+            source: AudioSource::External {
+                relative_path: "audio/click.wav".into(),
+            },
+            sample_rate: None,
+            channels: None,
+            duration_secs: None,
+        });
+        assert_eq!(scene.audio_count(), 2);
+        let text = serde_json::to_string(&scene).expect("serialize");
+        let back: CanonicalScene = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back, scene);
+        assert_eq!(back.audio_count(), 2);
     }
 }

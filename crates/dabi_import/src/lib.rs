@@ -186,6 +186,19 @@
 //! what `local_transform` already bakes, or blend shapes yet — all reported
 //! as diagnostics).
 
+//! # WAV import (audio slice, ADR-0011)
+//!
+//! [`import_wav`] parses a WAV (RIFF/WAVE) buffer's header with a
+//! hand-rolled bounded chunk walk and returns a single canonical
+//! [`dabi_asset_types::AudioData`] (encoded source bytes stored
+//! verbatim, mime `"audio/wav"`, plus sample rate / channels /
+//! duration derived from the `fmt `/`data` chunks). It is
+//! header-only validation: samples are never decoded here (ADR-0011
+//! Decision 5 — decode happens at runtime in `dabi_audio`), and
+//! assembling a scene from the clip is the caller's job. See the
+//! [`import_wav`] documentation for the exact rules; failures are
+//! [`ImportError::InvalidWav`].
+//!
 //! # Coordinate convention
 //!
 //! Output follows the Dabi convention (RH, Y-up, `-Z` forward, meters).
@@ -206,9 +219,11 @@ use dabi_asset_types::{
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+mod audio;
 mod fbx;
 mod obj;
 
+pub use audio::import_wav;
 pub use fbx::{FBX_SCENE_NAME, import_fbx};
 pub use obj::{OBJ_SCENE_NAME, import_obj};
 
@@ -250,8 +265,8 @@ const IDENTITY_MAT4: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
 
-/// Errors returned by [`import_glb`], [`import_gltf`], [`import_obj`] and
-/// [`import_fbx`].
+/// Errors returned by [`import_glb`], [`import_gltf`], [`import_obj`],
+/// [`import_fbx`] and [`import_wav`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ImportError {
     /// The first four bytes are not the GLB magic `glTF`.
@@ -408,6 +423,16 @@ pub enum ImportError {
     /// the loader already performed.
     #[error("invalid FBX mesh data: {0}")]
     InvalidFbxMesh(String),
+    /// A WAV (RIFF/WAVE) input failed header validation in
+    /// [`import_wav`]: bad magic, a truncated chunk, a missing
+    /// `fmt `/`data` chunk, an unsupported encoding (not PCM/float),
+    /// a channel count outside `1..=8`, a zero sample rate, an
+    /// unsupported bit depth, or inconsistent `block_align`/`byte_rate`.
+    /// The payload is a dynamic detail string (it carries counts and
+    /// extents such as the offending channel count, which a
+    /// `&'static str` cannot), mirroring [`InvalidJson`](Self::InvalidJson).
+    #[error("invalid WAV file: {0}")]
+    InvalidWav(String),
 }
 
 /// Summary of a successful import: final canonical counts plus diagnostics.
@@ -570,6 +595,7 @@ fn import_from_json(
         textures,
         animations,
         skins,
+        audios: Vec::new(),
     };
     let report = ImportReport {
         mesh_count: scene.mesh_count(),

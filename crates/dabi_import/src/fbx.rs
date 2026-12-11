@@ -223,6 +223,7 @@ pub fn import_fbx(bytes: &[u8]) -> Result<ImportOutcome, ImportError> {
         textures,
         animations: Vec::new(),
         skins,
+        audios: Vec::new(),
     };
     let report = ImportReport {
         mesh_count: scene_out.mesh_count(),

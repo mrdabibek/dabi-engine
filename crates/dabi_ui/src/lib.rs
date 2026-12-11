@@ -8,10 +8,12 @@
 //! `dabi_render::SpriteBlend::Alpha` — with the default `Replace`
 //! blend, glyph masks would overwrite the background as white boxes.
 //!
-//! Slice-1 scope, honestly: **layout + shaping + atlas + offscreen
-//! pixels only. No input, no focus, no IME, no localization, no
-//! themes, no virtualized lists.** `Button` is visual data only (its
-//! label is drawn); it has no click handling, hit-testing, or focus.
+//! Slice-2 scope, honestly: layout + shaping + atlas + offscreen
+//! pixels, plus pointer hit-testing, button press/click events, and
+//! keyboard focus over buttons (see [`UiState`], [`hit_test`]).
+//! Still deferred: text input / IME, localization, themes, and
+//! virtualized lists. Pointer input is left-button only in v1 and
+//! focus is buttons-only (see [`PointerEvent`] / [`UiKey`]).
 //!
 //! Performance (v1, documented): the free functions
 //! ([`compute_layout`], [`prepare_draws`], [`render_to_image`]) create
@@ -35,6 +37,25 @@ use taffy::prelude::{AvailableSpace, auto, length};
 /// Font size (px) used to measure/draw `Button` labels in v1
 /// (`Element::Button` carries no font size of its own).
 pub const BUTTON_FONT_SIZE: f32 = 16.0;
+
+/// Base `Button` background color (linear RGBA sprite-tint space),
+/// drawn as a [`UiDraw::SolidRect`] behind the label glyphs.
+pub const BUTTON_BG_COLOR: [f32; 4] = [0.25, 0.25, 0.30, 1.0];
+
+/// RGB multiplier for a hovered button's background (clamped to
+/// `1.0`; alpha unchanged). Pressed takes precedence over hovered.
+pub const BUTTON_BG_HOVER_FACTOR: f32 = 1.3;
+
+/// RGB multiplier for a pressed button's background (alpha
+/// unchanged).
+pub const BUTTON_BG_PRESSED_FACTOR: f32 = 0.7;
+
+/// Focus outline color (linear RGBA) for the focused button.
+pub const BUTTON_FOCUS_OUTLINE_COLOR: [f32; 4] = [0.4, 0.6, 1.0, 1.0];
+
+/// Focus outline thickness in px, drawn *inside* the button rect
+/// edges (after the background, before the label glyphs).
+pub const BUTTON_FOCUS_OUTLINE_THICKNESS: f32 = 2.0;
 
 /// Line-height factor for shaped text: `line_height = font_size * 1.25`
 /// (the probe's 24px/30px metrics ratio).
@@ -127,8 +148,13 @@ pub enum ElementKind {
     Text,
     /// `Element::Image`
     Image,
-    /// `Element::Button`
-    Button,
+    /// `Element::Button`, carrying the button's opaque `id` so
+    /// hit-testing / focus can resolve a click from a
+    /// [`ComputedLayout`] alone (slice 2).
+    Button {
+        /// Opaque caller id of the button element.
+        id: u32,
+    },
 }
 
 /// One node of the retained UI tree.
@@ -163,16 +189,17 @@ pub enum Element {
         /// Index into the caller's `textures` slice.
         texture_index: usize,
     },
-    /// A button label, visual only in v1: the label text is measured
-    /// at [`BUTTON_FONT_SIZE`] and drawn in white, but there is no
-    /// background box, no hit-testing, and no click dispatch. `id`
-    /// is opaque caller data reserved for the input slice.
+    /// A button: a solid background ([`BUTTON_BG_COLOR`], hover /
+    /// press shaded per [`UiState`]) with its label drawn in white
+    /// at [`BUTTON_FONT_SIZE`], plus an optional focus outline.
+    /// Pointer/keyboard interaction is slice 2: see [`UiState`]
+    /// (`handle_pointer` / `handle_key` emit [`UiEvent::Clicked`]).
     Button {
         /// Layout style of this button.
         style: LayoutStyle,
         /// Label text.
         label: String,
-        /// Opaque id (no behaviour attached in v1).
+        /// Opaque caller id surfaced in [`UiEvent::Clicked`].
         id: u32,
     },
 }
@@ -196,7 +223,7 @@ impl Element {
             Self::Container { .. } => ElementKind::Container,
             Self::Text { .. } => ElementKind::Text,
             Self::Image { .. } => ElementKind::Image,
-            Self::Button { .. } => ElementKind::Button,
+            Self::Button { id, .. } => ElementKind::Button { id: *id },
         }
     }
 }
@@ -254,6 +281,220 @@ pub struct ComputedLayout {
     pub rects: Vec<ComputedRect>,
 }
 
+impl ComputedRect {
+    /// The `Button` id of this rect, or `None` for non-button rects.
+    #[must_use]
+    pub fn button_id(&self) -> Option<u32> {
+        match self.kind {
+            ElementKind::Button { id } => Some(id),
+            _ => None,
+        }
+    }
+}
+
+/// A pointer event in UI pixels (root-relative, Y down). Left button
+/// only in v1 (documented limitation): there is no button/chord
+/// field, and right/middle presses are not modelled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PointerEvent {
+    /// Pointer moved to `(x, y)`.
+    Moved {
+        /// Absolute X in UI pixels.
+        x: f32,
+        /// Absolute Y in UI pixels.
+        y: f32,
+    },
+    /// Left button pressed at `(x, y)`.
+    Pressed {
+        /// Absolute X in UI pixels.
+        x: f32,
+        /// Absolute Y in UI pixels.
+        y: f32,
+    },
+    /// Left button released at `(x, y)`.
+    Released {
+        /// Absolute X in UI pixels.
+        x: f32,
+        /// Absolute Y in UI pixels.
+        y: f32,
+    },
+}
+
+/// A keyboard key relevant to UI focus/activation (v1 set only).
+/// Text input / IME keys are deferred, not modelled here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiKey {
+    /// Move focus to the next button (wrapping).
+    Tab,
+    /// Move focus to the previous button (wrapping).
+    ShiftTab,
+    /// Activate the focused button.
+    Enter,
+    /// Activate the focused button. V1 simplification: activation
+    /// happens directly on this key event (no key-up semantics).
+    Space,
+    /// Clear focus and any pressed-button state.
+    Escape,
+}
+
+/// An event emitted by [`UiState`] interaction handling. `Clicked`
+/// is the only event kind in v1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiEvent {
+    /// The button with this opaque id was clicked (pointer
+    /// press-in/release-in on the same button, or Enter/Space
+    /// while it is focused).
+    Clicked {
+        /// Opaque id of the clicked `Element::Button`.
+        id: u32,
+    },
+}
+
+/// Interactive state for a [`ComputedLayout`]: which rect is
+/// hovered / focused (pre-order indices into
+/// [`ComputedLayout::rects`]) and which button id (if any) is
+/// currently pressed. Owned by [`UiRenderer`] as
+/// [`UiRenderer::state`]; the free functions take a `&UiState`.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct UiState {
+    /// Pre-order rect index under the pointer, if any.
+    pub hovered: Option<usize>,
+    /// Pre-order rect index holding keyboard focus (buttons only
+    /// in v1), if any.
+    pub focused: Option<usize>,
+    /// Opaque id of the button currently pressed, if any.
+    pub pressed_button: Option<u32>,
+}
+
+/// Hit-tests `(x, y)` (UI pixels) against `layout`: the **last**
+/// rect in pre-order containing the point wins (later siblings
+/// paint on top). Containment is half-open:
+/// `[rect.x, rect.x + width) x [rect.y, rect.y + height)`, so a
+/// point exactly on the right/bottom edge misses. Zero-size (or
+/// negative-size) rects never hit. Returns the pre-order index.
+#[must_use]
+pub fn hit_test(layout: &ComputedLayout, x: f32, y: f32) -> Option<usize> {
+    layout
+        .rects
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, rect)| {
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                return None;
+            }
+            (x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height)
+                .then_some(index)
+        })
+}
+
+impl UiState {
+    /// Handles a pointer event against `layout`, updating
+    /// `hovered` / `focused` / `pressed_button` and returning a
+    /// [`UiEvent`] when a click completes.
+    ///
+    /// Semantics (v1):
+    /// - `Moved`: `hovered = hit_test(..)`; pressed unchanged.
+    /// - `Pressed`: `hovered = hit_test(..)`; pressing a `Button`
+    ///   sets `pressed_button` to its id **and** focuses its rect
+    ///   (click focuses, documented); pressing anywhere else
+    ///   clears `pressed_button` (a new press supersedes).
+    /// - `Released`: `hovered = hit_test(..)`; if a button was
+    ///   pressed and the release hits a `Button` with the **same**
+    ///   id, emits [`UiEvent::Clicked`]; `pressed_button` is
+    ///   cleared in all cases.
+    pub fn handle_pointer(&mut self, layout: &ComputedLayout, ev: PointerEvent) -> Option<UiEvent> {
+        match ev {
+            PointerEvent::Moved { x, y } => {
+                self.hovered = hit_test(layout, x, y);
+                None
+            }
+            PointerEvent::Pressed { x, y } => {
+                let hit = hit_test(layout, x, y);
+                self.hovered = hit;
+                let pressed = hit
+                    .and_then(|index| layout.rects.get(index))
+                    .and_then(ComputedRect::button_id);
+                match pressed {
+                    Some(id) => {
+                        self.pressed_button = Some(id);
+                        self.focused = hit;
+                    }
+                    None => {
+                        self.pressed_button = None;
+                    }
+                }
+                None
+            }
+            PointerEvent::Released { x, y } => {
+                let hit = hit_test(layout, x, y);
+                self.hovered = hit;
+                let pressed = self.pressed_button.take();
+                let released_on = hit
+                    .and_then(|index| layout.rects.get(index))
+                    .and_then(ComputedRect::button_id);
+                match (pressed, released_on) {
+                    (Some(id), Some(released_id)) if id == released_id => {
+                        Some(UiEvent::Clicked { id })
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// Handles a keyboard key against `layout`, updating focus /
+    /// pressed state and returning [`UiEvent::Clicked`] when
+    /// Enter/Space activates the focused button.
+    ///
+    /// Semantics (v1, focus = buttons only):
+    /// - `Tab` / `ShiftTab`: focus the next / previous `Button`
+    ///   rect in pre-order, wrapping; from `None` (or a stale /
+    ///   non-button focus) `Tab` takes the first button and
+    ///   `ShiftTab` the last. With no buttons, focus becomes `None`.
+    /// - `Enter` / `Space`: if the focused rect is a `Button`,
+    ///   emits `Clicked` with its id (Space acts on the key event
+    ///   directly — no key-up modelling in v1).
+    /// - `Escape`: clears `focused` and `pressed_button`.
+    pub fn handle_key(&mut self, layout: &ComputedLayout, key: UiKey) -> Option<UiEvent> {
+        match key {
+            UiKey::Escape => {
+                self.focused = None;
+                self.pressed_button = None;
+                None
+            }
+            UiKey::Enter | UiKey::Space => self
+                .focused
+                .and_then(|index| layout.rects.get(index))
+                .and_then(ComputedRect::button_id)
+                .map(|id| UiEvent::Clicked { id }),
+            UiKey::Tab | UiKey::ShiftTab => {
+                let buttons: Vec<usize> = layout
+                    .rects
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, rect)| rect.button_id().map(|_| index))
+                    .collect();
+                if buttons.is_empty() {
+                    self.focused = None;
+                    return None;
+                }
+                let forward = key == UiKey::Tab;
+                let current = self
+                    .focused
+                    .and_then(|focus| buttons.iter().position(|&button| button == focus));
+                self.focused = Some(match current {
+                    Some(position) if forward => buttons[(position + 1) % buttons.len()],
+                    Some(position) => buttons[(position + buttons.len() - 1) % buttons.len()],
+                    None if forward => buttons[0],
+                    None => buttons[buttons.len() - 1],
+                });
+                None
+            }
+        }
+    }
+}
+
 /// One prepared draw command (pure CPU data; see [`prepare_draws`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum UiDraw {
@@ -275,6 +516,15 @@ pub enum UiDraw {
         texture_index: usize,
         /// Destination rect `[x, y, width, height]` in UI pixels.
         dst: [f32; 4],
+    },
+    /// A solid-color rect (button backgrounds and focus outlines),
+    /// drawn through a dedicated 1x1 white texture with `color` as
+    /// the sprite tint (white texel x tint, alpha-blended).
+    SolidRect {
+        /// Destination rect `[x, y, width, height]` in UI pixels.
+        dst: [f32; 4],
+        /// Linear RGBA tint.
+        color: [f32; 4],
     },
 }
 
@@ -963,19 +1213,39 @@ fn emit_text_draws(
     Ok(())
 }
 
+/// Background color for one button: pressed (x0.7) takes
+/// precedence over hovered (x1.3, clamped); RGB only, alpha kept.
+fn button_bg_color(state: &UiState, rect_index: usize, id: u32) -> [f32; 4] {
+    let factor = if state.pressed_button == Some(id) {
+        BUTTON_BG_PRESSED_FACTOR
+    } else if state.hovered == Some(rect_index) {
+        BUTTON_BG_HOVER_FACTOR
+    } else {
+        1.0
+    };
+    [
+        (BUTTON_BG_COLOR[0] * factor).clamp(0.0, 1.0),
+        (BUTTON_BG_COLOR[1] * factor).clamp(0.0, 1.0),
+        (BUTTON_BG_COLOR[2] * factor).clamp(0.0, 1.0),
+        BUTTON_BG_COLOR[3],
+    ]
+}
+
 /// Pre-order walk pairing elements with layout rects, emitting
 /// draws. `index` advances in lockstep with [`count_elements`].
 #[allow(clippy::too_many_arguments)]
 fn walk_for_draws(
     element: &Element,
     layout: &ComputedLayout,
+    state: &UiState,
     index: &mut usize,
     fonts: &mut FontSystem,
     swash: &mut SwashCache,
     atlas: &mut GlyphAtlas,
     draws: &mut Vec<UiDraw>,
 ) -> Result<(), UiError> {
-    let rect = layout.rects.get(*index).copied().ok_or_else(|| {
+    let rect_index = *index;
+    let rect = layout.rects.get(rect_index).copied().ok_or_else(|| {
         UiError::Layout("computed layout is shorter than the element tree".to_owned())
     })?;
     *index += 1;
@@ -990,7 +1260,7 @@ fn walk_for_draws(
     match element {
         Element::Container { children, .. } => {
             for child in children {
-                walk_for_draws(child, layout, index, fonts, swash, atlas, draws)?;
+                walk_for_draws(child, layout, state, index, fonts, swash, atlas, draws)?;
             }
         }
         Element::Text {
@@ -1007,16 +1277,39 @@ fn walk_for_draws(
                 });
             }
         }
-        Element::Button { label, .. } => emit_text_draws(
-            fonts,
-            swash,
-            atlas,
-            label,
-            BUTTON_FONT_SIZE,
-            [1.0, 1.0, 1.0, 1.0],
-            &rect,
-            draws,
-        )?,
+        Element::Button { label, id, .. } => {
+            // Background first, then the focus outline (four edge
+            // rects just inside the button rect; corners overlap
+            // intentionally — they are the same opaque color), then
+            // the label glyphs on top.
+            if rect.width > 0.0 && rect.height > 0.0 {
+                draws.push(UiDraw::SolidRect {
+                    dst: [rect.x, rect.y, rect.width, rect.height],
+                    color: button_bg_color(state, rect_index, *id),
+                });
+                if state.focused == Some(rect_index) {
+                    let t = BUTTON_FOCUS_OUTLINE_THICKNESS;
+                    let edge = |dst: [f32; 4]| UiDraw::SolidRect {
+                        dst,
+                        color: BUTTON_FOCUS_OUTLINE_COLOR,
+                    };
+                    draws.push(edge([rect.x, rect.y, rect.width, t]));
+                    draws.push(edge([rect.x, rect.y + rect.height - t, rect.width, t]));
+                    draws.push(edge([rect.x, rect.y, t, rect.height]));
+                    draws.push(edge([rect.x + rect.width - t, rect.y, t, rect.height]));
+                }
+            }
+            emit_text_draws(
+                fonts,
+                swash,
+                atlas,
+                label,
+                BUTTON_FONT_SIZE,
+                [1.0, 1.0, 1.0, 1.0],
+                &rect,
+                draws,
+            )?;
+        }
     }
     Ok(())
 }
@@ -1026,6 +1319,7 @@ fn walk_for_draws(
 fn prepare_draws_with_fonts(
     root: &Element,
     layout: &ComputedLayout,
+    state: &UiState,
     atlas: &mut GlyphAtlas,
     fonts: &mut FontSystem,
     swash: &mut SwashCache,
@@ -1040,7 +1334,9 @@ fn prepare_draws_with_fonts(
     }
     let mut draws = Vec::new();
     let mut index = 0_usize;
-    walk_for_draws(root, layout, &mut index, fonts, swash, atlas, &mut draws)?;
+    walk_for_draws(
+        root, layout, state, &mut index, fonts, swash, atlas, &mut draws,
+    )?;
     Ok(draws)
 }
 
@@ -1057,11 +1353,12 @@ fn prepare_draws_with_fonts(
 pub fn prepare_draws(
     root: &Element,
     layout: &ComputedLayout,
+    state: &UiState,
     atlas: &mut GlyphAtlas,
 ) -> Result<Vec<UiDraw>, UiError> {
     let mut fonts = FontSystem::new();
     let mut swash = SwashCache::new();
-    prepare_draws_with_fonts(root, layout, atlas, &mut fonts, &mut swash)
+    prepare_draws_with_fonts(root, layout, state, atlas, &mut fonts, &mut swash)
 }
 
 /// Converts a UI-pixel destination rect `[x, y, w, h]` (top-left
@@ -1099,14 +1396,16 @@ fn render_to_image_with_fonts(
     root: &Element,
     available_width: f32,
     available_height: f32,
+    state: &UiState,
     textures: &[SpriteTexture],
     renderer: &SpriteRenderer,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    white_texture: &mut Option<SpriteTexture>,
     fonts: &mut FontSystem,
     swash: &mut SwashCache,
     atlas: &mut GlyphAtlas,
-) -> Result<RenderedImage, UiError> {
+) -> Result<(RenderedImage, ComputedLayout), UiError> {
     if !available_width.is_finite() || available_width <= 0.0 {
         return Err(UiError::Layout(format!(
             "available_width must be finite and > 0 for rendering, got {available_width}"
@@ -1132,12 +1431,31 @@ fn render_to_image_with_fonts(
     let height_u32 = target_height as u32;
 
     let layout = compute_layout_with_fonts(root, available_width, available_height, fonts)?;
-    let draws = prepare_draws_with_fonts(root, &layout, atlas, fonts, swash)?;
+    let draws = prepare_draws_with_fonts(root, &layout, state, atlas, fonts, swash)?;
 
     // Upload the atlas page once per render call (documented v1
     // inefficiency; the page itself is caller-owned CPU data).
     let atlas_texture =
         SpriteTexture::from_rgba8(device, queue, atlas.width, atlas.height, &atlas.page_rgba)?;
+    // Dedicated 1x1 white texture for SolidRects: created lazily
+    // once (the UiRenderer persists it across renders; the free
+    // entry point's slot lives for one call). White texel x tint
+    // under the Alpha pipeline's SrcAlpha blend gives the solid
+    // color; no dabi_render change needed.
+    if white_texture.is_none()
+        && draws
+            .iter()
+            .any(|draw| matches!(draw, UiDraw::SolidRect { .. }))
+    {
+        *white_texture = Some(SpriteTexture::from_rgba8(
+            device,
+            queue,
+            1,
+            1,
+            &[255, 255, 255, 255],
+        )?);
+    }
+    let white_ref: Option<&SpriteTexture> = white_texture.as_ref();
     let half_w = target_width * 0.5;
     let half_h = target_height * 0.5;
     let proj = orthographic_rh(-half_w, half_w, -half_h, half_h, -1.0, 1.0);
@@ -1159,6 +1477,12 @@ fn render_to_image_with_fonts(
                     .ok_or(UiError::TextureIndexOutOfRange(texture_index))?;
                 (texture, [1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], dst)
             }
+            UiDraw::SolidRect { dst, color } => {
+                let Some(texture) = white_ref else {
+                    continue;
+                };
+                (texture, color, [0.0, 0.0, 1.0, 1.0], dst)
+            }
         };
         if dst.iter().any(|v| !v.is_finite()) || dst[2] <= 0.0 || dst[3] <= 0.0 {
             continue;
@@ -1170,7 +1494,10 @@ fn render_to_image_with_fonts(
             uv_rect,
         });
     }
-    Ok(renderer.render_sprites(&sprite_draws, width_u32, height_u32)?)
+    Ok((
+        renderer.render_sprites(&sprite_draws, width_u32, height_u32)?,
+        layout,
+    ))
 }
 
 /// Renders `root` offscreen at 1:1 pixel mapping
@@ -1197,6 +1524,7 @@ pub fn render_to_image(
     root: &Element,
     available_width: f32,
     available_height: f32,
+    state: &UiState,
     textures: &[SpriteTexture],
     renderer: &SpriteRenderer,
     device: &wgpu::Device,
@@ -1205,18 +1533,22 @@ pub fn render_to_image(
     let mut fonts = FontSystem::new();
     let mut swash = SwashCache::new();
     let mut atlas = GlyphAtlas::new();
-    render_to_image_with_fonts(
+    let mut white_texture = None;
+    let (image, _layout) = render_to_image_with_fonts(
         root,
         available_width,
         available_height,
+        state,
         textures,
         renderer,
         device,
         queue,
+        &mut white_texture,
         &mut fonts,
         &mut swash,
         &mut atlas,
-    )
+    )?;
+    Ok(image)
 }
 
 /// Stateful UI renderer owning one `FontSystem`, one `SwashCache`,
@@ -1229,6 +1561,20 @@ pub struct UiRenderer {
     fonts: FontSystem,
     swash: SwashCache,
     atlas: GlyphAtlas,
+    /// Interactive hover/focus/pressed state (slice 2). Mutate it
+    /// directly or via [`handle_pointer`](Self::handle_pointer) /
+    /// [`handle_key`](Self::handle_key); `prepare_draws` /
+    /// `render_to_image` shade buttons from it.
+    pub state: UiState,
+    /// The most recent layout seen by `compute_layout`,
+    /// `prepare_draws`, or `render_to_image` (cloned). Pointer /
+    /// key handling delegates against this layout; with `None`
+    /// (nothing laid out yet) those handlers return `None` and
+    /// leave `state` untouched.
+    pub last_layout: Option<ComputedLayout>,
+    /// Lazily created 1x1 white texture for `SolidRect` draws
+    /// (created on the first render that needs one, reused after).
+    white_texture: Option<SpriteTexture>,
 }
 
 impl UiRenderer {
@@ -1241,6 +1587,9 @@ impl UiRenderer {
             fonts: FontSystem::new(),
             swash: SwashCache::new(),
             atlas: GlyphAtlas::new(),
+            state: UiState::default(),
+            last_layout: None,
+            white_texture: None,
         }
     }
 
@@ -1273,11 +1622,43 @@ impl UiRenderer {
         available_width: f32,
         available_height: f32,
     ) -> Result<ComputedLayout, UiError> {
-        compute_layout_with_fonts(root, available_width, available_height, &mut self.fonts)
+        let layout =
+            compute_layout_with_fonts(root, available_width, available_height, &mut self.fonts)?;
+        self.last_layout = Some(layout.clone());
+        Ok(layout)
+    }
+
+    /// Handles a pointer event against [`last_layout`](Self::last_layout)
+    /// (see [`UiState::handle_pointer`]). With no layout yet,
+    /// returns `None` and leaves [`state`](Self::state) untouched.
+    pub fn handle_pointer(&mut self, ev: PointerEvent) -> Option<UiEvent> {
+        let Self {
+            state, last_layout, ..
+        } = self;
+        match last_layout {
+            Some(layout) => state.handle_pointer(layout, ev),
+            None => None,
+        }
+    }
+
+    /// Handles a keyboard key against [`last_layout`](Self::last_layout)
+    /// (see [`UiState::handle_key`]). With no layout yet, returns
+    /// `None` and leaves [`state`](Self::state) untouched.
+    pub fn handle_key(&mut self, key: UiKey) -> Option<UiEvent> {
+        let Self {
+            state, last_layout, ..
+        } = self;
+        match last_layout {
+            Some(layout) => state.handle_key(layout, key),
+            None => None,
+        }
     }
 
     /// Prepares draws reusing this renderer's font/swash/atlas
-    /// state.
+    /// state, shading buttons from [`state`](Self::state) (the
+    /// method therefore takes no separate `&UiState` — that would
+    /// double-borrow `self`). On success the passed `layout` is
+    /// cloned into [`last_layout`](Self::last_layout).
     ///
     /// # Errors
     ///
@@ -1288,13 +1669,16 @@ impl UiRenderer {
         root: &Element,
         layout: &ComputedLayout,
     ) -> Result<Vec<UiDraw>, UiError> {
-        prepare_draws_with_fonts(
+        let draws = prepare_draws_with_fonts(
             root,
             layout,
+            &self.state,
             &mut self.atlas,
             &mut self.fonts,
             &mut self.swash,
-        )
+        )?;
+        self.last_layout = Some(layout.clone());
+        Ok(draws)
     }
 
     /// Renders `root` reusing this renderer's font/swash/atlas
@@ -1316,18 +1700,22 @@ impl UiRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<RenderedImage, UiError> {
-        render_to_image_with_fonts(
+        let (image, layout) = render_to_image_with_fonts(
             root,
             available_width,
             available_height,
+            &self.state,
             textures,
             renderer,
             device,
             queue,
+            &mut self.white_texture,
             &mut self.fonts,
             &mut self.swash,
             &mut self.atlas,
-        )
+        )?;
+        self.last_layout = Some(layout);
+        Ok(image)
     }
 }
 
@@ -1532,7 +1920,8 @@ mod tests {
         };
         let layout = compute_layout(&root, 400.0, 200.0).expect("rtl layout");
         let mut atlas = GlyphAtlas::new();
-        let draws = prepare_draws(&root, &layout, &mut atlas).expect("rtl prepare draws");
+        let draws =
+            prepare_draws(&root, &layout, &UiState::default(), &mut atlas).expect("rtl draws");
         eprintln!(
             "rtl: rect={:?} draws={} atlas_entries={}",
             layout.rects[0],
@@ -1549,7 +1938,9 @@ mod tests {
                     dst[2] > 0.0 && dst[3] > 0.0,
                     "zero-area glyph draw must be skipped, got dst {dst:?}"
                 ),
-                UiDraw::Image { .. } => panic!("text-only tree must not emit image draws"),
+                UiDraw::Image { .. } | UiDraw::SolidRect { .. } => {
+                    panic!("text-only tree must not emit image/solid draws")
+                }
             }
         }
     }
@@ -1593,7 +1984,7 @@ mod tests {
         };
         let layout = compute_layout(&root, 400.0, 200.0).expect("text layout");
         let mut tiny = GlyphAtlas::with_page_size(4, 4);
-        let result = prepare_draws(&root, &layout, &mut tiny);
+        let result = prepare_draws(&root, &layout, &UiState::default(), &mut tiny);
         assert!(
             matches!(result, Err(UiError::AtlasFull)),
             "4x4 atlas for 32px text must fail AtlasFull, got {result:?}"
@@ -1762,5 +2153,480 @@ mod tests {
             matches!(result, Err(UiError::TextureIndexOutOfRange(7))),
             "index 7 with no textures must be TextureIndexOutOfRange, got {result:?}"
         );
+    }
+
+    fn test_rect(x: f32, y: f32, width: f32, height: f32, kind: ElementKind) -> ComputedRect {
+        ComputedRect {
+            x,
+            y,
+            width,
+            height,
+            kind,
+        }
+    }
+
+    /// Container (idx 0, 0,0,200,200) + button 7 (idx 1, 10,10,80,30)
+    /// + button 8 (idx 2, 10,50,80,30).
+    fn two_button_layout() -> ComputedLayout {
+        ComputedLayout {
+            rects: vec![
+                test_rect(0.0, 0.0, 200.0, 200.0, ElementKind::Container),
+                test_rect(10.0, 10.0, 80.0, 30.0, ElementKind::Button { id: 7 }),
+                test_rect(10.0, 50.0, 80.0, 30.0, ElementKind::Button { id: 8 }),
+            ],
+        }
+    }
+
+    fn assert_color_near(actual: [f32; 4], expected: [f32; 4], what: &str) {
+        for channel in 0..4 {
+            assert!(
+                (actual[channel] - expected[channel]).abs() <= 1e-6,
+                "{what}: actual {actual:?} expected {expected:?}"
+            );
+        }
+    }
+
+    fn assert_dst_near(actual: [f32; 4], expected: [f32; 4], what: &str) {
+        assert_color_near(actual, expected, what);
+    }
+
+    #[test]
+    fn hit_test_later_wins_half_open_and_zero_size_misses() {
+        // Overlap: button 2 (idx 2) is later in pre-order than
+        // button 1 (idx 1), so it wins inside the overlap.
+        let layout = ComputedLayout {
+            rects: vec![
+                test_rect(0.0, 0.0, 100.0, 100.0, ElementKind::Container),
+                test_rect(10.0, 10.0, 40.0, 30.0, ElementKind::Button { id: 1 }),
+                test_rect(30.0, 20.0, 40.0, 30.0, ElementKind::Button { id: 2 }),
+            ],
+        };
+        assert_eq!(hit_test(&layout, 35.0, 25.0), Some(2), "later sibling wins");
+        assert_eq!(hit_test(&layout, 15.0, 15.0), Some(1));
+        assert_eq!(hit_test(&layout, 5.0, 5.0), Some(0), "container only");
+        assert_eq!(hit_test(&layout, 200.0, 200.0), None, "miss");
+
+        // Half-open edges on a single rect: x==x+w and y==y+h miss,
+        // just inside hits, the top-left corner itself hits.
+        let single = ComputedLayout {
+            rects: vec![test_rect(10.0, 10.0, 20.0, 20.0, ElementKind::Container)],
+        };
+        assert_eq!(hit_test(&single, 10.0, 10.0), Some(0));
+        assert_eq!(hit_test(&single, 29.999, 29.999), Some(0));
+        assert_eq!(hit_test(&single, 30.0, 15.0), None, "right edge excluded");
+        assert_eq!(hit_test(&single, 15.0, 30.0), None, "bottom edge excluded");
+        assert_eq!(hit_test(&single, 9.999, 15.0), None);
+
+        // Zero-size rects never hit, even when last (topmost).
+        let zero = ComputedLayout {
+            rects: vec![
+                test_rect(0.0, 0.0, 100.0, 100.0, ElementKind::Container),
+                test_rect(10.0, 10.0, 0.0, 20.0, ElementKind::Button { id: 3 }),
+                test_rect(10.0, 10.0, 20.0, 0.0, ElementKind::Button { id: 4 }),
+            ],
+        };
+        assert_eq!(hit_test(&zero, 10.0, 10.0), Some(0));
+        assert_eq!(hit_test(&zero, 15.0, 15.0), Some(0));
+    }
+
+    #[test]
+    fn pointer_moved_sets_hover_and_preserves_pressed() {
+        let layout = two_button_layout();
+        let mut state = UiState::default();
+        // Seed a press so we can prove Moved does not clear it.
+        assert_eq!(
+            state.handle_pointer(&layout, PointerEvent::Pressed { x: 50.0, y: 25.0 }),
+            None
+        );
+        assert_eq!(state.hovered, Some(1));
+        assert_eq!(state.pressed_button, Some(7));
+        assert_eq!(state.focused, Some(1), "click focuses the button rect");
+
+        assert_eq!(
+            state.handle_pointer(&layout, PointerEvent::Moved { x: 50.0, y: 65.0 }),
+            None
+        );
+        assert_eq!(state.hovered, Some(2));
+        assert_eq!(
+            state.pressed_button,
+            Some(7),
+            "Moved must leave pressed unchanged"
+        );
+
+        assert_eq!(
+            state.handle_pointer(&layout, PointerEvent::Moved { x: 500.0, y: 500.0 }),
+            None
+        );
+        assert_eq!(state.hovered, None);
+    }
+
+    #[test]
+    fn pointer_press_release_click_semantics() {
+        let layout = two_button_layout();
+        let inside7 = PointerEvent::Pressed { x: 50.0, y: 25.0 };
+        let release7 = PointerEvent::Released { x: 50.0, y: 25.0 };
+        let release8 = PointerEvent::Released { x: 50.0, y: 65.0 };
+        let on_container = PointerEvent::Pressed { x: 150.0, y: 150.0 };
+        let release_container = PointerEvent::Released { x: 150.0, y: 150.0 };
+
+        // Press-in / release-in on the same button clicks.
+        let mut state = UiState::default();
+        assert_eq!(state.handle_pointer(&layout, inside7), None);
+        assert_eq!(
+            state.handle_pointer(&layout, release7),
+            Some(UiEvent::Clicked { id: 7 })
+        );
+        assert_eq!(state.pressed_button, None, "pressed cleared after release");
+        assert_eq!(state.focused, Some(1));
+
+        // Press-in / release-out (still in the container) does not.
+        let mut state = UiState::default();
+        assert_eq!(state.handle_pointer(&layout, inside7), None);
+        assert_eq!(state.handle_pointer(&layout, release_container), None);
+        assert_eq!(state.pressed_button, None);
+        assert_eq!(state.hovered, Some(0));
+
+        // Press-out / release-in does not click (no press captured).
+        let mut state = UiState::default();
+        assert_eq!(state.handle_pointer(&layout, on_container), None);
+        assert_eq!(state.pressed_button, None);
+        assert_eq!(state.focused, None, "pressing non-button does not focus");
+        assert_eq!(state.handle_pointer(&layout, release7), None);
+        assert_eq!(state.pressed_button, None);
+
+        // Press button 7, release on button 8: different id, no click.
+        let mut state = UiState::default();
+        assert_eq!(state.handle_pointer(&layout, inside7), None);
+        assert_eq!(state.handle_pointer(&layout, release8), None);
+        assert_eq!(state.pressed_button, None);
+    }
+
+    #[test]
+    fn keyboard_tab_cycles_three_buttons_and_activates_focused() {
+        let layout = ComputedLayout {
+            rects: vec![
+                test_rect(0.0, 0.0, 300.0, 100.0, ElementKind::Container),
+                test_rect(0.0, 0.0, 50.0, 20.0, ElementKind::Button { id: 11 }),
+                test_rect(60.0, 0.0, 50.0, 20.0, ElementKind::Button { id: 22 }),
+                test_rect(120.0, 0.0, 50.0, 20.0, ElementKind::Button { id: 33 }),
+            ],
+        };
+        let mut state = UiState::default();
+        assert_eq!(
+            state.handle_key(&layout, UiKey::Enter),
+            None,
+            "no focus yet"
+        );
+
+        // Tab: None -> first -> ... -> wrap to first.
+        for expected_focus in [Some(1), Some(2), Some(3), Some(1)] {
+            assert_eq!(state.handle_key(&layout, UiKey::Tab), None);
+            assert_eq!(state.focused, expected_focus);
+        }
+        // ShiftTab reverses, wrapping from first to last.
+        for expected_focus in [Some(3), Some(2), Some(1), Some(3)] {
+            assert_eq!(state.handle_key(&layout, UiKey::ShiftTab), None);
+            assert_eq!(state.focused, expected_focus);
+        }
+
+        // Enter and Space both click the focused button (33).
+        assert_eq!(
+            state.handle_key(&layout, UiKey::Enter),
+            Some(UiEvent::Clicked { id: 33 })
+        );
+        assert_eq!(
+            state.handle_key(&layout, UiKey::Space),
+            Some(UiEvent::Clicked { id: 33 })
+        );
+
+        // Escape clears focus and any pressed state.
+        state.pressed_button = Some(33);
+        assert_eq!(state.handle_key(&layout, UiKey::Escape), None);
+        assert_eq!(state.focused, None);
+        assert_eq!(state.pressed_button, None);
+        assert_eq!(state.handle_key(&layout, UiKey::Space), None);
+
+        // ShiftTab from None takes the last button.
+        assert_eq!(state.handle_key(&layout, UiKey::ShiftTab), None);
+        assert_eq!(state.focused, Some(3));
+    }
+
+    #[test]
+    fn keyboard_without_buttons_never_focuses_or_clicks() {
+        let layout = ComputedLayout {
+            rects: vec![
+                test_rect(0.0, 0.0, 200.0, 100.0, ElementKind::Container),
+                test_rect(0.0, 0.0, 80.0, 20.0, ElementKind::Text),
+            ],
+        };
+        let mut state = UiState::default();
+        for key in [
+            UiKey::Tab,
+            UiKey::ShiftTab,
+            UiKey::Enter,
+            UiKey::Space,
+            UiKey::Escape,
+        ] {
+            assert_eq!(
+                state.handle_key(&layout, key),
+                None,
+                "{key:?} must not emit"
+            );
+            assert_eq!(state.focused, None, "{key:?} must not focus");
+        }
+    }
+
+    fn button_tree() -> Element {
+        Element::Container {
+            style: LayoutStyle {
+                width: Some(400.0),
+                height: Some(200.0),
+                ..LayoutStyle::default()
+            },
+            children: vec![Element::Button {
+                style: styled(Some(120.0), Some(40.0)),
+                label: "OK".to_owned(),
+                id: 42,
+            }],
+        }
+    }
+
+    fn solid_rects(draws: &[UiDraw]) -> Vec<(usize, [f32; 4], [f32; 4])> {
+        draws
+            .iter()
+            .enumerate()
+            .filter_map(|(index, draw)| match *draw {
+                UiDraw::SolidRect { dst, color } => Some((index, dst, color)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn renderer_pointer_without_layout_is_none_and_delegates_after_layout() {
+        let root = button_tree();
+        let mut ui = UiRenderer::new();
+        // No layout yet: handlers return None and do not touch state.
+        assert_eq!(
+            ui.handle_pointer(PointerEvent::Pressed { x: 5.0, y: 5.0 }),
+            None
+        );
+        assert_eq!(ui.handle_key(UiKey::Tab), None);
+        assert_eq!(ui.state, UiState::default());
+
+        let layout = ui
+            .compute_layout(&root, 400.0, 200.0)
+            .expect("button layout");
+        assert_eq!(ui.last_layout, Some(layout.clone()));
+        assert_eq!(layout.rects[1].kind, ElementKind::Button { id: 42 });
+        let rect = layout.rects[1];
+        let (cx, cy) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+
+        assert_eq!(
+            ui.handle_pointer(PointerEvent::Pressed { x: cx, y: cy }),
+            None
+        );
+        assert_eq!(ui.state.hovered, Some(1));
+        assert_eq!(ui.state.focused, Some(1));
+        assert_eq!(ui.state.pressed_button, Some(42));
+        assert_eq!(
+            ui.handle_pointer(PointerEvent::Released { x: cx, y: cy }),
+            Some(UiEvent::Clicked { id: 42 })
+        );
+        // Single button: Tab wraps onto itself; Escape clears focus.
+        assert_eq!(ui.handle_key(UiKey::Tab), None);
+        assert_eq!(ui.state.focused, Some(1));
+        assert_eq!(ui.handle_key(UiKey::Escape), None);
+        assert_eq!(ui.state.focused, None);
+
+        // prepare_draws also stores the layout it was given.
+        ui.last_layout = None;
+        ui.prepare_draws(&root, &layout).expect("prepare draws");
+        assert_eq!(ui.last_layout, Some(layout));
+    }
+
+    #[test]
+    fn prepare_button_background_shading_and_focus_outline() {
+        let root = button_tree();
+        let mut ui = UiRenderer::new();
+        let layout = ui
+            .compute_layout(&root, 400.0, 200.0)
+            .expect("button layout");
+        let rect = layout.rects[1];
+
+        // Default: one background SolidRect, then label glyphs.
+        let draws = ui.prepare_draws(&root, &layout).expect("default draws");
+        let solids = solid_rects(&draws);
+        assert_eq!(
+            solids.len(),
+            1,
+            "unfocused button emits only its background"
+        );
+        assert_dst_near(
+            solids[0].1,
+            [rect.x, rect.y, rect.width, rect.height],
+            "default bg dst",
+        );
+        assert_color_near(solids[0].2, BUTTON_BG_COLOR, "default bg color");
+        let first_glyph = draws
+            .iter()
+            .position(|draw| matches!(draw, UiDraw::TextGlyph { .. }))
+            .expect("button label glyphs");
+        assert!(solids[0].0 < first_glyph, "background must precede glyphs");
+
+        // Hovered: base x1.3 -> [0.325, 0.325, 0.39, 1].
+        ui.state.hovered = Some(1);
+        let draws = ui.prepare_draws(&root, &layout).expect("hovered draws");
+        let solids = solid_rects(&draws);
+        assert_eq!(solids.len(), 1);
+        assert_color_near(solids[0].2, [0.325, 0.325, 0.39, 1.0], "hovered bg color");
+
+        // Pressed (hovered too): pressed wins, base x0.7.
+        ui.state.pressed_button = Some(42);
+        let draws = ui.prepare_draws(&root, &layout).expect("pressed draws");
+        let solids = solid_rects(&draws);
+        assert_color_near(
+            solids[0].2,
+            [0.175, 0.175, 0.21, 1.0],
+            "pressed bg color (exact 0.25/0.30 x 0.7)",
+        );
+
+        // Focused: background + 4 inside-edge outline rects, all
+        // before the label glyphs; the free prepare_draws agrees.
+        ui.state.pressed_button = None;
+        ui.state.focused = Some(1);
+        let draws = ui.prepare_draws(&root, &layout).expect("focused draws");
+        let solids = solid_rects(&draws);
+        assert_eq!(solids.len(), 5, "focused button emits bg + 4 outline edges");
+        let t = BUTTON_FOCUS_OUTLINE_THICKNESS;
+        let expected_edges = [
+            [rect.x, rect.y, rect.width, t],
+            [rect.x, rect.y + rect.height - t, rect.width, t],
+            [rect.x, rect.y, t, rect.height],
+            [rect.x + rect.width - t, rect.y, t, rect.height],
+        ];
+        for (solid, expected_dst) in solids[1..].iter().zip(expected_edges.iter()) {
+            assert_dst_near(solid.1, *expected_dst, "focus outline dst");
+            assert_color_near(solid.2, BUTTON_FOCUS_OUTLINE_COLOR, "focus outline color");
+        }
+        let first_glyph = draws
+            .iter()
+            .position(|draw| matches!(draw, UiDraw::TextGlyph { .. }))
+            .expect("button label glyphs");
+        assert!(
+            solids[solids.len() - 1].0 < first_glyph,
+            "outline must precede glyphs"
+        );
+
+        let mut atlas = GlyphAtlas::new();
+        let free_draws = prepare_draws(&root, &layout, &ui.state, &mut atlas)
+            .expect("free prepare_draws with state");
+        let free_solids = solid_rects(&free_draws);
+        assert_eq!(free_solids.len(), 5);
+        assert_color_near(
+            free_solids[0].2,
+            [0.325, 0.325, 0.39, 1.0],
+            "free hovered bg",
+        );
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn gpu_button_hover_and_focus_pixels() {
+        let Some(gpu) = request_gpu() else {
+            return;
+        };
+        let renderer = SpriteRenderer::new_with_blend(
+            gpu.device(),
+            gpu.queue(),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            SpriteBlend::Alpha,
+        );
+        assert!(
+            !renderer.shader_fallback_active(),
+            "sprite WGSL must not fall back"
+        );
+
+        let root = button_tree();
+        let mut ui = UiRenderer::new();
+        let layout = ui
+            .compute_layout(&root, 400.0, 200.0)
+            .expect("button layout");
+        let rect = layout.rects[1];
+        assert_eq!(rect.kind, ElementKind::Button { id: 42 });
+
+        // Interior probe away from the "OK" glyphs (left) and from
+        // every outline edge (right/bottom margins inside the rect).
+        let probe_x = (rect.x + rect.width - 10.0) as u32;
+        let probe_y = (rect.y + rect.height - 8.0) as u32;
+        // Top outline probe: middle of the 2px top edge, right side.
+        let outline_x = (rect.x + rect.width - 5.0) as u32;
+        let outline_y = (rect.y + 1.0) as u32;
+
+        let render = |ui: &mut UiRenderer| {
+            ui.render_to_image(
+                &root,
+                400.0,
+                200.0,
+                &[],
+                &renderer,
+                gpu.device(),
+                gpu.queue(),
+            )
+            .expect("button render")
+        };
+
+        // Unhovered base background.
+        let base_image = render(&mut ui);
+        let base = base_image.pixel(probe_x, probe_y).expect("base bg pixel");
+        eprintln!("button bg unhovered at ({probe_x},{probe_y}): {base:?}");
+
+        // Hovered: same pixel must be lighter. Linear 0.25 -> sRGB
+        // ~137 and 0.25*1.3=0.325 -> ~154 (delta ~17); assert >=10
+        // per RGB channel to allow GPU rounding/filtering slack.
+        ui.state.hovered = Some(1);
+        let hover_image = render(&mut ui);
+        let hovered = hover_image
+            .pixel(probe_x, probe_y)
+            .expect("hovered bg pixel");
+        eprintln!("button bg hovered at ({probe_x},{probe_y}): {hovered:?}");
+        for channel in 0..3 {
+            let delta = i32::from(hovered[channel]) - i32::from(base[channel]);
+            assert!(
+                delta >= 10,
+                "hovered channel {channel} must be >=10 lighter: base {base:?} hovered {hovered:?}"
+            );
+        }
+        assert_eq!(hovered[3], 255);
+        assert_eq!(base[3], 255);
+
+        // Focused: the top-edge pixel must be near the accent
+        // linear [0.4, 0.6, 1.0] -> sRGB ~(170, 203, 255); assert
+        // ranges, not exact bytes (encoding/filter slack).
+        ui.state.focused = Some(1);
+        let focus_image = render(&mut ui);
+        let outline = focus_image
+            .pixel(outline_x, outline_y)
+            .expect("focus outline pixel");
+        eprintln!("button focus outline at ({outline_x},{outline_y}): {outline:?}");
+        assert!(
+            (150..=190).contains(&i32::from(outline[0])),
+            "focus outline red must be in sRGB range for linear 0.4, got {outline:?}"
+        );
+        assert!(
+            (185..=220).contains(&i32::from(outline[1])),
+            "focus outline green must be in sRGB range for linear 0.6, got {outline:?}"
+        );
+        assert!(
+            outline[2] >= 240,
+            "focus outline blue must be near 255 for linear 1.0, got {outline:?}"
+        );
+        assert_eq!(outline[3], 255);
+        // The interior is still the hovered background (focus adds
+        // only the outline), proving outline pixels are edge-only.
+        let focused_interior = focus_image
+            .pixel(probe_x, probe_y)
+            .expect("focused interior pixel");
+        assert_eq!(focused_interior, hovered);
     }
 }

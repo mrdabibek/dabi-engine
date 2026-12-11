@@ -112,6 +112,7 @@ pub fn import_obj(obj_text: &str, mtl_text: Option<&str>) -> Result<ImportOutcom
         textures,
         animations: Vec::new(),
         skins: Vec::new(),
+        audios: Vec::new(),
     };
     let report = ImportReport {
         mesh_count: scene.mesh_count(),

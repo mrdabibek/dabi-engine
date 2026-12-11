@@ -22,10 +22,12 @@
 //! ([`run_export`]): the manifest's start scene (via the canonical
 //! `dabi_scene::load_project_manifest`) is serialized as the scene
 //! entry, each embedded texture is cooked with `dabi_cook` for the
-//! chosen [`ExportTarget`] (external textures are rejected), and an
-//! `export.json` manifest entry records the keys — the same bytes
-//! are also written as a plaintext `export.json` next to the pack
-//! for inspectability. The runtime loads such packs back through
+//! chosen [`ExportTarget`] (external textures are rejected), each
+//! embedded audio clip is stored verbatim as a passthrough entry
+//! (ADR-0011 Decision 5; external audio is rejected the same way),
+//! and an `export.json` manifest entry records the keys — the same
+//! bytes are also written as a plaintext `export.json` next to the
+//! pack for inspectability. The runtime loads such packs back through
 //! `dabi_runtime::load_scene_from_pak`.
 
 #![forbid(unsafe_code)]
@@ -53,9 +55,10 @@ Commands:
   doctor             Report environment prerequisites: rustc, cargo,
                      Blender, GPU adapters, git, Android SDK, Android
                      target, Java, project
-  inspect <path>     Import an asset (glb/gltf/fbx/obj) and print a
-                     summary: meshes, nodes, vertices, triangles,
-                     materials, textures, animations, skins, diagnostics
+  inspect <path>     Import an asset (glb/gltf/fbx/obj/wav) and print
+                     a summary: meshes, nodes, vertices, triangles,
+                     materials, textures, animations, skins, audios
+                     (wav header fields), diagnostics
   new <dir>          Create a new Dabi project in <dir> (must not exist
                      or be an empty directory): <name>.dabiproject plus
                      scenes/main.dabiscene
@@ -734,12 +737,17 @@ fn project_check(project: Option<&Path>, cwd: &Path) -> Check {
 }
 
 /// Summary of one inspected asset: canonical counts from
-/// `dabi_import` plus its diagnostics.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `dabi_import` plus its diagnostics. For `wav` inputs the mesh
+/// counts are `0` and the `audio_*` fields carry the single clip's
+/// header values; the `audio_*` fields are `#[serde(default)]` so
+/// JSON written before the audio slice still loads. (No `Eq` derive:
+/// `audio_duration_secs` is an `f32`.)
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InspectSummary {
     /// Inspected path, as displayed (lossy).
     pub path: String,
-    /// Lowercased format/extension (`"glb"`, `"gltf"`, `"fbx"`, `"obj"`).
+    /// Lowercased format/extension (`"glb"`, `"gltf"`, `"fbx"`,
+    /// `"obj"`, `"wav"`).
     pub format: String,
     /// Number of canonical meshes.
     pub meshes: usize,
@@ -757,6 +765,18 @@ pub struct InspectSummary {
     pub animations: usize,
     /// Number of canonical skins.
     pub skins: usize,
+    /// Number of canonical audio clips (`1` for a `wav` inspect).
+    #[serde(default)]
+    pub audios: usize,
+    /// Sample rate (Hz) of the inspected audio clip, if known.
+    #[serde(default)]
+    pub audio_sample_rate: Option<u32>,
+    /// Channel count of the inspected audio clip, if known.
+    #[serde(default)]
+    pub audio_channels: Option<u16>,
+    /// Duration (seconds) of the inspected audio clip, if derivable.
+    #[serde(default)]
+    pub audio_duration_secs: Option<f32>,
     /// Importer diagnostics (lossy/unsupported-feature notes).
     pub diagnostics: Vec<String>,
 }
@@ -774,7 +794,10 @@ impl InspectSummary {
 
 /// Human-readable rendering of an [`InspectSummary`]: one
 /// `key: value` line per count, then one `diagnostic: ...` line per
-/// importer diagnostic.
+/// importer diagnostic. Audio lines (`audios`, `audio_sample_rate`,
+/// `audio_channels`, `audio_duration_secs`) are emitted only when
+/// `audios > 0`, so mesh-format summaries keep their exact legacy
+/// line set.
 #[must_use]
 pub fn render_inspect_human(summary: &InspectSummary) -> String {
     let mut lines = vec![
@@ -789,6 +812,27 @@ pub fn render_inspect_human(summary: &InspectSummary) -> String {
         format!("animations: {}", summary.animations),
         format!("skins: {}", summary.skins),
     ];
+    if summary.audios > 0 {
+        lines.push(format!("audios: {}", summary.audios));
+        lines.push(format!(
+            "audio_sample_rate: {}",
+            summary
+                .audio_sample_rate
+                .map_or_else(|| "unknown".to_owned(), |rate| rate.to_string())
+        ));
+        lines.push(format!(
+            "audio_channels: {}",
+            summary
+                .audio_channels
+                .map_or_else(|| "unknown".to_owned(), |channels| channels.to_string())
+        ));
+        lines.push(format!(
+            "audio_duration_secs: {}",
+            summary
+                .audio_duration_secs
+                .map_or_else(|| "unknown".to_owned(), |duration| duration.to_string())
+        ));
+    }
     for diagnostic in &summary.diagnostics {
         lines.push(format!("diagnostic: {diagnostic}"));
     }
@@ -801,7 +845,11 @@ pub fn render_inspect_human(summary: &InspectSummary) -> String {
 /// calls `dabi_import::import_glb`; `gltf` calls
 /// `dabi_import::import_gltf(path)`; `fbx` reads bytes and calls
 /// `dabi_import::import_fbx`; `obj` reads the text and calls
-/// `dabi_import::import_obj`. For `obj`, the sibling `<stem>.mtl` file
+/// `dabi_import::import_obj`; `wav` reads the bytes and calls
+/// `dabi_import::import_wav`, summarizing the single clip
+/// (`format: "wav"`, mesh counts `0`, `audios: 1` plus the header
+/// `audio_*` fields, no diagnostics — header-only validation, see
+/// `dabi_import::import_wav`). For `obj`, the sibling `<stem>.mtl` file
 /// beside the OBJ is read and passed as the MTL text when it exists;
 /// otherwise `None` is passed. The OBJ `mtllib` line is *not* parsed
 /// (our OBJ importer takes an explicit `mtl_text`), so a differently
@@ -819,6 +867,29 @@ pub fn run_inspect(path: &Path) -> Result<InspectSummary, String> {
     let format = path
         .extension()
         .map_or_default(|extension| extension.to_string_lossy().to_lowercase());
+    if format == "wav" {
+        let bytes = std::fs::read(path)
+            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+        let audio = dabi_import::import_wav(&bytes)
+            .map_err(|error| format!("failed to import {}: {error}", path.display()))?;
+        return Ok(InspectSummary {
+            path: path.display().to_string(),
+            format,
+            meshes: 0,
+            nodes: 0,
+            vertices: 0,
+            triangles: 0,
+            materials: 0,
+            textures: 0,
+            animations: 0,
+            skins: 0,
+            audios: 1,
+            audio_sample_rate: audio.sample_rate,
+            audio_channels: audio.channels,
+            audio_duration_secs: audio.duration_secs,
+            diagnostics: Vec::new(),
+        });
+    }
     let outcome = match format.as_str() {
         "glb" => {
             let bytes = std::fs::read(path)
@@ -872,6 +943,10 @@ pub fn run_inspect(path: &Path) -> Result<InspectSummary, String> {
         textures: scene.texture_count(),
         animations: scene.animation_count(),
         skins: scene.skin_count(),
+        audios: scene.audio_count(),
+        audio_sample_rate: None,
+        audio_channels: None,
+        audio_duration_secs: None,
         diagnostics: outcome.report.diagnostics,
     })
 }
@@ -1025,6 +1100,7 @@ pub fn starter_scene() -> dabi_asset_types::CanonicalScene {
         textures: Vec::new(),
         animations: Vec::new(),
         skins: Vec::new(),
+        audios: Vec::new(),
     }
 }
 
@@ -1138,6 +1214,52 @@ fn export_manifest_key(target: ExportTarget) -> dabi_assets::CookKey {
     )
 }
 
+/// Passthrough pack entries for a scene's embedded audio clips
+/// plus their `export.json` records (see
+/// [`export_audio_passthrough_entries`]).
+struct AudioPassthrough {
+    entries: Vec<(dabi_assets::CookKey, Vec<u8>)>,
+    records: Vec<serde_json::Value>,
+}
+
+/// Builds the passthrough entries for a scene's embedded audio
+/// clips (ADR-0011 Decision 5): bytes verbatim under the
+/// `dabi_audio_passthrough` key scheme documented on
+/// [`run_export`]. An external clip is an error, so callers fail
+/// before writing anything.
+fn export_audio_passthrough_entries(
+    scene: &dabi_asset_types::CanonicalScene,
+    target: ExportTarget,
+) -> Result<AudioPassthrough, String> {
+    let mut entries = Vec::new();
+    let mut records = Vec::new();
+    for (index, audio) in scene.audios.iter().enumerate() {
+        let bytes = match &audio.source {
+            dabi_asset_types::AudioSource::Embedded { bytes, mime: _ } => bytes,
+            dabi_asset_types::AudioSource::External { relative_path } => {
+                return Err(format!(
+                    "external audio not cookable: {relative_path} (audio {index})"
+                ));
+            }
+        };
+        let key = dabi_assets::CookKey::compute(
+            bytes,
+            "dabi_audio_passthrough",
+            "1",
+            "format=source",
+            1,
+            target.as_str(),
+        );
+        records.push(serde_json::json!({
+            "key": key.as_str(),
+            "source_index": index,
+            "bytes": bytes.len(),
+        }));
+        entries.push((key, bytes.clone()));
+    }
+    Ok(AudioPassthrough { entries, records })
+}
+
 /// Summary of one [`run_export`] bundle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportSummary {
@@ -1149,7 +1271,7 @@ pub struct ExportSummary {
     pub out_dir: PathBuf,
     /// Path of the written pack (`<out_dir>/assets.dabipak`).
     pub pak_path: PathBuf,
-    /// Number of pack entries (scene + textures + manifest).
+    /// Number of pack entries (scene + textures + audios + manifest).
     pub entry_count: usize,
     /// On-disk size in bytes of the built `.dabipak` file
     /// (header + index + payloads, i.e. the `build_pack` length).
@@ -1185,14 +1307,24 @@ pub fn render_export_human(summary: &ExportSummary) -> String {
 ///   is an error (`external texture not cookable: <path>
 ///   (texture <index>)`) — export v1 bundles embedded bytes only
 ///   and never fetches external files.
+/// - Each embedded audio clip is stored **verbatim** (passthrough:
+///   ADR-0011 Decision 5 — source bytes in the pak, decoded at
+///   runtime by `dabi_audio`), keyed by
+///   `CookKey::compute(bytes, "dabi_audio_passthrough", "1",
+///   "format=source", 1, target)`. An **external** audio clip is
+///   an error (`external audio not cookable: <path>
+///   (audio <index>)`), raised before anything is written like
+///   the texture rule above.
 /// - Pack entries (all `dabi_assets::CookKey`s):
 ///   - scene: `CookKey::compute(scene_json_bytes, "dabi_export",
 ///     "1", settings_string, 1, target)` where `scene_json_bytes`
 ///     is the `dabi_scene::scene_to_json` output and
 ///     `settings_string` is [`export_scene_settings_string`];
 ///   - one texture entry per cooked texture (its `cook_key`);
+///   - one audio entry per passthrough clip (key above);
 ///   - manifest: `export.json` pretty JSON
 ///     `{"project", "target", "scene_key", "textures":
+///     [{"key", "source_index", "bytes"}], "audios":
 ///     [{"key", "source_index", "bytes"}], "format_version": 1}`,
 ///     keyed by [`export_manifest_key`].
 /// - `build_pack` + `write_pack_file` publish
@@ -1204,9 +1336,10 @@ pub fn render_export_human(summary: &ExportSummary) -> String {
 ///
 /// Limitations (v1, documented): no binary copying or signing —
 /// the pack is a plain v1 bundle (checksums detect corruption, do
-/// not authenticate); external textures block the export (above);
-/// the runtime finds the scene by scanning entries (see
-/// `dabi_runtime::load_scene_from_pak`), not by the manifest key.
+/// not authenticate); external textures and external audio block
+/// the export (above); the runtime finds the scene by scanning
+/// entries (see `dabi_runtime::load_scene_from_pak`), not by the
+/// manifest key.
 ///
 /// # Errors
 ///
@@ -1252,6 +1385,16 @@ pub fn run_export(
         entries.push((key, cooked.ktx2_bytes));
     }
 
+    // Audio passthrough (ADR-0011 Decision 5): embedded clips are
+    // stored verbatim — no decode/transcode at export. Like
+    // textures, an external clip fails the whole export before
+    // anything is written.
+    let AudioPassthrough {
+        entries: audio_entries,
+        records: audio_records,
+    } = export_audio_passthrough_entries(&scene, target)?;
+    entries.extend(audio_entries);
+
     let scene_json = dabi_scene::scene_to_json(&scene)
         .map_err(|error| format!("serialize start scene {}: {error}", start_path.display()))?;
     let settings_string = export_scene_settings_string(target, settings);
@@ -1270,6 +1413,7 @@ pub fn run_export(
         "target": target.as_str(),
         "scene_key": scene_key.as_str(),
         "textures": texture_records,
+        "audios": audio_records,
         "format_version": EXPORT_FORMAT_VERSION,
     });
     let manifest_bytes = serde_json::to_string_pretty(&manifest_json)

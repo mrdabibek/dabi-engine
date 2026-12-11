@@ -178,7 +178,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | Editor undo onto `dabi_commands` | VERIFIED (headless) | tolerant-OOB semantics documented; dual counters (journal revision vs model_generation) |
 | Editor windowed runtime (lead 12s survival run) | IMPLEMENTED-UNVERIFIED (visual) | timeout-killed at 12s (exit 124), surface_compatible=true Vulkan, no crash; no screenshot tool on host — visual confirmation pending |
 
-Workspace gate: 781 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| `dabi_ui` slice 2 (hit-test/focus/button events) | VERIFIED (headless) | GPU hover Δ+17 measured; Button id in ElementKind (adaptation documented) |
+| Canonical audio (AudioData + WAV import + export passthrough) | VERIFIED (scoped) | strict header validation; inspect/export lead-tested by agent manual runs |
+
+Workspace gate: 806 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -187,7 +190,8 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-`dabi_ui` slice 2 (pointer hit-testing + button press events + keyboard
-focus) and canonical audio data + WAV import/export passthrough — parallel.
-GPU ASTC upload remains blocked (no ARM device; emulator translation only).
-Windowed runtime still needs user-desktop confirmation.
+Runtime audio playback (scene.audios → mixer → ring → cpal sink in
+`dabi_runtime`, silent NullSink fallback) and desktop export bundle
+(runtime binary + pak into dist, runnable) — parallel. GPU ASTC upload
+remains blocked (no ARM device; emulator translation only). Windowed
+runtime still needs user-desktop confirmation.
