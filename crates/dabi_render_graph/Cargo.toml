@@ -1,0 +1,13 @@
+[package]
+name = "dabi_render_graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine render-graph seed: pass/resource declarations, ordering (Tier 2)"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true

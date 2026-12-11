@@ -1,0 +1,16 @@
+[package]
+name = "dabi_import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine asset importers: GLB/glTF canonical import (Tier 3)"
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_asset_types = { path = "../dabi_asset_types" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true

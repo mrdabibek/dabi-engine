@@ -1,0 +1,16 @@
+[package]
+name = "dabi_platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine platform: windowing, wgpu instance/adapter/device (Tier 1)"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+pollster.workspace = true
