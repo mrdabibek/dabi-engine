@@ -306,6 +306,8 @@ mod tests {
             bounds_max: max,
             uvs: Vec::new(),
             material: None,
+            joint_indices: Vec::new(),
+            joint_weights: Vec::new(),
         };
         let mvp = fit_mvp(&mesh, 1.0);
         let clip = mvp * Vec4::new(0.0, 0.0, 0.0, 1.0);

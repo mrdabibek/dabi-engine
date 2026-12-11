@@ -69,6 +69,8 @@ fn populated_scene(name: &str) -> CanonicalScene {
         positions,
         uvs: Vec::new(),
         material: None,
+        joint_indices: Vec::new(),
+        joint_weights: Vec::new(),
     };
     let node = NodeData {
         name: "quad_node".to_string(),

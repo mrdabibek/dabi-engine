@@ -1164,6 +1164,8 @@ mod tests {
             bounds_max: [0.8, 0.8, 0.0],
             uvs: Vec::new(),
             material: None,
+            joint_indices: Vec::new(),
+            joint_weights: Vec::new(),
         }
     }
 

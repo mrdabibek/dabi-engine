@@ -2258,6 +2258,8 @@ impl MeshAccumulator {
             bounds_max,
             uvs,
             material: self.material,
+            joint_indices: Vec::new(),
+            joint_weights: Vec::new(),
         }
     }
 }

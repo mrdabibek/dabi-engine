@@ -408,6 +408,8 @@ fn convert_mesh(
         bounds_max,
         uvs,
         material,
+        joint_indices: Vec::new(),
+        joint_weights: Vec::new(),
     }))
 }
 

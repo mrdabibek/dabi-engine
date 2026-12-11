@@ -69,6 +69,17 @@ pub struct MeshData {
     /// Index into the owning scene's `materials`, or `None` (ADR-0005).
     #[serde(default)]
     pub material: Option<usize>,
+    /// Per-vertex skin joint indices (up to 4 influences, parallel to
+    /// `positions`); empty = not skinned. Invariant (importer-enforced):
+    /// either empty or `len == positions.len()`. Values index into the
+    /// referencing skin's `joints` list, NOT scene nodes directly.
+    #[serde(default)]
+    pub joint_indices: Vec<[u16; 4]>,
+    /// Per-vertex skin weights parallel to `joint_indices` (stored
+    /// verbatim from source; normalization is a runtime concern).
+    /// Empty iff `joint_indices` is empty.
+    #[serde(default)]
+    pub joint_weights: Vec<[f32; 4]>,
 }
 
 impl MeshData {
@@ -112,6 +123,13 @@ impl MeshData {
     #[must_use]
     pub fn has_uvs(&self) -> bool {
         !self.uvs.is_empty()
+    }
+
+    /// Whether skinning data is present (`joint_indices` non-empty).
+    #[inline]
+    #[must_use]
+    pub fn has_skinning(&self) -> bool {
+        !self.joint_indices.is_empty()
     }
 }
 

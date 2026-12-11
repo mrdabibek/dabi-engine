@@ -606,6 +606,8 @@ impl ObjParseState {
                     Vec::new()
                 },
                 material: builder.material,
+                joint_indices: Vec::new(),
+                joint_weights: Vec::new(),
             });
         }
     }
