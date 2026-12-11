@@ -193,8 +193,7 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Runtime audio playback (scene.audios → mixer → ring → cpal sink in
-`dabi_runtime`, silent NullSink fallback) and desktop export bundle
-(runtime binary + pak into dist, runnable) — parallel. GPU ASTC upload
-remains blocked (no ARM device; emulator translation only). Windowed
-runtime still needs user-desktop confirmation.
+Editor material inspector (base-color editing via journal) + editor script
+panel (run .luau via ScriptHost, logs in UI) — one sequential agent.
+GPU ASTC upload remains blocked (no ARM device; emulator translation only).
+Windowed runtime still needs user-desktop confirmation.
