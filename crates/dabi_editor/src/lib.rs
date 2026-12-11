@@ -7,17 +7,23 @@
 //!   viewport orbit angles (`yaw`/`pitch`), and an optional model-load
 //!   error shown in the UI.
 //! - [`draw_editor_ui`]: one `egui_dock` dock area (see
-//!   [`initial_dock_state`]) with two real tabs — **Viewport** (the
+//!   [`initial_dock_state`]) with three real tabs — **Viewport** (the
 //!   rendered mesh image with drag-to-orbit when the host supplies a
 //!   viewport texture id, otherwise an "unavailable" label, plus any
-//!   model-load error) and **Inspector** (the heading, the real adapter
-//!   summary passed in from `dabi_platform`, RGB sliders bound to
-//!   [`EditorState::clear_color`], the frame counter, and a working
-//!   "Reset clear color" button). See [`apply_orbit_drag`] /
-//!   [`orbit_mvp`] for the viewport orbit.
-//! - [`load_model`]: GLB-only v1 model loading (other formats arrive
+//!   model-load error), **Hierarchy** (the loaded scene's node tree:
+//!   roots from [`hierarchy_roots`], recursive collapsing rows, click
+//!   to select into [`EditorState::selected_node`]), and **Inspector**
+//!   (the heading, the real adapter summary passed in from
+//!   `dabi_platform`, RGB sliders bound to
+//!   [`EditorState::clear_color`], the frame counter, a working
+//!   "Reset clear color" button, and — for the selected node — its
+//!   name/mesh/rotation/scale read-only labels plus translation
+//!   sliders that edit the scene node's translation directly). See
+//!   [`apply_orbit_drag`] / [`orbit_mvp`] for the viewport orbit.
+//! - [`load_scene`]: GLB-only v1 scene loading (other formats arrive
 //!   worker-converted to GLB; see `dabi_import_worker`) returning the
-//!   first mesh plus its material base color.
+//!   full canonical scene, the first-mesh index the viewport draws,
+//!   and that mesh's material base color.
 //! - [`run_headless_smoke`]: one real egui frame on a real headless GPU
 //!   device (`Renderer::new` → `run_pass` → tessellate → texture upload →
 //!   render into an offscreen texture → submitted-work completion).
@@ -38,9 +44,21 @@
 //!   orbit angles change (per-change cost: new texture + pipeline via
 //!   `dabi_render::draw_mesh` + egui texture registration — see
 //!   `main.rs`); orbiting is drag-only in v1 (no wheel zoom/pan).
+//! - **Hierarchy/Inspector editing limits (documented, wired data)**: the
+//!   Inspector edits the selected node's `translation` in the loaded
+//!   scene directly (real scene data, mutated in place), but the
+//!   viewport orbit MVP does **not** apply node transforms yet — that
+//!   is the scene-graph-transform slice. Rotation and scale are shown
+//!   read-only (quaternion editing UI is deferred). Hierarchy rows
+//!   expand/collapse via `egui` collapsing headers (parent-row click
+//!   toggles **and** selects; leaf rows are `selectable_label`s);
+//!   malformed scenes are rendered defensively (out-of-range children
+//!   shown as disabled "(missing child #n)" labels, cycles as
+//!   "(cycle)", depth capped at [`HIERARCHY_MAX_DEPTH`]) even though
+//!   importers validate their output.
 //! - **Docking (real, in-memory only)**: [`EditorState::dock_state`]
-//!   starts as [`initial_dock_state`] — Viewport and Inspector as tabs
-//!   of one leaf (Viewport active first); users can drag/split/undock
+//!   starts as [`initial_dock_state`] — Viewport, Hierarchy and
+//!   Inspector as tabs of one leaf (Viewport active first); users can drag/split/undock
 //!   tabs via `egui_dock` 0.23 (its MIT-only license is recorded in
 //!   ADR-0008). The layout is **not persisted**: a restart returns to
 //!   the initial state. Closing a tab removes it from the dock state
@@ -70,7 +88,7 @@
 
 use std::path::Path;
 
-use dabi_asset_types::MeshData;
+use dabi_asset_types::{CanonicalScene, MeshData, NodeData};
 use dabi_math::{EulerRot, Mat4, Quat, Vec3};
 
 /// Default viewport orbit yaw (radians), matching the sample fit
@@ -96,19 +114,26 @@ pub const DEFAULT_CLEAR_COLOR: [f32; 3] = [0.05, 0.12, 0.32];
 pub enum EditorTab {
     /// Mesh viewport (image + drag orbit, or unavailable label).
     Viewport,
-    /// Heading, adapter summary, clear-color sliders, frame counter.
+    /// Loaded scene's node tree; clicking a row selects the node.
+    Hierarchy,
+    /// Heading, adapter summary, clear-color sliders, frame counter,
+    /// and the selected node's properties.
     Inspector,
 }
 
-/// Fresh dock layout: both tabs in the main surface's root leaf, in
-/// the order `[Viewport, Inspector]`. `egui_dock`'s `Tree::new` makes
-/// tab index 0 active, so the Viewport content shows first and the
-/// Inspector is one tab click (or drag/split) away. In-memory only:
-/// nothing persists this layout across restarts (v1 documented
-/// limitation, see crate docs).
+/// Fresh dock layout: all three tabs in the main surface's root leaf,
+/// in the order `[Viewport, Hierarchy, Inspector]`. `egui_dock`'s
+/// `Tree::new` makes tab index 0 active, so the Viewport content shows
+/// first and Hierarchy/Inspector are one tab click (or drag/split)
+/// away. In-memory only: nothing persists this layout across restarts
+/// (v1 documented limitation, see crate docs).
 #[must_use]
 pub fn initial_dock_state() -> egui_dock::DockState<EditorTab> {
-    egui_dock::DockState::new(vec![EditorTab::Viewport, EditorTab::Inspector])
+    egui_dock::DockState::new(vec![
+        EditorTab::Viewport,
+        EditorTab::Hierarchy,
+        EditorTab::Inspector,
+    ])
 }
 
 /// Editor shell state. Pure data + `wgpu` color conversion; the GPU /
@@ -133,13 +158,22 @@ pub struct EditorState {
     /// [`DEFAULT_PITCH`]. Kept in `[-1.4, 1.4]` by [`apply_orbit_drag`].
     pub pitch: f32,
     /// Model-load failure text, shown in the UI when the host set it
-    /// (windowed host sets it when `load_model` fails). `None` when
+    /// (windowed host sets it when `load_scene` fails). `None` when
     /// the model loaded (or in headless contexts without a model).
     pub load_error: Option<String>,
+    /// Node selected in the Hierarchy tab (index into the loaded
+    /// scene's `nodes`), shown/edited in the Inspector. `None` until
+    /// the user clicks a hierarchy row. The scene itself is **not**
+    /// owned here (double-ownership would need cloning per frame):
+    /// the host passes `&mut CanonicalScene` into
+    /// [`draw_editor_ui`] alongside this state (see its docs for the
+    /// borrow split). A stale index (scene replaced/shrunk) is
+    /// rendered as "no selection" by the Inspector, never panicked.
+    pub selected_node: Option<usize>,
     /// Dock layout (tabs/splits/windows), mutated by `egui_dock` while
     /// [`draw_editor_ui`] runs. Starts as [`initial_dock_state`]; a
     /// tab the user closes is removed here and cannot be reopened in
-    /// v1 (no reopen UI; restart restores both tabs).
+    /// v1 (no reopen UI; restart restores all three tabs).
     pub dock_state: egui_dock::DockState<EditorTab>,
 }
 
@@ -172,6 +206,7 @@ impl EditorState {
             yaw: DEFAULT_YAW,
             pitch: DEFAULT_PITCH,
             load_error: None,
+            selected_node: None,
             dock_state: initial_dock_state(),
         }
     }
@@ -240,24 +275,43 @@ pub fn orbit_mvp(mesh: &MeshData, yaw: f32, pitch: f32, aspect: f32) -> Mat4 {
     proj * view * model
 }
 
-/// A model loaded for the viewport: its first canonical mesh plus the
-/// base color to draw it with.
+/// A scene loaded for the editor: the full canonical scene (kept
+/// whole so Hierarchy/Inspector operate on the real node tree, not a
+/// discarded-mesh copy), the index of the first mesh the viewport
+/// draws, and that mesh's resolved base color.
 #[derive(Debug, Clone)]
-pub struct LoadedModel {
-    /// First mesh of the imported scene.
-    pub mesh: MeshData,
-    /// Base color factor resolved from the mesh's material (see
-    /// [`load_model`]).
+pub struct LoadedScene {
+    /// The full imported scene (nodes, meshes, materials, …).
+    pub scene: CanonicalScene,
+    /// Index into `scene.meshes` of the mesh the viewport renders
+    /// (always `0` from [`load_scene`], which errors on mesh-less
+    /// scenes, so this is a valid index for values it returns).
+    pub mesh_index: usize,
+    /// Base color factor resolved from the viewport mesh's material
+    /// (see [`load_scene`]).
     pub base_color: [f32; 4],
 }
 
-/// Load `path` as a GLB model for the viewport (v1: GLB only; other
+impl LoadedScene {
+    /// The mesh the viewport renders (`scene.meshes[mesh_index]`;
+    /// the invariant that this index is in range is established by
+    /// [`load_scene`]'s `"no meshes"` error — manual construction
+    /// must uphold it).
+    #[must_use]
+    pub fn viewport_mesh(&self) -> &MeshData {
+        &self.scene.meshes[self.mesh_index]
+    }
+}
+
+/// Load `path` as a GLB scene for the editor (v1: GLB only; other
 /// formats are expected to arrive as worker-converted GLB via
 /// `dabi_import_worker`).
 ///
 /// Reads the file, imports it with [`dabi_import::import_glb`], and
-/// returns the first mesh. The base color is resolved from that
-/// mesh's material binding: `mesh.material` indexes the scene's
+/// keeps the whole canonical scene. `mesh_index` is 0 (the first
+/// mesh, which the viewport renders — behavior identical to the
+/// former first-mesh-only loader). The base color is resolved from
+/// that mesh's material binding: `mesh.material` indexes the scene's
 /// materials, and that material's `base_color_factor` is used; when
 /// the mesh has no material or the index is out of range, the
 /// documented fallback is opaque white `[1.0, 1.0, 1.0, 1.0]`.
@@ -265,23 +319,97 @@ pub struct LoadedModel {
 /// Errors are strings: `read <path>: …` for I/O failures,
 /// `import <path>: …` for import failures, and exactly `"no meshes"`
 /// when the import produced no mesh.
-pub fn load_model(path: &Path) -> Result<LoadedModel, String> {
+pub fn load_scene(path: &Path) -> Result<LoadedScene, String> {
     let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
     let outcome = dabi_import::import_glb(&bytes)
         .map_err(|error| format!("import {}: {error}", path.display()))?;
-    let mesh = outcome
-        .scene
-        .meshes
-        .first()
-        .ok_or_else(|| "no meshes".to_owned())?;
+    let scene = outcome.scene;
+    let mesh = scene.meshes.first().ok_or_else(|| "no meshes".to_owned())?;
     let base_color = mesh
         .material
-        .and_then(|index| outcome.scene.materials.get(index))
+        .and_then(|index| scene.materials.get(index))
         .map_or([1.0, 1.0, 1.0, 1.0], |material| material.base_color_factor);
-    Ok(LoadedModel {
-        mesh: mesh.clone(),
+    Ok(LoadedScene {
+        scene,
+        mesh_index: 0,
         base_color,
     })
+}
+
+/// Maximum depth the Hierarchy tab expands (roots are depth 0).
+/// Defensive bound for malformed/cyclic node graphs: nodes at this
+/// depth render as leaves (their children are not expanded).
+pub const HIERARCHY_MAX_DEPTH: usize = 64;
+
+/// Root node indices of `nodes`: every index that does not appear in
+/// any node's `children` list, in source order. Out-of-range child
+/// indices are ignored (defensive; importers validate). A pure cycle
+/// (every node is somebody's child) yields an empty root list.
+#[must_use]
+pub fn hierarchy_roots(nodes: &[NodeData]) -> Vec<usize> {
+    let mut is_child = vec![false; nodes.len()];
+    for node in nodes {
+        for &child in &node.children {
+            if let Some(flag) = is_child.get_mut(child) {
+                *flag = true;
+            }
+        }
+    }
+    (0..nodes.len()).filter(|&index| !is_child[index]).collect()
+}
+
+/// Pre-order `(node_index, depth)` flattening of the node tree rooted
+/// at [`hierarchy_roots`], for tests and non-UI consumers (the
+/// Hierarchy tab walks the same shape recursively so it can show
+/// cycle/missing markers that a flat list cannot).
+///
+/// Rules (all defensive; importers validate, the editor must not
+/// panic on a malformed scene):
+/// - A node at `depth == max_depth` is emitted but its children are
+///   not expanded (`max_depth == 0` emits only roots).
+/// - Shared children (a node listed under several parents, a
+///   "diamond") are tree-unfolded: they appear once per parent path.
+/// - Cycle back-edges (a child already on the current ancestor path)
+///   are omitted — the walk always terminates. A cycle component
+///   unreachable from any root is likewise omitted (a pure cycle has
+///   no roots, so the result is empty).
+/// - Out-of-range child indices are skipped.
+#[must_use]
+pub fn flatten_hierarchy(nodes: &[NodeData], max_depth: usize) -> Vec<(usize, usize)> {
+    let mut flattened = Vec::new();
+    let mut path: Vec<usize> = Vec::new();
+    for root in hierarchy_roots(nodes) {
+        flatten_hierarchy_into(nodes, root, 0, max_depth, &mut path, &mut flattened);
+    }
+    flattened
+}
+
+/// Recursive worker for [`flatten_hierarchy`]; `path` is the current
+/// ancestor chain (pushed/popped around the child walk) and doubles
+/// as the cycle guard.
+fn flatten_hierarchy_into(
+    nodes: &[NodeData],
+    index: usize,
+    depth: usize,
+    max_depth: usize,
+    path: &mut Vec<usize>,
+    flattened: &mut Vec<(usize, usize)>,
+) {
+    let Some(node) = nodes.get(index) else {
+        return;
+    };
+    if path.contains(&index) {
+        return;
+    }
+    flattened.push((index, depth));
+    if depth >= max_depth {
+        return;
+    }
+    path.push(index);
+    for &child in &node.children {
+        flatten_hierarchy_into(nodes, child, depth + 1, max_depth, path, flattened);
+    }
+    path.pop();
 }
 
 /// Per-frame viewer handed to `egui_dock`: tab content mutates
@@ -290,14 +418,162 @@ pub fn load_model(path: &Path) -> Result<LoadedModel, String> {
 /// overlapping borrows are resolved). Built fresh each frame inside
 /// [`draw_editor_ui`]; `adapter_summary` is cloned from the host's
 /// `&str` parameter per frame (acceptable v1 cost: one short string).
+///
+/// Ownership/borrow design for the scene: the loaded
+/// [`CanonicalScene`] is owned by the **host** (`main.rs`'s inner
+/// struct, alongside — not inside — `EditorState`), and
+/// [`draw_editor_ui`] passes `Option<&mut CanonicalScene>` through
+/// this viewer per frame. `state` and `scene` are disjoint fields,
+/// so tab code can destructure `self` (`let Self { state, scene, .. }`)
+/// and hand `&scene.nodes` plus `&mut state.selected_node` to the
+/// hierarchy walker, or copy `selected_node` (a `Copy` index) before
+/// borrowing `scene` mutably for Inspector edits — no clone of mesh
+/// or scene data is needed per frame.
 pub struct EditorViewer<'a> {
     /// Editor state mutated by tab content (sliders, orbit, reset).
     pub state: &'a mut EditorState,
+    /// Loaded scene mutated/read by Hierarchy + Inspector tabs
+    /// (`None` when no model loaded — tabs then show a label).
+    pub scene: Option<&'a mut CanonicalScene>,
     /// Real adapter summary from `dabi_platform`'s report, owned for
     /// the frame (see type docs).
     pub adapter_summary: String,
     /// Registered viewport texture, when the host has one.
     pub viewport_texture: Option<egui::TextureId>,
+}
+
+/// Display label for a node: its name, or `#<index>` when unnamed
+/// (or out of range, for the defensive markers below).
+fn node_display_label(nodes: &[NodeData], index: usize) -> String {
+    match nodes.get(index) {
+        Some(node) if !node.name.is_empty() => node.name.clone(),
+        _ => format!("#{index}"),
+    }
+}
+
+/// Draw the Hierarchy tab content: one recursive row per node under
+/// each root (see [`hierarchy_roots`]). Renders defensively — never
+/// panics on out-of-range children, cycles, or deep graphs.
+fn draw_hierarchy_tab(ui: &mut egui::Ui, nodes: &[NodeData], selected: &mut Option<usize>) {
+    if nodes.is_empty() {
+        ui.label("No scene loaded");
+        return;
+    }
+    let roots = hierarchy_roots(nodes);
+    if roots.is_empty() {
+        ui.label("No root nodes (cycle?)");
+        return;
+    }
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        let mut path: Vec<usize> = Vec::new();
+        for root in roots {
+            render_hierarchy_node(ui, nodes, root, 0, &mut path, selected);
+        }
+    });
+}
+
+/// Draw one hierarchy row (and, for parents, its collapsing subtree).
+///
+/// Selection: leaf rows are `selectable_label`s (selected state shown
+/// by egui); parent rows are collapsing headers whose click both
+/// toggles the subtree and selects (selected parents render strong).
+/// The header `id_salt` encodes the ancestor path + this index, so a
+/// shared child unfolded under several parents gets a distinct
+/// collapse state per tree position. `path` is the ancestor chain:
+/// a child already on it renders as a disabled "(cycle)" label, an
+/// out-of-range child as "(missing child #n)", and at
+/// [`HIERARCHY_MAX_DEPTH`] the row is a leaf (children not expanded).
+fn render_hierarchy_node(
+    ui: &mut egui::Ui,
+    nodes: &[NodeData],
+    index: usize,
+    depth: usize,
+    path: &mut Vec<usize>,
+    selected: &mut Option<usize>,
+) {
+    let Some(node) = nodes.get(index) else {
+        ui.add_enabled(false, egui::Label::new(format!("(missing child #{index})")));
+        return;
+    };
+    if path.contains(&index) {
+        ui.add_enabled(
+            false,
+            egui::Label::new(format!("(cycle) {}", node_display_label(nodes, index))),
+        );
+        return;
+    }
+    let label = node_display_label(nodes, index);
+    let is_selected = *selected == Some(index);
+    if node.children.is_empty() || depth >= HIERARCHY_MAX_DEPTH {
+        if ui.selectable_label(is_selected, label).clicked() {
+            *selected = Some(index);
+        }
+        return;
+    }
+    let header_text = if is_selected {
+        egui::RichText::new(label).strong()
+    } else {
+        egui::RichText::new(label)
+    };
+    let id_salt = format!("dabi_hierarchy:{path:?}>{index}");
+    path.push(index);
+    let response = egui::CollapsingHeader::new(header_text)
+        .id_salt(id_salt)
+        .default_open(true)
+        .show(ui, |ui| {
+            for &child in &nodes[index].children {
+                render_hierarchy_node(ui, nodes, child, depth + 1, path, selected);
+            }
+        });
+    path.pop();
+    if response.header_response.clicked() {
+        *selected = Some(index);
+    }
+}
+
+/// Draw the Inspector's selected-node section: name/mesh labels,
+/// read-only rotation/scale labels, and translation sliders bound
+/// **directly** to `scene.nodes[index].translation` (the edit is the
+/// real scene data; showing another frame reads the new values back).
+/// A stale `index` (scene replaced since selection) falls back to
+/// the "select a node" label instead of panicking.
+fn draw_selected_node_inspector(ui: &mut egui::Ui, scene: &mut CanonicalScene, index: usize) {
+    let Some(node) = scene.nodes.get_mut(index) else {
+        ui.label("Select a node in Hierarchy");
+        return;
+    };
+    let name = if node.name.is_empty() {
+        format!("#{index}")
+    } else {
+        node.name.clone()
+    };
+    ui.label(format!("Node: {name} ({index})"));
+    match node.mesh {
+        Some(mesh) => {
+            ui.label(format!("mesh: {mesh}"));
+        }
+        None => {
+            ui.label("mesh: —");
+        }
+    }
+    ui.label(format!("rotation (xyzw): {:?}", node.rotation_xyzw));
+    ui.label(format!("scale: {:?}", node.scale));
+    ui.label("translation (editable):");
+    for (label, component) in ["translation X", "translation Y", "translation Z"]
+        .into_iter()
+        .zip(&mut node.translation)
+    {
+        // Base range -10..=10, extended to include the current value
+        // so merely viewing a node whose translation lies outside it
+        // (e.g. Fox bone offsets ~42) never clamps real data.
+        let lo = (-10.0f32).min(*component);
+        let hi = 10.0f32.max(*component);
+        ui.add(egui::Slider::new(component, lo..=hi).text(label));
+    }
+    ui.label(
+        "rotation/scale editing deferred (quaternion UI); \
+         viewport does not apply node transforms yet",
+    );
 }
 
 impl egui_dock::TabViewer for EditorViewer<'_> {
@@ -313,6 +589,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
         match *tab {
             EditorTab::Viewport => "Viewport".into(),
+            EditorTab::Hierarchy => "Hierarchy".into(),
             EditorTab::Inspector => "Inspector".into(),
         }
     }
@@ -339,6 +616,19 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
                     }
                 }
             }
+            EditorTab::Hierarchy => {
+                // Disjoint field split: the walker reads `scene.nodes`
+                // while writing the selection into `state`.
+                let Self { state, scene, .. } = self;
+                match scene.as_deref_mut() {
+                    Some(scene) => {
+                        draw_hierarchy_tab(ui, &scene.nodes, &mut state.selected_node);
+                    }
+                    None => {
+                        ui.label("No scene loaded");
+                    }
+                }
+            }
             EditorTab::Inspector => {
                 ui.heading("Dabi Studio — Phase 3 shell");
                 if self.state.show_adapter_info {
@@ -359,6 +649,19 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
                     self.state.reset_clear_color();
                 }
                 ui.label(format!("frame: {}", self.state.frame_count));
+                ui.separator();
+                // `selected_node` is a Copy index: copy it out first,
+                // then borrow the scene mutably for the edit below
+                // (no simultaneous state+scene borrow needed).
+                let selected = self.state.selected_node;
+                match (selected, self.scene.as_deref_mut()) {
+                    (Some(index), Some(scene)) => {
+                        draw_selected_node_inspector(ui, scene, index);
+                    }
+                    _ => {
+                        ui.label("Select a node in Hierarchy");
+                    }
+                }
             }
         }
     }
@@ -378,8 +681,14 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
 }
 
 /// Draw the Phase-3 shell UI for one frame as a `egui_dock` dock area
-/// with the two [`EditorTab`] tabs (see [`EditorViewer`] for tab
-/// content). The dock id is set explicitly to
+/// with the three [`EditorTab`] tabs (see [`EditorViewer`] for tab
+/// content). `scene` is the host-owned loaded scene (`None` when no
+/// model loaded or in contexts without one): Hierarchy reads its
+/// node tree and Inspector edits the selected node's translation
+/// through it — passed per frame so no scene clone is taken and the
+/// `EditorState` stays pure UI state (hosts that own both fields of
+/// an inner struct split the borrows there; see [`EditorViewer`]).
+/// The dock id is set explicitly to
 /// `Id::unique("dabi_main_dock")` — a deterministic hash stable
 /// across frames — rather than relying on `DockArea::new`'s default
 /// `Id::unique("egui_dock::DockArea")`, keeping this area's identity
@@ -394,6 +703,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
 pub fn draw_editor_ui(
     ctx: &egui::Context,
     state: &mut EditorState,
+    scene: Option<&mut CanonicalScene>,
     adapter_summary: &str,
     viewport_texture: Option<egui::TextureId>,
 ) {
@@ -409,6 +719,7 @@ pub fn draw_editor_ui(
         {
             let mut viewer = EditorViewer {
                 state: &mut *state,
+                scene,
                 adapter_summary: adapter_summary.to_owned(),
                 viewport_texture,
             };
@@ -474,15 +785,16 @@ fn wait_for_gpu_completion(device: &wgpu::Device, queue: &wgpu::Queue) -> Result
 /// (the sRGB encoding of `dabi_render`'s clear color, as used by
 /// `asset_gallery`). Exercises the `new_from_handles` constructor.
 fn viewport_nonclear_count(
-    loaded: &LoadedModel,
+    loaded: &LoadedScene,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
 ) -> Result<usize, String> {
     let mesh_renderer = dabi_render::OffscreenRenderer::new_from_handles(device, queue);
+    let mesh = loaded.viewport_mesh();
     mesh_renderer
         .render_mesh(
-            &loaded.mesh,
-            orbit_mvp(&loaded.mesh, DEFAULT_YAW, DEFAULT_PITCH, 1.0),
+            mesh,
+            orbit_mvp(mesh, DEFAULT_YAW, DEFAULT_PITCH, 1.0),
             loaded.base_color,
             256,
             256,
@@ -502,7 +814,7 @@ fn viewport_nonclear_count(
 /// at the default orbit (see below).
 ///
 /// Steps, all real GPU work: load the model at `model_path` via
-/// [`load_model`]; request a headless device via `dabi_platform`;
+/// [`load_scene`]; request a headless device via `dabi_platform`;
 /// render the model offscreen at 256x256 with
 /// `OffscreenRenderer::render_mesh` at [`orbit_mvp`] of the default
 /// yaw/pitch and count pixels differing from the clear bytes
@@ -520,8 +832,11 @@ fn viewport_nonclear_count(
 /// `adapter: …`, `viewport render: …`, `render submit: …`, …) so
 /// callers/tests can distinguish "no GPU on this host"/"model missing"
 /// from a real failure. Load failure returns `Err` before any GPU work.
+// Long on purpose: the whole load→frame→submit pipeline is walked
+// once, inline, so the smoke proof reads top-to-bottom.
+#[allow(clippy::too_many_lines)]
 pub fn run_headless_smoke(model_path: &Path) -> Result<String, String> {
-    let loaded = load_model(model_path).map_err(|error| format!("load model: {error}"))?;
+    let mut loaded = load_scene(model_path).map_err(|error| format!("load model: {error}"))?;
 
     let gpu = pollster::block_on(dabi_platform::request_headless_device())
         .map_err(|error| format!("adapter: {error}"))?;
@@ -549,7 +864,13 @@ pub fn run_headless_smoke(model_path: &Path) -> Result<String, String> {
         ..Default::default()
     };
     let output = ctx.run_pass(raw_input, |inner_ctx| {
-        draw_editor_ui(inner_ctx, &mut state, &adapter_summary, None);
+        draw_editor_ui(
+            inner_ctx,
+            &mut state,
+            Some(&mut loaded.scene),
+            &adapter_summary,
+            None,
+        );
     });
     state.frame_count += 1;
     state.clamp_clear_color();
@@ -656,15 +977,23 @@ mod tests {
         assert_eq!(state.pitch, DEFAULT_PITCH);
         assert_eq!(state.pitch, 0.5);
         assert_eq!(state.load_error, None);
+        assert_eq!(state.selected_node, None);
     }
 
     #[test]
-    fn initial_dock_state_contains_both_tabs_in_order() {
+    fn initial_dock_state_contains_all_tabs_in_order() {
         // `DockState::iter_all_tabs` is `egui_dock` 0.23's public tab
         // enumeration API (`dock_state/mod.rs` in the crate source).
         let dock_state = initial_dock_state();
         let tabs: Vec<EditorTab> = dock_state.iter_all_tabs().map(|(_, tab)| *tab).collect();
-        assert_eq!(tabs, vec![EditorTab::Viewport, EditorTab::Inspector]);
+        assert_eq!(
+            tabs,
+            vec![
+                EditorTab::Viewport,
+                EditorTab::Hierarchy,
+                EditorTab::Inspector
+            ]
+        );
     }
 
     #[test]
@@ -675,7 +1004,14 @@ mod tests {
                 .iter_all_tabs()
                 .map(|(_, tab)| *tab)
                 .collect();
-            assert_eq!(tabs, vec![EditorTab::Viewport, EditorTab::Inspector]);
+            assert_eq!(
+                tabs,
+                vec![
+                    EditorTab::Viewport,
+                    EditorTab::Hierarchy,
+                    EditorTab::Inspector
+                ]
+            );
         }
     }
 
@@ -778,16 +1114,24 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/glb/Box.glb")
     }
 
+    fn fox_glb_path() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/glb/Fox.glb")
+    }
+
     #[test]
-    fn load_model_reads_real_box_glb() {
-        let loaded = load_model(&box_glb_path()).expect("real Box.glb must load");
-        assert_eq!(loaded.mesh.name, "Mesh");
-        assert_eq!(loaded.mesh.positions.len(), 24);
-        assert_eq!(loaded.mesh.indices.len(), 36);
-        assert_eq!(loaded.mesh.triangle_count(), 12);
-        assert_eq!(loaded.mesh.material, Some(0));
-        assert_eq!(loaded.mesh.bounds_min, [-0.5, -0.5, -0.5]);
-        assert_eq!(loaded.mesh.bounds_max, [0.5, 0.5, 0.5]);
+    fn load_scene_reads_real_box_glb() {
+        let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        assert_eq!(loaded.mesh_index, 0);
+        assert_eq!(loaded.scene.meshes.len(), 1);
+        assert_eq!(loaded.scene.nodes.len(), 2);
+        let mesh = loaded.viewport_mesh();
+        assert_eq!(mesh.name, "Mesh");
+        assert_eq!(mesh.positions.len(), 24);
+        assert_eq!(mesh.indices.len(), 36);
+        assert_eq!(mesh.triangle_count(), 12);
+        assert_eq!(mesh.material, Some(0));
+        assert_eq!(mesh.bounds_min, [-0.5, -0.5, -0.5]);
+        assert_eq!(mesh.bounds_max, [0.5, 0.5, 0.5]);
         // Box material "Red" baseColorFactor [0.8, 0, 0, 1] (GLB JSON
         // checked): component-wise near the f32 literals.
         let expected = [0.8f32, 0.0, 0.0, 1.0];
@@ -801,15 +1145,209 @@ mod tests {
     }
 
     #[test]
-    fn load_model_missing_file_is_err() {
+    fn load_scene_missing_file_is_err() {
         let missing = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/glb/__missing_for_test__.glb");
-        let error = load_model(&missing).expect_err("missing file must be Err");
+        let error = load_scene(&missing).expect_err("missing file must be Err");
         assert_ne!(error, "");
         assert!(
             error.contains("__missing_for_test__.glb") || error.contains("read"),
             "error should name the read failure: {error}"
         );
+    }
+
+    fn node_helper(name: &str, children: Vec<usize>) -> NodeData {
+        NodeData {
+            name: name.to_owned(),
+            children,
+            ..NodeData::default()
+        }
+    }
+
+    /// Run one pure-egui frame with `state`/`scene` and assert the UI
+    /// really produced shapes (same proof style as the other
+    /// `draw_editor_ui` tests: headless draw executes, no panic).
+    fn draw_one_frame(state: &mut EditorState, mut scene: Option<&mut CanonicalScene>) {
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let output = ctx.run_pass(raw_input, |inner_ctx| {
+            draw_editor_ui(
+                inner_ctx,
+                state,
+                scene.as_deref_mut(),
+                "Test Adapter (fake) backend=test",
+                None,
+            );
+        });
+        assert!(!output.shapes.is_empty(), "expected non-empty shapes");
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn hierarchy_roots_and_flatten_on_real_box_glb() {
+        // Measured Box.glb: 2 unnamed nodes, 0 -> [1], node 1 has the
+        // mesh. So roots=[0] and the flatten is the 2-node chain.
+        let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let nodes = &loaded.scene.nodes;
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(hierarchy_roots(nodes), vec![0]);
+        assert_eq!(
+            flatten_hierarchy(nodes, HIERARCHY_MAX_DEPTH),
+            vec![(0, 0), (1, 1)]
+        );
+        // Depth cap: max_depth 0 emits only the roots.
+        assert_eq!(flatten_hierarchy(nodes, 0), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn hierarchy_roots_and_flatten_on_real_fox_glb() {
+        // Measured Fox.glb: 26 nodes, glTF scene roots 0 and 1
+        // ("root" -> joint chain, "fox" mesh node), every node
+        // reachable exactly once (a proper tree).
+        let loaded = load_scene(&fox_glb_path()).expect("real Fox.glb must load");
+        let nodes = &loaded.scene.nodes;
+        assert_eq!(nodes.len(), 26);
+        assert_eq!(hierarchy_roots(nodes), vec![0, 1]);
+        let flattened = flatten_hierarchy(nodes, HIERARCHY_MAX_DEPTH);
+        assert_eq!(flattened.len(), 26);
+        assert_eq!(flattened.first(), Some(&(0, 0)));
+        assert_eq!(flattened.get(1), Some(&(2, 1)));
+        // Fox's mesh node is index 1 (second root, depth 0).
+        assert!(
+            flattened.contains(&(1, 0)),
+            "flatten must include the fox mesh root: {flattened:?}"
+        );
+        assert_eq!(nodes[1].mesh, Some(0));
+    }
+
+    #[test]
+    fn hierarchy_helpers_chain_diamond_cycle_and_oob() {
+        // Chain + second root.
+        let chain = vec![
+            node_helper("a", vec![1]),
+            node_helper("b", vec![2]),
+            node_helper("c", vec![]),
+            node_helper("d", vec![]),
+        ];
+        assert_eq!(hierarchy_roots(&chain), vec![0, 3]);
+        assert_eq!(
+            flatten_hierarchy(&chain, HIERARCHY_MAX_DEPTH),
+            vec![(0, 0), (1, 1), (2, 2), (3, 0)]
+        );
+
+        // Diamond: shared child 3 is tree-unfolded under both parents.
+        let diamond = vec![
+            node_helper("root", vec![1, 2]),
+            node_helper("left", vec![3]),
+            node_helper("right", vec![3]),
+            node_helper("leaf", vec![]),
+        ];
+        assert_eq!(hierarchy_roots(&diamond), vec![0]);
+        assert_eq!(
+            flatten_hierarchy(&diamond, HIERARCHY_MAX_DEPTH),
+            vec![(0, 0), (1, 1), (3, 2), (2, 1), (3, 2)]
+        );
+
+        // Cycle reachable from a root (top -> 0 -> 1 -> 0) plus an
+        // out-of-range child: back-edge and OOB are omitted, walk ends.
+        let cyclic = vec![
+            node_helper("zero", vec![1, 99]),
+            node_helper("one", vec![0]),
+            node_helper("top", vec![0]),
+        ];
+        assert_eq!(hierarchy_roots(&cyclic), vec![2]);
+        assert_eq!(
+            flatten_hierarchy(&cyclic, HIERARCHY_MAX_DEPTH),
+            vec![(2, 0), (0, 1), (1, 2)]
+        );
+
+        // Pure cycle: no roots, empty flatten/callers handle it.
+        let pure_cycle = vec![node_helper("x", vec![1]), node_helper("y", vec![0])];
+        assert_eq!(hierarchy_roots(&pure_cycle), Vec::<usize>::new());
+        assert_eq!(
+            flatten_hierarchy(&pure_cycle, HIERARCHY_MAX_DEPTH),
+            Vec::<(usize, usize)>::new()
+        );
+
+        // Empty scene.
+        assert_eq!(hierarchy_roots(&[]), Vec::<usize>::new());
+        assert_eq!(
+            flatten_hierarchy(&[], HIERARCHY_MAX_DEPTH),
+            Vec::<(usize, usize)>::new()
+        );
+    }
+
+    #[test]
+    fn hierarchy_tab_draws_malformed_scene_without_panic() {
+        // Cycle + OOB child + self-loop reachable from root 3: the
+        // defensive renderer must draw (missing/cycle labels) and
+        // terminate, never panic. Pure draw proof (no click input):
+        // selection-on-click is egui widget behavior bound in
+        // render_hierarchy_node, exercised by a user drag/click.
+        let mut scene = CanonicalScene {
+            nodes: vec![
+                node_helper("zero", vec![1, 99]),
+                node_helper("", vec![0, 1]),
+                node_helper("self", vec![2]),
+                node_helper("top", vec![0, 2]),
+            ],
+            ..CanonicalScene::default()
+        };
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Hierarchy]);
+        draw_one_frame(&mut state, Some(&mut scene));
+        // No click input in this pass: selection untouched.
+        assert_eq!(state.selected_node, None);
+    }
+
+    #[test]
+    fn hierarchy_tab_without_scene_and_inspector_selection_draw() {
+        // Hierarchy with no scene: "No scene loaded" label path.
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Hierarchy]);
+        draw_one_frame(&mut state, None);
+
+        // Inspector with a real Box scene + selection: node section
+        // (name/mesh/rotation/scale labels + translation sliders
+        // bound to the scene node) draws; with no drag input the
+        // translation binding leaves the values untouched this frame.
+        let mut loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        loaded.scene.nodes[1].translation = [0.25, -0.5, 2.0];
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
+        state.selected_node = Some(1);
+        draw_one_frame(&mut state, Some(&mut loaded.scene));
+        assert_eq!(state.selected_node, Some(1));
+        assert_eq!(loaded.scene.nodes[1].translation, [0.25, -0.5, 2.0]);
+
+        // Stale selection index: falls back to the select-a-node
+        // label instead of panicking.
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
+        state.selected_node = Some(99);
+        draw_one_frame(&mut state, Some(&mut loaded.scene));
+        assert_eq!(state.selected_node, Some(99));
+
+        // Inspector with selection but no scene: same fallback label.
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
+        state.selected_node = Some(0);
+        draw_one_frame(&mut state, None);
+
+        // Real Fox hierarchy (26 nodes incl. the joint chain) draws
+        // as the active Hierarchy tab.
+        let mut fox = load_scene(&fox_glb_path()).expect("real Fox.glb must load");
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Hierarchy]);
+        draw_one_frame(&mut state, Some(&mut fox.scene));
+        assert_eq!(state.selected_node, None);
     }
 
     #[test]
@@ -874,6 +1412,7 @@ mod tests {
             draw_editor_ui(
                 inner_ctx,
                 &mut state,
+                None,
                 "Test Adapter (fake) backend=test",
                 None,
             );
@@ -920,6 +1459,7 @@ mod tests {
             draw_editor_ui(
                 inner_ctx,
                 &mut state,
+                None,
                 "Test Adapter (fake) backend=test",
                 Some(egui::TextureId::User(999_001)),
             );
@@ -946,7 +1486,8 @@ mod tests {
     #[test]
     fn headless_viewport_texture_registers_and_renders() {
         use std::future::Future;
-        let loaded = load_model(&box_glb_path()).expect("real Box.glb must load");
+        let mut loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let mesh = loaded.viewport_mesh();
         let gpu = match pollster::block_on(dabi_platform::request_headless_device()) {
             Ok(gpu) => gpu,
             Err(error) => {
@@ -967,8 +1508,8 @@ mod tests {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let texture = mesh_renderer
             .render_mesh_texture(
-                &loaded.mesh,
-                orbit_mvp(&loaded.mesh, DEFAULT_YAW, DEFAULT_PITCH, 640.0 / 480.0),
+                mesh,
+                orbit_mvp(mesh, DEFAULT_YAW, DEFAULT_PITCH, 640.0 / 480.0),
                 loaded.base_color,
                 640,
                 480,
@@ -991,6 +1532,7 @@ mod tests {
             draw_editor_ui(
                 inner_ctx,
                 &mut state,
+                Some(&mut loaded.scene),
                 "Test Adapter (fake) backend=test",
                 Some(texture_id),
             );

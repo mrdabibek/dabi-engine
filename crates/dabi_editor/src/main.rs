@@ -21,8 +21,8 @@
 //! screenshot is the spec §9 proof step, pending authorization.
 //!
 //! V1 limitations (documented in the lib crate docs): docking is
-//! real but in-memory only (two tabs — Viewport/Inspector — in one
-//! `egui_dock` area; a closed tab cannot be reopened until restart),
+//! real but in-memory only (three tabs — Viewport/Hierarchy/Inspector
+//! — in one `egui_dock` area; a closed tab cannot be reopened until restart),
 //! busy repaint (the draw callback re-requests a redraw after every
 //! presented frame, on top of egui's per-frame `request_repaint`),
 //! Esc-to-exit owned by the platform after event forwarding, and only
@@ -108,9 +108,14 @@ struct EditorInner {
     /// Filled from the first frame's `DrawContext::report`.
     adapter_summary: String,
     viewport_info_initialized: bool,
-    /// Model loaded before the window loop (`None` on load failure,
-    /// with `editor.load_error` set). Windowed path only.
-    model: Option<dabi_editor::LoadedModel>,
+    /// Scene loaded before the window loop (`None` on load failure,
+    /// with `editor.load_error` set). Windowed path only. Owned here,
+    /// **separately** from `editor` state: each frame `draw_frame`
+    /// splits the borrows of the two fields (`editor` mutably for UI
+    /// state, `scene` mutably for Hierarchy/Inspector) into
+    /// `draw_editor_ui` — disjoint fields of one struct, so the
+    /// closure can hold both at once with no clone.
+    scene: Option<dabi_editor::LoadedScene>,
     /// Lazy viewport mesh renderer, created once on the first
     /// frame's shared device/queue (the platform serves one device
     /// for the window's lifetime, same assumption as the lazy egui
@@ -141,7 +146,7 @@ impl EditorInner {
             renderer: None,
             adapter_summary: String::new(),
             viewport_info_initialized: false,
-            model: None,
+            scene: None,
             mesh_renderer: None,
             viewport_texture_id: None,
             viewport_wgpu_texture: None,
@@ -179,26 +184,27 @@ impl EditorInner {
         if self.viewport_last_bits == Some(bits) {
             return;
         }
-        if self.model.is_none() || self.mesh_renderer.is_none() {
+        if self.scene.is_none() || self.mesh_renderer.is_none() {
             return;
         }
         self.viewport_last_bits = Some(bits);
         // Scoped immutable borrows produce an owned texture; the
         // &mut registration below happens after they end.
         let rendered = {
-            let (Some(model), Some(mesh_renderer)) = (&self.model, &self.mesh_renderer) else {
+            let (Some(loaded), Some(mesh_renderer)) = (&self.scene, &self.mesh_renderer) else {
                 return;
             };
+            let mesh = loaded.viewport_mesh();
             let mvp = dabi_editor::orbit_mvp(
-                &model.mesh,
+                mesh,
                 self.editor.yaw,
                 self.editor.pitch,
                 VIEWPORT_WIDTH as f32 / VIEWPORT_HEIGHT as f32,
             );
             mesh_renderer.render_mesh_texture(
-                &model.mesh,
+                mesh,
                 mvp,
-                model.base_color,
+                loaded.base_color,
                 VIEWPORT_WIDTH,
                 VIEWPORT_HEIGHT,
             )
@@ -367,6 +373,10 @@ fn draw_frame(
     inner.refresh_viewport_texture(ctx.device);
     let viewport_texture = inner.viewport_texture_id;
 
+    // Disjoint field split: `editor` (UI state) and `scene` (loaded
+    // document) are separate fields, so both can be borrowed mutably
+    // at once below — `scene` into Hierarchy/Inspector editing via
+    // `draw_editor_ui`, `editor` for the rest of frame bookkeeping.
     let EditorInner {
         editor,
         egui_ctx,
@@ -374,6 +384,7 @@ fn draw_frame(
         renderer,
         adapter_summary,
         viewport_info_initialized,
+        scene,
         ..
     } = &mut *inner;
 
@@ -395,8 +406,15 @@ fn draw_frame(
         state.take_egui_input(ctx.window)
     };
 
+    let mut scene_arg = scene.as_mut().map(|loaded| &mut loaded.scene);
     let output = egui_ctx.run_pass(raw_input, |inner_ctx| {
-        dabi_editor::draw_editor_ui(inner_ctx, editor, adapter_summary, viewport_texture);
+        dabi_editor::draw_editor_ui(
+            inner_ctx,
+            editor,
+            scene_arg.as_deref_mut(),
+            adapter_summary,
+            viewport_texture,
+        );
     });
     editor.frame_count += 1;
     editor.clamp_clear_color();
@@ -458,8 +476,8 @@ fn run_window(model_path: &std::path::Path) -> Result<(), String> {
     let mut initial = EditorInner::new();
     // Load before opening the window: failure keeps the shell usable
     // with the error shown in the UI (no viewport texture).
-    match dabi_editor::load_model(model_path) {
-        Ok(loaded) => initial.model = Some(loaded),
+    match dabi_editor::load_scene(model_path) {
+        Ok(loaded) => initial.scene = Some(loaded),
         Err(error) => initial.editor.load_error = Some(error),
     }
     let shared = Rc::new(RefCell::new(initial));

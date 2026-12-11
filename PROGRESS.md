@@ -112,7 +112,11 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | ASTC 4×4 cook (Mobile path, ctt-astcenc) | VERIFIED (cook-side) | 10 new tests; Fox 1024² ASTC KTX2 1,398,528 B lead-verified; GPU upload unverified (no ASTC device on host) |
 | Editor docking (egui_dock Viewport/Inspector tabs) | VERIFIED (headless) | smoke shapes=26 paint_jobs=4; tab-close-no-reopen documented v1 |
 
-Workspace gate: 411 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| `dabi doctor` CLI (rustc/cargo/blender/gpu/git/android/project) | VERIFIED | lead re-run: 6 ok 1 warn (android-sdk env unset); --strict exit1, --json valid |
+| Editor Hierarchy + Inspector (real nodes, translation edit) | VERIFIED (headless) | smoke shapes=33 viewport 52549; Box/Fox hierarchy tests; node transforms not yet applied in viewport |
+| Android toolchain discovery (lead, 2026-12-11) | VERIFIED (presence) | `~/Android/Sdk` EXISTS: platforms 34–37, build-tools 36/37, NDK 28.2.13676358, JDK 21 — doctor only probes env vars (documented contract); rust `aarch64-linux-android` target NOT installed yet |
+
+Workspace gate: 441 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -121,7 +125,8 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Editor hierarchy/inspector (real scene nodes + selected-node TRS editing state)
-+ `dabi doctor` CLI (toolchain/blender/GPU detection, JSON report) — parallel.
+Editor asset browser (directory listing + click-to-load GLB replaces scene) —
+next editor workflow slice. Then node-transform application in viewport.
 GPU ASTC upload remains blocked (no Android device; TEXTURE_COMPRESSION_ASTC
-unverified). Windowed editor runtime still needs user-desktop confirmation.
+unverified, though SDK/NDK/JDK present). Windowed editor runtime still needs
+user-desktop confirmation.
