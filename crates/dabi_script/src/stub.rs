@@ -66,6 +66,11 @@ impl ScriptHost {
     /// ever reads it).
     pub fn set_time(&mut self, _t: f32) {}
 
+    /// Set the input snapshot `dabi.input_*` would read. Ignored
+    /// (no VM ever reads it); kept for API parity with the desktop
+    /// host.
+    pub fn set_input_snapshot(&mut self, _snapshot: crate::InputSnapshot) {}
+
     /// Drain captured `dabi.log` lines. Always empty on wasm (no
     /// chunk ever runs).
     pub fn take_logs(&mut self) -> Vec<String> {

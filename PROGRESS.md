@@ -199,7 +199,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | Web content loading (`fetch()` .dabipak via `?scene=`) | VERIFIED (headless Chromium) | pak phase distinguishable (red<1000 gate, starter cube gray); 404 fallback to embedded demo with status text |
 | `dabi_ai_protocol` Tier-2 foundation (21-tool catalog + proposal machine) | VERIFIED (scoped) | 29 tests; no provider impls yet (trait contract only) |
 
-Workspace gate: 909 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Script input bindings (host-fed snapshot) | VERIFIED (scoped) | measured Lua tostring pins; unlisted actions invisible to scripts (sandbox surface control) |
+| OpenAI-compatible provider (feature-gated ureq) | VERIFIED (loopback stub) | lead re-run --features provider-ureq: 39 pass; default build has zero ureq in tree; key never logged (redacted Debug) |
+
+Workspace gate: 915 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,

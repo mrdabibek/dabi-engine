@@ -7,12 +7,17 @@
 //!
 //! This crate is **contracts and pure state-machine logic only**:
 //!
-//! - No provider networking: [`AiProvider`] is a trait contract with
-//!   **no shipped implementations**. Real adapters (cloud providers,
-//!   OpenAI-compatible local endpoints such as Ollama) land with the
-//!   later provider slice (spec §10.1/§10.6, Phase 7). A deterministic
-//!   stub provider exists only as an explicitly-labeled test double
-//!   inside `tests/protocol.rs`.
+//! - Provider networking is **feature-gated**: the default build
+//!   ships only the [`AiProvider`] trait contract. With the
+//!   `provider-ureq` feature, [`OpenAiCompatibleProvider`] (spec
+//!   §10.1/§10.6, Phase 7) POSTs to an OpenAI-compatible
+//!   `/chat/completions` endpoint (cloud or local such as Ollama via
+//!   its OpenAI-compatible `/v1`) and emits
+//!   [`AiEvent::ToolProposed`] for each returned tool call; see the
+//!   `provider` module docs for its honest v1 limits (single round,
+//!   no streaming, no retries). A deterministic stub provider exists
+//!   only as an explicitly-labeled test double inside
+//!   `tests/protocol.rs`.
 //! - No tool execution engine: [`ToolProposal`] models the
 //!   propose → stage → approve → execute bookkeeping of spec §10.5,
 //!   but nothing here runs a tool, computes a diff, or commits a
@@ -365,9 +370,11 @@ impl CancellationToken {
 }
 
 /// Errors of the AI protocol contracts: catalog registration/call
-/// validation and proposal state-machine transitions. Transport-level
-/// provider errors are intentionally absent in this slice — provider
-/// adapters (later slice) will extend this enum; it is not frozen.
+/// validation, proposal state-machine transitions, and (added by the
+/// provider slice) transport-level provider failures — cancellation,
+/// non-2xx HTTP responses, and network/malformed-response errors.
+/// This enum is not frozen: provider adapters extend it as their
+/// transports require.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProtocolError {
     /// A call or lookup named a tool that is not registered.
@@ -406,6 +413,29 @@ pub enum ProtocolError {
     /// call.
     #[error("call id mismatch")]
     CallIdMismatch,
+    /// Cancellation was requested through the run's
+    /// [`CancellationToken`] before the provider produced its result.
+    /// Checked before the HTTP round-trip and again after it returns;
+    /// a cancelled run emits no events.
+    #[error("run cancelled")]
+    Cancelled,
+    /// The provider endpoint answered with a non-2xx HTTP status.
+    /// `body` is the response body text truncated to 8192 bytes; it
+    /// is empty when the HTTP client was configured to surface status
+    /// codes as errors (so no response body is available).
+    #[error("provider HTTP error {status}: {body}")]
+    ProviderHttp {
+        /// HTTP status code returned by the provider endpoint.
+        status: u16,
+        /// Response body text, capped at 8192 bytes (see variant docs).
+        body: String,
+    },
+    /// Transport-level provider failure: a network error, a timeout,
+    /// or a 2xx response whose body was not the expected JSON shape
+    /// (`malformed response: ...`). The string is human-readable
+    /// detail and never contains credentials.
+    #[error("provider transport error: {0}")]
+    ProviderTransport(String),
 }
 
 /// Whether `name` is a valid dotted tool name:
@@ -1295,13 +1325,24 @@ pub struct AiRunRequest {
     pub tools: Vec<ToolSpec>,
 }
 
-/// Provider contract (spec §10.1). **No implementations ship in this
-/// slice** — adapters for configured cloud providers and
-/// OpenAI-compatible local endpoints land with the Phase-7 provider
-/// slice, and each adapter must honor the user's
-/// [`ModelConfig::local_only`] (no silent local→cloud fallback),
-/// poll the [`CancellationToken`], and emit [`AiEvent`]s in causal
-/// order through the callback. Object-safe: usable as
+/// OpenAI-compatible provider client (spec §10.1), available only
+/// with the `provider-ureq` feature so the default build pulls no
+/// HTTP stack. See the module docs for the request/response mapping
+/// and v1 limits.
+#[cfg(feature = "provider-ureq")]
+pub mod provider;
+
+/// [`provider::OpenAiCompatibleProvider`], re-exported at the crate
+/// root when the `provider-ureq` feature is enabled.
+#[cfg(feature = "provider-ureq")]
+pub use provider::OpenAiCompatibleProvider;
+
+/// Provider contract (spec §10.1). The shipped implementation is
+/// [`OpenAiCompatibleProvider`] behind the `provider-ureq` feature.
+/// Every adapter must honor the user's [`ModelConfig::local_only`]
+/// (no silent local→cloud fallback), poll the
+/// [`CancellationToken`], and emit [`AiEvent`]s in causal order
+/// through the callback. Object-safe: usable as
 /// `Box<dyn AiProvider>`; the `events` sink is a `dyn FnMut` so
 /// hosts can collect, log, or stream events without generics.
 pub trait AiProvider: Send {

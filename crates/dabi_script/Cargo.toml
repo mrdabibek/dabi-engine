@@ -11,6 +11,10 @@ workspace = true
 
 [dependencies]
 dabi_ecs = { path = "../dabi_ecs" }
+# Tier 3 -> Tier 1 (allowed by the DAG): InputSnapshot::from_input_state
+# reads a dabi_input::InputState. Pure Rust (no winit feature), so this
+# also compiles on the wasm stub profile.
+dabi_input = { path = "../dabi_input" }
 thiserror.workspace = true
 # mlua (vendored Luau C++) has no wasm sysroot on this toolchain, so
 # it is target-gated OFF wasm (ADR-0013): the wasm profile is the

@@ -1,3 +1,4 @@
+use crate::InputSnapshot;
 use dabi_ecs::{Entity, World};
 use dabi_math::{Quat, Transform3, Vec3};
 use mlua::{Error as LuaError, Lua, LuaOptions, StdLib, Table, Value, VmState};
@@ -51,6 +52,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 struct SharedState {
     clock_secs: f32,
+    /// Host-fed input values for the `dabi.input_*` bindings. Plain
+    /// data replaced wholesale by the Rust caller per frame (see
+    /// `ScriptHost::set_input_snapshot`); never a live `InputState`.
+    input_snapshot: InputSnapshot,
     logs: Vec<String>,
     modules: HashMap<String, String>,
     cache: HashMap<String, (String, Value)>,
@@ -211,7 +216,7 @@ fn install_dabi_bindings(
     shared: &Arc<Mutex<SharedState>>,
     world_tx: &mpsc::Sender<WorldRequest>,
 ) -> mlua::Result<()> {
-    let dabi = lua.create_table_with_capacity(0, 8)?;
+    let dabi = lua.create_table_with_capacity(0, 11)?;
 
     let log_shared = Arc::clone(shared);
     dabi.set(
@@ -232,7 +237,43 @@ fn install_dabi_bindings(
     )?;
 
     install_world_bindings(lua, &dabi, world_tx)?;
+    install_input_bindings(lua, &dabi, shared)?;
     lua.globals().raw_set("dabi", dabi)
+}
+
+/// `dabi.input_*` bindings: pure reads of the host-fed
+/// [`InputSnapshot`] in shared state (same capture pattern as `log` /
+/// `time`). Unknown names read `false` / `0.0` per snapshot semantics.
+fn install_input_bindings(
+    lua: &Lua,
+    dabi: &Table,
+    shared: &Arc<Mutex<SharedState>>,
+) -> mlua::Result<()> {
+    let down_shared = Arc::clone(shared);
+    dabi.set(
+        "input_down",
+        lua.create_function(move |_: &Lua, name: String| -> mlua::Result<bool> {
+            Ok(lock(&down_shared).input_snapshot.is_down(&name))
+        })?,
+    )?;
+
+    let axis_shared = Arc::clone(shared);
+    dabi.set(
+        "input_axis",
+        lua.create_function(move |_: &Lua, name: String| -> mlua::Result<f64> {
+            Ok(f64::from(lock(&axis_shared).input_snapshot.axis(&name)))
+        })?,
+    )?;
+
+    let pressed_shared = Arc::clone(shared);
+    dabi.set(
+        "input_just_pressed",
+        lua.create_function(move |_: &Lua, name: String| -> mlua::Result<bool> {
+            Ok(lock(&pressed_shared).input_snapshot.just_pressed(&name))
+        })?,
+    )?;
+
+    Ok(())
 }
 
 fn install_world_bindings(
@@ -503,6 +544,15 @@ impl ScriptHost {
     /// Set the clock reported by `dabi.time()`, in seconds.
     pub fn set_time(&mut self, t: f32) {
         lock(&self.shared).clock_secs = t;
+    }
+
+    /// Replace the input snapshot read by the `dabi.input_*`
+    /// bindings. Frame-scoped by caller contract (v1): the caller is
+    /// expected to set a fresh snapshot per frame before `run`; the
+    /// host never expires the old one, so a stale snapshot keeps
+    /// answering until this is called again.
+    pub fn set_input_snapshot(&mut self, snapshot: InputSnapshot) {
+        lock(&self.shared).input_snapshot = snapshot;
     }
 
     /// Drain the `dabi.log` lines captured so far, oldest first.

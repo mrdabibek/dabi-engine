@@ -9,8 +9,14 @@ description = "Dabi Engine AI tool contracts: permissioned specs over commands (
 [lints]
 workspace = true
 
+[features]
+# OpenAI-compatible provider client (src/provider.rs). Off by default:
+# the default build pulls no HTTP stack, so offline CI never needs ureq.
+provider-ureq = ["dep:ureq"]
+
 [dependencies]
 dabi_commands = { path = "../dabi_commands" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+ureq = { workspace = true, optional = true, features = ["json"] }

@@ -58,6 +58,11 @@
 //!   and appends the string to the host log buffer.
 //! - `dabi.time() -> number` — the host-injected clock in seconds,
 //!   set via [`ScriptHost::set_time`].
+//! - `dabi.input_down(name) -> boolean`,
+//!   `dabi.input_axis(name) -> number`,
+//!   `dabi.input_just_pressed(name) -> boolean` — read the host-fed
+//!   [`InputSnapshot`] (see "Input snapshot (v1)" below); unknown
+//!   names read `false` / `0.0`.
 //! - `dabi.spawn() -> integer` — spawns an empty entity; returns the
 //!   packed `u64` handle as an integer bit pattern (< 2^63 while the
 //!   generation stays below 2^31, which covers all realistic runs).
@@ -89,6 +94,23 @@
 //! on the same host (the sandbox environment is never reset); carrying
 //! state across a reload is the caller's job, not the VM's.
 //!
+//! # Input snapshot (v1)
+//!
+//! Scripts cannot poll devices or a live `dabi_input::InputState` —
+//! the sandbox is preserved by construction. Input reaches scripts
+//! only as a plain-data [`InputSnapshot`] the Rust caller replaces
+//! per frame via [`ScriptHost::set_input_snapshot`] (typically built
+//! with [`InputSnapshot::from_input_state`] from the frame's
+//! `InputState` after feeding its events, so `just_pressed` edges are
+//! captured while they are current). The contract is frame-scoped on
+//! the *caller's* side only: the host does not auto-expire or clear
+//! the snapshot, so a stale snapshot keeps answering until replaced.
+//! Actions/axes the caller did not put in the snapshot read
+//! `false`/`0.0`, even if they are down in the live state — the
+//! caller controls exactly which input surface scripts see. Note the
+//! script ECS world is still separate from any Rust-side gameplay
+//! world; the snapshot carries *values*, not world state.
+//!
 //! # Limitations (v1, deliberate)
 //!
 //! - No JIT, no `serde`/`async` bridges, no instruction counting.
@@ -117,10 +139,14 @@
 //! unchanged. A pure-Rust Luau backend behind this facade is a
 //! future ADR-0010 follow-up, never a silent substitution.
 
+mod input;
+
 #[cfg(not(target_family = "wasm"))]
 mod host;
 #[cfg(target_family = "wasm")]
 mod stub;
+
+pub use input::InputSnapshot;
 
 #[cfg(not(target_family = "wasm"))]
 pub use host::{ScriptError, ScriptHost};
