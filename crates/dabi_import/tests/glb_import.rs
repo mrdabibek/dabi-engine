@@ -4,7 +4,7 @@
 //! file (12-byte header, JSON chunk padded with spaces, BIN chunk padded
 //! with zeros), then parsed exclusively through `dabi_import::import_glb`.
 
-use dabi_asset_types::CanonicalScene;
+use dabi_asset_types::{CanonicalScene, ColorSpace, TextureSource};
 use dabi_import::{ImportError, import_glb};
 
 const POSITIONS: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
@@ -173,6 +173,12 @@ fn single_triangle_u16_indices_imports() {
     assert_eq!(mesh.triangle_count(), 1);
     assert_eq!(mesh.bounds_min, [0.0, 0.0, 0.0]);
     assert_eq!(mesh.bounds_max, [1.0, 1.0, 0.0]);
+    // No TEXCOORD_0 in this fixture: uvs stays empty, and the
+    // primitive's material 0 is bound (ADR-0005).
+    assert_eq!(mesh.uvs.len(), 0);
+    assert!(!mesh.has_uvs());
+    assert_eq!(mesh.material, Some(0));
+    assert_eq!(scene.textures.len(), 0);
 
     let node = &scene.nodes[0];
     assert_eq!(node.name, "Root");
@@ -372,15 +378,18 @@ fn missing_normals_use_zero_normals_with_diagnostic() {
 
 #[test]
 fn unsupported_component_type_is_rejected() {
+    // 5120 (i8) is outside every supported set. (5121/u8 now resolves at
+    // the accessor-layout level for normalized TEXCOORD_0 only; using it
+    // for POSITION is covered by the UV suite below instead.)
     let json = triangle_json(5123, 6, false).replacen(
         "\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"",
-        "\"componentType\":5121,\"count\":3,\"type\":\"VEC3\"",
+        "\"componentType\":5120,\"count\":3,\"type\":\"VEC3\"",
         1,
     );
     let glb = assemble(&json, Some(&triangle_bin_u16()));
     assert!(matches!(
         import_glb(&glb),
-        Err(ImportError::UnsupportedComponentType(5121))
+        Err(ImportError::UnsupportedComponentType(5120))
     ));
 }
 
@@ -440,12 +449,25 @@ fn multiple_primitives_merge_with_rebased_indices() {
         "second primitive rebased"
     );
     assert_eq!(outcome.report.triangle_count, 2);
+    // Neither primitive has TEXCOORD_0 and both name material 0.
+    assert_eq!(mesh.uvs.len(), 0);
+    assert!(!mesh.has_uvs());
+    assert_eq!(mesh.material, Some(0));
     assert!(
         outcome
             .report
             .diagnostics
             .iter()
             .any(|d| d.contains("merged into a single canonical mesh"))
+    );
+    assert!(
+        !outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("differing materials")),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
     );
 }
 
@@ -461,6 +483,512 @@ fn node_transform_fields_import() {
     assert_eq!(node.translation, [1.0, 2.0, 3.0]);
     assert_eq!(node.rotation_xyzw, [0.0, 0.0, 1.0, 0.0]);
     assert_eq!(node.scale, [2.0, 3.0, 4.0]);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 UV/texture slice (ADR-0005) fixtures.
+//
+// Flexible segmented builder: BIN segments are laid out back-to-back, one
+// bufferView per segment (indices 0.. in segment order), and accessors /
+// meshes / materials / extra top-level arrays are supplied as raw JSON.
+// ---------------------------------------------------------------------------
+
+fn view_json(offset: usize, length: usize) -> String {
+    format!(r#"{{"buffer":0,"byteOffset":{offset},"byteLength":{length}}}"#)
+}
+
+fn view_json_stride(offset: usize, length: usize, stride: usize) -> String {
+    format!(r#"{{"buffer":0,"byteOffset":{offset},"byteLength":{length},"byteStride":{stride}}}"#)
+}
+
+fn accessor_json(view: usize, component_type: u32, count: usize, ty: &str) -> String {
+    format!(
+        r#"{{"bufferView":{view},"componentType":{component_type},"count":{count},"type":"{ty}"}}"#
+    )
+}
+
+/// Concatenates BIN segments, returning the bytes plus one bufferView
+/// JSON string per segment (in order).
+fn segment_views(segments: &[&[u8]]) -> (Vec<u8>, Vec<String>) {
+    let mut bin = Vec::new();
+    let mut views = Vec::new();
+    for segment in segments {
+        views.push(view_json(bin.len(), segment.len()));
+        bin.extend_from_slice(segment);
+    }
+    (bin, views)
+}
+
+fn make_glb(
+    buffer_views: &[String],
+    accessors: &[String],
+    meshes: &str,
+    materials: &str,
+    extra_top: &str,
+    bin: &[u8],
+) -> Vec<u8> {
+    let json = format!(
+        r#"{{"asset":{{"version":"2.0"}}{extra_top},"buffers":[{{"byteLength":{}}}] ,"bufferViews":[{}],"accessors":[{}],"meshes":{meshes},"materials":{materials},"nodes":[{{"name":"Root","mesh":0,"children":[]}}]}}"#,
+        bin.len(),
+        buffer_views.join(","),
+        accessors.join(","),
+    );
+    assemble(&json, Some(bin))
+}
+
+fn primitive_json(attributes: &str, indices_accessor: usize, material: usize) -> String {
+    format!(
+        r#"{{"attributes":{attributes},"indices":{indices_accessor},"mode":4,"material":{material}}}"#
+    )
+}
+
+/// One named material whose `pbrMetallicRoughness` gains `pbr_extra`
+/// fields (e.g. a `,baseColorTexture` fragment).
+fn one_material_json(name: &str, pbr_extra: &str) -> String {
+    format!(
+        r#"[{{"name":"{name}","pbrMetallicRoughness":{{"baseColorFactor":[1.0,0.5,0.25,1.0]{pbr_extra}}}}}]"#
+    )
+}
+
+const UVS_F32: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+
+fn uv_f32_bytes() -> Vec<u8> {
+    f32le(
+        &UVS_F32
+            .iter()
+            .flat_map(|uv| uv.iter().copied())
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Triangle GLB with a `TEXCOORD_0` accessor (index 2, view 2) over
+/// caller-supplied UV bytes/component/count; positions/normals are the
+/// shared triangle, indices are accessor 3 (u16).
+fn triangle_with_uv_glb(uv_bytes: &[u8], uv_component_type: u32, uv_count: usize) -> Vec<u8> {
+    let pos = f32le(&flatten(&POSITIONS));
+    let nor = f32le(&flatten(&NORMALS));
+    let idx = u16le(&[0, 1, 2]);
+    let (bin, views) = segment_views(&[&pos, &nor, uv_bytes, &idx]);
+    let accessors = vec![
+        accessor_json(0, 5126, 3, "VEC3"),
+        accessor_json(1, 5126, 3, "VEC3"),
+        accessor_json(2, uv_component_type, uv_count, "VEC2"),
+        accessor_json(3, 5123, 3, "SCALAR"),
+    ];
+    let meshes = format!(
+        r#"[{{"name":"Tri","primitives":[{}]}}]"#,
+        primitive_json(r#"{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}"#, 3, 0)
+    );
+    make_glb(
+        &views,
+        &accessors,
+        &meshes,
+        &one_material_json("Mat", ""),
+        "",
+        &bin,
+    )
+}
+
+/// Triangle GLB with one embedded `bufferView` image (view 3) and one
+/// texture referencing it; `image_extra` is appended inside the image
+/// object (e.g. `,"mimeType":"image/png","name":"Red"`), `pbr_extra`
+/// inside the single material's `pbrMetallicRoughness`.
+fn textured_triangle_glb(
+    image_bytes: &[u8],
+    image_length: usize,
+    image_extra: &str,
+    pbr_extra: &str,
+) -> Vec<u8> {
+    let pos = f32le(&flatten(&POSITIONS));
+    let nor = f32le(&flatten(&NORMALS));
+    let idx = u16le(&[0, 1, 2]);
+    let image_offset = pos.len() + nor.len() + idx.len();
+    let mut bin = Vec::new();
+    bin.extend_from_slice(&pos);
+    bin.extend_from_slice(&nor);
+    bin.extend_from_slice(&idx);
+    bin.extend_from_slice(image_bytes);
+    let views = vec![
+        view_json(0, pos.len()),
+        view_json(pos.len(), nor.len()),
+        view_json(pos.len() + nor.len(), idx.len()),
+        view_json(image_offset, image_length),
+    ];
+    let accessors = vec![
+        accessor_json(0, 5126, 3, "VEC3"),
+        accessor_json(1, 5126, 3, "VEC3"),
+        accessor_json(2, 5123, 3, "SCALAR"),
+    ];
+    let meshes = format!(
+        r#"[{{"name":"Tri","primitives":[{}]}}]"#,
+        primitive_json(r#"{"POSITION":0,"NORMAL":1}"#, 2, 0)
+    );
+    let extra_top =
+        format!(r#","images":[{{"bufferView":3{image_extra}}}],"textures":[{{"source":0}}]"#);
+    make_glb(
+        &views,
+        &accessors,
+        &meshes,
+        &one_material_json("Mat", pbr_extra),
+        &extra_top,
+        &bin,
+    )
+}
+
+#[test]
+fn triangle_with_f32_texcoord_imports_exact_uvs() {
+    let glb = triangle_with_uv_glb(&uv_f32_bytes(), 5126, 3);
+    let outcome = import_glb(&glb).expect("f32 TEXCOORD_0 triangle must import");
+    let mesh = &outcome.scene.meshes[0];
+    assert!(mesh.has_uvs());
+    assert_eq!(mesh.uvs, UVS_F32.to_vec());
+    assert_eq!(mesh.positions, POSITIONS.to_vec());
+    assert_eq!(mesh.material, Some(0));
+    assert!(
+        outcome.report.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn strided_f32_texcoord_imports() {
+    // UVs interleaved with 8 bytes of padding per vertex (byteStride 16).
+    let pos = f32le(&flatten(&POSITIONS));
+    let nor = f32le(&flatten(&NORMALS));
+    let idx = u16le(&[0, 1, 2]);
+    let mut uv_blob = Vec::new();
+    for uv in UVS_F32 {
+        uv_blob.extend_from_slice(&f32le(&uv));
+        uv_blob.extend_from_slice(&[0xEE; 8]);
+    }
+    let mut bin = Vec::new();
+    bin.extend_from_slice(&pos);
+    bin.extend_from_slice(&nor);
+    bin.extend_from_slice(&idx);
+    let uv_offset = bin.len();
+    bin.extend_from_slice(&uv_blob);
+    let views = vec![
+        view_json(0, pos.len()),
+        view_json(pos.len(), nor.len()),
+        view_json(pos.len() + nor.len(), idx.len()),
+        view_json_stride(uv_offset, uv_blob.len(), 16),
+    ];
+    let accessors = vec![
+        accessor_json(0, 5126, 3, "VEC3"),
+        accessor_json(1, 5126, 3, "VEC3"),
+        accessor_json(2, 5123, 3, "SCALAR"),
+        accessor_json(3, 5126, 3, "VEC2"),
+    ];
+    let meshes = format!(
+        r#"[{{"name":"Tri","primitives":[{}]}}]"#,
+        primitive_json(r#"{"POSITION":0,"NORMAL":1,"TEXCOORD_0":3}"#, 2, 0)
+    );
+    let glb = make_glb(
+        &views,
+        &accessors,
+        &meshes,
+        &one_material_json("Mat", ""),
+        "",
+        &bin,
+    );
+    let outcome = import_glb(&glb).expect("strided TEXCOORD_0 must import");
+    assert_eq!(outcome.scene.meshes[0].uvs, UVS_F32.to_vec());
+}
+
+#[test]
+fn u16_normalized_texcoord_converts_by_65535() {
+    let uv_bytes = u16le(&[0, 65535, 65535, 0, 0, 0]);
+    let glb = triangle_with_uv_glb(&uv_bytes, 5123, 3);
+    let outcome = import_glb(&glb).expect("u16 normalized TEXCOORD_0 must import");
+    assert_eq!(
+        outcome.scene.meshes[0].uvs,
+        vec![[0.0, 1.0], [1.0, 0.0], [0.0, 0.0]]
+    );
+}
+
+#[test]
+fn u8_normalized_texcoord_converts_by_255() {
+    let uv_bytes = vec![0_u8, 255, 255, 0, 128, 255];
+    let glb = triangle_with_uv_glb(&uv_bytes, 5121, 3);
+    let outcome = import_glb(&glb).expect("u8 normalized TEXCOORD_0 must import");
+    assert_eq!(
+        outcome.scene.meshes[0].uvs,
+        vec![[0.0, 1.0], [1.0, 0.0], [128.0 / 255.0, 1.0]]
+    );
+}
+
+#[test]
+fn uv_count_mismatch_is_rejected() {
+    // Accessor declares 2 UVs for 3 positions: hard error, no truncation.
+    let uv_bytes = f32le(&[0.0, 0.0, 1.0, 0.0]);
+    let glb = triangle_with_uv_glb(&uv_bytes, 5126, 2);
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "uv count does not match position count"
+        ))
+    ));
+}
+
+#[test]
+fn non_finite_uv_is_rejected() {
+    let uv_bytes = f32le(&[0.0, 0.0, 1.0, f32::INFINITY, 0.0, 1.0]);
+    let glb = triangle_with_uv_glb(&uv_bytes, 5126, 3);
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor("non-finite uv"))
+    ));
+}
+
+#[test]
+fn unsupported_uv_component_type_is_rejected() {
+    // u32 UVs are not a supported TEXCOORD_0 component type.
+    let uv_bytes = u32le(&[0, 0, 1, 0, 0, 1]);
+    let glb = triangle_with_uv_glb(&uv_bytes, 5125, 3);
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::UnsupportedComponentType(5125))
+    ));
+}
+
+#[test]
+fn embedded_png_image_binds_through_texture_and_material() {
+    // PNG magic + arbitrary payload bytes (never decoded by the importer).
+    let image_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7, 6];
+    let glb = textured_triangle_glb(
+        &image_bytes,
+        image_bytes.len(),
+        r#","mimeType":"image/png","name":"RedTex""#,
+        r#","baseColorTexture":{"index":0}"#,
+    );
+    let outcome = import_glb(&glb).expect("embedded PNG texture GLB must import");
+    let scene = &outcome.scene;
+    assert_eq!(scene.textures.len(), 1);
+    let texture = &scene.textures[0];
+    assert_eq!(texture.name, "RedTex");
+    assert_eq!(
+        texture.source,
+        TextureSource::Embedded {
+            bytes: image_bytes,
+            mime: Some("image/png".to_owned()),
+        }
+    );
+    assert_eq!(texture.width, None);
+    assert_eq!(texture.height, None);
+    assert_eq!(texture.color_space, ColorSpace::SRgb);
+    assert_eq!(scene.materials[0].base_color_texture, Some(0));
+    assert_eq!(scene.meshes[0].material, Some(0));
+    assert!(
+        outcome.report.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn missing_mime_type_sniffs_jpeg_magic() {
+    let image_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3];
+    let glb = textured_triangle_glb(
+        &image_bytes,
+        image_bytes.len(),
+        "",
+        r#","baseColorTexture":{"index":0}"#,
+    );
+    let outcome = import_glb(&glb).expect("JPEG-sniffed texture GLB must import");
+    assert_eq!(
+        outcome.scene.textures[0].source,
+        TextureSource::Embedded {
+            bytes: image_bytes,
+            mime: Some("image/jpeg".to_owned()),
+        }
+    );
+    assert_eq!(outcome.scene.textures[0].name, "");
+    assert_eq!(outcome.scene.materials[0].base_color_texture, Some(0));
+    assert!(
+        !outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("mimeType")),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn texcoord_one_diagnoses_but_still_binds() {
+    let image_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    let glb = textured_triangle_glb(
+        &image_bytes,
+        image_bytes.len(),
+        r#","mimeType":"image/png""#,
+        r#","baseColorTexture":{"index":0,"texCoord":1}"#,
+    );
+    let outcome = import_glb(&glb).expect("texCoord 1 GLB must import");
+    assert_eq!(outcome.scene.materials[0].base_color_texture, Some(0));
+    assert!(
+        outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("texCoord 1")),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn base_color_texture_index_out_of_bounds_diagnoses_and_binds_none() {
+    let image_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    let glb = textured_triangle_glb(
+        &image_bytes,
+        image_bytes.len(),
+        r#","mimeType":"image/png""#,
+        r#","baseColorTexture":{"index":7}"#,
+    );
+    let outcome = import_glb(&glb).expect("OOB texture index GLB must import");
+    assert_eq!(outcome.scene.textures.len(), 1);
+    assert_eq!(outcome.scene.materials[0].base_color_texture, None);
+    assert!(
+        outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("baseColorTexture index 7 out of bounds")),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn image_buffer_view_out_of_bounds_is_rejected() {
+    let image_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    // Declared image length runs 64 bytes past the end of the buffer.
+    let glb = textured_triangle_glb(
+        &image_bytes,
+        image_bytes.len() + 64,
+        r#","mimeType":"image/png""#,
+        r#","baseColorTexture":{"index":0}"#,
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "image bufferView out of bounds"
+        ))
+    ));
+}
+
+/// Two-triangle mesh: distinct positions/normals/UVs per primitive,
+/// shared u16 index accessor [0,1,2]. `second_has_uvs` /
+/// `second_material` select the second primitive's attributes/material.
+fn two_primitive_glb(second_has_uvs: bool, second_material: usize) -> Vec<u8> {
+    let positions2 = [[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0]];
+    let second_uvs = [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75]];
+    let pos1 = f32le(&flatten(&POSITIONS));
+    let pos2 = f32le(&flatten(&positions2));
+    let nor = f32le(&flatten(&NORMALS));
+    let uv1 = uv_f32_bytes();
+    let second_uv_bytes = f32le(
+        &second_uvs
+            .iter()
+            .flat_map(|uv| uv.iter().copied())
+            .collect::<Vec<_>>(),
+    );
+    let idx = u16le(&[0, 1, 2]);
+    // Views: 0 pos1, 1 pos2, 2 nor, 3 uv1, 4 second_uv_bytes, 5 idx.
+    let (bin, views) = segment_views(&[&pos1, &pos2, &nor, &uv1, &second_uv_bytes, &idx]);
+    let accessors = vec![
+        accessor_json(0, 5126, 3, "VEC3"),
+        accessor_json(1, 5126, 3, "VEC3"),
+        accessor_json(2, 5126, 3, "VEC3"),
+        accessor_json(3, 5126, 3, "VEC2"),
+        accessor_json(4, 5126, 3, "VEC2"),
+        accessor_json(5, 5123, 3, "SCALAR"),
+    ];
+    let second_attributes = if second_has_uvs {
+        r#"{"POSITION":1,"NORMAL":2,"TEXCOORD_0":4}"#
+    } else {
+        r#"{"POSITION":1,"NORMAL":2}"#
+    };
+    let meshes = format!(
+        r#"[{{"name":"Two","primitives":[{},{}]}}]"#,
+        primitive_json(r#"{"POSITION":0,"NORMAL":2,"TEXCOORD_0":3}"#, 5, 0),
+        primitive_json(second_attributes, 5, second_material),
+    );
+    let materials = r#"[{"name":"Mat0","pbrMetallicRoughness":{"baseColorFactor":[1.0,0.0,0.0,1.0]}},{"name":"Mat1","pbrMetallicRoughness":{"baseColorFactor":[0.0,1.0,0.0,1.0]}}]"#;
+    make_glb(&views, &accessors, &meshes, materials, "", &bin)
+}
+
+#[test]
+fn multi_primitive_merge_rebases_uvs_and_binds_first_material() {
+    let glb = two_primitive_glb(true, 1);
+    let outcome = import_glb(&glb).expect("two-primitive UV mesh must import");
+    let mesh = &outcome.scene.meshes[0];
+    let positions2 = [[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0]];
+    let uvs2 = [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75]];
+    let mut expected_positions = POSITIONS.to_vec();
+    expected_positions.extend_from_slice(&positions2);
+    assert_eq!(mesh.positions, expected_positions);
+    let mut expected_uvs = UVS_F32.to_vec();
+    expected_uvs.extend_from_slice(&uvs2);
+    assert_eq!(mesh.uvs, expected_uvs, "UVs merged in primitive order");
+    assert_eq!(
+        mesh.indices,
+        vec![0, 1, 2, 3, 4, 5],
+        "second primitive rebased"
+    );
+    assert_eq!(mesh.material, Some(0), "first primitive's material wins");
+    assert!(
+        outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("differing materials")),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+    assert!(
+        outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("merged into a single canonical mesh")),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn multi_primitive_missing_uvs_fill_zero_with_one_diagnostic() {
+    let glb = two_primitive_glb(false, 0);
+    let outcome = import_glb(&glb).expect("partial-UV merged mesh must import");
+    let mesh = &outcome.scene.meshes[0];
+    let mut expected_uvs = UVS_F32.to_vec();
+    expected_uvs.extend_from_slice(&[[0.0, 0.0]; 3]);
+    assert_eq!(mesh.uvs, expected_uvs);
+    assert_eq!(mesh.material, Some(0));
+    let mentions: Vec<&String> = outcome
+        .report
+        .diagnostics
+        .iter()
+        .filter(|d| d.contains("without TEXCOORD_0"))
+        .collect();
+    assert_eq!(
+        mentions.len(),
+        1,
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+    assert!(
+        !outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("differing materials")),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
 }
 
 #[test]

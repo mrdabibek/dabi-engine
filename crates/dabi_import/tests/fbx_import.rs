@@ -1,14 +1,18 @@
 //! Integration tests for the FBX importer.
 //!
-//! Positive cases run against the committed Blender-generated fixture
+//! Positive cases run against the committed Blender-generated fixtures
 //! `fixtures/fbx/cube.fbx` (see `fixtures/fbx/MANIFEST.md`: one cube mesh
-//! "`Cube`" of size 2, one material "`ProbeMat`" with base color
-//! (0.8, 0.2, 0.1)). Negative cases use garbage, truncated, and empty
-//! inputs and must fail cleanly with `ImportError::FbxLoadFailed`.
+//! "`Cube`" of size 2 with UVs, one material "`ProbeMat`" with base color
+//! (0.8, 0.2, 0.1)) and `fixtures/fbx/textured_cube.fbx` (same cube plus a
+//! packed checker image embedded in the file and bound to the material's
+//! base color). Negative cases use garbage, truncated, and empty inputs
+//! and must fail cleanly with `ImportError::FbxLoadFailed`.
 
+use dabi_asset_types::{ColorSpace, TextureSource};
 use dabi_import::{FBX_SCENE_NAME, ImportError, import_fbx};
 
 const CUBE_FBX: &[u8] = include_bytes!("../../../fixtures/fbx/cube.fbx");
+const TEXTURED_CUBE_FBX: &[u8] = include_bytes!("../../../fixtures/fbx/textured_cube.fbx");
 
 fn has_diagnostic(diagnostics: &[String], needle: &str) -> bool {
     diagnostics.iter().any(|entry| entry.contains(needle))
@@ -38,6 +42,25 @@ fn cube_fixture_imports_with_expected_geometry() {
     // to 24 canonical vertices, one per face corner (24 corners total).
     assert_eq!(mesh.positions.len(), 24);
     assert_eq!(mesh.normals.len(), mesh.positions.len());
+    // The Blender cube carries a UV set; UVs are stored parallel to the
+    // deduplicated positions (ADR-0005), one per canonical vertex.
+    assert!(mesh.has_uvs());
+    assert_eq!(mesh.uvs.len(), mesh.positions.len());
+    assert!(
+        mesh.uvs
+            .iter()
+            .all(|uv| uv.iter().all(|component| component.is_finite())),
+        "all imported UVs must be finite"
+    );
+    // Per-vertex values, not a placeholder fill: the cube's faces span
+    // distinct UV corners.
+    let first_uv = mesh.uvs[0];
+    assert!(
+        mesh.uvs
+            .iter()
+            .any(|uv| (uv[0] - first_uv[0]).abs() > 1e-6 || (uv[1] - first_uv[1]).abs() > 1e-6),
+        "imported UVs must vary per canonical vertex"
+    );
     assert_eq!(outcome.report.vertex_count, 24);
     assert_eq!(mesh.indices.len(), 36);
     assert!(
@@ -80,9 +103,16 @@ fn cube_fixture_material_and_nodes() {
     let outcome = import_fbx(CUBE_FBX).expect("committed cube fixture must import");
     let scene = &outcome.scene;
 
+    // Material binding: the mesh's ufbx material list resolves to the
+    // single scene material (ADR-0005 `MeshData::material`).
+    assert_eq!(scene.meshes[0].material, Some(0));
+
     // Material: unified PBR base color is readable on this fixture.
     assert_eq!(scene.materials.len(), 1);
     let material = &scene.materials[0];
+    // This fixture has no image texture, so no texture binding.
+    assert_eq!(material.base_color_texture, None);
+    assert_eq!(scene.textures, Vec::new());
     assert_eq!(material.name, "ProbeMat");
     let expected = [0.8_f32, 0.2, 0.1, 1.0];
     for axis in 0..4 {
@@ -129,15 +159,22 @@ fn cube_fixture_diagnostics_pin_current_slice() {
 
     // Space conversion fired: the source declares 0.01 m units.
     assert!(has_diagnostic(diagnostics, "space conversion applied"));
-    // The cube references its material; the binding cannot be represented
-    // in canonical data yet (same known limitation as GLB/OBJ).
-    assert!(has_diagnostic(
+    // UVs and the mesh↔material binding are imported now (ADR-0005);
+    // the Phase 1 "not imported / not bound" diagnostics must be gone.
+    assert!(!has_diagnostic(
+        diagnostics,
+        "uv coordinates present but not imported"
+    ));
+    assert!(!has_diagnostic(
         diagnostics,
         "material assignment not bound to mesh in canonical data (Phase 2)"
     ));
+    // The cube has a single UV set, so the multi-set diagnostic stays off.
+    assert!(!has_diagnostic(diagnostics, "multiple UV sets"));
     // This fixture has no textures, animation, skins, blend shapes,
     // lights, or cameras, so none of those diagnostics may appear.
     assert!(!has_diagnostic(diagnostics, "textures are not imported"));
+    assert!(!has_diagnostic(diagnostics, "external FBX textures"));
     assert!(!has_diagnostic(
         diagnostics,
         "animation stacks are not imported"
@@ -148,6 +185,66 @@ fn cube_fixture_diagnostics_pin_current_slice() {
     assert!(!has_diagnostic(diagnostics, "cameras are not imported"));
     // Normals are present in the fixture.
     assert!(!has_diagnostic(diagnostics, "zero normals substituted"));
+}
+
+#[test]
+fn textured_cube_fixture_imports_embedded_texture() {
+    let outcome = import_fbx(TEXTURED_CUBE_FBX).expect("committed textured fixture must import");
+    let scene = &outcome.scene;
+
+    assert_eq!(scene.meshes.len(), 1);
+    let mesh = &scene.meshes[0];
+    assert!(mesh.has_uvs());
+    assert_eq!(mesh.uvs.len(), mesh.positions.len());
+    assert_eq!(mesh.material, Some(0));
+
+    // The packed checker image is embedded in the FBX: exactly the
+    // texture the material's PBR base color references.
+    assert!(!scene.textures.is_empty(), "expected >= 1 imported texture");
+    assert_eq!(scene.materials.len(), 1);
+    assert_eq!(scene.materials[0].base_color_texture, Some(0));
+
+    let texture = &scene.textures[0];
+    assert!(!texture.name.is_empty(), "texture name comes from filename");
+    assert_eq!(texture.width, None);
+    assert_eq!(texture.height, None);
+    assert_eq!(texture.color_space, ColorSpace::Unknown);
+    match &texture.source {
+        TextureSource::Embedded { bytes, mime } => {
+            assert!(
+                !bytes.is_empty(),
+                "embedded texture bytes must be copied out"
+            );
+            // MIME is sniffed from the actual magic prefix of the bytes.
+            let expected_mime =
+                if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+                    Some("image/png")
+                } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                    Some("image/jpeg")
+                } else {
+                    None
+                };
+            assert!(
+                expected_mime.is_some(),
+                "fixture texture must actually be PNG/JPEG by magic prefix"
+            );
+            assert_eq!(mime.as_deref(), expected_mime);
+        }
+        TextureSource::External { relative_path } => {
+            panic!("textured fixture texture must be embedded, got external path {relative_path:?}")
+        }
+    }
+
+    let diagnostics = &outcome.report.diagnostics;
+    assert!(!has_diagnostic(diagnostics, "textures are not imported"));
+    assert!(!has_diagnostic(
+        diagnostics,
+        "uv coordinates present but not imported"
+    ));
+    assert!(!has_diagnostic(
+        diagnostics,
+        "material assignment not bound to mesh in canonical data (Phase 2)"
+    ));
 }
 
 #[test]

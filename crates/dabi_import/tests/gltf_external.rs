@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use dabi_asset_types::{ColorSpace, TextureSource};
 use dabi_import::{
     GLTF_IMPORTED_SCENE_NAME, ImportError, MAX_GLTF_JSON_BYTES, import_glb, import_gltf,
 };
@@ -256,25 +257,112 @@ fn required_extension_in_gltf_is_err() {
 }
 
 #[test]
-fn images_present_imports_with_diagnostic_and_never_reads() {
+fn uri_image_recorded_external_and_never_read() {
     let dir = TempDir::new("images");
     dir.write("model.bin", &triangle_bin());
-    // `texture.png` is deliberately NOT written: if the importer tried to
-    // resolve or read the image file, this import would fail.
+    // `textures/red.png` is deliberately NOT written: if the importer
+    // tried to resolve or read the image file, this import would fail.
+    // Success therefore proves the uri image is recorded, never read.
     let json = triangle_gltf(&uri_buffer_entry("model.bin", TRIANGLE_BYTE_LENGTH)).replacen(
         "\"asset\"",
-        "\"images\":[{\"uri\":\"texture.png\",\"mimeType\":\"image/png\"}],\"asset\"",
+        "\"images\":[{\"uri\":\"textures/red.png\",\"mimeType\":\"image/png\",\"name\":\"Red\"}],\
+         \"textures\":[{\"source\":0}],\"asset\"",
         1,
     );
-    let outcome = import_written(&dir, &json).expect("images must not block the import");
+    let outcome = import_written(&dir, &json).expect("uri image must not block the import");
     assert_eq!(outcome.scene.meshes[0].positions, POSITIONS.to_vec());
     assert_eq!(outcome.report.triangle_count, 1);
+    assert_eq!(outcome.scene.textures.len(), 1);
+    assert_eq!(outcome.scene.textures[0].name, "Red");
+    assert_eq!(
+        outcome.scene.textures[0].source,
+        TextureSource::External {
+            relative_path: "textures/red.png".to_owned(),
+        }
+    );
+    assert_eq!(outcome.scene.textures[0].color_space, ColorSpace::SRgb);
+    // The old Phase 2 "images not imported" diagnostic is gone: the
+    // image is imported (as an external reference) with no diagnostic.
     assert!(
-        outcome
+        !outcome
             .report
             .diagnostics
             .iter()
-            .any(|d| d.contains("images not imported")),
+            .any(|d| d.contains("image")),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+    assert!(
+        outcome.report.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn traversal_image_uri_is_rejected() {
+    let dir = TempDir::new("image_traversal");
+    dir.write("model.bin", &triangle_bin());
+    let json = triangle_gltf(&uri_buffer_entry("model.bin", TRIANGLE_BYTE_LENGTH)).replacen(
+        "\"asset\"",
+        "\"images\":[{\"uri\":\"../x.png\"}],\"textures\":[{\"source\":0}],\"asset\"",
+        1,
+    );
+    match import_written(&dir, &json) {
+        Err(ImportError::UnsupportedImageUri {
+            image: 0,
+            uri,
+            reason,
+        }) => {
+            assert_eq!(uri, "../x.png");
+            assert_ne!(reason, "");
+        }
+        other => panic!("expected UnsupportedImageUri, got {other:?}"),
+    }
+}
+
+#[test]
+fn buffer_view_image_in_external_buffer_imports_embedded() {
+    let dir = TempDir::new("image_buffer_view");
+    // PNG magic + arbitrary payload appended after the triangle bytes in
+    // the same external buffer file.
+    let image_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 5, 4, 3];
+    let mut bin = triangle_bin();
+    bin.extend_from_slice(&image_bytes);
+    dir.write("model.bin", &bin);
+    let image_view = format!(
+        ",{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}}",
+        TRIANGLE_BYTE_LENGTH,
+        image_bytes.len()
+    );
+    let json = triangle_gltf(&uri_buffer_entry("model.bin", bin.len()))
+        .replace(
+            "{\"buffer\":0,\"byteOffset\":72,\"byteLength\":6}]",
+            &format!("{{\"buffer\":0,\"byteOffset\":72,\"byteLength\":6}}{image_view}]"),
+        )
+        .replace(
+            "\"baseColorFactor\":[1.0,0.5,0.25,1.0]",
+            "\"baseColorFactor\":[1.0,0.5,0.25,1.0],\"baseColorTexture\":{\"index\":0}",
+        )
+        .replacen(
+            "\"asset\"",
+            "\"images\":[{\"bufferView\":3,\"mimeType\":\"image/png\",\"name\":\"Emb\"}],\"textures\":[{\"source\":0}],\"asset\"",
+            1,
+        );
+    let outcome =
+        import_written(&dir, &json).expect("bufferView image in external buffer must import");
+    assert_eq!(
+        outcome.scene.textures[0].source,
+        TextureSource::Embedded {
+            bytes: image_bytes,
+            mime: Some("image/png".to_owned()),
+        }
+    );
+    assert_eq!(outcome.scene.textures[0].name, "Emb");
+    assert_eq!(outcome.scene.materials[0].base_color_texture, Some(0));
+    assert_eq!(outcome.scene.meshes[0].material, Some(0));
+    assert!(
+        outcome.report.diagnostics.is_empty(),
         "diagnostics: {:?}",
         outcome.report.diagnostics
     );

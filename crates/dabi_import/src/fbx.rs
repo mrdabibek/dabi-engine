@@ -11,12 +11,23 @@
 
 use std::collections::HashMap;
 
-use dabi_asset_types::{CanonicalScene, MaterialData, MeshData, NodeData, compute_bounds};
+use dabi_asset_types::{
+    CanonicalScene, ColorSpace, MaterialData, MeshData, NodeData, TextureData, TextureSource,
+    compute_bounds,
+};
 
 use crate::{ImportError, ImportOutcome, ImportReport};
 
 /// Scene name assigned to every FBX import.
 pub const FBX_SCENE_NAME: &str = "fbx_import";
+
+/// Maximum embedded texture bytes copied out of the loaded scene per
+/// texture (64 MiB). ufbx has already loaded the whole source file into
+/// memory, so this bounds only the growth of the *canonical* scene when
+/// embedded blobs are copied out: a texture whose `content` blob exceeds
+/// the cap is skipped with a diagnostic (and materials referencing it
+/// resolve to no texture) instead of being copied.
+const MAX_EMBEDDED_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Imports an in-memory FBX file (binary or ASCII) into canonical Dabi
 /// scene data via the pinned `ufbx` crate.
@@ -42,7 +53,8 @@ pub const FBX_SCENE_NAME: &str = "fbx_import";
 ///   source unit or axes differ from the target.
 /// * `load_external_files = false` (the default, set explicitly): the
 ///   importer never touches the filesystem; external texture references
-///   are only counted. `generate_missing_normals = false` likewise keeps
+///   are recorded by `relative_filename` path only (see Textures below)
+///   and never read. `generate_missing_normals = false` likewise keeps
 ///   missing mesh normals detectable (zero normals plus a diagnostic).
 /// * All other options stay at ufbx defaults — notably
 ///   `GeometryTransformHandling::Preserve`,
@@ -54,14 +66,23 @@ pub const FBX_SCENE_NAME: &str = "fbx_import";
 /// # Translation
 ///
 /// * Meshes: canonical vertices are deduplicated per corner by
-///   `(position value index, normal value index)`, mirroring the OBJ
-///   importer. This preserves split normals (e.g. cube face normals)
-///   while sharing identical corners. Faces are triangulated with the
-///   crate's safe `triangulate_face_vec`; faces with fewer than 3 corners
-///   are skipped with an aggregated diagnostic. A mesh without vertex
-///   positions, or with no corners at all, is omitted with a diagnostic.
-///   Non-finite positions or normals after copy-out are a hard
-///   [`ImportError::InvalidFbxMesh`] error.
+///   `(position value index, normal value index, UV value index)`,
+///   mirroring the OBJ importer. This preserves split normals (e.g. cube
+///   face normals) and split UV seams while sharing identical corners:
+///   two corners with the same position and normal but different UVs are
+///   distinct canonical vertices. UVs come from the first ufbx UV set
+///   (`uv_sets[0].vertex_uv`, which ufbx documents as holding the same
+///   data as the mesh-level `vertex_uv` shortcut; that shortcut is the
+///   fallback when the set list is empty) and are stored parallel to
+///   `positions`; a mesh without a UV set gets an empty `uvs`. Meshes
+///   with more than one UV set contribute to one aggregated
+///   `multiple UV sets; only set 0 imported` diagnostic. Faces are
+///   triangulated with the crate's safe `triangulate_face_vec`; faces
+///   with fewer than 3 corners are skipped with an aggregated
+///   diagnostic. A mesh without vertex positions, or with no corners at
+///   all, is omitted with a diagnostic. Non-finite positions, normals,
+///   or UVs after copy-out are a hard [`ImportError::InvalidFbxMesh`]
+///   error.
 /// * Nodes: the full ufbx node list (including the synthetic root node) is
 ///   imported in order, with `local_transform` decomposed into canonical
 ///   TRS (quaternions renormalized; a degenerate/non-finite quaternion
@@ -71,13 +92,32 @@ pub const FBX_SCENE_NAME: &str = "fbx_import";
 ///   the `pbr.base_factor` scalar when present), falling back to
 ///   `fbx.diffuse_color` × `fbx.diffuse_factor`, then to opaque white with
 ///   a per-material diagnostic. A readable color must be finite and within
-///   `0.0..=1.0`, matching the GLB importer policy. The mesh↔material
-///   binding is not representable in `MeshData` and is reported once when
-///   any mesh or node references a material.
+///   `0.0..=1.0`, matching the GLB importer policy.
+/// * Mesh material binding: `MeshData::material` is the first material in
+///   the mesh's ufbx `materials` list that resolves (by pointer identity)
+///   to a scene material. A mesh referencing several distinct materials
+///   is bound to the first resolved one with an aggregated diagnostic;
+///   per-instance node material lists that resolve differently from the
+///   bound mesh material cannot be represented on a shared canonical
+///   mesh and are likewise diagnosed (aggregated). Unresolvable mesh
+///   materials leave `material` unset, also with a diagnostic.
+/// * Textures (ADR-0005): embedded textures are copied out of
+///   `Texture.content` (a `Blob` dereferencing to `[u8]`) while the
+///   `SceneRoot` lives, capped per texture at
+///   [`MAX_EMBEDDED_TEXTURE_BYTES`]; width/height stay `None` (ufbx
+///   exposes no dims) and `color_space` is `Unknown` (FBX does not label
+///   maps). The MIME type is sniffed from the PNG/JPEG magic prefix, or
+///   left `None`. File textures without embedded content are recorded
+///   as `External` by path and never read, with one aggregated
+///   diagnostic; textures that are neither (layered/procedural/shader
+///   kinds, or file textures with no path) are skipped with an
+///   aggregated diagnostic. A material's `base_color_texture` resolves
+///   `pbr.base_color.texture` by identity against the scene textures;
+///   a reference that was not imported is diagnosed and left unset.
 ///
-/// Everything else the loader exposes — textures, UV sets, animation
-/// stacks, skin/blend deformers, lights, cameras — is reported as an
-/// aggregated diagnostic with counts and is not imported in this slice.
+/// Everything else the loader exposes — animation stacks, skin/blend
+/// deformers, lights, cameras — is reported as an aggregated diagnostic
+/// with counts and is not imported in this slice.
 ///
 /// # Errors
 ///
@@ -93,13 +133,18 @@ pub fn import_fbx(bytes: &[u8]) -> Result<ImportOutcome, ImportError> {
     note_space_conversion(scene, &mut diagnostics);
     note_loader_warnings(scene, &mut diagnostics);
 
-    let materials = convert_materials(scene, &mut diagnostics);
+    // Textures first: materials reference them by identity, and the
+    // material↔mesh binding below needs the scene material identities.
+    let (textures, canonical_texture_by_scene) = convert_textures(scene, &mut diagnostics);
+    let materials = convert_materials(scene, &canonical_texture_by_scene, &mut diagnostics);
+    let scene_materials: Vec<&ufbx::Material> =
+        scene.materials.iter().map(|material| &**material).collect();
 
     let mut mesh_counters = MeshCounters::default();
     let mut meshes = Vec::new();
     let mut canonical_mesh_by_scene: Vec<Option<usize>> = Vec::with_capacity(scene.meshes.count);
     for (mesh_index, mesh) in scene.meshes.iter().enumerate() {
-        match convert_mesh(mesh, mesh_index, &mut mesh_counters)? {
+        match convert_mesh(mesh, mesh_index, &scene_materials, &mut mesh_counters)? {
             Some(data) => {
                 canonical_mesh_by_scene.push(Some(meshes.len()));
                 meshes.push(data);
@@ -108,16 +153,16 @@ pub fn import_fbx(bytes: &[u8]) -> Result<ImportOutcome, ImportError> {
         }
     }
     mesh_counters.push_diagnostics(&mut diagnostics);
-    let has_material_binding = scene.meshes.iter().any(|mesh| mesh.materials.count > 0);
 
     let mut node_counters = NodeCounters::default();
-    let nodes = convert_nodes(scene, &canonical_mesh_by_scene, &mut node_counters)?;
+    let nodes = convert_nodes(
+        scene,
+        &canonical_mesh_by_scene,
+        &scene_materials,
+        &mut node_counters,
+    )?;
     node_counters.push_diagnostics(&mut diagnostics);
 
-    if has_material_binding || node_counters.has_material_binding {
-        diagnostics
-            .push("material assignment not bound to mesh in canonical data (Phase 2)".to_owned());
-    }
     note_unsupported_scene_features(scene, &mut diagnostics);
 
     let scene_out = CanonicalScene {
@@ -125,7 +170,7 @@ pub fn import_fbx(bytes: &[u8]) -> Result<ImportOutcome, ImportError> {
         nodes,
         meshes,
         materials,
-        textures: Vec::new(),
+        textures,
         animations: Vec::new(),
         skins: Vec::new(),
     };
@@ -212,7 +257,9 @@ struct MeshCounters {
     meshes_without_positions: usize,
     empty_meshes: usize,
     missing_normal_meshes: usize,
-    uv_meshes: usize,
+    multiple_uv_set_meshes: usize,
+    multiple_material_meshes: usize,
+    unresolved_material_meshes: usize,
     reversed_winding_meshes: usize,
     degenerate_faces: usize,
 }
@@ -237,10 +284,20 @@ impl MeshCounters {
                 self.missing_normal_meshes
             ));
         }
-        if self.uv_meshes > 0 {
-            diagnostics.push(
-                "uv coordinates present but not imported (no canonical UV field yet)".to_owned(),
-            );
+        if self.multiple_uv_set_meshes > 0 {
+            diagnostics.push("multiple UV sets; only set 0 imported".to_owned());
+        }
+        if self.multiple_material_meshes > 0 {
+            diagnostics.push(format!(
+                "meshes with multiple materials are bound to the first resolved material only ({} mesh(es))",
+                self.multiple_material_meshes
+            ));
+        }
+        if self.unresolved_material_meshes > 0 {
+            diagnostics.push(format!(
+                "mesh materials not found in the scene material list were not bound ({} mesh(es))",
+                self.unresolved_material_meshes
+            ));
         }
         if self.reversed_winding_meshes > 0 {
             diagnostics.push(format!(
@@ -264,7 +321,7 @@ struct NodeCounters {
     geometry_transform_nodes: usize,
     non_normal_inherit_nodes: usize,
     unresolved_children: usize,
-    has_material_binding: bool,
+    differing_node_materials: usize,
 }
 
 impl NodeCounters {
@@ -293,6 +350,12 @@ impl NodeCounters {
                 self.unresolved_children
             ));
         }
+        if self.differing_node_materials > 0 {
+            diagnostics.push(format!(
+                "node material assignments differing from the bound mesh material are not represented ({} node(s))",
+                self.differing_node_materials
+            ));
+        }
     }
 }
 
@@ -301,6 +364,7 @@ impl NodeCounters {
 fn convert_mesh(
     mesh: &ufbx::Mesh,
     mesh_index: usize,
+    scene_materials: &[&ufbx::Material],
     counters: &mut MeshCounters,
 ) -> Result<Option<MeshData>, ImportError> {
     let raw_name: &str = mesh.element.name.as_ref();
@@ -316,8 +380,8 @@ fn convert_mesh(
     if !has_normals {
         counters.missing_normal_meshes += 1;
     }
-    if mesh.uv_sets.count > 0 || mesh.vertex_uv.exists {
-        counters.uv_meshes += 1;
+    if mesh.uv_sets.count > 1 {
+        counters.multiple_uv_set_meshes += 1;
     }
     if mesh.reversed_winding {
         counters.reversed_winding_meshes += 1;
@@ -329,9 +393,10 @@ fn convert_mesh(
         raw_name.to_owned()
     };
 
-    let (positions, normals, corner_canonical) =
+    let (positions, normals, uvs, corner_canonical) =
         build_canonical_vertices(mesh, &name, has_normals)?;
     let indices = triangulate_mesh(mesh, &name, &corner_canonical, counters)?;
+    let material = resolve_mesh_material(mesh, scene_materials, counters);
 
     let (bounds_min, bounds_max) = compute_bounds(&positions);
     Ok(Some(MeshData {
@@ -341,28 +406,94 @@ fn convert_mesh(
         indices,
         bounds_min,
         bounds_max,
-        uvs: Vec::new(),
-        material: None,
+        uvs,
+        material,
     }))
 }
 
-/// Output of [`build_canonical_vertices`]: positions, normals, and the
-/// per-corner canonical vertex index for each corner.
-type CanonicalVertices = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>);
+/// Resolves a mesh's canonical material: the first entry of the mesh's
+/// ufbx `materials` list that resolves by pointer identity to a scene
+/// material. Bumps the multiple/unresolved counters when the list names
+/// several distinct materials or none that resolves.
+fn resolve_mesh_material(
+    mesh: &ufbx::Mesh,
+    scene_materials: &[&ufbx::Material],
+    counters: &mut MeshCounters,
+) -> Option<usize> {
+    if mesh.materials.count == 0 {
+        return None;
+    }
+    let mut first: Option<usize> = None;
+    let mut has_multiple_distinct = false;
+    for material_ref in mesh.materials.iter() {
+        // `RefList::iter` yields `&Ref<T>` (slice Deref); deref to the
+        // `&T` identity used for `ptr::eq`, as in `convert_nodes`.
+        let material_ref: &ufbx::Material = material_ref;
+        let Some(index) = scene_materials
+            .iter()
+            .position(|candidate| std::ptr::eq(*candidate, material_ref))
+        else {
+            continue;
+        };
+        match first {
+            None => first = Some(index),
+            Some(existing) if existing != index => has_multiple_distinct = true,
+            Some(_) => {}
+        }
+    }
+    if first.is_none() {
+        counters.unresolved_material_meshes += 1;
+    }
+    if has_multiple_distinct {
+        counters.multiple_material_meshes += 1;
+    }
+    first
+}
+
+/// First material in `candidates` resolving by pointer identity to a
+/// scene material (pure helper for the node-material comparison). The
+/// iterator items are `&Ref<Material>` because `RefList::iter` goes
+/// through the slice `Deref` (see `convert_nodes`).
+fn first_resolved_material<'m>(
+    mut candidates: impl Iterator<Item = &'m ufbx::Ref<ufbx::Material>>,
+    scene_materials: &[&ufbx::Material],
+) -> Option<usize> {
+    candidates.find_map(|material_ref| {
+        let material_ref: &ufbx::Material = material_ref;
+        scene_materials
+            .iter()
+            .position(|candidate| std::ptr::eq(*candidate, material_ref))
+    })
+}
+
+/// Output of [`build_canonical_vertices`]: positions, normals, UVs
+/// (empty when the mesh has no UV set, otherwise parallel to positions),
+/// and the per-corner canonical vertex index for each corner.
+type CanonicalVertices = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<u32>);
 
 /// Builds deduplicated canonical vertices by walking every face corner:
 /// the dedup key is the corner's `(position value index, normal value
-/// index)` pair, so identical corners share a vertex while split normals
-/// stay split. Returns the positions, normals, and the per-corner
-/// canonical index for each of the mesh's `num_indices` corners.
+/// index, UV value index)` triple, so identical corners share a vertex
+/// while split normals and split UV seams stay split. Returns the
+/// positions, normals, UVs, and the per-corner canonical index for each
+/// of the mesh's `num_indices` corners.
 fn build_canonical_vertices(
     mesh: &ufbx::Mesh,
     name: &str,
     has_normals: bool,
 ) -> Result<CanonicalVertices, ImportError> {
+    // First UV set (`uv_sets[0].vertex_uv`); ufbx documents its contents
+    // as identical to the mesh-level `vertex_uv` shortcut, which is the
+    // fallback when the set list carries no usable first set.
+    let uv_attribute: Option<&ufbx::VertexVec2> = match mesh.uv_sets.first() {
+        Some(first_set) if first_set.vertex_uv.exists => Some(&first_set.vertex_uv),
+        _ if mesh.vertex_uv.exists => Some(&mesh.vertex_uv),
+        _ => None,
+    };
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
-    let mut dedup: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut dedup: HashMap<(u32, u32, u32), u32> = HashMap::new();
     let mut corner_canonical: Vec<u32> = Vec::with_capacity(mesh.num_indices);
     for corner in 0..mesh.num_indices {
         let pos_idx = *mesh
@@ -379,7 +510,15 @@ fn build_canonical_vertices(
         } else {
             u32::MAX
         };
-        let key = (pos_idx, normal_idx);
+        let uv_idx = if let Some(attribute) = uv_attribute {
+            *attribute
+                .indices
+                .get(corner)
+                .ok_or_else(|| invalid_mesh(name, "vertex UV index out of bounds"))?
+        } else {
+            u32::MAX
+        };
+        let key = (pos_idx, normal_idx, uv_idx);
         let canonical = if let Some(&existing) = dedup.get(&key) {
             existing
         } else {
@@ -401,16 +540,31 @@ fn build_canonical_vertices(
             } else {
                 [0.0, 0.0, 0.0]
             };
+            let uv = if let Some(attribute) = uv_attribute {
+                let uv_value = attribute
+                    .values
+                    .get(usize::try_from(uv_idx).unwrap_or(usize::MAX))
+                    .ok_or_else(|| invalid_mesh(name, "vertex UV index out of bounds"))?;
+                Some(
+                    vec2_to_array(uv_value)
+                        .ok_or_else(|| invalid_mesh(name, "non-finite vertex UV"))?,
+                )
+            } else {
+                None
+            };
             let index = u32::try_from(positions.len())
                 .map_err(|_| invalid_mesh(name, "vertex count exceeds u32 range"))?;
             positions.push(position);
             normals.push(normal);
+            if let Some(uv) = uv {
+                uvs.push(uv);
+            }
             dedup.insert(key, index);
             index
         };
         corner_canonical.push(canonical);
     }
-    Ok((positions, normals, corner_canonical))
+    Ok((positions, normals, uvs, corner_canonical))
 }
 
 /// Triangulates every face into canonical indices. `triangulate_face_vec`
@@ -466,6 +620,7 @@ fn invalid_mesh(mesh_name: &str, problem: &str) -> ImportError {
 fn convert_nodes(
     scene: &ufbx::Scene,
     canonical_mesh_by_scene: &[Option<usize>],
+    scene_materials: &[&ufbx::Material],
     counters: &mut NodeCounters,
 ) -> Result<Vec<NodeData>, ImportError> {
     // `RefList::iter` goes through the slice `Deref` and yields `&Ref<T>`;
@@ -500,8 +655,26 @@ fn convert_nodes(
         if node.inherit_mode != ufbx::InheritMode::Normal {
             counters.non_normal_inherit_nodes += 1;
         }
+        // Per-instance node materials cannot be represented on the shared
+        // canonical mesh (bound from `mesh.materials`); diagnose only
+        // when the node's first resolved material actually differs from
+        // the bound one, so the usual duplicated mesh/node lists stay
+        // silent.
         if node.materials.count > 0 {
-            counters.has_material_binding = true;
+            let node_scene_mesh = node.mesh.as_deref().and_then(|mesh_ref| {
+                mesh_refs
+                    .iter()
+                    .position(|candidate| std::ptr::eq(*candidate, mesh_ref))
+            });
+            if let Some(scene_pos) = node_scene_mesh {
+                let bound = scene.meshes.get(scene_pos).and_then(|mesh_ref| {
+                    first_resolved_material(mesh_ref.materials.iter(), scene_materials)
+                });
+                let node_material = first_resolved_material(node.materials.iter(), scene_materials);
+                if node_material != bound {
+                    counters.differing_node_materials += 1;
+                }
+            }
         }
         let mesh_index = node.mesh.as_deref().and_then(|mesh_ref| {
             let scene_pos = mesh_refs
@@ -533,7 +706,16 @@ fn convert_nodes(
 
 /// Converts scene materials, applying the documented color priority and
 /// the white-fallback policy. Fallback diagnostics are appended here.
-fn convert_materials(scene: &ufbx::Scene, diagnostics: &mut Vec<String>) -> Vec<MaterialData> {
+/// `canonical_texture_by_scene` maps each scene texture (by position in
+/// `scene.textures`) to its canonical texture index, or `None` when the
+/// texture was skipped during [`convert_textures`].
+fn convert_materials(
+    scene: &ufbx::Scene,
+    canonical_texture_by_scene: &[Option<usize>],
+    diagnostics: &mut Vec<String>,
+) -> Vec<MaterialData> {
+    let texture_refs: Vec<&ufbx::Texture> =
+        scene.textures.iter().map(|texture| &**texture).collect();
     let mut out = Vec::with_capacity(scene.materials.count);
     for (index, material) in scene.materials.iter().enumerate() {
         let raw_name: &str = material.element.name.as_ref();
@@ -551,13 +733,155 @@ fn convert_materials(scene: &ufbx::Scene, diagnostics: &mut Vec<String>) -> Vec<
             }
             MaterialData::default().base_color_factor
         };
+        let base_color_texture = match material.pbr.base_color.texture.as_deref() {
+            None => None,
+            Some(texture_ref) => {
+                let resolved = texture_refs
+                    .iter()
+                    .position(|candidate| std::ptr::eq(*candidate, texture_ref))
+                    .and_then(|scene_pos| {
+                        canonical_texture_by_scene.get(scene_pos).copied().flatten()
+                    });
+                if resolved.is_none() {
+                    if raw_name.is_empty() {
+                        diagnostics.push(format!(
+                            "material {index} references a texture that was not imported; base_color_texture left unset"
+                        ));
+                    } else {
+                        diagnostics.push(format!(
+                            "material '{raw_name}' references a texture that was not imported; base_color_texture left unset"
+                        ));
+                    }
+                }
+                resolved
+            }
+        };
         out.push(MaterialData {
             name: raw_name.to_owned(),
             base_color_factor,
-            base_color_texture: None,
+            base_color_texture,
         });
     }
     out
+}
+
+/// Converts scene textures (ADR-0005), returning the canonical textures
+/// plus, per scene texture, its canonical index (`None` when skipped).
+/// Embedded content is copied out of `Texture.content` while the scene
+/// root lives, capped at [`MAX_EMBEDDED_TEXTURE_BYTES`] per texture.
+/// File textures without content become `External` path records (never
+/// read, one aggregated diagnostic); anything else without content or a
+/// path is skipped with an aggregated diagnostic.
+fn convert_textures(
+    scene: &ufbx::Scene,
+    diagnostics: &mut Vec<String>,
+) -> (Vec<TextureData>, Vec<Option<usize>>) {
+    let mut textures: Vec<TextureData> = Vec::new();
+    let mut canonical_by_scene: Vec<Option<usize>> = Vec::with_capacity(scene.textures.count);
+    let mut external_count = 0_usize;
+    let mut unhandled_count = 0_usize;
+    for (index, texture) in scene.textures.iter().enumerate() {
+        // `Blob` derefs to `[u8]`; copying now (while the SceneRoot
+        // lives) is the only safe-API way to own the bytes (ADR-0005).
+        let content: &[u8] = &texture.content;
+        if !content.is_empty() {
+            if content.len() > MAX_EMBEDDED_TEXTURE_BYTES {
+                let label = texture_label(texture, index);
+                diagnostics.push(format!(
+                    "embedded FBX texture '{label}' exceeds {MAX_EMBEDDED_TEXTURE_BYTES} byte copy limit ({} bytes); texture skipped",
+                    content.len()
+                ));
+                canonical_by_scene.push(None);
+                continue;
+            }
+            textures.push(TextureData {
+                name: texture_file_name(texture).to_owned(),
+                source: TextureSource::Embedded {
+                    bytes: content.to_vec(),
+                    mime: sniff_texture_mime(content).map(str::to_owned),
+                },
+                width: None,
+                height: None,
+                color_space: ColorSpace::Unknown,
+            });
+            canonical_by_scene.push(Some(textures.len() - 1));
+            continue;
+        }
+        let relative_path = texture_relative_path(texture);
+        if texture.type_ == ufbx::TextureType::File && !relative_path.is_empty() {
+            textures.push(TextureData {
+                name: texture_file_name(texture).to_owned(),
+                source: TextureSource::External {
+                    relative_path: relative_path.to_owned(),
+                },
+                width: None,
+                height: None,
+                color_space: ColorSpace::Unknown,
+            });
+            canonical_by_scene.push(Some(textures.len() - 1));
+            external_count += 1;
+        } else {
+            canonical_by_scene.push(None);
+            unhandled_count += 1;
+        }
+    }
+    if external_count > 0 {
+        diagnostics.push(format!(
+            "external FBX textures recorded by path only and not read at import ({external_count} texture(s))"
+        ));
+    }
+    if unhandled_count > 0 {
+        diagnostics.push(format!(
+            "FBX textures without embedded content or a file path are not imported in Phase 2 FBX slice ({unhandled_count} present)"
+        ));
+    }
+    (textures, canonical_by_scene)
+}
+
+/// A texture's filename field (empty when the source provides none),
+/// used as the canonical texture name (ADR-0005: FBX has no separate
+/// display name beyond this and the element name).
+fn texture_file_name(texture: &ufbx::Texture) -> &str {
+    texture.filename.as_ref()
+}
+
+/// Display label for diagnostics: the filename when present, else the
+/// scene texture index.
+fn texture_label(texture: &ufbx::Texture, index: usize) -> String {
+    let filename = texture_file_name(texture);
+    if filename.is_empty() {
+        format!("texture {index}")
+    } else {
+        filename.to_owned()
+    }
+}
+
+/// Path recorded for an external texture: `relative_filename` when
+/// present (ADR-0005), else `filename`, else `absolute_filename`.
+fn texture_relative_path(texture: &ufbx::Texture) -> &str {
+    let relative: &str = texture.relative_filename.as_ref();
+    if !relative.is_empty() {
+        return relative;
+    }
+    let filename = texture_file_name(texture);
+    if !filename.is_empty() {
+        return filename;
+    }
+    texture.absolute_filename.as_ref()
+}
+
+/// Sniffs a MIME type from the PNG/JPEG magic prefix; `None` otherwise
+/// (FBX carries no MIME type, ADR-0005).
+fn sniff_texture_mime(bytes: &[u8]) -> Option<&'static str> {
+    const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    const JPEG_MAGIC: [u8; 3] = [0xFF, 0xD8, 0xFF];
+    if bytes.starts_with(&PNG_MAGIC) {
+        Some("image/png")
+    } else if bytes.starts_with(&JPEG_MAGIC) {
+        Some("image/jpeg")
+    } else {
+        None
+    }
 }
 
 /// Reads the canonical base-color factor from a ufbx material: unified
@@ -615,12 +939,8 @@ fn validate_color_factor(rgb: [f64; 3], alpha: f64, factor: f64) -> Option<[f32;
 
 /// Notes scene-level features this slice does not import, with counts.
 fn note_unsupported_scene_features(scene: &ufbx::Scene, diagnostics: &mut Vec<String>) {
-    if scene.textures.count > 0 {
-        diagnostics.push(format!(
-            "textures are not imported in Phase 2 FBX slice ({} present)",
-            scene.textures.count
-        ));
-    }
+    // Textures are imported (see `convert_textures`); only the kinds it
+    // skips are diagnosed there. The features below remain unrepresented.
     if scene.anim_stacks.count > 0 {
         diagnostics.push(format!(
             "animation stacks are not imported in Phase 2 FBX slice ({} present)",
@@ -674,6 +994,11 @@ fn deformer_count(scene_count: usize, scene: &ufbx::Scene, kind: DeformerKind) -
             DeformerKind::Blend => mesh.blend_deformers.count,
         })
         .sum()
+}
+
+/// Converts a ufbx `Vec2` (f64 components) to finite `f32`s.
+fn vec2_to_array(value: &ufbx::Vec2) -> Option<[f32; 2]> {
+    Some([real_to_f32(value.x)?, real_to_f32(value.y)?])
 }
 
 /// Converts a ufbx `Vec3` (f64 components) to finite `f32`s.
@@ -756,6 +1081,37 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn vec2_to_array_rejects_non_finite_component() {
+        assert_eq!(
+            vec2_to_array(&ufbx::Vec2 { x: 0.25, y: -1.5 }),
+            Some([0.25, -1.5])
+        );
+        assert_eq!(
+            vec2_to_array(&ufbx::Vec2 {
+                x: f64::INFINITY,
+                y: 0.0
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn sniff_texture_mime_uses_magic_prefixes() {
+        assert_eq!(
+            sniff_texture_mime(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00]),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniff_texture_mime(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(sniff_texture_mime(b"GIF89a"), None);
+        assert_eq!(sniff_texture_mime(&[]), None);
+        // Truncated magic must not match.
+        assert_eq!(sniff_texture_mime(&[0x89, b'P']), None);
     }
 
     #[test]

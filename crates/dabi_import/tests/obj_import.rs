@@ -4,6 +4,7 @@
 //! `dabi_import::import_obj`, plus one on-disk fixture loaded with
 //! `include_str!`.
 
+use dabi_asset_types::{ColorSpace, TextureSource};
 use dabi_import::{ImportError, OBJ_SCENE_NAME, import_obj};
 
 fn has_diagnostic(diagnostics: &[String], needle: &str) -> bool {
@@ -49,6 +50,10 @@ fn single_triangle_v_vn_positions_normals_indices_bounds() {
     assert_eq!(mesh.indices, vec![0, 1, 2]);
     assert_eq!(mesh.bounds_min, [0.0, 0.0, 0.0]);
     assert_eq!(mesh.bounds_max, [1.0, 1.0, 0.0]);
+    // No vt anywhere: uvs stays empty (invariant) and no material is bound.
+    assert_eq!(mesh.uvs, Vec::<[f32; 2]>::new());
+    assert!(!mesh.has_uvs());
+    assert_eq!(mesh.material, None);
 
     assert_eq!(outcome.report.mesh_count, 1);
     assert_eq!(outcome.report.node_count, 0);
@@ -122,7 +127,7 @@ f 1 2 3
 }
 
 #[test]
-fn v_vt_vn_form_keeps_normals_and_reports_uv_diagnostic() {
+fn v_vt_vn_form_stores_exact_uvs_and_keeps_normals() {
     let obj = "\
 v 0 0 0
 v 1 0 0
@@ -139,13 +144,14 @@ f 1/1/1 2/2/2 3/3/3
     let mesh = &outcome.scene.meshes[0];
     assert_eq!(mesh.indices, vec![0, 1, 2]);
     assert_eq!(mesh.normals, vec![[0.0, 0.0, 1.0]; 3]);
-    assert_eq!(
-        diagnostic_count(
-            &outcome.report.diagnostics,
-            "uv coordinates present but not imported (no canonical UV field yet)"
-        ),
-        1
-    );
+    assert_eq!(mesh.uvs, vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]);
+    assert!(mesh.has_uvs());
+    // UVs are now imported: the old "not imported" diagnostic is gone.
+    assert!(!has_diagnostic(
+        &outcome.report.diagnostics,
+        "uv coordinates present but not imported"
+    ));
+    assert_eq!(outcome.report.diagnostics.len(), 0);
     // Normals were supplied for every corner: no missing-normals diagnostic.
     assert!(!has_diagnostic(
         &outcome.report.diagnostics,
@@ -154,7 +160,7 @@ f 1/1/1 2/2/2 3/3/3
 }
 
 #[test]
-fn v_vt_form_gets_uv_diagnostic_and_zero_normals() {
+fn v_vt_form_stores_uvs_and_zero_normals() {
     let obj = "\
 v 0 0 0
 v 1 0 0
@@ -167,13 +173,126 @@ f 1/1 2/2 3/3
     let outcome = import_obj(obj, None).expect("v/vt face must import");
     let mesh = &outcome.scene.meshes[0];
     assert_eq!(mesh.normals, vec![[0.0, 0.0, 0.0]; 3]);
-    assert!(has_diagnostic(
+    assert_eq!(mesh.uvs, vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]);
+    assert!(mesh.has_uvs());
+    assert!(!has_diagnostic(
         &outcome.report.diagnostics,
         "uv coordinates present but not imported"
     ));
     assert!(has_diagnostic(
         &outcome.report.diagnostics,
         "missing vertex normals; zero normals substituted"
+    ));
+}
+
+#[test]
+fn quad_fan_with_uvs_stores_uvs() {
+    let obj = "\
+v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0 1 0
+vt 0 0
+vt 1 0
+vt 1 1
+vt 0 1
+vn 0 0 1
+f 1/1/1 2/2/1 3/3/1 4/4/1
+";
+    let outcome = import_obj(obj, None).expect("quad with uvs must import");
+    let mesh = &outcome.scene.meshes[0];
+    assert_eq!(mesh.positions.len(), 4);
+    assert_eq!(
+        mesh.uvs,
+        vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+    );
+    assert_eq!(mesh.indices, vec![0, 1, 2, 0, 2, 3]);
+    assert_eq!(outcome.report.diagnostics.len(), 0);
+}
+
+#[test]
+fn mixed_uv_presence_in_mesh_fills_zero_and_dedup_splits_by_vt() {
+    // First face has no vt (v//vn), second has vt (v/vt/vn) reusing the same
+    // positions/normal: dedup key (v, vn, vt) must split them, and the
+    // no-vt corners get [0, 0] fill with one diagnostic.
+    let obj = "\
+v 0 0 0
+v 1 0 0
+v 0 1 0
+v 1 1 0
+vt 0 0
+vt 1 0
+vt 0.5 0.5
+vn 0 0 1
+f 1//1 2//1 3//1
+f 1/1/1 2/2/1 4/3/1
+";
+    let outcome = import_obj(obj, None).expect("mixed vt/no-vt mesh must import");
+    let mesh = &outcome.scene.meshes[0];
+    // Same (position, normal) with different vt -> distinct canonical verts.
+    assert_eq!(mesh.positions.len(), 6);
+    assert_eq!(
+        mesh.positions,
+        vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ]
+    );
+    assert_eq!(
+        mesh.uvs,
+        vec![
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [0.5, 0.5],
+        ]
+    );
+    assert_eq!(mesh.uvs.len(), mesh.positions.len());
+    assert_eq!(mesh.indices, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(
+        diagnostic_count(
+            &outcome.report.diagnostics,
+            "uv coordinates missing for some corners; [0, 0] substituted"
+        ),
+        1
+    );
+    assert!(!has_diagnostic(
+        &outcome.report.diagnostics,
+        "uv coordinates present but not imported"
+    ));
+}
+
+#[test]
+fn same_position_and_normal_with_different_vt_dedupes_to_two_vertices() {
+    let obj = "\
+v 0 0 0
+v 1 0 0
+v 0 1 0
+vt 0 0
+vt 1 0
+vt 0 1
+vt 1 1
+vn 0 0 1
+f 1/1/1 2/2/1 3/3/1
+f 1/4/1 3/4/1 2/4/1
+";
+    let outcome = import_obj(obj, None).expect("vt-split triangles must import");
+    let mesh = &outcome.scene.meshes[0];
+    // Position 1 (and others) reused with a different vt -> new vertices.
+    assert_eq!(mesh.positions.len(), 6);
+    assert_eq!(mesh.uvs[0], [0.0, 0.0]);
+    assert_eq!(mesh.uvs[3], [1.0, 1.0]);
+    assert_eq!(mesh.indices, vec![0, 1, 2, 3, 4, 5]);
+    // Every corner has a vt: no fill diagnostic.
+    assert!(!has_diagnostic(
+        &outcome.report.diagnostics,
+        "uv coordinates missing for some corners"
     ));
 }
 
@@ -350,7 +469,7 @@ f 1 3 2
 }
 
 #[test]
-fn usemtl_with_mtl_kd_applies_color_to_materials() {
+fn usemtl_with_mtl_kd_binds_material_to_mesh() {
     let obj = "\
 v 0 0 0
 v 1 0 0
@@ -369,17 +488,16 @@ Kd 1 0 0
         outcome.scene.materials[0].base_color_factor,
         [1.0, 0.0, 0.0, 1.0]
     );
-    assert_eq!(
-        diagnostic_count(
-            &outcome.report.diagnostics,
-            "material assignment not bound to mesh in canonical data (Phase 2)"
-        ),
-        1
-    );
+    assert_eq!(outcome.scene.meshes[0].material, Some(0));
+    // Binding is now represented: the old diagnostic is gone.
+    assert!(!has_diagnostic(
+        &outcome.report.diagnostics,
+        "material assignment not bound to mesh in canonical data (Phase 2)"
+    ));
 }
 
 #[test]
-fn usemtl_without_mtl_collects_white_material_once() {
+fn usemtl_without_mtl_collects_white_materials_and_binds_first() {
     let obj = "\
 v 0 0 0
 v 1 0 0
@@ -399,14 +517,96 @@ f 1 2 3
         [1.0, 1.0, 1.0, 1.0]
     );
     assert_eq!(outcome.scene.materials[1].name, "other");
-    // One binding diagnostic for the whole import, not one per usemtl line.
+    // All faces are one mesh: first material (ghost) is bound, the later
+    // differing usemtl yields exactly one multi-material diagnostic.
+    assert_eq!(outcome.scene.meshes.len(), 1);
+    assert_eq!(outcome.scene.meshes[0].material, Some(0));
     assert_eq!(
         diagnostic_count(
             &outcome.report.diagnostics,
-            "material assignment not bound to mesh in canonical data (Phase 2)"
+            "mesh spans multiple usemtl materials; first material bound"
         ),
         1
     );
+    assert!(!has_diagnostic(
+        &outcome.report.diagnostics,
+        "material assignment not bound to mesh in canonical data (Phase 2)"
+    ));
+}
+
+#[test]
+fn mid_mesh_usemtl_switch_binds_first_material_with_diagnostic() {
+    let obj = "\
+v 0 0 0
+v 1 0 0
+v 0 1 0
+usemtl first
+f 1 2 3
+usemtl second
+f 1 3 2
+";
+    let outcome = import_obj(obj, None).expect("mid-mesh usemtl switch must import");
+    assert_eq!(outcome.scene.materials.len(), 2);
+    assert_eq!(outcome.scene.materials[0].name, "first");
+    assert_eq!(outcome.scene.materials[1].name, "second");
+    assert_eq!(outcome.scene.meshes.len(), 1);
+    assert_eq!(outcome.scene.meshes[0].material, Some(0));
+    assert_eq!(
+        diagnostic_count(
+            &outcome.report.diagnostics,
+            "mesh spans multiple usemtl materials; first material bound"
+        ),
+        1
+    );
+    assert!(!has_diagnostic(
+        &outcome.report.diagnostics,
+        "material assignment not bound to mesh in canonical data (Phase 2)"
+    ));
+}
+
+#[test]
+fn usemtl_in_second_group_binds_only_second_mesh() {
+    let obj = "\
+v 0 0 0
+v 1 0 0
+v 0 1 0
+o first
+f 1 2 3
+o second
+usemtl blue
+f 1 3 2
+";
+    let outcome = import_obj(obj, None).expect("grouped usemtl must import");
+    assert_eq!(outcome.scene.meshes.len(), 2);
+    assert_eq!(outcome.scene.meshes[0].material, None);
+    assert_eq!(outcome.scene.meshes[1].material, Some(0));
+    assert_eq!(outcome.scene.materials[0].name, "blue");
+    assert!(!has_diagnostic(
+        &outcome.report.diagnostics,
+        "mesh spans multiple usemtl materials"
+    ));
+}
+
+#[test]
+fn active_usemtl_persists_across_groups_until_changed() {
+    let obj = "\
+v 0 0 0
+v 1 0 0
+v 0 1 0
+usemtl red
+o first
+f 1 2 3
+o second
+f 1 3 2
+";
+    let outcome = import_obj(obj, None).expect("persistent usemtl must import");
+    assert_eq!(outcome.scene.meshes.len(), 2);
+    assert_eq!(outcome.scene.meshes[0].material, Some(0));
+    assert_eq!(outcome.scene.meshes[1].material, Some(0));
+    assert!(!has_diagnostic(
+        &outcome.report.diagnostics,
+        "mesh spans multiple usemtl materials"
+    ));
 }
 
 #[test]
@@ -475,6 +675,10 @@ map_Kd texture.png
         outcome.scene.materials[0].base_color_factor,
         [0.0, 1.0, 0.0, 1.0]
     );
+    // map_Kd is now handled (recorded as a texture), so only Ns/d/illum
+    // remain in the beyond-Kd summary.
+    assert_eq!(outcome.scene.materials[0].base_color_texture, Some(0));
+    assert_eq!(outcome.scene.textures.len(), 1);
     assert_eq!(
         diagnostic_count(
             &outcome.report.diagnostics,
@@ -484,7 +688,121 @@ map_Kd texture.png
     );
     assert!(has_diagnostic(
         &outcome.report.diagnostics,
-        "mtl properties beyond Kd are not imported (4 lines)"
+        "mtl properties beyond Kd are not imported (3 lines)"
+    ));
+}
+
+#[test]
+fn map_kd_records_external_texture_and_binds_material() {
+    let obj = "\
+v 0 0 0
+v 1 0 0
+v 0 1 0
+usemtl red
+f 1 2 3
+";
+    let mtl = "\
+newmtl red
+Kd 1 0 0
+map_Kd textures/red.png
+";
+    let outcome = import_obj(obj, Some(mtl)).expect("map_Kd MTL must import");
+    assert_eq!(outcome.scene.materials.len(), 1);
+    assert_eq!(outcome.scene.materials[0].base_color_texture, Some(0));
+    assert_eq!(outcome.scene.meshes[0].material, Some(0));
+    assert_eq!(outcome.scene.textures.len(), 1);
+    let texture = &outcome.scene.textures[0];
+    assert_eq!(texture.name, "textures/red.png");
+    assert_eq!(
+        texture.source,
+        TextureSource::External {
+            relative_path: "textures/red.png".to_owned()
+        }
+    );
+    assert_eq!(texture.width, None);
+    assert_eq!(texture.height, None);
+    assert_eq!(texture.color_space, ColorSpace::Unknown);
+    assert!(!has_diagnostic(
+        &outcome.report.diagnostics,
+        "mtl properties beyond Kd are not imported"
+    ));
+}
+
+#[test]
+fn map_kd_before_kd_both_apply() {
+    let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl m\nf 1 2 3\n";
+    let mtl = "newmtl m\nmap_Kd tex.png\nKd 0 1 0\n";
+    let outcome = import_obj(obj, Some(mtl)).expect("map_Kd before Kd must import");
+    assert_eq!(
+        outcome.scene.materials[0].base_color_factor,
+        [0.0, 1.0, 0.0, 1.0]
+    );
+    assert_eq!(outcome.scene.materials[0].base_color_texture, Some(0));
+    assert_eq!(outcome.scene.textures.len(), 1);
+}
+
+#[test]
+fn map_kd_traversal_path_is_rejected_without_texture() {
+    let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl red\nf 1 2 3\n";
+    let mtl = "newmtl red\nKd 1 0 0\nmap_Kd ../escape.png\n";
+    let outcome = import_obj(obj, Some(mtl)).expect("rejected map_Kd must not be an error");
+    assert_eq!(outcome.scene.textures.len(), 0);
+    assert_eq!(outcome.scene.materials[0].base_color_texture, None);
+    assert_eq!(
+        diagnostic_count(&outcome.report.diagnostics, "map_Kd path rejected"),
+        1
+    );
+}
+
+#[test]
+fn map_kd_with_options_uses_last_token_as_filename() {
+    let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl m\nf 1 2 3\n";
+    let mtl = "newmtl m\nmap_Kd -s 2 2 2 tex.png\n";
+    let outcome = import_obj(obj, Some(mtl)).expect("map_Kd with options must import");
+    assert_eq!(outcome.scene.materials[0].base_color_texture, Some(0));
+    assert_eq!(outcome.scene.textures.len(), 1);
+    assert_eq!(outcome.scene.textures[0].name, "tex.png");
+    assert_eq!(
+        outcome.scene.textures[0].source,
+        TextureSource::External {
+            relative_path: "tex.png".to_owned()
+        }
+    );
+}
+
+#[test]
+fn multiple_map_kd_first_wins_with_diagnostic() {
+    let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl m\nf 1 2 3\n";
+    let mtl = "newmtl m\nmap_Kd first.png\nmap_Kd second.png\n";
+    let outcome = import_obj(obj, Some(mtl)).expect("multiple map_Kd must import");
+    assert_eq!(outcome.scene.textures.len(), 1);
+    assert_eq!(outcome.scene.textures[0].name, "first.png");
+    assert_eq!(outcome.scene.materials[0].base_color_texture, Some(0));
+    assert_eq!(
+        diagnostic_count(&outcome.report.diagnostics, "multiple map_Kd"),
+        1
+    );
+    assert!(has_diagnostic(
+        &outcome.report.diagnostics,
+        "first map_Kd retained"
+    ));
+}
+
+#[test]
+fn rejected_map_kd_does_not_block_later_valid_map_kd() {
+    let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl m\nf 1 2 3\n";
+    let mtl = "newmtl m\nmap_Kd ../escape.png\nmap_Kd good.png\n";
+    let outcome = import_obj(obj, Some(mtl)).expect("rejected-then-valid map_Kd must import");
+    assert_eq!(outcome.scene.textures.len(), 1);
+    assert_eq!(outcome.scene.textures[0].name, "good.png");
+    assert_eq!(outcome.scene.materials[0].base_color_texture, Some(0));
+    assert_eq!(
+        diagnostic_count(&outcome.report.diagnostics, "map_Kd path rejected"),
+        1
+    );
+    assert!(!has_diagnostic(
+        &outcome.report.diagnostics,
+        "multiple map_Kd"
     ));
 }
 

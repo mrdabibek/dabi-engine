@@ -24,10 +24,19 @@
 //!
 //!   | `componentType` | meaning     | supported use            |
 //!   |-----------------|-------------|--------------------------|
-//!   | 5126 (`f32`)    | float       | `VEC3` positions/normals |
+//!   | 5126 (`f32`)    | float       | `VEC3` positions/normals, `VEC2` `TEXCOORD_0` |
 //!   | 5125 (`u32`)    | unsigned int| `SCALAR` indices         |
-//!   | 5123 (`u16`)    | unsigned short| `SCALAR` indices (widened) |
+//!   | 5123 (`u16`)    | unsigned short| `SCALAR` indices (widened); normalized `VEC2` `TEXCOORD_0` (÷65535) |
+//!   | 5121 (`u8`)     | unsigned byte | normalized `VEC2` `TEXCOORD_0` only (÷255) |
 //!   | anything else   | —           | `UnsupportedComponentType` |
+//!
+//! glTF defines integer `TEXCOORD_0` accessors (`5121`/`5123`) as
+//! normalized: the stored integer is divided by the component maximum
+//! (255 / 65535) to yield the float UV, matching the glTF accessor
+//! normalization rules. This importer applies that conversion for
+//! `TEXCOORD_0` regardless of the accessor's `normalized` flag and
+//! rejects any other component type for UVs with
+//! [`ImportError::UnsupportedComponentType`].
 //!
 //!   `byteStride` of `0` or absent means tightly packed. Sparse accessors
 //!   used by an imported attribute are rejected. Accessor extents are
@@ -40,16 +49,38 @@
 //!   are merged into a single canonical mesh (vertex indices re-based),
 //!   with a diagnostic; submesh/material boundaries are therefore lost.
 //!   Non-indexed primitives (no `indices`) are rejected in Phase 1.
-//!   Primitive `material` indices are validated (diagnostic when malformed
-//!   or out of bounds) but the association itself is not represented
-//!   in `MeshData` yet — materials are imported as the scene material list.
+//!   `TEXCOORD_0` (when present) fills `MeshData::uvs` (ADR-0005), with the
+//!   same re-basing as positions/normals when primitives merge; a merged
+//!   primitive without `TEXCOORD_0` contributes `[0.0, 0.0]` UVs plus one
+//!   aggregate diagnostic per mesh, and `uvs` stays empty when no usable
+//!   primitive has `TEXCOORD_0`. Primitive `material` indices are validated
+//!   (diagnostic when malformed or out of bounds) and bound as
+//!   `MeshData::material`: for merged primitives the FIRST usable
+//!   primitive's validated material wins, and a later usable primitive
+//!   carrying a different validated material adds a diagnostic.
 //! * Nodes: name, TRS (with glTF defaults), mesh, children. A node `matrix`
 //!   is not imported (diagnostic; TRS fields are used instead).
-//! * Materials: name and `pbrMetallicRoughness.baseColorFactor`; a present
-//!   but malformed factor falls back to opaque white with a diagnostic.
-//! * `animations`, `skins`, `cameras`, `textures`, `images`, and primitive
-//!   morph `targets`, when present, are reported as diagnostics and not
-//!   imported in Phase 1 (never silently dropped; spec §6.3).
+//! * Materials: name, `pbrMetallicRoughness.baseColorFactor`, and
+//!   `pbrMetallicRoughness.baseColorTexture` (bound into
+//!   `MaterialData::base_color_texture`); a present but malformed factor
+//!   falls back to opaque white with a diagnostic. A `baseColorTexture`
+//!   index out of bounds is a diagnostic plus `None`; `texCoord != 0` is a
+//!   diagnostic but the texture is still bound (only `TEXCOORD_0` UVs are
+//!   imported in Phase 2).
+//! * Textures (ADR-0005): `images`/`textures` are parsed before materials.
+//!   A `bufferView` image's bytes are copied out of the referenced buffer
+//!   (GLB BIN or an external buffer) as `Embedded`, using the JSON
+//!   `mimeType` when present, else sniffing PNG (`89 50 4E 47`) / JPEG
+//!   (`FF D8`) magic, else `None` plus a diagnostic. A `uri` image is
+//!   recorded as `External` (never fetched or read) after the same URI
+//!   safety validation as buffers ([`ImportError::UnsupportedImageUri`]
+//!   on violation). `textures[i].source` selects the image;
+//!   `color_space` is always `SRgb` for these glTF-sourced textures (see
+//!   [`parse_textures`]). Sampler state is dropped with ONE aggregate
+//!   diagnostic when any `textures[].sampler` is present.
+//! * `animations`, `skins`, `cameras`, `lights`, and primitive morph
+//!   `targets`, when present, are reported as diagnostics and not
+//!   imported in Phase 1/2 (never silently dropped; spec §6.3).
 //!
 //! # External glTF import (Phase 2 slice)
 //!
@@ -79,12 +110,15 @@
 //!   file is silently cut to the declared length.
 //! * Declared buffers are loaded (and their URIs validated) even when no
 //!   accessor references them — the `buffers` array is authoritative.
-//! * `images` (and their files) are never read in this slice: a present
-//!   `images` array yields one `images not imported` diagnostic and the
-//!   meshes still import. `data:`-URI buffers and percent-encoded URIs
-//!   are unsupported (hard errors above), and a resolver abstraction for
-//!   non-filesystem buffer sources is future work — only filesystem
-//!   paths are accepted here.
+//! * `images` are imported without ever reading image files: a `uri`
+//!   image is recorded as `External` (validated with the same URI-safety
+//!   rules as buffers; violations are hard
+//!   [`ImportError::UnsupportedImageUri`] errors), while a `bufferView`
+//!   image copies its bytes from an already-loaded external buffer exactly
+//!   as from the GLB BIN chunk. `data:`-URI buffers and percent-encoded
+//!   URIs (buffers and images alike) are unsupported hard errors, and a
+//!   resolver abstraction for non-filesystem sources is future work —
+//!   only filesystem paths are accepted here.
 //! * A GLB whose JSON chunk declares a `uri` for buffer 0 (invalid per
 //!   the glTF spec) keeps the Phase 1 behavior — the BIN chunk is used —
 //!   plus a diagnostic noting the ignored `uri`.
@@ -128,7 +162,9 @@
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use dabi_asset_types::{CanonicalScene, MaterialData, MeshData, NodeData};
+use dabi_asset_types::{
+    CanonicalScene, ColorSpace, MaterialData, MeshData, NodeData, TextureData, TextureSource,
+};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
@@ -162,6 +198,7 @@ const CHUNK_BIN: u32 = 0x004E_4942;
 const HEADER_LEN: usize = 12;
 const CHUNK_HEADER_LEN: usize = 8;
 
+const COMPONENT_U8: u32 = 5121;
 const COMPONENT_U16: u32 = 5123;
 const COMPONENT_U32: u32 = 5125;
 const COMPONENT_F32: u32 = 5126;
@@ -224,7 +261,8 @@ pub enum ImportError {
         available: usize,
     },
     /// An accessor `componentType` outside the supported set
-    /// (5123 `u16`, 5125 `u32`, 5126 `f32`).
+    /// (5121 `u8` for normalized UVs only, 5123 `u16`, 5125 `u32`,
+    /// 5126 `f32`).
     #[error("unsupported accessor componentType {0}")]
     UnsupportedComponentType(u32),
     /// An accessor is well-formed JSON but unusable for this import
@@ -282,6 +320,24 @@ pub enum ImportError {
         /// Static explanation of which rule rejected it.
         reason: &'static str,
     },
+    /// An external glTF image `uri` violates the same path/URI safety
+    /// rules as buffer URIs (see [`ImportError::UnsupportedBufferUri`]):
+    /// percent-encoding, backslashes, URI schemes (including `data:` and
+    /// remote `://` URIs), Windows drive prefixes, absolute paths, or
+    /// `..` components. Image URIs are only ever recorded, never fetched,
+    /// but an unsafe one is still a hard error rather than a recorded
+    /// escape path. This is the image analogue of
+    /// [`ImportError::UnsupportedBufferUri`], with `image` being the
+    /// `images[]` index (not a buffer index).
+    #[error("unsupported image uri for image {image}: {uri} ({reason})")]
+    UnsupportedImageUri {
+        /// Index of the image whose `uri` was rejected.
+        image: usize,
+        /// The rejected `uri`, verbatim.
+        uri: String,
+        /// Static explanation of which rule rejected it.
+        reason: &'static str,
+    },
     /// Reading a file failed (the `.gltf` file itself, a buffer file it
     /// declares, or resolving the `.gltf` parent directory). Carries the
     /// path and the OS error message as strings so this error type can
@@ -313,8 +369,8 @@ pub enum ImportError {
 ///
 /// Diagnostics collect every lossy or unsupported-but-tolerated decision
 /// (missing normals, skipped primitives, omitted meshes, malformed material
-/// factors, unimported animations/skins/textures/…). They are never used
-/// for hard errors — those are [`ImportError`]s instead.
+/// factors, dropped sampler state, unimported animations/skins/…). They
+/// are never used for hard errors — those are [`ImportError`]s instead.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImportReport {
     /// Number of canonical meshes in the scene (`scene.meshes.len()`).
@@ -372,9 +428,10 @@ pub fn import_glb(bytes: &[u8]) -> Result<ImportOutcome, ImportError> {
 /// all hard [`ImportError::UnsupportedBufferUri`] errors), resolved
 /// against the `.gltf` file's parent directory, and read with a bound of
 /// its declared `byteLength`. Mesh geometry is then imported through
-/// exactly the same accessor machinery as [`import_glb`]; `images` are
-/// reported (`images not imported`) and never read. The scene name is
-/// [`GLTF_IMPORTED_SCENE_NAME`] (`"gltf_import"`).
+/// exactly the same accessor machinery as [`import_glb`]; `uri` images
+/// are recorded as external textures and never read, while
+/// `bufferView` images copy bytes from the already-loaded buffers. The
+/// scene name is [`GLTF_IMPORTED_SCENE_NAME`] (`"gltf_import"`).
 pub fn import_gltf(gltf_path: &Path) -> Result<ImportOutcome, ImportError> {
     let json_bytes = read_gltf_json(gltf_path)?;
     let json: Value = serde_json::from_slice(&json_bytes)
@@ -434,16 +491,19 @@ fn import_from_json(
     reject_required_extensions(root)?;
     let mut diagnostics = Vec::new();
     note_extensions_used(root, &mut diagnostics);
-    note_unsupported_top_level(root, &mut diagnostics, source);
+    note_unsupported_top_level(root, &mut diagnostics);
     if source == JsonSource::Glb {
         note_glb_buffer_uri(root, &mut diagnostics);
     }
 
-    let materials = parse_materials(root, &mut diagnostics)?;
     let buffer_set = BufferSet {
         slices: buffers,
         glb_single_bin: source == JsonSource::Glb,
     };
+    // Textures must be parsed before materials: material
+    // `baseColorTexture` indices are validated against the texture table.
+    let textures = parse_textures(root, &buffer_set, &mut diagnostics)?;
+    let materials = parse_materials(root, textures.len(), &mut diagnostics)?;
     let (meshes, mesh_map) = parse_meshes(root, &buffer_set, materials.len(), &mut diagnostics)?;
     let nodes = parse_nodes(root, &mesh_map, &mut diagnostics)?;
 
@@ -454,7 +514,7 @@ fn import_from_json(
         nodes,
         meshes,
         materials,
-        textures: Vec::new(),
+        textures,
         animations: Vec::new(),
         skins: Vec::new(),
     };
@@ -606,77 +666,85 @@ fn read_external_buffer(path: &Path, byte_length: usize) -> Result<Vec<u8>, Impo
 /// Validates one external buffer `uri` and returns it as a normalized
 /// relative path (normal components only, `.` segments dropped).
 ///
-/// Rejected (always [`ImportError::UnsupportedBufferUri`]): empty URIs,
-/// NUL bytes, any `%` (percent-encoded traversal tricks; URIs are never
-/// decoded), backslashes, `data:` URIs (case-insensitive), Windows drive
-/// prefixes (`C:`), any `scheme://`, any other scheme (a `:` before the
-/// first `/`), absolute paths (leading `/`, root or prefix components),
-/// and `..` components. The scheme rule only fires on a `:` that
-/// precedes the first `/`, so `meshes/a:b.bin` is accepted while
-/// `a:b.bin` is not — an accepted slice limitation, since such names
-/// are invalid on Windows anyway.
+/// Delegates to [`validate_relative_uri`], the shared URI-safety rules
+/// also applied to image URIs; see its documentation for the full rule
+/// list. Errors are [`ImportError::UnsupportedBufferUri`].
 fn validate_buffer_uri(uri: &str, buffer: usize) -> Result<PathBuf, ImportError> {
-    let reject = |reason: &'static str| ImportError::UnsupportedBufferUri {
+    validate_relative_uri(uri).map_err(|reason| ImportError::UnsupportedBufferUri {
         buffer,
         uri: uri.to_owned(),
         reason,
-    };
+    })
+}
+
+/// Validates a relative-path `uri` (buffer or image) and returns it as a
+/// normalized relative path (normal components only, `.` segments
+/// dropped). On rejection the `Err` payload is the static reason string
+/// shared by [`ImportError::UnsupportedBufferUri`] and
+/// [`ImportError::UnsupportedImageUri`], so both callers explain the same
+/// rule identically.
+///
+/// Rejected: empty URIs, NUL bytes, any `%` (percent-encoded traversal
+/// tricks; URIs are never decoded), backslashes, `data:` URIs
+/// (case-insensitive), Windows drive prefixes (`C:`), any `scheme://`,
+/// any other scheme (a `:` before the first `/`), absolute paths
+/// (leading `/`, root or prefix components), and `..` components. The
+/// scheme rule only fires on a `:` that precedes the first `/`, so
+/// `meshes/a:b.bin` is accepted while `a:b.bin` is not — an accepted
+/// slice limitation, since such names are invalid on Windows anyway.
+fn validate_relative_uri(uri: &str) -> Result<PathBuf, &'static str> {
     if uri.is_empty() {
-        return Err(reject("empty buffer uri"));
+        return Err("empty uri");
     }
     if uri.contains('\0') {
-        return Err(reject("buffer uri contains a NUL byte"));
+        return Err("uri contains a NUL byte");
     }
     if uri.contains('%') {
-        return Err(reject("percent-encoded buffer uris are not supported"));
+        return Err("percent-encoded uris are not supported");
     }
     if uri.contains('\\') {
-        return Err(reject(
-            "backslash separators in buffer uris are not supported",
-        ));
+        return Err("backslash separators in uris are not supported");
     }
     if uri
         .get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
     {
-        return Err(reject("data uris are not supported in this slice"));
+        return Err("data uris are not supported in this slice");
     }
     let bytes = uri.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err(reject(
-            "windows drive paths in buffer uris are not supported",
-        ));
+        return Err("windows drive paths in uris are not supported");
     }
     if uri.contains("://") {
-        return Err(reject("remote buffer uris are not supported"));
+        return Err("remote uris are not supported");
     }
     if let Some(colon) = uri.find(':')
         && !uri[..colon].contains('/')
     {
-        return Err(reject("uri schemes in buffer uris are not supported"));
+        return Err("uri schemes in uris are not supported");
     }
     if uri.starts_with('/') {
-        return Err(reject("absolute buffer paths are not supported"));
+        return Err("absolute paths are not supported");
     }
-    let parent_message = "parent-directory components in buffer uris are not supported";
+    let parent_message = "parent-directory components in uris are not supported";
     let mut relative = PathBuf::new();
     for component in Path::new(uri).components() {
         match component {
             Component::CurDir => {}
             Component::Normal(part) => {
                 if part.to_str() == Some("..") {
-                    return Err(reject(parent_message));
+                    return Err(parent_message);
                 }
                 relative.push(part);
             }
-            Component::ParentDir => return Err(reject(parent_message)),
+            Component::ParentDir => return Err(parent_message),
             Component::RootDir | Component::Prefix(_) => {
-                return Err(reject("absolute buffer paths are not supported"));
+                return Err("absolute paths are not supported");
             }
         }
     }
     if relative.as_os_str().is_empty() {
-        return Err(reject("buffer uri does not name a file"));
+        return Err("uri does not name a file");
     }
     Ok(relative)
 }
@@ -719,6 +787,14 @@ fn f32_at(bytes: &[u8], offset: usize) -> Result<f32, ImportError> {
         .try_into()
         .map_err(|_| ImportError::InvalidAccessor("accessor element too small"))?;
     Ok(f32::from_le_bytes(array))
+}
+
+/// Reads a `u8` from an accessor element slice at `offset`.
+fn u8_at(bytes: &[u8], offset: usize) -> Result<u8, ImportError> {
+    bytes
+        .get(offset)
+        .copied()
+        .ok_or(ImportError::InvalidAccessor("accessor element too small"))
 }
 
 /// Reads a `u16` from an accessor element slice at `offset`.
@@ -906,21 +982,22 @@ fn note_extensions_used(root: &Map<String, Value>, diagnostics: &mut Vec<String>
     }
 }
 
-/// Notes top-level feature arrays that Phase 1 does not import.
+/// Notes top-level feature arrays that Phase 1/2 does not import:
+/// `animations`, `skins`, `cameras`, and `lights`.
 ///
-/// `images` is handled per source: GLB keeps the Phase 1 wording, while
-/// external glTF gets the Phase 2 diagnostic (and its files are never
-/// read — this function only ever looks at the JSON value).
-fn note_unsupported_top_level(
-    root: &Map<String, Value>,
-    diagnostics: &mut Vec<String>,
-    source: JsonSource,
-) {
+/// `textures`/`images` are NOT noted here anymore: since the Phase 2
+/// texture slice they are imported by [`parse_textures`] (diagnostic
+/// changes vs. Phase 1: the former per-source `images are not imported`
+/// / `external images not imported` diagnostics and the `textures are
+/// not imported in Phase 1` diagnostic are gone; texture problems are
+/// now reported by `parse_textures`/`parse_materials` specifically, and
+/// sampler state gets its own aggregate diagnostic there).
+fn note_unsupported_top_level(root: &Map<String, Value>, diagnostics: &mut Vec<String>) {
     for (key, label) in [
         ("animations", "animations"),
         ("skins", "skins"),
         ("cameras", "cameras"),
-        ("textures", "textures"),
+        ("lights", "lights"),
     ] {
         if let Some(items) = root.get(key).and_then(Value::as_array)
             && !items.is_empty()
@@ -929,29 +1006,6 @@ fn note_unsupported_top_level(
                 "{label} are not imported in Phase 1 ({} present)",
                 items.len()
             ));
-        }
-    }
-    match source {
-        JsonSource::Glb => {
-            if let Some(items) = root.get("images").and_then(Value::as_array)
-                && !items.is_empty()
-            {
-                diagnostics.push(format!(
-                    "images are not imported in Phase 1 ({} present)",
-                    items.len()
-                ));
-            }
-        }
-        JsonSource::ExternalGltf => {
-            if root.contains_key("images") {
-                let count = root
-                    .get("images")
-                    .and_then(Value::as_array)
-                    .map_or(0, Vec::len);
-                diagnostics.push(format!(
-                    "external images not imported in Phase 2 slice ({count} present); image files were not read"
-                ));
-            }
         }
     }
 }
@@ -1043,8 +1097,14 @@ struct AccessorLayout {
 }
 
 /// Byte size of one component for a supported `componentType`.
+///
+/// `5121` (`u8`) is supported at this level only so normalized
+/// `TEXCOORD_0` accessors resolve; readers for other attributes still
+/// reject it (`InvalidAccessor` for positions/normals, whose component
+/// type must be `5126`).
 fn component_size(component_type: u32) -> Result<usize, ImportError> {
     match component_type {
+        COMPONENT_U8 => Ok(1),
         COMPONENT_U16 => Ok(2),
         COMPONENT_U32 | COMPONENT_F32 => Ok(4),
         other => Err(ImportError::UnsupportedComponentType(other)),
@@ -1066,6 +1126,7 @@ fn components_for_type(ty: &str) -> Result<usize, ImportError> {
 fn expected_type_message(expected: &'static str) -> &'static str {
     match expected {
         "VEC3" => "expected VEC3 accessor",
+        "VEC2" => "expected VEC2 accessor",
         "SCALAR" => "expected SCALAR accessor",
         _ => "unexpected accessor type",
     }
@@ -1312,6 +1373,57 @@ fn read_vec3_f32(
     Ok(out)
 }
 
+/// Reads a `VEC2` `TEXCOORD_0` accessor.
+///
+/// Supported component types: `5126` (`f32`, tightly packed or strided
+/// via the shared accessor machinery; every component must be finite),
+/// and the glTF normalized integer forms `5123` (`u16`, divided by
+/// 65535) and `5121` (`u8`, divided by 255) — glTF defines integer
+/// `TEXCOORD_0` accessors as normalized, so the conversion is applied
+/// unconditionally for those component types. Any other component type
+/// is [`ImportError::UnsupportedComponentType`], mirroring how
+/// positions reject unsupported component types.
+fn read_vec2_uv(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    accessor_index: usize,
+) -> Result<Vec<[f32; 2]>, ImportError> {
+    let (accessor, layout, bin_data) = resolve_accessor(root, buffers, accessor_index, "VEC2")?;
+    let mut out = Vec::with_capacity(layout.count);
+    match accessor.component_type {
+        COMPONENT_F32 => {
+            for element in 0..layout.count {
+                let bytes = element_slice(bin_data, &layout, element, accessor_index)?;
+                let uv = [f32_at(bytes, 0)?, f32_at(bytes, 4)?];
+                if !uv.iter().all(|component| component.is_finite()) {
+                    return Err(ImportError::InvalidAccessor("non-finite uv"));
+                }
+                out.push(uv);
+            }
+        }
+        COMPONENT_U16 => {
+            for element in 0..layout.count {
+                let bytes = element_slice(bin_data, &layout, element, accessor_index)?;
+                out.push([
+                    f32::from(u16_at(bytes, 0)?) / 65535.0,
+                    f32::from(u16_at(bytes, 2)?) / 65535.0,
+                ]);
+            }
+        }
+        COMPONENT_U8 => {
+            for element in 0..layout.count {
+                let bytes = element_slice(bin_data, &layout, element, accessor_index)?;
+                out.push([
+                    f32::from(u8_at(bytes, 0)?) / 255.0,
+                    f32::from(u8_at(bytes, 1)?) / 255.0,
+                ]);
+            }
+        }
+        other => return Err(ImportError::UnsupportedComponentType(other)),
+    }
+    Ok(out)
+}
+
 /// Reads a `SCALAR` index accessor (`u16` widened to `u32`, or `u32`).
 fn read_indices(
     root: &Map<String, Value>,
@@ -1344,8 +1456,289 @@ fn read_indices(
     Ok(out)
 }
 
+/// One resolved `images[i]` entry before `textures[]` selection.
+struct ResolvedImage {
+    name: String,
+    source: TextureSource,
+}
+
+/// Sniffs a PNG/JPEG MIME type from the leading magic bytes: PNG
+/// (`89 50 4E 47`) or JPEG (`FF D8`). Used only when an embedded image
+/// carries no usable `mimeType`.
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        Some("image/jpeg")
+    } else {
+        None
+    }
+}
+
+/// Whether `bytes` start with the KTX2 container magic
+/// (`AB 4B 54 58 20 32 30 BB`). Core glTF 2.0 images are PNG/JPEG only;
+/// KTX2 appears via `KHR_texture_basisu`, whose spec this slice has not
+/// read — such bytes are recorded verbatim with a diagnostic and never
+/// decoded (see [`parse_images`]).
+fn starts_with_ktx2_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB])
+}
+
+/// Resolves every `images[i]` entry to its canonical [`TextureSource`].
+///
+/// * `bufferView` images (preferred when both fields are present, with a
+///   diagnostic): the referenced bufferView is bounds-checked against
+///   its buffer exactly like accessor storage, and its bytes are copied
+///   out as `Embedded`. `mimeType` comes from the JSON when it is a
+///   non-empty string, else from PNG/JPEG magic sniffing, else `None`
+///   plus a diagnostic. A KTX2 image (by MIME type or magic) is recorded
+///   verbatim plus a "not decoded" diagnostic.
+/// * `uri` images: validated with the same rules as buffer URIs
+///   ([`validate_relative_uri`]; violations are the hard error
+///   [`ImportError::UnsupportedImageUri`]) and recorded as `External`
+///   with the URI verbatim — the file is NEVER read or fetched.
+/// * Neither field: [`ImportError::InvalidAccessor`].
+fn parse_images(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    diagnostics: &mut Vec<String>,
+) -> Result<Vec<ResolvedImage>, ImportError> {
+    let Some(images_value) = root.get("images") else {
+        return Ok(Vec::new());
+    };
+    let Some(images) = images_value.as_array() else {
+        return Err(ImportError::InvalidJson(
+            "images must be an array".to_owned(),
+        ));
+    };
+    let mut out = Vec::with_capacity(images.len());
+    for (index, entry) in images.iter().enumerate() {
+        let Some(image_obj) = entry.as_object() else {
+            return Err(ImportError::InvalidJson(format!(
+                "image {index} must be an object"
+            )));
+        };
+        let name = match image_obj.get("name") {
+            None => String::new(),
+            Some(Value::String(text)) => text.clone(),
+            Some(_) => {
+                diagnostics.push(format!(
+                    "image {index} name is not a string; using empty name"
+                ));
+                String::new()
+            }
+        };
+        let has_buffer_view = image_obj.contains_key("bufferView");
+        let has_uri = image_obj.contains_key("uri");
+        let source = if has_buffer_view {
+            if has_uri {
+                diagnostics.push(format!(
+                    "image {index}: both bufferView and uri present; using bufferView bytes and ignoring uri"
+                ));
+            }
+            embedded_image_source(root, buffers, index, image_obj, diagnostics)?
+        } else if has_uri {
+            let Some(Value::String(uri)) = image_obj.get("uri") else {
+                return Err(ImportError::InvalidAccessor("image uri must be a string"));
+            };
+            validate_relative_uri(uri).map_err(|reason| ImportError::UnsupportedImageUri {
+                image: index,
+                uri: uri.to_owned(),
+                reason,
+            })?;
+            // Recorded verbatim and never fetched or read (ADR-0005).
+            TextureSource::External {
+                relative_path: uri.to_owned(),
+            }
+        } else {
+            return Err(ImportError::InvalidAccessor(
+                "image missing bufferView and uri",
+            ));
+        };
+        out.push(ResolvedImage { name, source });
+    }
+    Ok(out)
+}
+
+/// Copies one `bufferView` image's bytes out of its buffer and resolves
+/// its MIME type (JSON `mimeType`, else PNG/JPEG magic sniffing, else
+/// `None` plus a diagnostic). See [`parse_images`].
+fn embedded_image_source(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    index: usize,
+    image_obj: &Map<String, Value>,
+    diagnostics: &mut Vec<String>,
+) -> Result<TextureSource, ImportError> {
+    let buffer_view_index =
+        image_obj
+            .get("bufferView")
+            .and_then(json_usize)
+            .ok_or(ImportError::InvalidAccessor(
+                "image bufferView must be a non-negative integer",
+            ))?;
+    let view = get_buffer_view(root, buffer_view_index)?;
+    let buffer_data = buffers.slice_for(view.buffer)?;
+    let oob = || ImportError::InvalidAccessor("image bufferView out of bounds");
+    let view_end = view.offset.checked_add(view.length).ok_or_else(oob)?;
+    if view_end > buffer_data.len() {
+        return Err(oob());
+    }
+    let bytes = buffer_data
+        .get(view.offset..view_end)
+        .ok_or_else(oob)?
+        .to_vec();
+    let json_mime = match image_obj.get("mimeType") {
+        Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+        Some(Value::String(_)) | None => None,
+        Some(_) => {
+            diagnostics.push(format!(
+                "image {index} mimeType is not a string; sniffing magic bytes"
+            ));
+            None
+        }
+    };
+    let mime = if let Some(mime) = json_mime {
+        Some(mime)
+    } else if let Some(sniffed) = sniff_image_mime(&bytes) {
+        Some(sniffed.to_owned())
+    } else {
+        diagnostics.push(format!(
+            "image {index}: no mimeType and unrecognized image magic bytes; mime recorded as none"
+        ));
+        None
+    };
+    if mime.as_deref() == Some("image/ktx2") || starts_with_ktx2_magic(&bytes) {
+        diagnostics.push(format!(
+            "image {index}: KTX2 image data is recorded verbatim but not decoded in Phase 2"
+        ));
+    }
+    Ok(TextureSource::Embedded { bytes, mime })
+}
+
+/// Parses the canonical texture table from `images[]` + `textures[]`
+/// (ADR-0005). Must run before [`parse_materials`], whose
+/// `baseColorTexture` indices are validated against the result.
+///
+/// `TextureData.name` is the referenced image's `name` (empty when the
+/// source provides none); `width`/`height` stay `None` (glTF core image
+/// objects carry no dimensions — a future decoder slice may fill them).
+/// `color_space` is `SRgb` for every texture: the canonical field is
+/// texture-level, glTF textures reached through a material slot are
+/// base-color (sRGB by spec) in this slice, and per-slot color-space
+/// rules have no other representation yet — recorded here as an
+/// ADR-0005 decision rather than guessed per entry. Sampler references
+/// are dropped with ONE aggregate diagnostic (sampler state recording
+/// is deferred until the renderer sampling slice).
+fn parse_textures(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    diagnostics: &mut Vec<String>,
+) -> Result<Vec<TextureData>, ImportError> {
+    let images = parse_images(root, buffers, diagnostics)?;
+    let Some(textures_value) = root.get("textures") else {
+        return Ok(Vec::new());
+    };
+    let Some(textures) = textures_value.as_array() else {
+        return Err(ImportError::InvalidJson(
+            "textures must be an array".to_owned(),
+        ));
+    };
+    let mut out = Vec::with_capacity(textures.len());
+    let mut sampler_references = 0_usize;
+    for (index, entry) in textures.iter().enumerate() {
+        let Some(texture_obj) = entry.as_object() else {
+            return Err(ImportError::InvalidJson(format!(
+                "texture {index} must be an object"
+            )));
+        };
+        if texture_obj.contains_key("sampler") {
+            sampler_references += 1;
+        }
+        let source_index = match texture_obj.get("source") {
+            Some(value) => json_usize(value).ok_or(ImportError::InvalidAccessor(
+                "texture source must be a non-negative integer",
+            ))?,
+            None => return Err(ImportError::InvalidAccessor("texture missing source")),
+        };
+        let image = images
+            .get(source_index)
+            .ok_or(ImportError::InvalidAccessor(
+                "texture source image index out of bounds",
+            ))?;
+        out.push(TextureData {
+            name: image.name.clone(),
+            source: image.source.clone(),
+            width: None,
+            height: None,
+            color_space: ColorSpace::SRgb,
+        });
+    }
+    if sampler_references > 0 {
+        diagnostics.push(format!(
+            "texture samplers not imported (Phase 2): {sampler_references} texture(s) reference a sampler; sampler state dropped"
+        ));
+    }
+    Ok(out)
+}
+
+/// Resolves one `pbrMetallicRoughness.baseColorTexture` value to a
+/// texture-table index (ADR-0005).
+///
+/// Policy: a malformed value or a missing/non-integer `index` is a
+/// diagnostic plus `None`; an out-of-bounds `index` is a diagnostic plus
+/// `None`. A `texCoord` other than 0 (or a malformed one) is a
+/// diagnostic but the texture is still bound, because only `TEXCOORD_0`
+/// UVs are imported in Phase 2 — the canonical model has a single UV
+/// set, so the binding is usable but may not sample as intended for
+/// `texCoord > 0` sources. Never a hard error.
+fn parse_base_color_texture(
+    texture_value: &Value,
+    material_index: usize,
+    texture_count: usize,
+    diagnostics: &mut Vec<String>,
+) -> Option<usize> {
+    let Some(texture_obj) = texture_value.as_object() else {
+        diagnostics.push(format!(
+            "material {material_index} baseColorTexture is not an object; no base-color texture bound"
+        ));
+        return None;
+    };
+    let Some(index_value) = texture_obj.get("index") else {
+        diagnostics.push(format!(
+            "material {material_index} baseColorTexture has no index; no base-color texture bound"
+        ));
+        return None;
+    };
+    let Some(texture_index) = json_usize(index_value) else {
+        diagnostics.push(format!(
+            "material {material_index} baseColorTexture index must be a non-negative integer; no base-color texture bound"
+        ));
+        return None;
+    };
+    if texture_index >= texture_count {
+        diagnostics.push(format!(
+            "material {material_index} baseColorTexture index {texture_index} out of bounds; no base-color texture bound"
+        ));
+        return None;
+    }
+    if let Some(tex_coord_value) = texture_obj.get("texCoord") {
+        match json_usize(tex_coord_value) {
+            Some(0) => {}
+            Some(tex_coord) => diagnostics.push(format!(
+                "material {material_index} baseColorTexture texCoord {tex_coord} is not 0; texture {texture_index} bound with TEXCOORD_0 UVs (texCoord > 0 is not imported in Phase 2)"
+            )),
+            None => diagnostics.push(format!(
+                "material {material_index} baseColorTexture texCoord must be a non-negative integer; texture {texture_index} bound with TEXCOORD_0 UVs"
+            )),
+        }
+    }
+    Some(texture_index)
+}
+
 fn parse_materials(
     root: &Map<String, Value>,
+    texture_count: usize,
     diagnostics: &mut Vec<String>,
 ) -> Result<Vec<MaterialData>, ImportError> {
     let Some(materials_value) = root.get("materials") else {
@@ -1376,6 +1769,7 @@ fn parse_materials(
             }
         };
         let mut base_color_factor = MaterialData::default().base_color_factor;
+        let mut base_color_texture: Option<usize> = None;
         if let Some(pbr_value) = material_obj.get("pbrMetallicRoughness") {
             match pbr_value.as_object() {
                 Some(pbr) => {
@@ -1392,6 +1786,14 @@ fn parse_materials(
                             )),
                         }
                     }
+                    if let Some(texture_value) = pbr.get("baseColorTexture") {
+                        base_color_texture = parse_base_color_texture(
+                            texture_value,
+                            index,
+                            texture_count,
+                            diagnostics,
+                        );
+                    }
                 }
                 None => diagnostics.push(format!(
                     "material {index} pbrMetallicRoughness is not an object; using default white"
@@ -1401,7 +1803,7 @@ fn parse_materials(
         out.push(MaterialData {
             name,
             base_color_factor,
-            base_color_texture: None,
+            base_color_texture,
         });
     }
     Ok(out)
@@ -1489,10 +1891,53 @@ fn read_primitive_normals(
     }
 }
 
+/// Reads the `TEXCOORD_0` attribute of a primitive, or `None` when the
+/// primitive carries no UVs. A present accessor must match the position
+/// count exactly (never truncated); see [`read_vec2_uv`] for the
+/// supported component types and normalization.
+fn read_primitive_uvs(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    attributes: &Map<String, Value>,
+    position_count: usize,
+    mesh_index: usize,
+    primitive_index: usize,
+) -> Result<Option<Vec<[f32; 2]>>, ImportError> {
+    let Some(uv_value) = attributes.get("TEXCOORD_0") else {
+        return Ok(None);
+    };
+    let uv_accessor = json_usize(uv_value).ok_or_else(|| {
+        ImportError::InvalidJson(format!(
+            "mesh {mesh_index} primitive {primitive_index} TEXCOORD_0 must be a non-negative integer"
+        ))
+    })?;
+    let read = read_vec2_uv(root, buffers, uv_accessor)?;
+    if read.len() != position_count {
+        return Err(ImportError::InvalidAccessor(
+            "uv count does not match position count",
+        ));
+    }
+    Ok(Some(read))
+}
+
+/// The validated `primitive.material` index: `Some` only when the field
+/// is a non-negative integer in bounds (malformed/out-of-bounds values
+/// were already diagnosed by [`primitive_is_usable_triangle`]).
+fn primitive_material_index(
+    primitive: &Map<String, Value>,
+    material_count: usize,
+) -> Option<usize> {
+    let index = json_usize(primitive.get("material")?)?;
+    (index < material_count).then_some(index)
+}
+
 /// Geometry read from one triangle primitive.
 struct PrimitiveGeometry {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
+    /// `TEXCOORD_0` values parallel to `positions`, or `None` when the
+    /// primitive has no `TEXCOORD_0` attribute.
+    uvs: Option<Vec<[f32; 2]>>,
     indices: Vec<u32>,
 }
 
@@ -1527,6 +1972,14 @@ fn read_primitive_geometry(
         mesh_index,
         primitive_index,
         diagnostics,
+    )?;
+    let uvs = read_primitive_uvs(
+        root,
+        buffers,
+        attributes,
+        positions.len(),
+        mesh_index,
+        primitive_index,
     )?;
     let indices_value = primitive
         .get("indices")
@@ -1564,6 +2017,7 @@ fn read_primitive_geometry(
     Ok(Some(PrimitiveGeometry {
         positions,
         normals,
+        uvs,
         indices: primitive_indices,
     }))
 }
@@ -1613,6 +2067,116 @@ fn parse_meshes(
     Ok((canonical, mesh_map))
 }
 
+/// Accumulates the usable primitives of one source mesh into a single
+/// canonical mesh (see [`parse_one_mesh`] for the merge rules).
+struct MeshAccumulator {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+    usable_primitives: usize,
+    any_uvs: bool,
+    missing_uv_primitives: usize,
+    /// Material of the first usable primitive (validated).
+    material: Option<usize>,
+    differing_material: bool,
+}
+
+impl MeshAccumulator {
+    fn new() -> Self {
+        Self {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            indices: Vec::new(),
+            usable_primitives: 0,
+            any_uvs: false,
+            missing_uv_primitives: 0,
+            material: None,
+            differing_material: false,
+        }
+    }
+
+    /// Absorbs one usable primitive: material binding (first usable
+    /// primitive wins; a later differing validated material is flagged),
+    /// UV merge (zero-fill plus count when this primitive has no
+    /// `TEXCOORD_0`), and index re-basing.
+    fn absorb(
+        &mut self,
+        geometry: PrimitiveGeometry,
+        primitive_material: Option<usize>,
+    ) -> Result<(), ImportError> {
+        if self.usable_primitives == 0 {
+            self.material = primitive_material;
+        } else if primitive_material.is_some() && primitive_material != self.material {
+            self.differing_material = true;
+        }
+        let base = u32::try_from(self.positions.len())
+            .map_err(|_| ImportError::InvalidAccessor("merged vertex count exceeds u32"))?;
+        if let Some(uv_values) = geometry.uvs {
+            self.any_uvs = true;
+            self.uvs.extend_from_slice(&uv_values);
+        } else {
+            self.missing_uv_primitives += 1;
+            self.uvs
+                .extend(std::iter::repeat_n([0.0, 0.0], geometry.positions.len()));
+        }
+        self.positions.extend_from_slice(&geometry.positions);
+        self.normals.extend_from_slice(&geometry.normals);
+        for local_index in geometry.indices {
+            let rebased = base
+                .checked_add(local_index)
+                .ok_or(ImportError::InvalidAccessor(
+                    "merged vertex count exceeds u32",
+                ))?;
+            self.indices.push(rebased);
+        }
+        self.usable_primitives += 1;
+        Ok(())
+    }
+
+    /// Emits the merge diagnostics and builds the canonical mesh.
+    /// Precondition: at least one usable primitive was absorbed.
+    fn finish(self, name: String, mesh_index: usize, diagnostics: &mut Vec<String>) -> MeshData {
+        if self.usable_primitives > 1 {
+            diagnostics.push(format!(
+                "mesh {mesh_index}: {count} usable primitives merged into a single canonical mesh",
+                count = self.usable_primitives
+            ));
+        }
+        if self.differing_material {
+            let bound = match self.material {
+                Some(material) => material.to_string(),
+                None => "none".to_owned(),
+            };
+            diagnostics.push(format!(
+                "mesh {mesh_index}: usable primitives have differing materials; binding first primitive's material {bound}"
+            ));
+        }
+        if self.any_uvs && self.missing_uv_primitives > 0 {
+            diagnostics.push(format!(
+                "mesh {mesh_index}: {count} usable primitive(s) without TEXCOORD_0; filled [0, 0] UVs for their vertices",
+                count = self.missing_uv_primitives
+            ));
+        }
+        // No usable primitive carried TEXCOORD_0: `uvs` stays empty (the
+        // zero-fill accumulated above is discarded) so `has_uvs()` is
+        // false.
+        let uvs = if self.any_uvs { self.uvs } else { Vec::new() };
+        let (bounds_min, bounds_max) = MeshData::compute_bounds(&self.positions);
+        MeshData {
+            name,
+            positions: self.positions,
+            normals: self.normals,
+            indices: self.indices,
+            bounds_min,
+            bounds_max,
+            uvs,
+            material: self.material,
+        }
+    }
+}
+
 /// Parses one source mesh into a canonical mesh, or `None` when the mesh
 /// is omitted because it has no usable triangle primitives.
 fn parse_one_mesh(
@@ -1651,10 +2215,7 @@ fn parse_one_mesh(
         return Ok(None);
     }
 
-    let mut merged_positions: Vec<[f32; 3]> = Vec::new();
-    let mut merged_normals: Vec<[f32; 3]> = Vec::new();
-    let mut merged_indices: Vec<u32> = Vec::new();
-    let mut usable_primitives = 0_usize;
+    let mut merged = MeshAccumulator::new();
 
     for (primitive_index, primitive_value) in primitives.iter().enumerate() {
         let Some(primitive) = primitive_value.as_object() else {
@@ -1673,11 +2234,7 @@ fn parse_one_mesh(
             continue;
         }
 
-        let Some(PrimitiveGeometry {
-            positions,
-            normals,
-            indices: primitive_indices,
-        }) = read_primitive_geometry(
+        let Some(geometry) = read_primitive_geometry(
             root,
             buffers,
             primitive,
@@ -1688,42 +2245,15 @@ fn parse_one_mesh(
         else {
             continue;
         };
-
-        let base = u32::try_from(merged_positions.len())
-            .map_err(|_| ImportError::InvalidAccessor("merged vertex count exceeds u32"))?;
-        merged_positions.extend_from_slice(&positions);
-        merged_normals.extend_from_slice(&normals);
-        for local_index in primitive_indices {
-            let rebased = base
-                .checked_add(local_index)
-                .ok_or(ImportError::InvalidAccessor(
-                    "merged vertex count exceeds u32",
-                ))?;
-            merged_indices.push(rebased);
-        }
-        usable_primitives += 1;
+        let primitive_material = primitive_material_index(primitive, material_count);
+        merged.absorb(geometry, primitive_material)?;
     }
 
-    if usable_primitives == 0 {
+    if merged.usable_primitives == 0 {
         diagnostics.push(format!("mesh {mesh_index} omitted: no usable primitives"));
         return Ok(None);
     }
-    if usable_primitives > 1 {
-        diagnostics.push(format!(
-                "mesh {mesh_index}: {usable_primitives} usable primitives merged into a single canonical mesh"
-            ));
-    }
-    let (bounds_min, bounds_max) = MeshData::compute_bounds(&merged_positions);
-    Ok(Some(MeshData {
-        name,
-        positions: merged_positions,
-        normals: merged_normals,
-        indices: merged_indices,
-        bounds_min,
-        bounds_max,
-        uvs: Vec::new(),
-        material: None,
-    }))
+    Ok(Some(merged.finish(name, mesh_index, diagnostics)))
 }
 
 fn parse_nodes(
@@ -1882,10 +2412,9 @@ mod tests {
         assert_eq!(component_size(5126).ok(), Some(4));
         assert_eq!(component_size(5125).ok(), Some(4));
         assert_eq!(component_size(5123).ok(), Some(2));
-        assert_eq!(
-            component_size(5121),
-            Err(ImportError::UnsupportedComponentType(5121))
-        );
+        // 5121 resolves so normalized TEXCOORD_0 accessors can read;
+        // the UV reader is what gates it to UVs only.
+        assert_eq!(component_size(5121).ok(), Some(1));
         assert_eq!(
             component_size(5120),
             Err(ImportError::UnsupportedComponentType(5120))
@@ -1895,6 +2424,7 @@ mod tests {
     #[test]
     fn components_for_supported_types() {
         assert_eq!(components_for_type("SCALAR").ok(), Some(1));
+        assert_eq!(components_for_type("VEC2").ok(), Some(2));
         assert_eq!(components_for_type("VEC3").ok(), Some(3));
         assert_eq!(
             components_for_type("MAT4"),
@@ -1908,6 +2438,11 @@ mod tests {
             f32_at(&[0, 0], 0),
             Err(ImportError::InvalidAccessor("accessor element too small"))
         );
+        assert_eq!(
+            u8_at(&[], 0),
+            Err(ImportError::InvalidAccessor("accessor element too small"))
+        );
+        assert_eq!(u8_at(&[7], 0).ok(), Some(7));
         assert_eq!(u16_at(&[1, 0], 0).ok(), Some(1));
         assert_eq!(u32_at(&[2, 0, 0, 0], 0).ok(), Some(2));
     }

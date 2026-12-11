@@ -77,11 +77,17 @@ centre pixel exactly (255,0,255)), real shader unaffected (52549 px regression).
 
 | `dabi_assets` content-addressed cache (CookKey + integrity blob store) | VERIFIED (scoped) | 18 tests; length-prefix framing, Corrupt-on-tamper, traversal keys rejected |
 | ADR-0005 canonical UV/texture/animation + types migration | VERIFIED (types) | additive serde-default fields (uvs/material/textures/animations/skins); legacy JSON compat test; 17 literals migrated |
-| GLB UV + embedded-texture import | PLANNED | next slice (parallel with OBJ/FBX UV storage) |
+| GLB UV + embedded-texture import | VERIFIED (scoped) | TEXCOORD_0 f32/u16/u8-normalized, embedded image copy-out w/ mime sniff, material texture binding; 34 GLB + 15 glTF tests |
+| OBJ UV storage + usemtl binding + MTL map_Kd | VERIFIED (scoped) | vt dedup key, first-material binding, safe map_Kd External record; 39 OBJ tests |
+| FBX UV + embedded textures + textured fixture | VERIFIED (scoped) | Blender-generated `textured_cube.fbx` (sha256 in MANIFEST): PNG texture copied out, binding verified; 7 FBX tests |
 
-Workspace gate: 242 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+Phase 2 gate progress: real textured FBX ✓ (generated fixture), GLB/OBJ/FBX all
+import geometry+UV+materials; remaining: animated rig fixture, stable reimport
+already covered by cache+scene roundtrips, texture COOK (KTX2) not started.
+
+Workspace gate: 274 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 ## Next action
 
-Importer UV/texture storage per ADR-0005: GLB (TEXCOORD_0 + embedded images),
-OBJ (vt + usemtl binding + map_Kd record), FBX (uv_sets + embedded textures).
+Animation canonical import (GLB animations → AnimClip; animated Khronos fixture)
+and texture cook design (KTX2 via basis encoder decision). Then Phase 3 editor.

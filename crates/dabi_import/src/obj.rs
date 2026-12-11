@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 
-use dabi_asset_types::{CanonicalScene, MaterialData, MeshData, compute_bounds};
+use dabi_asset_types::{
+    CanonicalScene, ColorSpace, MaterialData, MeshData, TextureData, TextureSource, compute_bounds,
+};
 
 use crate::{ImportError, ImportOutcome, ImportReport};
 
@@ -25,9 +27,7 @@ pub const OBJ_SCENE_NAME: &str = "obj_import";
 ///   first `#`-prefixed token on a line onward are treated as a comment.
 /// * `v x y z` / `vn x y z`: exactly three finite `f32` coordinates, else
 ///   [`ImportError::InvalidObjLine`]. `vt u v`: exactly two finite
-///   coordinates; UVs are parsed, validated, and counted, but **not stored**
-///   (there is no canonical UV field yet) — one diagnostic is emitted when
-///   any `vt` is present.
+///   coordinates; values are stored into `MeshData::uvs` (ADR-0005).
 /// * `f` faces with 3+ corners are fan-triangulated `(0, i, i+1)`. Corner
 ///   forms `v`, `v/vt`, `v//vn`, `v/vt/vn` are supported. Indices are
 ///   1-based; negative indices are relative to the most recently defined
@@ -36,23 +36,37 @@ pub const OBJ_SCENE_NAME: &str = "obj_import";
 ///   far, including `vt`) are errors. **Strictness:** all corners of one
 ///   face must use the same form; mixed forms in one face are an error.
 /// * Vertices are deduplicated per mesh into an indexed canonical mesh,
-///   keyed by `(position index, normal index or none)` in first-use order
-///   (`vt` does not participate in the key). A corner without a normal gets
-///   a zero normal and one summary diagnostic.
+///   keyed by `(position index, normal index or none, uv index or none)`
+///   in first-use order — the resolved `vt` index participates in the key
+///   (ADR-0005), so corners sharing position/normal but differing in `vt`
+///   become distinct canonical vertices. A corner without a normal gets a
+///   zero normal and one summary diagnostic. UV invariant per mesh: if no
+///   corner has `vt`, `uvs` is empty; otherwise `uvs` is parallel to
+///   `positions` and corners lacking `vt` (in a mesh where other faces have
+///   it) get `[0.0, 0.0]`, with one summary diagnostic for the import.
 /// * `o name` / `g name` starts a new mesh **only when followed by faces**:
 ///   a group with no faces before the next group (or EOF) creates no mesh.
 ///   Faces before any group form an unnamed mesh. Unnamed meshes are named
 ///   `mesh{n}` by creation order.
 /// * `usemtl name` collects the material (deduplicated by name, default
-///   white unless the MTL supplied a `Kd` for it) into `scene.materials`.
-///   The mesh↔material binding itself is not representable in `MeshData`
-///   (the same known limitation as the GLB importer), so one diagnostic is
-///   emitted when `usemtl` is used. A bare `usemtl` with no name is ignored.
+///   white unless the MTL supplied a `Kd` for it) into `scene.materials`
+///   and binds it via `MeshData::material`. Binding rule (chosen): the
+///   **first** material seen for a mesh wins — the active material when the
+///   mesh's first face creates its builder, or the first `usemtl` encountered
+///   while that builder is active. A later differing `usemtl` within the
+///   same mesh retains the first material and yields one summary diagnostic.
+///   The active material is OBJ-global state: it persists across `o`/`g`
+///   group boundaries until changed. A bare `usemtl` with no name is ignored.
 /// * MTL (`mtl_text`): `newmtl name` defines/reuses a material by name;
 ///   `Kd r g b` sets its base-color factor `[r, g, b, 1]`. A malformed `Kd`
 ///   (wrong token count, non-finite, or outside `0.0..=1.0`) leaves the
 ///   material white with a diagnostic (mirroring the GLB importer policy).
-///   Every other MTL directive is counted into one summary diagnostic.
+///   `map_Kd [options...] filename` (filename = last token; options are not
+///   recorded in this slice) records an external texture bound to that
+///   material's `base_color_texture`; unsafe paths (see `parse_mtl`) are
+///   rejected with a diagnostic, and a second `map_Kd` for the same material
+///   is ignored (first wins) with a diagnostic. Every other MTL directive is
+///   counted into one summary diagnostic.
 /// * `mtllib …` is never loaded: one diagnostic tells the caller to pass the
 ///   MTL as `mtl_text`. `s` smoothing lines are ignored silently (they do
 ///   not affect the imported geometry in this slice). Every other directive
@@ -69,9 +83,9 @@ pub const OBJ_SCENE_NAME: &str = "obj_import";
 /// 1-based line number. MTL problems are diagnostics, never errors.
 pub fn import_obj(obj_text: &str, mtl_text: Option<&str>) -> Result<ImportOutcome, ImportError> {
     let mut diagnostics = Vec::new();
-    let (materials, material_by_name) = match mtl_text {
+    let (materials, material_by_name, textures) = match mtl_text {
         Some(text) => parse_mtl(text, &mut diagnostics),
-        None => (Vec::new(), HashMap::new()),
+        None => (Vec::new(), HashMap::new(), Vec::new()),
     };
     let mut state = ObjParseState::new(materials, material_by_name, diagnostics);
 
@@ -95,7 +109,7 @@ pub fn import_obj(obj_text: &str, mtl_text: Option<&str>) -> Result<ImportOutcom
         nodes: Vec::new(),
         meshes: state.meshes,
         materials: state.materials,
-        textures: Vec::new(),
+        textures,
         animations: Vec::new(),
         skins: Vec::new(),
     };
@@ -140,8 +154,7 @@ fn parse_vec3_line(
     ])
 }
 
-/// Parses a `vt` payload: exactly two finite coordinates (values discarded,
-/// the caller only counts the line).
+/// Parses a `vt` payload: exactly two finite coordinates (stored).
 fn parse_vec2_line(tokens: &[&str], line: usize) -> Result<[f32; 2], ImportError> {
     const MESSAGE: &str = "expected 2 finite uv coordinates";
     if tokens.len() != 3 {
@@ -186,21 +199,20 @@ fn parse_index_token(token: &str, line: usize) -> Result<i64, ImportError> {
         .map_err(|_| invalid_obj_line(line, "face index is not a valid integer"))
 }
 
-/// One resolved face corner. The `vt` index itself is validated during
-/// parsing but not retained (UVs are not stored); only its presence matters
-/// for the corner-form (strictness) check.
+/// One resolved face corner, including the resolved `vt` index (if any),
+/// which participates in vertex deduplication (key `(v, vn, vt)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ObjCorner {
     position: usize,
     normal: Option<usize>,
-    has_uv: bool,
+    uv: Option<usize>,
 }
 
 impl ObjCorner {
     /// Corner form identity for the mixed-form strictness check:
     /// `(has_uv, has_normal)`.
     const fn form(self) -> (bool, bool) {
-        (self.has_uv, self.normal.is_some())
+        (self.uv.is_some(), self.normal.is_some())
     }
 }
 
@@ -222,17 +234,17 @@ fn parse_corner(
         1 => Ok(ObjCorner {
             position,
             normal: None,
-            has_uv: false,
+            uv: None,
         }),
         2 => {
             if parts[1].is_empty() {
                 return Err(invalid_obj_line(line, "invalid face corner format"));
             }
-            resolve_face_index(parse_index_token(parts[1], line)?, uv_count, line)?;
+            let uv = resolve_face_index(parse_index_token(parts[1], line)?, uv_count, line)?;
             Ok(ObjCorner {
                 position,
                 normal: None,
-                has_uv: true,
+                uv: Some(uv),
             })
         }
         _ => {
@@ -241,16 +253,19 @@ fn parse_corner(
             }
             let normal =
                 resolve_face_index(parse_index_token(parts[2], line)?, normal_count, line)?;
-            let has_uv = if parts[1].is_empty() {
-                false
+            let uv = if parts[1].is_empty() {
+                None
             } else {
-                resolve_face_index(parse_index_token(parts[1], line)?, uv_count, line)?;
-                true
+                Some(resolve_face_index(
+                    parse_index_token(parts[1], line)?,
+                    uv_count,
+                    line,
+                )?)
             };
             Ok(ObjCorner {
                 position,
                 normal: Some(normal),
-                has_uv,
+                uv,
             })
         }
     }
@@ -273,15 +288,35 @@ fn parse_kd(tokens: &[&str]) -> Option<[f32; 4]> {
     Some([rgb[0], rgb[1], rgb[2], 1.0])
 }
 
-/// Parses MTL text into materials (insertion order, deduplicated by name).
-/// Diagnostics: one per malformed/outside-material `Kd`, plus one summary
-/// when any non-`Kd` property lines are present.
+/// Returns true when a `map_Kd` filename is safe to record verbatim as a
+/// relative path: non-empty, no `..` component, not absolute (no leading
+/// `/` and no drive prefix such as `C:`), and containing no backslash,
+/// `%`, or `://` scheme marker.
+fn map_kd_path_is_safe(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains('%') {
+        return false;
+    }
+    if path.contains("://") {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    !path.split('/').any(|component| component == "..")
+}
+
+/// Parses MTL text into materials (insertion order, deduplicated by name)
+/// and the external textures recorded from `map_Kd` lines. Diagnostics: one
+/// per malformed/outside-material `Kd`, one per rejected/duplicate/outside
+/// `map_Kd`, plus one summary when any other property lines are present.
 fn parse_mtl(
     mtl_text: &str,
     diagnostics: &mut Vec<String>,
-) -> (Vec<MaterialData>, HashMap<String, usize>) {
+) -> (Vec<MaterialData>, HashMap<String, usize>, Vec<TextureData>) {
     let white = MaterialData::default().base_color_factor;
     let mut materials: Vec<MaterialData> = Vec::new();
+    let mut textures: Vec<TextureData> = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
     let mut current: Option<usize> = None;
     let mut beyond_kd_lines = 0_usize;
@@ -328,6 +363,46 @@ fn parse_mtl(
                     "mtl line {line_no}: Kd outside a material; ignored"
                 )),
             },
+            // `map_Kd [options...] filename`: filename is the last token;
+            // options are not recorded in this slice. First valid `map_Kd`
+            // per material wins; rejected paths bind nothing.
+            "map_Kd" => match current {
+                Some(material_index) => {
+                    if materials[material_index].base_color_texture.is_some() {
+                        diagnostics.push(format!(
+                            "mtl line {line_no}: multiple map_Kd for material '{}'; first map_Kd retained",
+                            materials[material_index].name
+                        ));
+                    } else {
+                        let filename = if tokens.len() >= 2 {
+                            tokens[tokens.len() - 1]
+                        } else {
+                            ""
+                        };
+                        if map_kd_path_is_safe(filename) {
+                            let texture_index = textures.len();
+                            textures.push(TextureData {
+                                name: filename.to_owned(),
+                                source: TextureSource::External {
+                                    relative_path: filename.to_owned(),
+                                },
+                                width: None,
+                                height: None,
+                                color_space: ColorSpace::Unknown,
+                            });
+                            materials[material_index].base_color_texture = Some(texture_index);
+                        } else {
+                            diagnostics.push(format!(
+                                "mtl line {line_no}: map_Kd path rejected for material '{}': '{filename}'",
+                                materials[material_index].name
+                            ));
+                        }
+                    }
+                }
+                None => diagnostics.push(format!(
+                    "mtl line {line_no}: map_Kd outside a material; ignored"
+                )),
+            },
             _ => beyond_kd_lines += 1,
         }
     }
@@ -336,32 +411,57 @@ fn parse_mtl(
             "mtl properties beyond Kd are not imported ({beyond_kd_lines} lines)"
         ));
     }
-    (materials, by_name)
+    (materials, by_name, textures)
 }
 
 /// A mesh under construction: deduplicated canonical vertices in first-use
-/// order plus triangle indices.
+/// order plus triangle indices. `uvs` is built parallel to `positions`
+/// (placeholder `[0.0, 0.0]` for corners without `vt`); it is discarded at
+/// finish when no corner of this mesh ever had a `vt`.
 struct ObjMeshBuilder {
     name: String,
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
     indices: Vec<u32>,
-    dedup: HashMap<(usize, Option<usize>), u32>,
+    dedup: HashMap<(usize, Option<usize>, Option<usize>), u32>,
+    has_any_uv: bool,
+    has_any_no_uv: bool,
+    material: Option<usize>,
+    spans_multiple_materials: bool,
 }
 
 impl ObjMeshBuilder {
+    /// Records a `usemtl` seen while this builder is active: the first
+    /// material wins; a later differing material only flags the span.
+    fn note_usemtl(&mut self, material_index: usize) {
+        match self.material {
+            None => self.material = Some(material_index),
+            Some(existing) if existing != material_index => {
+                self.spans_multiple_materials = true;
+            }
+            Some(_) => {}
+        }
+    }
+
     /// Returns the canonical index for `corner`, appending a new vertex on
     /// first use. A corner without a normal appends a zero normal and sets
-    /// `missing_normal`.
+    /// `missing_normal`; a corner without a `vt` appends `[0.0, 0.0]`.
     fn add_corner(
         &mut self,
         corner: ObjCorner,
         positions: &[[f32; 3]],
         normals: &[[f32; 3]],
+        uvs: &[[f32; 2]],
         line: usize,
         missing_normal: &mut bool,
     ) -> Result<u32, ImportError> {
-        let key = (corner.position, corner.normal);
+        if corner.uv.is_some() {
+            self.has_any_uv = true;
+        } else {
+            self.has_any_no_uv = true;
+        }
+        let key = (corner.position, corner.normal, corner.uv);
         if let Some(&existing) = self.dedup.get(&key) {
             return Ok(existing);
         }
@@ -378,32 +478,48 @@ impl ObjMeshBuilder {
             *missing_normal = true;
             [0.0, 0.0, 0.0]
         };
+        let uv = if let Some(uv_index) = corner.uv {
+            uvs.get(uv_index)
+                .copied()
+                .ok_or_else(|| invalid_obj_line(line, "face index out of range"))?
+        } else {
+            [0.0, 0.0]
+        };
         let index = u32::try_from(self.positions.len())
             .map_err(|_| invalid_obj_line(line, "vertex count exceeds u32"))?;
         self.positions.push(position);
         self.normals.push(normal);
+        self.uvs.push(uv);
         self.dedup.insert(key, index);
         Ok(index)
     }
+}
+
+/// One-shot summary-diagnostic flags, deferred to `push_summary_diagnostics`.
+#[derive(Default)]
+struct SummaryFlags {
+    missing_normal: bool,
+    missing_uv_fill: bool,
+    multi_material_mesh: bool,
 }
 
 /// Mutable OBJ parse state.
 struct ObjParseState {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
-    uv_count: usize,
+    uvs: Vec<[f32; 2]>,
     meshes: Vec<MeshData>,
     materials: Vec<MaterialData>,
     material_by_name: HashMap<String, usize>,
     diagnostics: Vec<String>,
     current: Option<ObjMeshBuilder>,
     pending_group_name: Option<String>,
+    active_material: Option<usize>,
     next_builder_index: usize,
     unknown_directive_count: usize,
     face_count: usize,
-    missing_normal: bool,
+    summary_flags: SummaryFlags,
     saw_mtllib: bool,
-    saw_usemtl_binding: bool,
 }
 
 impl ObjParseState {
@@ -415,19 +531,19 @@ impl ObjParseState {
         Self {
             positions: Vec::new(),
             normals: Vec::new(),
-            uv_count: 0,
+            uvs: Vec::new(),
             meshes: Vec::new(),
             materials,
             material_by_name,
             diagnostics,
             current: None,
             pending_group_name: None,
+            active_material: None,
             next_builder_index: 0,
             unknown_directive_count: 0,
             face_count: 0,
-            missing_normal: false,
+            summary_flags: SummaryFlags::default(),
             saw_mtllib: false,
-            saw_usemtl_binding: false,
         }
     }
 
@@ -442,8 +558,8 @@ impl ObjParseState {
                 self.normals.push(normal);
             }
             "vt" => {
-                parse_vec2_line(tokens, line)?;
-                self.uv_count += 1;
+                let uv = parse_vec2_line(tokens, line)?;
+                self.uvs.push(uv);
             }
             "f" => self.add_face(tokens, line)?,
             "o" | "g" => {
@@ -468,6 +584,12 @@ impl ObjParseState {
 
     fn finish_current(&mut self) {
         if let Some(builder) = self.current.take() {
+            if builder.has_any_uv && builder.has_any_no_uv {
+                self.summary_flags.missing_uv_fill = true;
+            }
+            if builder.spans_multiple_materials {
+                self.summary_flags.multi_material_mesh = true;
+            }
             let (bounds_min, bounds_max) = compute_bounds(&builder.positions);
             self.meshes.push(MeshData {
                 name: builder.name,
@@ -476,8 +598,14 @@ impl ObjParseState {
                 indices: builder.indices,
                 bounds_min,
                 bounds_max,
-                uvs: Vec::new(),
-                material: None,
+                // Invariant: empty when this mesh never had a `vt`;
+                // otherwise parallel to `positions` (builder filled gaps).
+                uvs: if builder.has_any_uv {
+                    builder.uvs
+                } else {
+                    Vec::new()
+                },
+                material: builder.material,
             });
         }
     }
@@ -493,9 +621,31 @@ impl ObjParseState {
             name,
             positions: Vec::new(),
             normals: Vec::new(),
+            uvs: Vec::new(),
             indices: Vec::new(),
             dedup: HashMap::new(),
+            has_any_uv: false,
+            has_any_no_uv: false,
+            // Material active at the first face counts as this mesh's first.
+            material: self.active_material,
+            spans_multiple_materials: false,
         }
+    }
+
+    /// Ensures a material exists for `name` (white default) and returns its index.
+    fn ensure_material(&mut self, name: &str) -> usize {
+        if let Some(&existing) = self.material_by_name.get(name) {
+            return existing;
+        }
+        let material_index = self.materials.len();
+        self.materials.push(MaterialData {
+            name: name.to_owned(),
+            base_color_factor: MaterialData::default().base_color_factor,
+            base_color_texture: None,
+        });
+        self.material_by_name
+            .insert(name.to_owned(), material_index);
+        material_index
     }
 
     fn handle_usemtl(&mut self, name_tokens: &[&str]) {
@@ -506,20 +656,10 @@ impl ObjParseState {
         if name.is_empty() {
             return;
         }
-        if !self.saw_usemtl_binding {
-            self.diagnostics.push(
-                "material assignment not bound to mesh in canonical data (Phase 2)".to_owned(),
-            );
-            self.saw_usemtl_binding = true;
-        }
-        if !self.material_by_name.contains_key(&name) {
-            let material_index = self.materials.len();
-            self.materials.push(MaterialData {
-                name: name.clone(),
-                base_color_factor: MaterialData::default().base_color_factor,
-                base_color_texture: None,
-            });
-            self.material_by_name.insert(name, material_index);
+        let material_index = self.ensure_material(&name);
+        self.active_material = Some(material_index);
+        if let Some(builder) = &mut self.current {
+            builder.note_usemtl(material_index);
         }
     }
 
@@ -540,7 +680,7 @@ impl ObjParseState {
             corners.push(parse_corner(
                 token,
                 self.positions.len(),
-                self.uv_count,
+                self.uvs.len(),
                 self.normals.len(),
                 line,
             )?);
@@ -564,6 +704,7 @@ impl ObjParseState {
                 *corner,
                 &self.positions,
                 &self.normals,
+                &self.uvs,
                 line,
                 &mut corner_missing_normal,
             )?;
@@ -577,7 +718,7 @@ impl ObjParseState {
             builder.indices.push(canonical_indices[i + 1]);
         }
         if corner_missing_normal {
-            self.missing_normal = true;
+            self.summary_flags.missing_normal = true;
         }
         self.face_count += 1;
         self.current = Some(builder);
@@ -585,7 +726,8 @@ impl ObjParseState {
     }
 
     /// Appends the deferred one-shot diagnostics in a fixed order: unknown
-    /// directives, UVs, missing normals, then "no faces found".
+    /// directives, UV fill, missing normals, multi-material meshes, then
+    /// "no faces found".
     fn push_summary_diagnostics(&mut self) {
         if self.unknown_directive_count > 0 {
             self.diagnostics.push(format!(
@@ -593,14 +735,17 @@ impl ObjParseState {
                 self.unknown_directive_count
             ));
         }
-        if self.uv_count > 0 {
-            self.diagnostics.push(
-                "uv coordinates present but not imported (no canonical UV field yet)".to_owned(),
-            );
+        if self.summary_flags.missing_uv_fill {
+            self.diagnostics
+                .push("uv coordinates missing for some corners; [0, 0] substituted".to_owned());
         }
-        if self.missing_normal {
+        if self.summary_flags.missing_normal {
             self.diagnostics
                 .push("missing vertex normals; zero normals substituted".to_owned());
+        }
+        if self.summary_flags.multi_material_mesh {
+            self.diagnostics
+                .push("mesh spans multiple usemtl materials; first material bound".to_owned());
         }
         if self.face_count == 0 {
             self.diagnostics.push("no faces found".to_owned());
@@ -647,7 +792,7 @@ mod tests {
             Some(ObjCorner {
                 position: 1,
                 normal: None,
-                has_uv: false
+                uv: None
             })
         );
         assert_eq!(
@@ -655,7 +800,7 @@ mod tests {
             Some(ObjCorner {
                 position: 1,
                 normal: None,
-                has_uv: true
+                uv: Some(2)
             })
         );
         assert_eq!(
@@ -663,7 +808,7 @@ mod tests {
             Some(ObjCorner {
                 position: 1,
                 normal: Some(2),
-                has_uv: false
+                uv: None
             })
         );
         assert_eq!(
@@ -671,7 +816,7 @@ mod tests {
             Some(ObjCorner {
                 position: 1,
                 normal: Some(0),
-                has_uv: true
+                uv: Some(2)
             })
         );
         assert_eq!(
@@ -688,9 +833,25 @@ mod tests {
                 "token {token} must be rejected"
             );
         }
-        // vt index is validated even though UVs are not stored.
+        // vt index is validated (and retained for dedup/UV storage).
         assert!(parse_corner("1/9", 3, 3, 3, 5).is_err());
         assert!(parse_corner("1//9", 3, 3, 3, 5).is_err());
+    }
+
+    #[test]
+    fn map_kd_path_safety_rules() {
+        assert!(map_kd_path_is_safe("textures/red.png"));
+        assert!(map_kd_path_is_safe("tex.png"));
+        assert!(!map_kd_path_is_safe(""));
+        assert!(!map_kd_path_is_safe("../escape.png"));
+        assert!(!map_kd_path_is_safe("a/../b.png"));
+        assert!(!map_kd_path_is_safe("/abs.png"));
+        assert!(!map_kd_path_is_safe("C:/tex.png"));
+        assert!(!map_kd_path_is_safe("a\\b.png"));
+        assert!(!map_kd_path_is_safe("%2e%2e/escape.png"));
+        assert!(!map_kd_path_is_safe("https://example.com/tex.png"));
+        // `..` only rejected as a whole path component.
+        assert!(map_kd_path_is_safe("a/..hidden/tex.png"));
     }
 
     #[test]
