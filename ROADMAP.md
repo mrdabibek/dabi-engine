@@ -3,14 +3,14 @@
 Condensed from spec §13 (lines 430–461). A gate is PASSED only with evidence;
 if unavailable (hardware/credentials), record BLOCKED and keep last-known-good
 state — never declare a blocked phase complete. Scope/gate changes need an ADR.
-Status labels per `AGENTS.md`/`PROGRESS.md`; Phase 0 is in progress, every
-later phase is PLANNED. Per-phase detail and gates live in the spec; this file
+Status labels per `AGENTS.md`/`PROGRESS.md`; Phase 0 core slice VERIFIED,
+Phase 1 IN PROGRESS, later phases PLANNED. Per-phase detail and gates live in the spec; this file
 is the index, not a replacement.
 
 | Phase | Deliverable | Required gate (evidence) | Status 2026-12-11 |
 |---|---|---|---|
-| 0 — Foundation | Repo audit, Rust workspace/CI/docs, handles/math/time, basic job scheduling, archetype ECS, reflection/command contracts — in slices | fmt/clippy/tests; stale-handle and conflict tests; 100k ECS benchmark on known hardware; scoped allocation test | **IN PROGRESS** — workspace + 3 Tier-0/1 slices (dabi_core handles, dabi_math, dabi_ecs + bench) being implemented by delegated agents; integration + full gate pending (`PROGRESS.md`) |
-| 1 — First interactive vertical slice | Platform/windowing, wgpu capability detection, render-graph seed, working 3D viewport, transform/camera, real GLB import, minimal save/load, headless render | Rendered imported mesh; resize; shader-error fallback; deterministic scene reload; golden image; adapter documented | PLANNED |
+| 0 — Foundation | Repo audit, Rust workspace/CI/docs, handles/math/time, basic job scheduling, archetype ECS, reflection/command contracts — in slices | fmt/clippy/tests; stale-handle and conflict tests; 100k ECS benchmark on known hardware; scoped allocation test | **VERIFIED core slice** (2026-12-11) — dabi_core/dabi_math/dabi_ecs + bench gate passed (`PROGRESS.md`); job scheduler/reflection/command contracts remain PLANNED slices of Phase 0 |
+| 1 — First interactive vertical slice | Platform/windowing, wgpu capability detection, render-graph seed, working 3D viewport, transform/camera, real GLB import, minimal save/load, headless render | Rendered imported mesh; resize; shader-error fallback; deterministic scene reload; golden image; adapter documented | **IN PROGRESS** (2026-12-11) — landed+verified: `dabi_platform` headless probe (RTX 3070/Vulkan, windowed clear compiles UNVERIFIED runtime), `dabi_asset_types`+`dabi_import` GLB parser, `dabi_render_graph` CPU seed. Remaining gate: rendered mesh viewport, headless render + golden image, minimal save/load, shader fallback |
 | 2 — Universal assets and scenes | GLB/glTF, FBX, OBJ, UUID/cache, hierarchy/prefabs, import diagnostics, Asset Lab, texture cook (formats gated individually) | Real textured FBX + GLB + OBJ; animated rig; stable reimport; malformed-fixture rejection; saved/reopened scene | PLANNED |
 | 3 — Editor MVP | Docking, 2D/3D viewport, selection/gizmos, hierarchy/Inspector/browser, console, transactions, autosave, isolated PIE | User workflow build/edit/import/undo/redo/save/play through real UI; cold-start measurement | PLANNED |
 | 4 — Gameplay | 2D/3D physics, input, Luau, animation, audio, plugin contracts and sandbox | Playable third-person demo: collisions, animation, spatial audio, script reload, sandbox rejection | PLANNED |

@@ -9,7 +9,8 @@ Spec: `Dabi_Engine_MASTER_PROMPT_V2.md`. Policy: `AGENTS.md`.
 - VERIFIED: Linux x86_64 (Arch, kernel 7.3.6), 16 cores, 15 GiB RAM, Wayland (`DISPLAY=:0`), Vulkan 1.4.363 present (`vulkaninfo`).
 - VERIFIED: `rustc/cargo 1.100.1` stable, edition 2024 compiles (probe in `/tmp/opencode/probe`).
 - VERIFIED: network + crates.io reachable. Versions checked via crates.io API 2026-12-11:
-  glam 0.34.3, serde 1.0.230 (verified, NOT yet pinned — no consumer; see ADR-0001), thiserror 2.0.21, criterion 0.8.2.
+  glam 0.34.3, serde 1.0.230 (pinned in Phase 1 — consumers exist), thiserror 2.0.21, criterion 0.8.2.
+- VERIFIED (Phase 1 addendum 2026-12-11): wgpu 31.0.1, winit 0.30.13, serde_json 1.0.157, pollster 1.0.3 pinned; bytemuck 1.25.2 verified but unpinned (no consumer yet). GPU: NVIDIA RTX 3070 Laptop (driver 620.73.04, Vulkan) + AMD iGPU (GL/Mesa) enumerated by `gpu_probe --headless`.
 - Git 2.56.1 present. No Android SDK/NDK, no macOS/iOS tooling on this Linux host (expected; later phases BLOCKED per target until SDKs exist).
 
 ## Phase 0 — Foundation (VERIFIED core slice, 2026-12-11)
@@ -39,8 +40,23 @@ Built by 4 parallel agents with disjoint ownership, integrated and re-verified b
 2. Custom ECS correctness at scale — mitigated by migration/stale/tick tests; ADR-0002 fallback triggers (hecs/Bevy ECS) defined.
 3. Scope explosion — mitigated by vertical slices + honest labels.
 
+## Phase 1 — First interactive vertical slice (IN PROGRESS, 2026-12-11)
+
+| Item | Status | Evidence |
+|---|---|---|
+| `dabi_platform` headless adapter/device probe (wgpu 31) | VERIFIED | lead re-run: RTX 3070 Laptop DiscreteGpu/Vulkan + AMD GL enumerated, device ready, exit 0 |
+| `dabi_platform` windowed clear window (winit 0.30) | IMPLEMENTED-UNVERIFIED | compiles + clippy clean; deliberately not launched on user desktop; resize/Esc untested at runtime |
+| `dabi_asset_types` canonical scene types | VERIFIED | 8 unit tests |
+| `dabi_import` GLB parser (bounds-checked, required-ext reject) | VERIFIED (scoped) | 24 tests (4 unit + 20 integration, synthetic real-GLB); no textures/skins/animation yet (diagnostics) |
+| `dabi_render_graph` CPU seed (topo-order + hazard validation) | VERIFIED (seed) | 29 tests; no GPU execution yet by design |
+| ADR-0003 + wgpu capability research | VERIFIED (delivered) | runtime claims marked pending probe at writing; probe now landed above |
+| Workspace gate (120 tests total) | VERIFIED | fmt/clippy -D warnings/test/check --locked all pass (lead run) |
+
+Remaining Phase 1 gate: rendered imported mesh in viewport (Tier 3 `dabi_render`
+consuming platform+asset_types+render_graph), headless offscreen render +
+golden image, minimal scene save/load, shader-error fallback, resize runtime test.
+
 ## Next action
 
-Phase 1 first slice: `dabi_platform` (winit window) + wgpu capability probe on this
-host's Vulkan adapter, then a real GLB import into a viewport with headless render
-test. Before that: initial git commit (pending user authorization).
+Phase 1 render slice: offscreen triangle → imported GLB mesh render with readback
+(headless golden test on RTX 3070/Vulkan), then windowed viewport drawing the mesh.
