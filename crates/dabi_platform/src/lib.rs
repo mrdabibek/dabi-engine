@@ -683,6 +683,29 @@ where
 {
     let event_loop =
         EventLoop::new().map_err(|error| PlatformError::WindowFailed(error.to_string()))?;
+    run_windowed_on_loop(event_loop, title, draw, events, exit_flag)
+}
+
+/// Run [`run_windowed_full`] semantics on a caller-supplied `winit`
+/// event loop instead of creating one.
+///
+/// Desktop callers use [`run_windowed_full`], which builds the loop
+/// itself. The Android entry point cannot: on Android the loop must be
+/// built from the `AndroidApp` handed to `android_main` (see
+/// [`run_windowed_full_android`]), so this extraction is the shared
+/// tail both paths funnel through — stashed platform error wins over
+/// the raw `run_app` error, identical to the pre-refactor behaviour.
+fn run_windowed_on_loop<F, E>(
+    event_loop: EventLoop<()>,
+    title: &str,
+    draw: F,
+    events: E,
+    exit_flag: &Cell<bool>,
+) -> Result<(), PlatformError>
+where
+    F: FnMut(&DrawContext) -> Result<(), PlatformError>,
+    E: FnMut(&WindowEvent, &Window),
+{
     let mut app = WindowedApp::new(title, draw, events, exit_flag);
     match event_loop.run_app(&mut app) {
         Ok(()) => {}
@@ -697,6 +720,36 @@ where
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+/// Run the windowed loop on Android from the `AndroidApp` delivered to
+/// `android_main`.
+///
+/// This is [`run_windowed_full`] with the event loop sourced from
+/// `app` via winit's `EventLoopBuilderExtAndroid::with_android_app`
+/// (winit 0.30.13 `src/platform/android.rs`) instead of
+/// `EventLoop::new()`, which cannot work on Android (no `AndroidApp`
+/// is associated). Draw/event/exit semantics are identical — same
+/// [`WindowedApp`] handler, same error precedence — because both
+/// paths funnel through `run_windowed_on_loop`.
+#[cfg(target_os = "android")]
+pub fn run_windowed_full_android<F, E>(
+    app: winit::platform::android::activity::AndroidApp,
+    title: &str,
+    draw: F,
+    events: E,
+    exit_flag: &Cell<bool>,
+) -> Result<(), PlatformError>
+where
+    F: FnMut(&DrawContext) -> Result<(), PlatformError>,
+    E: FnMut(&WindowEvent, &Window),
+{
+    use winit::platform::android::EventLoopBuilderExtAndroid;
+    let event_loop = EventLoop::builder()
+        .with_android_app(app)
+        .build()
+        .map_err(|error| PlatformError::WindowFailed(error.to_string()))?;
+    run_windowed_on_loop(event_loop, title, draw, events, exit_flag)
 }
 
 /// Run a clear-only window titled `title`.

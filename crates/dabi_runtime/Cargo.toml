@@ -7,8 +7,31 @@ rust-version.workspace = true
 description = "Dabi runtime player (Tier 6 app): scene playback loop"
 publish = false
 
-[lints]
-workspace = true
+# Workspace lints spelled out (Cargo rejects mixing
+# `workspace = true` with overrides): identical to the workspace
+# table except `unsafe_code = "deny"` instead of `"forbid"`. The
+# Android `android_main` entry needs `#[unsafe(no_mangle)]` under
+# an item-level `allow`, which command-line `forbid` rejects
+# outright (E0453). `deny` still errors on any other unsafe
+# construct; see the SAFETY note and crate-root comment in
+# src/lib.rs. Re-sync this table when the workspace table changes.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+
+# `rlib` keeps the desktop binary/tests importing this crate as
+# `dabi_runtime`; `cdylib` gives Android its `libdabi_runtime.so`
+# (the name is referenced by the APK manifest's
+# `android.app.lib_name` meta-data instead of hard-coding winit's
+# suggested `main`, which would rename the crate for every desktop
+# consumer). See docs/research/android-apk-slice.md.
+[lib]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 dabi_platform = { path = "../dabi_platform" }

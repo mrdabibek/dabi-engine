@@ -25,6 +25,11 @@ dabi_asset_types = { path = "../dabi_asset_types" }
 # math extracted from this crate's lib (editor viewport consumes it).
 dabi_anim = { path = "../dabi_anim" }
 dabi_math = { path = "../dabi_math" }
+# Tier 6 -> Tier 1 (`dabi_ecs`) + Tier 3 (`dabi_physics`): isolated PIE
+# physics play builds a cloned ECS+physics runtime world (see the PIE
+# section in `src/lib.rs`).
+dabi_ecs = { path = "../dabi_ecs" }
+dabi_physics = { path = "../dabi_physics" }
 dabi_input = { path = "../dabi_input", features = ["winit"] }
 wgpu.workspace = true
 winit.workspace = true

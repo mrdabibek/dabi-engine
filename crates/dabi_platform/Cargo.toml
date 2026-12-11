@@ -14,3 +14,10 @@ thiserror.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 pollster.workspace = true
+
+# Android needs an activity backend or android-activity fails to compile
+# (winit 0.30.13 Cargo.toml: `android-native-activity` forwards to
+# `android-activity/native-activity`). Target-scoped so desktop builds
+# never enable it; feature unification applies it only for android.
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { workspace = true, features = ["android-native-activity"] }

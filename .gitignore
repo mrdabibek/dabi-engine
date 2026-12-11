@@ -1,4 +1,6 @@
 /target
+/target-android/
+/dist/
 *.rs.bk
 .dabi-cache/
 *.dabipak

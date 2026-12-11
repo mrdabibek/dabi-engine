@@ -34,13 +34,33 @@
 //! camera the editor viewport uses. Morph-weight evaluation is not
 //! applied (`dabi_anim` samples weights but pose application skips
 //! them). Only the first mesh and first skin are drawn. The windowed
-//! path in `main.rs` is IMPLEMENTED-UNVERIFIED: it compiles and
-//! shares the headless-verified pieces, but no GUI window was
-//! launched during development/testing.
+//! path is IMPLEMENTED-UNVERIFIED on desktop: it compiles and shares
+//! the headless-verified pieces, but no GUI window was launched
+//! during development/testing.
+//!
+//! Android entry (Phase 6 slice, `cfg(target_os = "android")` only):
+//! the crate also builds as a `cdylib` (`libdabi_runtime.so`, see
+//! `Cargo.toml`) exporting `android_main`, which loads the embedded
+//! boot-smoke scene ([`embedded_demo_scene`]: the repo's
+//! `fixtures/glb/Box.glb` compiled in via `include_bytes!` — a
+//! clearly-labelled smoke scene, since v1 packages no assets into
+//! the APK) and runs the *same* draw/events closures through
+//! `dabi_platform::run_windowed_full_android`, with auto-orbit on
+//! (no keyboard on device) so the cube visibly rotates. Evidence and
+//! limits: `docs/research/android-apk-slice.md`.
 
-#![forbid(unsafe_code)]
+// `deny`, not the usual `forbid`: the Android `android_main` entry
+// below must use `#[unsafe(no_mangle)]` (edition 2024), which
+// `forbid` rejects even under an item-level `allow`. `deny` keeps
+// every other unsafe construct an error; the single item-level
+// allowance is documented at the entry point. No other unsafe code
+// exists in this crate.
+#![deny(unsafe_code)]
 
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Instant;
 
 use dabi_anim::{
     clip_duration, find_mesh_node, node_local_matrix, posed_local_matrices, skin_matrices,
@@ -152,9 +172,7 @@ pub fn load_scene_any(path: &Path) -> Result<LoadedRuntimeScene, String> {
     if extension.eq_ignore_ascii_case("glb") {
         let bytes =
             std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
-        let outcome = dabi_import::import_glb(&bytes)
-            .map_err(|error| format!("import {}: {error}", path.display()))?;
-        loaded_from_canonical(outcome.scene, path.to_path_buf())
+        load_scene_from_glb_bytes(&bytes, &path.display().to_string())
     } else if extension.eq_ignore_ascii_case("dabiscene") {
         let scene = dabi_scene::load_scene(path)
             .map_err(|error| format!("load {}: {error}", path.display()))?;
@@ -169,6 +187,281 @@ pub fn load_scene_any(path: &Path) -> Result<LoadedRuntimeScene, String> {
             "unsupported scene file extension: {shown} for {}",
             path.display()
         ))
+    }
+}
+
+/// Load a runtime scene from in-memory GLB `bytes`, tagging the
+/// result with `source_hint` as its `source_path` (no filesystem
+/// access).
+///
+/// This is the `.glb` branch of [`load_scene_any`] factored out so
+/// embedded content can use identical semantics — mesh index 0,
+/// material-derived base color, `"no meshes"` on a mesh-less scene —
+/// without a file on disk. The Android boot-smoke entry embeds the
+/// demo GLB bytes this way ([`embedded_demo_scene`]).
+///
+/// Errors are strings: `import <source_hint>: …` for GLB import
+/// failures, exactly `"no meshes"` when the scene has no mesh.
+pub fn load_scene_from_glb_bytes(
+    bytes: &[u8],
+    source_hint: &str,
+) -> Result<LoadedRuntimeScene, String> {
+    let outcome =
+        dabi_import::import_glb(bytes).map_err(|error| format!("import {source_hint}: {error}"))?;
+    loaded_from_canonical(outcome.scene, PathBuf::from(source_hint))
+}
+
+/// Width/height aspect for the runtime MVP, guarding zero
+/// dimensions (the platform never draws zero-sized frames, but the
+/// fit must never divide by zero).
+// Pixel counts are far below 2^24, so the `f32` casts are exact here.
+#[allow(clippy::cast_precision_loss)]
+fn aspect_ratio(width: u32, height: u32) -> f32 {
+    width.max(1) as f32 / height.max(1) as f32
+}
+
+/// Maximum playback step per presented frame, in seconds (the
+/// windowed player's documented v1 clamp: a long stall must not
+/// fast-forward the clip across the loop in one frame).
+const MAX_FRAME_DT: f32 = 0.1;
+
+/// Auto-orbit yaw rate for the Android entry (radians/second). There
+/// is no keyboard on device, so the embedded demo slowly rotates
+/// instead of sitting static; desktop keeps `auto_orbit = false`.
+const AUTO_ORBIT_YAW_PER_SEC: f32 = 0.5;
+
+/// Advance `orbit.yaw` by [`AUTO_ORBIT_YAW_PER_SEC`] * `dt` through
+/// [`apply_drag`] (which wraps yaw into `[-π, π)`). Non-finite or
+/// negative `dt` is a no-op (same guard shape as playback advance).
+fn auto_orbit_advance(orbit: &mut OrbitState, dt: f32) {
+    if !dt.is_finite() || dt < 0.0 {
+        return;
+    }
+    // apply_drag turns drag pixels into 0.01 rad each.
+    apply_drag(orbit, dt * AUTO_ORBIT_YAW_PER_SEC / 0.01, 0.0);
+}
+
+/// Mutable windowed-player state shared by the draw and events
+/// closures (`Rc<RefCell<…>>`, single-threaded winit loop): the
+/// events closure feeds `input`, the draw closure consumes it.
+struct RuntimeInner {
+    loaded: LoadedRuntimeScene,
+    playback: PlaybackState,
+    orbit: OrbitState,
+    input: InputState,
+    /// Timestamp of the previous presented frame, for the playback
+    /// `dt` (clamped to [`MAX_FRAME_DT`] per frame).
+    last_instant: Instant,
+}
+
+/// Boxed platform draw callback (one hosted draw per
+/// `run_windowed_full*` invocation), and events callback.
+type BoxedDraw =
+    Box<dyn FnMut(&dabi_platform::DrawContext) -> Result<(), dabi_platform::PlatformError>>;
+type BoxedEvents = Box<dyn FnMut(&winit::event::WindowEvent, &winit::window::Window)>;
+
+/// Build the windowed player's draw/events callback pair plus its
+/// exit flag (moved here from the desktop binary's `main.rs` so the
+/// Android entry runs byte-identical closures; only the runner that
+/// hosts them differs).
+///
+/// Per presented frame, in order: compute `dt` (clamped), advance
+/// playback FIRST (this frame shows the new pose — no lag), auto-
+/// orbit when enabled, consume one frame of keyboard input, compute
+/// the posed/skinned MVP at the surface aspect, draw (skinned when
+/// skin matrices exist), submit, busy-repaint while playing or
+/// auto-orbiting, and close the input frame at the END of the draw
+/// so edges fed between draws fire exactly once. The events closure
+/// feeds translated keyboard events into `input` and requests a
+/// redraw so consumed input presents promptly.
+fn player_callbacks(
+    loaded: LoadedRuntimeScene,
+    clip_index: usize,
+    auto_orbit: bool,
+) -> (Rc<Cell<bool>>, BoxedDraw, BoxedEvents) {
+    // Clamped to the clip range at every use site; an out-of-range
+    // clip index therefore selects the last clip, not an error.
+    let shared = Rc::new(RefCell::new(RuntimeInner {
+        loaded,
+        playback: PlaybackState {
+            clip_index,
+            ..PlaybackState::default()
+        },
+        orbit: OrbitState::default(),
+        input: InputState::new(default_runtime_map()),
+        last_instant: Instant::now(),
+    }));
+    let exit_flag = Rc::new(Cell::new(false));
+    let draw_shared = Rc::clone(&shared);
+    let events_shared = Rc::clone(&shared);
+
+    let draw: BoxedDraw = Box::new(
+        move |ctx: &dabi_platform::DrawContext| -> Result<(), dabi_platform::PlatformError> {
+            let mut inner = draw_shared.borrow_mut();
+            // Disjoint field split so playback/orbit/input can be
+            // borrowed independently below.
+            let RuntimeInner {
+                loaded,
+                playback,
+                orbit,
+                input,
+                last_instant,
+            } = &mut *inner;
+            let dt = last_instant.elapsed().as_secs_f32().min(MAX_FRAME_DT);
+            *last_instant = Instant::now();
+            playback.advance(&loaded.scene, dt);
+            if auto_orbit {
+                auto_orbit_advance(orbit, dt);
+            }
+            apply_runtime_input(playback, orbit, input);
+            let aspect = aspect_ratio(ctx.width, ctx.height);
+            let (mvp, skin) = runtime_mvp(&loaded.scene, loaded, playback, orbit, aspect);
+            let Some(mesh) = loaded.mesh() else {
+                input.begin_frame();
+                return Err(dabi_platform::PlatformError::SurfaceCreateFailed(
+                    "runtime scene mesh missing".to_owned(),
+                ));
+            };
+            let base_color = loaded.base_color;
+            let mut encoder = ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("dabi_runtime encoder"),
+                });
+            let draw_result = match &skin {
+                Some(joint_matrices) => dabi_render::draw_mesh_skinned(
+                    ctx.device,
+                    ctx.queue,
+                    &mut encoder,
+                    ctx.view,
+                    ctx.format,
+                    mesh,
+                    mvp,
+                    base_color,
+                    joint_matrices,
+                ),
+                None => dabi_render::draw_mesh(
+                    ctx.device,
+                    ctx.queue,
+                    &mut encoder,
+                    ctx.view,
+                    ctx.format,
+                    mesh,
+                    mvp,
+                    base_color,
+                ),
+            };
+            draw_result.map_err(|error| {
+                dabi_platform::PlatformError::SurfaceCreateFailed(format!("runtime draw: {error}"))
+            })?;
+            ctx.queue.submit(std::iter::once(encoder.finish()));
+            let busy_repaint = playback.playing || auto_orbit;
+            // Close the input frame at the END of the draw: the edges
+            // consumed above fire exactly once per press.
+            input.begin_frame();
+            if busy_repaint {
+                ctx.window.request_redraw();
+            }
+            Ok(())
+        },
+    );
+
+    let events: BoxedEvents = Box::new(
+        move |event: &winit::event::WindowEvent, window: &winit::window::Window| {
+            if let Some(input_event) = dabi_input::translate::translate_window_event(event) {
+                events_shared.borrow_mut().input.feed(input_event);
+                window.request_redraw();
+            }
+        },
+    );
+
+    (exit_flag, draw, events)
+}
+
+/// Run the windowed player for an already-loaded scene on desktop
+/// (keyboard orbit, no auto-orbit) — the loop the `dabi_runtime`
+/// binary delegates to after argument parsing and scene loading.
+///
+/// Errors are strings: `window: …` wraps the platform error.
+pub fn run_windowed_loaded_scene(
+    loaded: LoadedRuntimeScene,
+    title: &str,
+    clip_index: usize,
+) -> Result<(), String> {
+    let (exit_flag, draw, events) = player_callbacks(loaded, clip_index, false);
+    dabi_platform::run_windowed_full(title, draw, events, &exit_flag)
+        .map_err(|error| format!("window: {error}"))
+}
+
+/// The embedded Android boot-smoke scene: the repo's
+/// `fixtures/glb/Box.glb` compiled into the cdylib and parsed with
+/// the same importer as a file load. Clearly a placeholder for
+/// "APK boots and renders", not shipped game content — v1 packages
+/// no assets into the APK (see `docs/research/android-apk-slice.md`).
+#[cfg(target_os = "android")]
+pub fn embedded_demo_scene() -> Result<LoadedRuntimeScene, String> {
+    load_scene_from_glb_bytes(
+        include_bytes!("../../../fixtures/glb/Box.glb"),
+        "embedded:Box.glb",
+    )
+}
+
+/// Run the player on Android: same callbacks as
+/// [`run_windowed_loaded_scene`] (plus auto-orbit), hosted on the
+/// event loop built from `app` by
+/// `dabi_platform::run_windowed_full_android`.
+#[cfg(target_os = "android")]
+pub fn run_android_loaded_scene(
+    app: winit::platform::android::activity::AndroidApp,
+    loaded: LoadedRuntimeScene,
+    title: &str,
+    clip_index: usize,
+) -> Result<(), String> {
+    let (exit_flag, draw, events) = player_callbacks(loaded, clip_index, true);
+    dabi_platform::run_windowed_full_android(app, title, draw, events, &exit_flag)
+        .map_err(|error| format!("window: {error}"))
+}
+
+/// Android entry point invoked by the `android-activity`
+/// NativeActivity glue (winit 0.30.13 `android-native-activity`
+/// backend) on its dedicated `android_main` thread. Loads the
+/// embedded demo scene and runs the player until the activity is
+/// destroyed; a load/run failure is reported on stderr (best-effort
+/// on Android — stdout/stderr are not generally routed to logcat for
+/// NativeActivity apps) and `android_main` then returns.
+#[cfg(target_os = "android")]
+// SAFETY: exporting the `android_main` symbol is the contract with
+// the android-activity glue linked into this cdylib — it looks the
+// symbol up by name to enter the Rust entry point (winit 0.30.13
+// `src/platform/android.rs`). The function itself is safe Rust
+// (takes the glue-owned `AndroidApp` by value, no raw pointers);
+// the only unsafety accepted is the duplicate-symbol linker risk
+// the `unsafe(no_mangle)` lint names, mitigated by this cdylib
+// being the sole `android_main` provider in the APK. Narrow
+// `allow` on this item only; the crate stays `deny(unsafe_code)`
+// everywhere else (see the crate-root note on forbid vs deny).
+#[allow(unsafe_code)]
+// The glue defines this exact signature; `AndroidApp` is not an
+// FFI-safe layout type, hence the narrow ctypes allowance.
+#[allow(improper_ctypes_definitions)]
+#[unsafe(no_mangle)]
+pub extern "C" fn android_main(app: winit::platform::android::activity::AndroidApp) {
+    match embedded_demo_scene() {
+        Ok(loaded) => {
+            eprintln!(
+                "dabi_runtime: android_main embedded demo (meshes={}, source={})",
+                loaded.scene.meshes.len(),
+                loaded.source_path.display()
+            );
+            if let Err(error) =
+                run_android_loaded_scene(app, loaded, "Dabi Runtime (embedded Box demo)", 0)
+            {
+                eprintln!("dabi_runtime: android player exited with error: {error}");
+            }
+        }
+        Err(error) => {
+            eprintln!("dabi_runtime: android embedded demo load failed: {error}");
+        }
     }
 }
 
@@ -723,6 +1016,55 @@ mod tests {
             error.contains("__missing_for_test__.glb"),
             "error should name the path: {error}"
         );
+    }
+
+    #[test]
+    fn load_scene_from_glb_bytes_loads_embedded_box() {
+        // The exact bytes the Android entry embeds via include_bytes!.
+        let bytes = include_bytes!("../../../fixtures/glb/Box.glb");
+        let loaded =
+            load_scene_from_glb_bytes(bytes, "embedded:Box.glb").expect("embedded Box must load");
+        assert_eq!(loaded.source_path, PathBuf::from("embedded:Box.glb"));
+        assert_eq!(loaded.mesh_index, 0);
+        assert_eq!(loaded.scene.meshes.len(), 1);
+        let expected = [0.8f32, 0.0, 0.0, 1.0];
+        for (actual, want) in loaded.base_color.iter().zip(expected) {
+            assert!(
+                (actual - want).abs() < 1e-6,
+                "base_color {:?} vs {expected:?}",
+                loaded.base_color
+            );
+        }
+        let error =
+            load_scene_from_glb_bytes(&[], "embedded:empty.glb").expect_err("empty bytes must Err");
+        assert!(
+            error.contains("import embedded:empty.glb:"),
+            "error: {error}"
+        );
+    }
+
+    #[test]
+    fn aspect_ratio_guards_zero() {
+        assert!((aspect_ratio(800, 600) - 4.0 / 3.0).abs() < 1e-6);
+        assert!((aspect_ratio(0, 600) - 1.0 / 600.0).abs() < 1e-9);
+        assert!((aspect_ratio(800, 0) - 800.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn auto_orbit_advances_yaw_and_rejects_bad_dt() {
+        let mut orbit = OrbitState::default();
+        // 2 s at 0.5 rad/s = +1.0 rad (via the 0.01 rad/px drag scale).
+        auto_orbit_advance(&mut orbit, 2.0);
+        assert_f32_near(
+            orbit.yaw,
+            DEFAULT_YAW + 1.0,
+            1e-5,
+            "yaw after 2s auto-orbit",
+        );
+        let yaw = orbit.yaw;
+        auto_orbit_advance(&mut orbit, f32::NAN);
+        auto_orbit_advance(&mut orbit, -1.0);
+        assert_f32_near(orbit.yaw, yaw, 1e-6, "bad dt leaves yaw");
     }
 
     #[test]

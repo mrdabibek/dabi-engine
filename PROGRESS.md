@@ -147,7 +147,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 
 | `dabi_runtime` desktop loop (posed+skinned playback player) | VERIFIED (headless) | lead smoke Fox identical to editor (5300/5201 cross-validated); windowed IMPLEMENTED-UNVERIFIED |
 
-Workspace gate: 619 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Editor PIE physics play (isolated, discard-on-stop) | VERIFIED (headless) | Box settle y=-6.9e-5 measured; KNOWN deviation: skinned PIE normalization cancels rigid delta (bind-pose joints) — fix queued |
+| Android APK (runtime cdylib, NativeActivity) | VERIFIED (emulator) | both ABIs signed/installed/launched on x86_64 AVD (-gpu host): rotating Box screencap diff 637,015 px/5s; arm64 via translation; swiftshader_indirect BLOCKED (host segfault on WGSL SPIR-V) |
+
+Workspace gate: 631 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -156,8 +159,7 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Android APK slice (runtime cdylib + native-activity + manual aapt2/apksigner
-debug APK, emulator install/run attempt) and editor PIE physics play
-(isolated Play/Stop world, discarded on stop) — parallel. GPU ASTC upload
-remains blocked (no ARM device; x86_64 AVD only). Windowed runtime still
-needs user-desktop confirmation.
+Editor undo journal (translation edits + scene replace, Undo/Redo UI) and
+2D sprite renderer in `dabi_render` (textured quads + texture upload) —
+parallel. GPU ASTC upload remains blocked (no ARM device; emulator
+translation only). Windowed runtime still needs user-desktop confirmation.

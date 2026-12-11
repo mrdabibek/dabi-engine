@@ -10,7 +10,17 @@
 //!   drag-to-orbit plus WASD/arrow keyboard orbit with `R` reset
 //!   via `dabi_input` translation; re-rendered only when the orbit
 //!   angles, the loaded model, or the mesh node's world transform
-//!   change).
+//!   change). The Viewport tab's "Play (PIE physics)" / "Stop"
+//!   toggle runs an isolated PIE physics session in an ECS+physics
+//!   clone owned here (`EditorInner::pie`): Play builds it from the
+//!   loaded scene, Stop drops it discarding all PIE edits (the
+//!   canonical scene is never touched — spec §5). Frame order:
+//!   `handle_pie_requests` (applies the previous frame UI pass's
+//!   Play/Stop flags) → PIE step (dt from the previous frame's
+//!   `Instant`, clamped at 0.25 s inside `step_pie`) → viewport
+//!   texture refresh (PIE MVP while active) → UI pass, so start/
+//!   stop transitions land one frame after the click, like
+//!   transport edits.
 //!   The Assets tab starts in that model's parent directory
 //!   (`fixtures/glb` for the default), refreshed
 //!   once at startup; clicking an entry loads that `.glb` or
@@ -185,6 +195,27 @@ struct EditorInner {
     /// stays equal and no churn occurs. Set together with the other
     /// snapshots on attempt.
     viewport_last_playback: Option<(bool, u32, usize)>,
+    /// Isolated PIE physics world (see `dabi_editor::PieWorld`),
+    /// owned **here**, outside `editor` state:
+    /// `dabi_physics::PhysicsWorld` is not `Clone` while
+    /// `EditorState` derives `Clone`. Built from the loaded scene
+    /// by the Viewport tab's Play and dropped by Stop (discarding
+    /// all PIE edits; the canonical scene is untouched) via
+    /// `dabi_editor::handle_pie_requests` at the next frame start.
+    pie: Option<dabi_editor::PieWorld>,
+    /// `Instant` of the previous `draw_frame`, for the PIE step's
+    /// frame dt (clamped inside `step_pie`). Updated every frame
+    /// while the window lives, PIE or not, so the first PIE dt
+    /// after Play is a normal frame dt rather than a session gap.
+    last_instant: Option<std::time::Instant>,
+    /// `pie_mesh_world` column bits at the last viewport render
+    /// attempt (`Some` only while PIE was active;
+    /// `None` = PIE inactive at that attempt, also the initial
+    /// value). While PIE runs the simulated transform changes
+    /// almost every frame, so this snapshot is what re-renders the
+    /// viewport texture during playback; a settled (sleeping)
+    /// body stops changing it and the texture goes idle again.
+    viewport_last_pie_world: Option<[u32; 16]>,
 }
 
 /// Snapshot of what the viewport draw depends on besides orbit and
@@ -242,6 +273,9 @@ impl EditorInner {
             viewport_last_translation: None,
             viewport_last_world: None,
             viewport_last_playback: None,
+            pie: None,
+            last_instant: None,
+            viewport_last_pie_world: None,
         }
     }
 
@@ -255,17 +289,20 @@ impl EditorInner {
     }
 
     /// Re-render the viewport texture iff the orbit angles, **the
-    /// loaded model**, **the mesh node's transform**, or the
-    /// **animation playback snapshot** changed since the last
-    /// attempt: bits comparisons on `yaw`/`pitch`,
-    /// `EditorState::model_generation`, the mesh node's local
-    /// translation/world-matrix snapshots (the latter also catches
-    /// ancestor edits), and `(playing, time bits, clip_index)` — the
-    /// latter changes every frame while playing (time advances in
-    /// the UI pass) and on slider scrubs, and is stable while paused,
-    /// so an idle paused viewport does not churn. An Inspector
-    /// translation edit made during one frame's UI pass therefore
-    /// re-renders here on the next frame.
+    /// loaded model**, **the mesh node's transform**, the
+    /// **animation playback snapshot**, or the **PIE world
+    /// snapshot** changed since the last attempt: bits comparisons
+    /// on `yaw`/`pitch`, `EditorState::model_generation`, the mesh
+    /// node's local translation/world-matrix snapshots (the latter
+    /// also catches ancestor edits), `(playing, time bits,
+    /// clip_index)` — the latter changes every frame while playing
+    /// (time advances in the UI pass) and on slider scrubs, and is
+    /// stable while paused, so an idle paused viewport does not
+    /// churn — and the PIE mesh-world column bits (`Some` while a
+    /// PIE session is active, `None` otherwise), which change
+    /// while the simulated mesh moves and stabilize once it sleeps.
+    /// An Inspector translation edit made during one frame's UI
+    /// pass therefore re-renders here on the next frame.
     ///
     /// On change: free the old egui texture id
     /// (`Renderer::free_texture`), render a fresh 640x480 texture via
@@ -274,8 +311,12 @@ impl EditorInner {
     /// mesh is skinned and the scene has skins) at `dabi_editor::viewport_mvp_posed`
     /// (mesh node's posed world matrix from the active clip/time
     /// snapshot taken here at frame start — pre-UI advance, so the
-    /// texture lags the UI transport by one frame), and register it
-    /// with `register_native_texture(device, view, FilterMode::Linear)`
+    /// texture lags the UI transport by one frame). While PIE is
+    /// active the mesh-node world in that MVP (and the skin
+    /// normalization situation) is replaced by the PIE world's via
+    /// `dabi_editor::pie_viewport_mvp`, using the same clip/time
+    /// snapshot. Register the result with
+    /// `register_native_texture(device, view, FilterMode::Linear)`
     /// (egui-wgpu 0.38, `renderer.rs:870`). Per-change cost: texture
     /// creation + a submitted mesh draw (pipeline + buffers recreated
     /// inside `draw_mesh`, no cache in this slice) + sampler/bind-group
@@ -285,7 +326,10 @@ impl EditorInner {
     /// stderr; no retry until the orbit, generation, or transform
     /// snapshot changes again.
     // 640/480 are exact in f32 (far below 2^24).
-    #[allow(clippy::cast_precision_loss)]
+    // Long on purpose: snapshot gate + PIE/posed/skinned render
+    // branching read top-to-bottom in one place (same precedent as
+    // `run_headless_smoke`'s allow in the lib).
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
     fn refresh_viewport_texture(&mut self, device: &wgpu::Device) {
         let bits = (self.editor.yaw.to_bits(), self.editor.pitch.to_bits());
         let generation = self.editor.model_generation;
@@ -306,10 +350,23 @@ impl EditorInner {
             }
             _ => false,
         };
+        // PIE snapshot: the simulated mesh world while a session is
+        // active (see the field docs). `None` compares equal to
+        // `None`, so idle non-PIE frames never churn through it.
+        let pie_world = match (&self.pie, self.editor.pie_active) {
+            (Some(pie), true) => Some(
+                dabi_editor::pie_mesh_world(pie)
+                    .to_cols_array()
+                    .map(f32::to_bits),
+            ),
+            _ => None,
+        };
+        let pie_unchanged = self.viewport_last_pie_world == pie_world;
         if self.viewport_last_bits == Some(bits)
             && self.viewport_last_generation == Some(generation)
             && self.viewport_last_playback == Some(playback)
             && transform_unchanged
+            && pie_unchanged
         {
             return;
         }
@@ -319,6 +376,7 @@ impl EditorInner {
         self.viewport_last_bits = Some(bits);
         self.viewport_last_generation = Some(generation);
         self.viewport_last_playback = Some(playback);
+        self.viewport_last_pie_world = pie_world;
         if let Some((translation, world_cols)) = snapshot {
             self.viewport_last_translation = Some(translation);
             self.viewport_last_world = Some(world_cols);
@@ -334,46 +392,83 @@ impl EditorInner {
             // pass): the posed texture therefore applies the clip/
             // time from the previous frame's UI advance (1-frame lag).
             let clip = dabi_editor::active_clip(&loaded.scene, &self.editor);
-            let mvp = dabi_editor::viewport_mvp_posed(
-                &loaded.scene,
-                loaded,
-                clip,
-                self.editor.playback.time,
-                self.editor.yaw,
-                self.editor.pitch,
-                VIEWPORT_WIDTH as f32 / VIEWPORT_HEIGHT as f32,
-            );
-            // Skinned meshes take the GPU-skinning path: joint
-            // matrices from the same pose locals/clip/time as the
-            // MVP above (mesh-node-space relative), uploaded per
-            // refresh — the playback snapshot in the refresh
-            // condition above already re-renders when the pose
-            // changes. Non-skinned meshes keep the plain path.
-            match dabi_editor::viewport_active_skin(&loaded.scene, mesh) {
-                Some(skin) => {
-                    let joint_matrices = dabi_editor::viewport_skin_matrices(
-                        &loaded.scene,
-                        loaded,
-                        skin,
-                        clip,
-                        self.editor.playback.time,
-                    );
-                    mesh_renderer.render_skinned_texture(
-                        mesh,
-                        &joint_matrices,
-                        mvp,
-                        loaded.base_color,
-                        VIEWPORT_WIDTH,
-                        VIEWPORT_HEIGHT,
-                    )
-                }
-                None => mesh_renderer.render_mesh_texture(
+            // PIE active: the mesh world comes from the simulated
+            // ECS entity instead of the scene hierarchy (PIE v1
+            // skinning uses static locals — see
+            // `dabi_editor::pie_viewport_mvp`). The PIE snapshot
+            // in the refresh condition above is what re-renders
+            // as the body moves.
+            let pie_render = match (&self.pie, self.editor.pie_active) {
+                (Some(pie), true) => Some(dabi_editor::pie_viewport_mvp(
+                    &loaded.scene,
+                    loaded,
+                    pie,
+                    self.editor.yaw,
+                    self.editor.pitch,
+                    VIEWPORT_WIDTH as f32 / VIEWPORT_HEIGHT as f32,
+                )),
+                _ => None,
+            };
+            match pie_render {
+                Some((mvp, Some(joint_matrices))) => mesh_renderer.render_skinned_texture(
+                    mesh,
+                    &joint_matrices,
+                    mvp,
+                    loaded.base_color,
+                    VIEWPORT_WIDTH,
+                    VIEWPORT_HEIGHT,
+                ),
+                Some((mvp, None)) => mesh_renderer.render_mesh_texture(
                     mesh,
                     mvp,
                     loaded.base_color,
                     VIEWPORT_WIDTH,
                     VIEWPORT_HEIGHT,
                 ),
+                None => {
+                    let mvp = dabi_editor::viewport_mvp_posed(
+                        &loaded.scene,
+                        loaded,
+                        clip,
+                        self.editor.playback.time,
+                        self.editor.yaw,
+                        self.editor.pitch,
+                        VIEWPORT_WIDTH as f32 / VIEWPORT_HEIGHT as f32,
+                    );
+                    // Skinned meshes take the GPU-skinning path:
+                    // joint matrices from the same pose locals/
+                    // clip/time as the MVP above (mesh-node-space
+                    // relative), uploaded per refresh — the playback
+                    // snapshot in the refresh condition above already
+                    // re-renders when the pose changes. Non-skinned
+                    // meshes keep the plain path.
+                    match dabi_editor::viewport_active_skin(&loaded.scene, mesh) {
+                        Some(skin) => {
+                            let joint_matrices = dabi_editor::viewport_skin_matrices(
+                                &loaded.scene,
+                                loaded,
+                                skin,
+                                clip,
+                                self.editor.playback.time,
+                            );
+                            mesh_renderer.render_skinned_texture(
+                                mesh,
+                                &joint_matrices,
+                                mvp,
+                                loaded.base_color,
+                                VIEWPORT_WIDTH,
+                                VIEWPORT_HEIGHT,
+                            )
+                        }
+                        None => mesh_renderer.render_mesh_texture(
+                            mesh,
+                            mvp,
+                            loaded.base_color,
+                            VIEWPORT_WIDTH,
+                            VIEWPORT_HEIGHT,
+                        ),
+                    }
+                }
             }
         };
         match rendered {
@@ -534,11 +629,46 @@ fn draw_frame(
     inner.ensure_egui_state(ctx.window);
     inner.ensure_renderer(ctx.device, ctx.format);
     inner.ensure_mesh_renderer(ctx.device, ctx.queue);
-    // Re-render the viewport texture iff the orbit, the loaded
-    // model, or the mesh node's transform changed since the last
-    // attempt (a drag, an Assets-tab load, or an Inspector
-    // translation edit in the previous frame's UI pass shows up
-    // here; busy repaint presents it on the next frame).
+    // 1) Apply the previous frame UI pass's PIE Play/Stop flags
+    // (the Viewport buttons only set flags on `editor`; the
+    // PieWorld lives in `inner.pie`, host-side). A start builds
+    // the cloned world from the current loaded scene; a stop
+    // drops it, discarding every PIE edit — the canonical scene
+    // was never touched.
+    {
+        // Disjoint field split (through the `RefMut` guard the
+        // fields must be destructured to borrow side by side).
+        let EditorInner {
+            editor,
+            pie,
+            loaded,
+            ..
+        } = &mut *inner;
+        dabi_editor::handle_pie_requests(editor, pie, loaded);
+    }
+    // 2) PIE physics step, before the viewport refresh below so
+    // this frame's texture already shows the stepped pose. dt
+    // comes from the previous frame's Instant (clamped to 0.25 s
+    // inside `step_pie`); `last_instant` resets every frame
+    // whether PIE is active or not. Play/Stop clicks in this
+    // frame's UI pass apply at the next frame's step 1
+    // (documented 1-frame transitions).
+    let pie_dt = inner
+        .last_instant
+        .map_or(0.0, |instant| instant.elapsed().as_secs_f32());
+    inner.last_instant = Some(std::time::Instant::now());
+    if inner.editor.pie_active
+        && let Some(pie) = inner.pie.as_mut()
+    {
+        dabi_editor::step_pie(pie, pie_dt);
+    }
+    // 3) Re-render the viewport texture iff the orbit, the
+    // loaded model, the mesh node's transform, or the PIE world
+    // changed since the last attempt (a drag, an Assets-tab load,
+    // an Inspector translation edit, or a moving PIE body in this
+    // frame's step shows up here; busy repaint presents it on
+    // the next frame). While PIE is active the refresh uses
+    // `pie_viewport_mvp` instead of the posed path.
     inner.refresh_viewport_texture(ctx.device);
     let viewport_texture = inner.viewport_texture_id;
 

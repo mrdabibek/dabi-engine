@@ -36,20 +36,12 @@
 //! event-driven while paused (translated input events request a
 //! redraw, so a held key advances on OS key repeats).
 
-use std::cell::Cell;
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::rc::Rc;
-use std::time::Instant;
 
-use dabi_input::InputState;
-use dabi_platform::{DrawContext, PlatformError};
 use dabi_runtime::{
-    LoadedRuntimeScene, OrbitState, PlaybackState, apply_runtime_input, default_runtime_map,
-    load_scene_any, run_headless_smoke, runtime_mvp,
+    LoadedRuntimeScene, load_scene_any, run_headless_smoke, run_windowed_loaded_scene,
 };
-use winit::window::Window;
 
 const USAGE: &str = "usage: dabi_runtime <scene-path> [--headless-smoke] [--clip <idx>]";
 
@@ -123,49 +115,12 @@ fn window_title(loaded: &LoadedRuntimeScene) -> String {
     "Dabi Runtime".to_owned()
 }
 
-/// Width/height aspect for the runtime MVP, guarding zero
-/// dimensions (the platform never draws zero-sized frames, but
-/// the fit must never divide by zero).
-// Pixel counts are far below 2^24, so the `f32` casts are exact here.
-#[allow(clippy::cast_precision_loss)]
-fn aspect_ratio(width: u32, height: u32) -> f32 {
-    width.max(1) as f32 / height.max(1) as f32
-}
-
-/// Maximum playback step per presented frame, in seconds. A long
-/// stall (window drag, debugger pause) must not fast-forward the
-/// clip across the whole loop in one frame; the excess time is
-/// dropped (documented v1 clamp).
-const MAX_FRAME_DT: f32 = 0.1;
-
-/// Mutable windowed-player state shared by the draw and events
-/// closures (`Rc<RefCell<…>>`, single-threaded winit loop): the
-/// events closure feeds `input`, the draw closure consumes it.
-struct RuntimeInner {
-    loaded: LoadedRuntimeScene,
-    playback: PlaybackState,
-    orbit: OrbitState,
-    input: InputState,
-    /// Timestamp of the previous presented frame, for the
-    /// playback `dt` (clamped to [`MAX_FRAME_DT`] per frame).
-    last_instant: Instant,
-}
-
 /// Windowed player: load the scene (failure exits before any
-/// window opens — there is no UI to show the error in), then
-/// draw its first mesh every frame through
-/// `dabi_platform::run_windowed_full`.
-///
-/// Per presented frame, in order: compute `dt` from the previous
-/// frame (clamped to [`MAX_FRAME_DT`]), advance playback FIRST
-/// (so this frame shows the new pose — no one-frame lag),
-/// consume one frame of keyboard input, compute the posed/
-/// skinned MVP via [`runtime_mvp`] at the surface aspect, draw
-/// (skinned when [`runtime_mvp`] produced skin matrices), submit,
-/// busy-repaint while playing, and finally close the input
-/// frame with `begin_frame` — at the END of the draw, so edges
-/// fed between draws are consumed by this draw exactly once
-/// (the gallery/editor lifecycle lesson).
+/// window opens — there is no UI to show the error in), then run
+/// the shared library loop ([`run_windowed_loaded_scene`], which
+/// hosts the draw/events closures on
+/// `dabi_platform::run_windowed_full`; the Android entry hosts the
+/// same closures via `run_android_loaded_scene`).
 ///
 /// Runtime status: IMPLEMENTED-UNVERIFIED (not launched during
 /// development/testing; see crate docs).
@@ -176,111 +131,7 @@ fn run_window(path: &Path, clip_index: usize) -> Result<(), String> {
     println!(
         "window: opening '{title}' (Esc or close to exit; WASD/arrows orbit, Space play/pause, R resets)"
     );
-    // Clamped to the clip range at every use site; an out-of-range
-    // --clip value therefore selects the last clip, not an error.
-    let playback = PlaybackState {
-        clip_index,
-        ..PlaybackState::default()
-    };
-    let shared = Rc::new(RefCell::new(RuntimeInner {
-        loaded,
-        playback,
-        orbit: OrbitState::default(),
-        input: InputState::new(default_runtime_map()),
-        last_instant: Instant::now(),
-    }));
-    let exit_flag = Rc::new(Cell::new(false));
-    let draw_shared = Rc::clone(&shared);
-    let events_shared = Rc::clone(&shared);
-    let exit_flag_ref: &Cell<bool> = &exit_flag;
-
-    dabi_platform::run_windowed_full(
-        &title,
-        move |ctx: &DrawContext| -> Result<(), PlatformError> {
-            let mut inner = draw_shared.borrow_mut();
-            // Disjoint field split so playback/orbit/input can be
-            // borrowed independently below (same pattern as the
-            // gallery/editor windowed hosts).
-            let RuntimeInner {
-                loaded,
-                playback,
-                orbit,
-                input,
-                last_instant,
-            } = &mut *inner;
-            // Playback first: advance by this frame's dt (clamped)
-            // so the pose computed below is the current one.
-            let dt = last_instant.elapsed().as_secs_f32().min(MAX_FRAME_DT);
-            *last_instant = Instant::now();
-            playback.advance(&loaded.scene, dt);
-            // Consume this frame's keyboard input (edges fed by
-            // the events closure since the last draw).
-            apply_runtime_input(playback, orbit, input);
-            let aspect = aspect_ratio(ctx.width, ctx.height);
-            let (mvp, skin) = runtime_mvp(&loaded.scene, loaded, playback, orbit, aspect);
-            let Some(mesh) = loaded.mesh() else {
-                input.begin_frame();
-                return Err(PlatformError::SurfaceCreateFailed(
-                    "runtime scene mesh missing".to_owned(),
-                ));
-            };
-            let base_color = loaded.base_color;
-            let mut encoder = ctx
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("dabi_runtime encoder"),
-                });
-            let draw_result = match &skin {
-                Some(joint_matrices) => dabi_render::draw_mesh_skinned(
-                    ctx.device,
-                    ctx.queue,
-                    &mut encoder,
-                    ctx.view,
-                    ctx.format,
-                    mesh,
-                    mvp,
-                    base_color,
-                    joint_matrices,
-                ),
-                None => dabi_render::draw_mesh(
-                    ctx.device,
-                    ctx.queue,
-                    &mut encoder,
-                    ctx.view,
-                    ctx.format,
-                    mesh,
-                    mvp,
-                    base_color,
-                ),
-            };
-            draw_result.map_err(|error| {
-                PlatformError::SurfaceCreateFailed(format!("runtime draw: {error}"))
-            })?;
-            ctx.queue.submit(std::iter::once(encoder.finish()));
-            // Busy repaint while playing (time advances every
-            // frame); while paused, translated events request
-            // redraws instead (see the events closure).
-            let playing = playback.playing;
-            // Close the input frame at the END of the draw: the
-            // edges consumed above fire exactly once per press.
-            input.begin_frame();
-            if playing {
-                ctx.window.request_redraw();
-            }
-            Ok(())
-        },
-        move |event: &winit::event::WindowEvent, window: &Window| {
-            if let Some(input_event) = dabi_input::translate::translate_window_event(event) {
-                events_shared.borrow_mut().input.feed(input_event);
-                // Ask for a redraw so the consumed input step
-                // presents promptly (OS repeats keep a held key
-                // advancing while paused).
-                window.request_redraw();
-            }
-        },
-        exit_flag_ref,
-    )
-    .map_err(|error| format!("window: {error}"))
+    run_windowed_loaded_scene(loaded, &title, clip_index)
 }
 
 fn main() -> ExitCode {
@@ -319,7 +170,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, aspect_ratio, parse_args, window_title};
+    use super::{Mode, parse_args, window_title};
     use dabi_runtime::LoadedRuntimeScene;
     use std::path::PathBuf;
 
@@ -338,13 +189,6 @@ mod tests {
             base_color: [1.0, 1.0, 1.0, 1.0],
             source_path: PathBuf::from(source),
         }
-    }
-
-    #[test]
-    fn aspect_ratio_guards_zero() {
-        assert!((aspect_ratio(800, 600) - 4.0 / 3.0).abs() < 1e-6);
-        assert!((aspect_ratio(0, 600) - 1.0 / 600.0).abs() < 1e-9);
-        assert!((aspect_ratio(800, 0) - 800.0).abs() < 1e-3);
     }
 
     #[test]

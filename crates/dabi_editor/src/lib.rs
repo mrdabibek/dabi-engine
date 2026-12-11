@@ -12,7 +12,9 @@
 //!   viewport texture id, otherwise an "unavailable" label, any
 //!   model-load error, and — above the image — the animation
 //!   transport: clip selector, Play/Pause, time slider, and time
-//!   label), **Hierarchy** (the loaded scene's node tree:
+//!   label, plus the isolated PIE-physics Play/Stop toggle — see
+//!   the PIE bullet at the end of these docs), **Hierarchy** (the
+//!   loaded scene's node tree:
 //!   roots from [`hierarchy_roots`], recursive collapsing rows, click
 //!   to select into [`EditorState::selected_node`]), **Inspector**
 //!   (the heading, the real adapter summary passed in from
@@ -126,6 +128,22 @@
 //!   (egui-wgpu's linear-framebuffer path for sRGB formats). This is the
 //!   one chosen path for v1 (ADR-0008 decision 4); no second format
 //!   policy is inherited accidentally.
+//! - **PIE physics (v1, isolated clone)**: the Viewport tab's
+//!   "Play (PIE physics)" / "Stop" toggle
+//!   ([`EditorState::pie_active`] plus the `pie_wants_start` /
+//!   `pie_wants_stop` request flags) drives an isolated runtime
+//!   world — a cloned ECS + `dabi_physics` world built by
+//!   [`build_pie`] from the loaded scene's first (viewport) mesh
+//!   node only. Spec §5: PIE clones an isolated runtime world and
+//!   Stop discards gameplay edits; there is **no apply-back** in v1
+//!   (the canonical scene is never mutated by PIE, Inspector
+//!   translation sliders are read-only while PIE runs, and saving
+//!   during PIE writes the untouched scene). The `PieWorld` itself
+//!   lives in the host (`main.rs`'s inner struct), outside
+//!   `EditorState`, because `PhysicsWorld` is not `Clone`;
+//!   [`handle_pie_requests`] applies the previous UI pass's flags
+//!   to that slot at the start of the next frame (1-frame
+//!   transitions, like the existing viewport refresh lag).
 //!
 //! The windowed runtime path (in `main.rs`) is
 //! IMPLEMENTED-UNVERIFIED: it compiles and shares the headless-verified
@@ -137,7 +155,7 @@ use std::path::{Path, PathBuf};
 
 use dabi_asset_types::{AnimClip, CanonicalScene, MeshData, NodeData, SkinData};
 use dabi_input::{Control, InputMap, InputState};
-use dabi_math::{EulerRot, Mat4, Quat, Vec3};
+use dabi_math::{EulerRot, Mat4, Quat, Transform3, Vec3};
 
 // Animation sampling/pose/skin-matrix math lives in `dabi_anim`
 // (Tier 3); the editor consumes it and re-exports the moved names so
@@ -204,6 +222,10 @@ pub fn initial_dock_state() -> egui_dock::DockState<EditorTab> {
 
 /// Editor shell state. Pure data + `wgpu` color conversion; the GPU /
 /// window objects live in the binary (`main.rs`), not here.
+// Four bools: `show_adapter_info` plus the three spec-mandated PIE
+// flags (`pie_active` / `pie_wants_start` / `pie_wants_stop`), kept
+// as plain fields because the UI/host contract names them directly.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct EditorState {
     /// Clear color components (R, G, B), kept in 0..=1 by
@@ -289,6 +311,29 @@ pub struct EditorState {
     /// Pure UI-boundary state, like the rest of this struct: no
     /// window/GPU handles live here.
     pub input: InputState,
+    /// Whether an isolated PIE physics session is running (spec §5).
+    /// UI state only: the runtime [`PieWorld`] lives in the host
+    /// (`main.rs`'s inner struct), outside this struct, because
+    /// `dabi_physics::PhysicsWorld` is not `Clone` and this state
+    /// derives `Clone`. The host keeps the two in sync through
+    /// [`handle_pie_requests`] (after it runs, `pie_active` equals
+    /// "a `PieWorld` exists in the host slot").
+    pub pie_active: bool,
+    /// Pending PIE start requested by the Viewport tab's
+    /// "Play (PIE physics)" button during the current UI pass; the
+    /// host applies it after the pass via [`handle_pie_requests`]
+    /// (which clears the flag). 1-frame transition by design.
+    pub pie_wants_start: bool,
+    /// Pending PIE stop requested by the Viewport tab's "Stop"
+    /// button (or by [`try_replace_model`] on a model swap). The
+    /// host applies it after the UI pass, dropping the `PieWorld`
+    /// and discarding every PIE edit (spec §5).
+    pub pie_wants_stop: bool,
+    /// Last PIE start failure text (e.g. no scene loaded, no node
+    /// referencing the viewport mesh), shown red in the Viewport
+    /// tab. Cleared on a successful start, on Stop, and when the
+    /// user clicks Play again.
+    pub pie_error: Option<String>,
 }
 
 /// Animation playback transport state. Pure data (seconds + indices);
@@ -343,6 +388,10 @@ impl EditorState {
             dock_state: initial_dock_state(),
             playback: PlaybackState::default(),
             input: InputState::new(default_editor_map()),
+            pie_active: false,
+            pie_wants_start: false,
+            pie_wants_stop: false,
+            pie_error: None,
         }
     }
 
@@ -654,6 +703,309 @@ pub fn viewport_skin_matrices(
         world_from_locals(scene, &locals, node)
     });
     skin_matrices(scene, skin, &locals, mesh_world)
+}
+
+/// Maximum frame dt fed into [`step_pie`]'s accumulator, in
+/// seconds. Larger frame times are clamped (the excess is dropped,
+/// not simulated later), bounding catch-up work after a stall.
+pub const PIE_MAX_FRAME_DT: f32 = 0.25;
+
+/// Maximum fixed physics steps [`step_pie`] runs per call (the
+/// spiral-of-death guard): at [`dabi_physics::FIXED_DT`] = 1/60 s
+/// that is ~83 ms of simulation per call. Leftover accumulator
+/// time past the cap is retained for the next call (see
+/// [`PieWorld::step_pie`]).
+pub const PIE_MAX_FIXED_STEPS: usize = 5;
+
+/// One isolated PIE (Play-In-Editor) physics session (spec §5):
+/// a cloned runtime world holding an ECS [`dabi_ecs::World`], a
+/// `dabi_physics` world, and the single mesh entity they share.
+///
+/// Ownership: this type lives in the **host** (`main.rs`'s inner
+/// struct), not in [`EditorState`] — `dabi_physics::PhysicsWorld`
+/// is not `Clone`, and `EditorState` derives `Clone`. UI state
+/// (`pie_active` / request flags / `pie_error`) lives in
+/// `EditorState`; [`handle_pie_requests`] keeps the two in sync.
+///
+/// Clone/discard semantics: the world is built from the loaded
+/// scene by [`build_pie`] (a snapshot — later scene edits never
+/// leak into it) and simply dropped on Stop, discarding every PIE
+/// mutation. The canonical scene is never written by PIE.
+pub struct PieWorld {
+    /// Isolated ECS world of the PIE session: one entity (plus its
+    /// components) per simulated mesh in v1.
+    pub ecs: dabi_ecs::World,
+    /// Isolated physics world (ground + mesh proxy bodies).
+    pub physics: dabi_physics::PhysicsWorld,
+    /// Scene node index the viewport mesh is bound to (the first
+    /// node referencing `loaded.mesh_index`, see [`find_mesh_node`]).
+    pub mesh_node: usize,
+    /// ECS entity carrying `Transform3` + `PhysicsBody` for the
+    /// simulated mesh (kept in sync by `PhysicsWorld::sync_to_ecs`).
+    pub mesh_entity: dabi_ecs::Entity,
+    /// Fixed-step accumulator in seconds (see [`step_pie`]).
+    pub accumulator: f32,
+}
+
+/// Build an isolated PIE world from the loaded scene (v1: the
+/// viewport mesh node only, with a ball proxy collider).
+///
+/// Steps:
+/// - Find the mesh node via [`find_mesh_node`]; when no node
+///   references `loaded.mesh_index` this errors with exactly
+///   `"no node references the viewport mesh"` (the viewport itself
+///   falls back to mesh-local fitting in that case, but there is no
+///   node to simulate).
+/// - Decompose the node's world matrix
+///   ([`node_world_matrix`]) with glam's
+///   `Mat4::to_scale_rotation_translation` (verified via
+///   `dabi_math`'s re-export of glam 0.34: returns `(Vec3 scale,
+///   Quat rotation, Vec3 translation)`). The rotation becomes the
+///   body orientation; the decomposed scale/translation are not
+///   used for the spawn (see the bounds-centre spawn below).
+/// - Spawn a **dynamic ball** proxy: radius
+///   `0.5 * max_extent` of the mesh's *world* bounds
+///   ([`world_bounds`]), centred at the world bounds centre
+///   (X/Z centre and Y centre) — a documented v1 proxy. A
+///   zero/non-finite world extent errors (there is no ball to
+///   spawn).
+/// - Spawn a **static ground** cuboid, half-extents
+///   `(50, 1, 50)`, centred under the world bounds in X/Z with its
+///   top face exactly at the world bounds' minimum Y
+///   (`centre_y = min_y - 1.0`). This documented v1 ground snap
+///   means a mesh whose ball bottom starts at its lowest bound
+///   point (the common centred-mesh case) begins already resting.
+/// - Spawn one ECS entity with
+///   `Transform3 { translation: bounds centre, rotation: world
+///   rotation, scale: Vec3::ONE }` (v1: the ball has no scale, so
+///   the entity starts unit-scale — hierarchy scale is flattened
+///   away) and `PhysicsBody` for the ball.
+///
+/// The scene is only read. Errors are strings: the exact
+/// no-mesh-node text above, or a prefixed spawn/insert failure
+/// (non-finite scene transforms, degenerate shapes).
+pub fn build_pie(scene: &CanonicalScene, loaded: &LoadedScene) -> Result<PieWorld, String> {
+    let Some(mesh_node) = find_mesh_node(scene, loaded.mesh_index) else {
+        return Err("no node references the viewport mesh".to_owned());
+    };
+    let world = node_world_matrix(scene, mesh_node);
+    let (_scale, rotation, _translation) = world.to_scale_rotation_translation();
+    let (world_min, world_max) = world_bounds(loaded.viewport_mesh(), world);
+    let extent = Vec3::from(world_max) - Vec3::from(world_min);
+    let max_extent = extent.x.max(extent.y).max(extent.z);
+    if !max_extent.is_finite() || max_extent <= 0.0 {
+        return Err("viewport mesh has zero world extent".to_owned());
+    }
+    let radius = 0.5 * max_extent;
+    let centre = Vec3::from(world_min).lerp(Vec3::from(world_max), 0.5);
+
+    let mut physics = dabi_physics::PhysicsWorld::new();
+    physics
+        .spawn_body(&dabi_physics::BodyDesc {
+            position: [
+                f32::midpoint(world_min[0], world_max[0]),
+                world_min[1] - 1.0,
+                f32::midpoint(world_min[2], world_max[2]),
+            ],
+            kind: dabi_physics::BodyKind::Static,
+            shape: dabi_physics::ColliderShape::Cuboid {
+                half_extents: [50.0, 1.0, 50.0],
+            },
+            ..Default::default()
+        })
+        .map_err(|error| format!("PIE ground spawn failed: {error}"))?;
+    let body_id = physics
+        .spawn_body(&dabi_physics::BodyDesc {
+            position: centre.to_array(),
+            rotation_xyzw: rotation.to_array(),
+            kind: dabi_physics::BodyKind::Dynamic,
+            shape: dabi_physics::ColliderShape::Ball { radius },
+            ..Default::default()
+        })
+        .map_err(|error| format!("PIE mesh body spawn failed: {error}"))?;
+
+    let mut ecs = dabi_ecs::World::new();
+    let mesh_entity = ecs.spawn();
+    ecs.insert(
+        mesh_entity,
+        Transform3 {
+            translation: centre,
+            rotation,
+            scale: Vec3::ONE,
+        },
+    )
+    .map_err(|error| format!("PIE transform insert failed: {error}"))?;
+    ecs.insert(mesh_entity, dabi_physics::PhysicsBody { id: body_id })
+        .map_err(|error| format!("PIE body insert failed: {error}"))?;
+
+    Ok(PieWorld {
+        ecs,
+        physics,
+        mesh_node,
+        mesh_entity,
+        accumulator: 0.0,
+    })
+}
+
+impl PieWorld {
+    /// Advance PIE physics by `dt` seconds of wall/frame time using
+    /// a fixed-step accumulator (the `dabi_physics` facade only
+    /// steps at [`dabi_physics::FIXED_DT`]):
+    ///
+    /// - `dt` is sanitized first: non-finite values contribute `0`,
+    ///   finite values are clamped into `0.0..=PIE_MAX_FRAME_DT`
+    ///   (0.25 s), then added to `self.accumulator`.
+    /// - While the accumulator holds a full fixed step and fewer
+    ///   than [`PIE_MAX_FIXED_STEPS`] (5) steps ran this call, step
+    ///   once and subtract the step. Leftover accumulator time past
+    ///   the 5-step cap is **retained** for the next call (the bar
+    ///   against a spiral of death is the per-call cap plus the
+    ///   0.25 s dt clamp, bounding each call's work).
+    /// - If at least one step ran, the ECS tick advances once for
+    ///   this call (frame-granular change stamps), then
+    ///   `sync_to_ecs` copies body poses into the ECS `Transform3`s
+    ///   — on every call, stepped or not, per the facade contract.
+    ///
+    /// Animation playback is independent: this never touches the
+    /// transport, so a playing clip keeps sampling while physics
+    /// steps (the mesh node's animated pose is overridden by the
+    /// PIE world in the viewport — see [`pie_viewport_mvp`]).
+    pub fn step_pie(&mut self, dt: f32) {
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, PIE_MAX_FRAME_DT)
+        } else {
+            0.0
+        };
+        self.accumulator += dt;
+        let mut steps = 0_usize;
+        while self.accumulator >= dabi_physics::FIXED_DT && steps < PIE_MAX_FIXED_STEPS {
+            self.physics.step_fixed();
+            self.accumulator -= dabi_physics::FIXED_DT;
+            steps += 1;
+        }
+        if steps > 0 {
+            self.ecs.advance_tick();
+        }
+        self.physics.sync_to_ecs(&mut self.ecs);
+    }
+
+    /// World matrix of the PIE mesh entity, from its ECS
+    /// `Transform3` (identity fallback when the component is
+    /// missing — defensive, same style as the viewport fit
+    /// fallbacks; a world built by [`build_pie`] always carries
+    /// it).
+    #[must_use]
+    pub fn pie_mesh_world(&self) -> Mat4 {
+        self.ecs
+            .get::<Transform3>(self.mesh_entity)
+            .map_or(Mat4::IDENTITY, Transform3::to_matrix)
+    }
+}
+
+/// Free-function form of [`PieWorld::step_pie`] (kept for callers
+/// that already hold a `&mut PieWorld` variable).
+pub fn step_pie(pie: &mut PieWorld, dt: f32) {
+    pie.step_pie(dt);
+}
+
+/// Free-function form of [`PieWorld::pie_mesh_world`].
+#[must_use]
+pub fn pie_mesh_world(pie: &PieWorld) -> Mat4 {
+    pie.pie_mesh_world()
+}
+
+/// Viewport MVP for PIE playback, plus skin matrices when the
+/// viewport mesh is skinned (`Some` exactly when
+/// [`viewport_active_skin`] applies), with the mesh node's world
+/// overridden by the PIE entity's world:
+///
+/// - `mvp = orbit_fit(world_bounds(mesh, pie_world)) * pie_world`
+///   (via [`orbit_mvp_bounds`]; fit centre/scale follow the
+///   simulated bounds, so a falling mesh stays framed).
+/// - Skin matrices use the **static** locals
+///   ([`node_local_matrix`] per node): the animation clip pose is
+///   **not** applied to joints in PIE v1 (documented limitation —
+///   joints render at bind pose while the mesh-node world is the
+///   physics pose). They are computed as
+///   `skin_matrices(scene, skins[0], static_locals, pie_world)`
+///   whenever the mesh has skinning data and the scene has skins
+///   (see [`viewport_active_skin`]).
+///
+/// `aspect` is width/height and must be positive/finite (as in
+/// [`orbit_mvp`]).
+#[must_use]
+pub fn pie_viewport_mvp(
+    scene: &CanonicalScene,
+    loaded: &LoadedScene,
+    pie: &PieWorld,
+    yaw: f32,
+    pitch: f32,
+    aspect: f32,
+) -> (Mat4, Option<Vec<Mat4>>) {
+    let pie_world = pie.pie_mesh_world();
+    let (world_min, world_max) = world_bounds(loaded.viewport_mesh(), pie_world);
+    let mvp = orbit_mvp_bounds(world_min, world_max, yaw, pitch, aspect) * pie_world;
+    let skin = viewport_active_skin(scene, loaded.viewport_mesh()).map(|skin| {
+        let static_locals: Vec<Mat4> = scene.nodes.iter().map(node_local_matrix).collect();
+        skin_matrices(scene, skin, &static_locals, pie_world)
+    });
+    (mvp, skin)
+}
+
+/// Apply the Viewport tab's pending PIE requests to the host-owned
+/// PIE slot — the host calls this once per frame at frame start,
+/// applying the previous UI pass's flags (the buttons only set
+/// flags on [`EditorState`], because the `PieWorld` lives
+/// host-side; see [`PieWorld`] docs).
+///
+/// - **Stop wins:** with `pie_wants_stop` set (button, or
+///   [`try_replace_model`] rejecting the old scene), the slot is
+///   dropped — discarding every PIE edit, the canonical scene
+///   untouched — `pie_active` and both request flags clear, and
+///   any `pie_error` clears.
+/// - **Start:** with `pie_wants_start` set and no world yet, build
+///   one from `loaded` via [`build_pie`]: success sets
+///   `pie_active` and clears `pie_error`; failure (including
+///   `loaded == None`, reported as `"no scene loaded"`) keeps the
+///   slot empty, `pie_active` false, and records `pie_error`. A
+///   start request while a world already exists is an idempotent
+///   no-op that just re-asserts `pie_active`.
+/// - Afterwards the invariant `pie_active == pie.is_some()` is
+///   re-asserted, so an externally dropped world cannot leave the
+///   UI claiming PIE is running.
+pub fn handle_pie_requests(
+    state: &mut EditorState,
+    pie: &mut Option<PieWorld>,
+    loaded: &Option<LoadedScene>,
+) {
+    if state.pie_wants_stop {
+        state.pie_wants_stop = false;
+        state.pie_wants_start = false;
+        *pie = None;
+        state.pie_active = false;
+        state.pie_error = None;
+        return;
+    }
+    if state.pie_wants_start {
+        state.pie_wants_start = false;
+        if pie.is_none() {
+            match loaded.as_ref() {
+                Some(loaded) => match build_pie(&loaded.scene, loaded) {
+                    Ok(world) => {
+                        *pie = Some(world);
+                        state.pie_error = None;
+                    }
+                    Err(error) => {
+                        state.pie_error = Some(error);
+                    }
+                },
+                None => {
+                    state.pie_error = Some("no scene loaded".to_owned());
+                }
+            }
+        }
+    }
+    state.pie_active = pie.is_some();
 }
 
 /// The currently selected clip of `scene` per `state`:
@@ -1016,7 +1368,13 @@ pub fn refresh_assets(state: &mut EditorState) {
 /// `model_generation` increments by 1 (wrapping at `u64::MAX`), and
 /// any previous `load_error`, `save_error`, and `last_saved_path` are
 /// cleared (they described the old scene) — the windowed host's
-/// viewport-texture refresh keys off that generation bump.
+/// viewport-texture refresh keys off that generation bump. A running
+/// PIE session was built from the *old* scene, so success also
+/// requests its stop (`pie_wants_stop` set when `pie_active`, both
+/// request flags otherwise cleared, `pie_active`/`pie_error`
+/// cleared): the host drops the PIE world after this frame's UI pass
+/// via [`handle_pie_requests`], discarding it rather than letting it
+/// pose the new scene.
 ///
 /// On `Err(error)`: the previous scene in the slot is **retained**
 /// untouched (and `selected_node`/`model_generation` stay as they
@@ -1036,6 +1394,12 @@ pub fn try_replace_model(
             state.load_error = None;
             state.save_error = None;
             state.last_saved_path = None;
+            // PIE was built from the old scene: request its stop
+            // (the host drops the world after this UI pass).
+            state.pie_wants_stop = state.pie_active;
+            state.pie_wants_start = false;
+            state.pie_active = false;
+            state.pie_error = None;
         }
         Err(error) => {
             state.load_error = Some(error);
@@ -1249,9 +1613,17 @@ fn render_hierarchy_node(
 /// read-only rotation/scale labels, and translation sliders bound
 /// **directly** to `scene.nodes[index].translation` (the edit is the
 /// real scene data; showing another frame reads the new values back).
-/// A stale `index` (scene replaced since selection) falls back to
-/// the "select a node" label instead of panicking.
-fn draw_selected_node_inspector(ui: &mut egui::Ui, scene: &mut CanonicalScene, index: usize) {
+/// While PIE runs (`pie_active`) the translation sliders render
+/// disabled (`ui.add_enabled(false, …)`) with read-only labels (v1:
+/// the PIE world is an isolated clone — see [`build_pie`]). A stale
+/// `index` (scene replaced since selection) falls back to the
+/// "select a node" label instead of panicking.
+fn draw_selected_node_inspector(
+    ui: &mut egui::Ui,
+    scene: &mut CanonicalScene,
+    index: usize,
+    pie_active: bool,
+) {
     let Some(node) = scene.nodes.get_mut(index) else {
         ui.label("Select a node in Hierarchy");
         return;
@@ -1272,6 +1644,26 @@ fn draw_selected_node_inspector(ui: &mut egui::Ui, scene: &mut CanonicalScene, i
     }
     ui.label(format!("rotation (xyzw): {:?}", node.rotation_xyzw));
     ui.label(format!("scale: {:?}", node.scale));
+    if pie_active {
+        // PIE runs an isolated clone (spec §5): editing the scene
+        // here would mutate a document the PIE viewport no longer
+        // shows, so the sliders render disabled (read-only) until
+        // Stop discards the PIE world.
+        ui.label("translation (PIE running, read-only):");
+        for (label, component) in ["translation X", "translation Y", "translation Z"]
+            .into_iter()
+            .zip(&mut node.translation)
+        {
+            let lo = (-10.0f32).min(*component);
+            let hi = 10.0f32.max(*component);
+            ui.add_enabled(false, egui::Slider::new(component, lo..=hi).text(label));
+        }
+        ui.label(
+            "Scene edits are disabled during PIE: the play world is an \
+             isolated clone and Stop discards its changes.",
+        );
+        return;
+    }
     ui.label("translation (editable):");
     for (label, component) in ["translation X", "translation Y", "translation Z"]
         .into_iter()
@@ -1357,6 +1749,31 @@ impl EditorViewer<'_> {
         } = self;
         if let Some(error) = &state.load_error {
             ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
+        }
+        // PIE physics toggle (spec §5/§9, v1): the buttons only set
+        // request flags — the host builds/drops the cloned PieWorld
+        // after this UI pass via `handle_pie_requests` (1-frame
+        // transition). Play needs a loaded scene; Stop is always
+        // available while a session is active.
+        ui.horizontal(|ui| {
+            if state.pie_active {
+                if ui.button("Stop").clicked() {
+                    state.pie_wants_stop = true;
+                }
+                ui.label("PIE running — scene edits discarded on stop");
+            } else {
+                let can_play = loaded.is_some();
+                if ui
+                    .add_enabled(can_play, egui::Button::new("Play (PIE physics)"))
+                    .clicked()
+                {
+                    state.pie_wants_start = true;
+                    state.pie_error = None;
+                }
+            }
+        });
+        if let Some(error) = &state.pie_error {
+            ui.label(egui::RichText::new(format!("PIE failed: {error}")).color(egui::Color32::RED));
         }
         if let Some(loaded) = loaded.as_ref() {
             if loaded.scene.animations.is_empty() {
@@ -1457,9 +1874,10 @@ impl EditorViewer<'_> {
         // borrow the loaded slot mutably for the edit below (no
         // simultaneous state+loaded borrow needed).
         let selected = self.state.selected_node;
+        let pie_active = self.state.pie_active;
         match (selected, self.loaded.as_mut()) {
             (Some(index), Some(loaded)) => {
-                draw_selected_node_inspector(ui, &mut loaded.scene, index);
+                draw_selected_node_inspector(ui, &mut loaded.scene, index, pie_active);
             }
             _ => {
                 ui.label("Select a node in Hierarchy");
@@ -1750,7 +2168,7 @@ fn skin_nonclear_count(
 
 /// Run one real egui frame headlessly on a real GPU device and return a
 /// one-line summary of the form:
-/// `frames=1 shapes=N paint_jobs=M textures_updated=K renderer_ok=true viewport_nonclear=N skin_nonclear=N anim_clips=N adapter=<summary>`
+/// `frames=1 shapes=N paint_jobs=M textures_updated=K renderer_ok=true viewport_nonclear=N skin_nonclear=N anim_clips=N pie=0 adapter=<summary>` (`pie=0`: the smoke never starts a PIE session — PIE is exercised by the `build_pie`/`step_pie` unit tests and the windowed host)
 /// where `shapes` is the clipped-shape count before tessellation,
 /// `paint_jobs` the tessellated primitive count,
 /// `textures_updated` the number of `ImageDelta`s applied via
@@ -1904,7 +2322,7 @@ pub fn run_headless_smoke(model_path: &Path) -> Result<String, String> {
     drop(textures_delta);
 
     Ok(format!(
-        "frames={} shapes={} paint_jobs={} textures_updated={} renderer_ok=true viewport_nonclear={} skin_nonclear={} anim_clips={} adapter={}",
+        "frames={} shapes={} paint_jobs={} textures_updated={} renderer_ok=true viewport_nonclear={} skin_nonclear={} anim_clips={} pie=0 adapter={}",
         state.frame_count,
         shape_count,
         paint_job_count,
@@ -1942,6 +2360,10 @@ mod tests {
         assert_eq!(state.asset_dir_text, "");
         assert_eq!(state.asset_entries, Vec::new());
         assert_eq!(state.model_generation, 0);
+        assert!(!state.pie_active);
+        assert!(!state.pie_wants_start);
+        assert!(!state.pie_wants_stop);
+        assert_eq!(state.pie_error, None);
     }
 
     #[test]
@@ -3950,6 +4372,408 @@ mod tests {
         assert_ne!(
             count_walk, count_rest,
             "Walk t=0.35 non-clear count must differ from rest ({count_rest})"
+        );
+    }
+
+    /// Synthetic PIE scene: a mesh node at y=3 whose mesh bounds
+    /// hang *below* the node origin (bounds y −1.5..−0.5, so world
+    /// bounds y 1.5..2.5). The ball spawns at the world bounds
+    /// centre (y=2.0, radius 0.5) exactly resting on the snapped
+    /// ground (top at world min-y 1.5; rest centre y = 1.5 + 0.5 =
+    /// 2.0) — separating spawn-centre-from-bounds from the node
+    /// translation (y=3) is exactly what this scene pins. The real
+    /// Box mesh likewise starts exactly resting (see Box test).
+    fn pie_synthetic_loaded() -> LoadedScene {
+        loaded_with(
+            vec![trs_node(
+                "mesh-node",
+                [0.0, 3.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                Some(0),
+                Vec::new(),
+            )],
+            cube_mesh_with_bounds([-0.5, -1.5, -0.5], [0.5, -0.5, 0.5]),
+        )
+    }
+
+    #[test]
+    fn build_pie_on_real_box_settles_without_touching_scene() {
+        let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let nodes_before = loaded.scene.nodes.clone();
+        let mut pie = build_pie(&loaded.scene, &loaded).expect("Box PIE must build");
+        assert_eq!(
+            pie.mesh_node,
+            find_mesh_node(&loaded.scene, loaded.mesh_index).expect("Box mesh node")
+        );
+        assert_eq!(pie.physics.body_count(), 2, "ground + ball proxy");
+        let initial = pie
+            .ecs
+            .get::<Transform3>(pie.mesh_entity)
+            .expect("mesh transform")
+            .translation;
+        // Box mesh-node world is the root's X-rot only: origin at 0.
+        assert!(
+            initial.length() < 1e-6,
+            "Box PIE spawn at world origin, got {initial:?}"
+        );
+
+        // 2 s of simulation in per-step chunks (one fixed step per
+        // call, so the spiral guard never truncates).
+        for _ in 0..120 {
+            step_pie(&mut pie, 1.0 / 60.0);
+        }
+        let settled = pie
+            .ecs
+            .get::<Transform3>(pie.mesh_entity)
+            .expect("mesh transform")
+            .translation;
+        eprintln!(
+            "pie Box evidence: initial_y={} settled={settled:?}",
+            initial.y
+        );
+        // Ground top = world min-y (-0.5), ball radius 0.5, so the
+        // rest centre is y=0. The Box ball starts exactly touching
+        // that ground, so the settle offset is contact slop only
+        // (measured on this host: y = -6.9e-5, cf. the physics
+        // probe's -0.500070 rest offset).
+        assert!(
+            settled.y.abs() < 0.06,
+            "Box PIE must settle near y=0, got {}",
+            settled.y
+        );
+        assert!(
+            settled.y < initial.y,
+            "settled y {} must drop below spawn {} (contact slop)",
+            settled.y,
+            initial.y
+        );
+        assert_eq!(
+            loaded.scene.nodes, nodes_before,
+            "PIE steps must never mutate the canonical scene"
+        );
+        // pie_mesh_world is exactly the ECS transform's matrix.
+        let ecs_matrix = pie
+            .ecs
+            .get::<Transform3>(pie.mesh_entity)
+            .expect("mesh transform")
+            .to_matrix();
+        assert_eq!(pie_mesh_world(&pie), ecs_matrix);
+        assert_eq!(pie.pie_mesh_world(), ecs_matrix);
+    }
+
+    /// Spec measurement protocol: 2.0 s fed as forty 0.05 s calls
+    /// through the [`PieWorld::step_pie`] method (3 fixed steps per
+    /// call, under the 5-step cap). Box: extent 1.0 → radius 0.5,
+    /// ground top at bounds min-y −0.5, so the settled centre is
+    /// y ≈ 0.0 (±0.06).
+    #[test]
+    fn pie_box_point_zero_five_calls_settle_near_rest() {
+        let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
+        let mut pie = build_pie(&loaded.scene, &loaded).expect("Box PIE must build");
+        for _ in 0..40 {
+            pie.step_pie(0.05);
+        }
+        let settled = pie
+            .ecs
+            .get::<Transform3>(pie.mesh_entity)
+            .expect("mesh transform")
+            .translation;
+        eprintln!("pie Box 0.05-loop evidence: settled={settled:?}");
+        assert!(
+            (settled.y - 0.0).abs() <= 0.06,
+            "settled centre y must be ≈ ground_top (-0.5) + radius (0.5) = 0.0 ±0.06, got {}",
+            settled.y
+        );
+        assert!(pie.accumulator.is_finite(), "accumulator must stay finite");
+    }
+
+    #[test]
+    fn pie_synthetic_settles_deterministically() {
+        fn run() -> ([u32; 3], [u32; 4], Vec3, Vec3) {
+            let loaded = pie_synthetic_loaded();
+            let mut pie = build_pie(&loaded.scene, &loaded).expect("synthetic PIE builds");
+            let initial = pie
+                .ecs
+                .get::<Transform3>(pie.mesh_entity)
+                .expect("mesh transform")
+                .translation;
+            for _ in 0..120 {
+                step_pie(&mut pie, 1.0 / 60.0);
+            }
+            let transform = pie
+                .ecs
+                .get::<Transform3>(pie.mesh_entity)
+                .expect("mesh transform");
+            (
+                transform.translation.to_array().map(f32::to_bits),
+                transform.rotation.to_array().map(f32::to_bits),
+                transform.translation,
+                initial,
+            )
+        }
+        let (translation_bits, rotation_bits, settled, initial) = run();
+        let (translation_bits_2, rotation_bits_2, _, _) = run();
+        eprintln!("pie synthetic evidence: initial={initial:?} settled={settled:?}");
+        assert_eq!(
+            (translation_bits, rotation_bits),
+            (translation_bits_2, rotation_bits_2),
+            "two fresh PIE worlds must be bit-identical (same host)"
+        );
+        assert!(
+            (initial.y - 2.0).abs() < 1e-6,
+            "spawn centre must be the world bounds centre y=2.0 (not node y=3), got {}",
+            initial.y
+        );
+        assert!(
+            (settled.y - 2.0).abs() < 0.06,
+            "rest centre = ground top (1.5) + radius (0.5) = 2.0, got {}",
+            settled.y
+        );
+        assert!(
+            settled.x.abs() < 1e-4 && settled.z.abs() < 1e-4,
+            "straight fall must not drift in x/z, got {settled:?}"
+        );
+    }
+
+    #[test]
+    fn step_pie_clamps_dt_and_caps_steps() {
+        let loaded = pie_synthetic_loaded();
+        let mut pie = build_pie(&loaded.scene, &loaded).expect("synthetic PIE builds");
+        // Huge dt clamps to 0.25 s and runs the 5-step cap; the
+        // leftover accumulator is retained for the next call.
+        step_pie(&mut pie, 10.0);
+        let expected_leftover = PIE_MAX_FRAME_DT - 5.0 * dabi_physics::FIXED_DT;
+        assert!(
+            (pie.accumulator - expected_leftover).abs() < 1e-6,
+            "leftover accumulator {} must be ≈ {expected_leftover} (0.25 - 5 steps)",
+            pie.accumulator
+        );
+        let after_huge = pie.accumulator;
+        // Non-finite / negative dt contribute nothing (and cannot
+        // poison the accumulator with NaN); a 0 dt still drains
+        // retained time at the 5-step cap.
+        step_pie(&mut pie, f32::NAN);
+        step_pie(&mut pie, -1.0);
+        assert!(
+            pie.accumulator.is_finite() && pie.accumulator < after_huge,
+            "NaN/negative dt must not grow or poison the accumulator ({} vs {after_huge})",
+            pie.accumulator
+        );
+        // Exactly one fixed step of dt on a fresh world leaves no
+        // remainder worth a step.
+        let mut fresh = build_pie(&loaded.scene, &loaded).expect("synthetic PIE builds");
+        step_pie(&mut fresh, 1.0 / 60.0);
+        assert!(
+            fresh.accumulator < dabi_physics::FIXED_DT,
+            "accumulator {} must be below one fixed step",
+            fresh.accumulator
+        );
+    }
+
+    #[test]
+    fn build_pie_without_mesh_node_errors() {
+        let loaded = loaded_with(
+            vec![trs_node(
+                "plain",
+                [0.0; 3],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                None,
+                Vec::new(),
+            )],
+            cube_mesh_with_bounds([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]),
+        );
+        let error = build_pie(&loaded.scene, &loaded)
+            .err()
+            .expect("no mesh node must error");
+        assert_eq!(error, "no node references the viewport mesh");
+    }
+
+    #[test]
+    fn build_pie_zero_extent_errors() {
+        // Degenerate bounds (min == max on every axis): the ball
+        // radius would be 0, so build_pie must refuse.
+        let loaded = loaded_with(
+            vec![trs_node(
+                "mesh-node",
+                [0.0; 3],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                Some(0),
+                Vec::new(),
+            )],
+            cube_mesh_with_bounds([1.0, 1.0, 1.0], [1.0, 1.0, 1.0]),
+        );
+        let error = build_pie(&loaded.scene, &loaded)
+            .err()
+            .expect("zero-extent mesh must error");
+        assert_eq!(error, "viewport mesh has zero world extent");
+    }
+
+    #[test]
+    fn handle_pie_requests_start_stop_and_no_scene() {
+        let loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        let mut state = EditorState::new();
+        let mut pie: Option<PieWorld> = None;
+
+        // Start: builds from the loaded scene, activates, clears flag.
+        state.pie_wants_start = true;
+        handle_pie_requests(&mut state, &mut pie, &loaded_slot);
+        assert!(pie.is_some(), "start must build the PIE world");
+        assert!(state.pie_active);
+        assert!(!state.pie_wants_start);
+        assert_eq!(state.pie_error, None);
+
+        // Start while running is an idempotent no-op.
+        state.pie_wants_start = true;
+        handle_pie_requests(&mut state, &mut pie, &loaded_slot);
+        assert!(pie.is_some());
+        assert!(state.pie_active);
+        assert!(!state.pie_wants_start);
+
+        // Stop: drops the world (discard), deactivates, clears flag.
+        state.pie_wants_stop = true;
+        handle_pie_requests(&mut state, &mut pie, &loaded_slot);
+        assert!(pie.is_none(), "stop must drop the PIE world");
+        assert!(!state.pie_active);
+        assert!(!state.pie_wants_stop);
+        assert_eq!(state.pie_error, None);
+
+        // Start with no scene loaded: error recorded, stays inactive.
+        let empty_slot: Option<LoadedScene> = None;
+        state.pie_wants_start = true;
+        handle_pie_requests(&mut state, &mut pie, &empty_slot);
+        assert!(pie.is_none());
+        assert!(!state.pie_active);
+        assert!(
+            state.pie_error.is_some(),
+            "no-scene start must record pie_error"
+        );
+    }
+
+    #[test]
+    fn try_replace_model_requests_pie_stop() {
+        let mesh = || cube_mesh_with_bounds([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]);
+        let mut slot = Some(loaded_with(
+            vec![trs_node(
+                "mesh-node",
+                [0.0; 3],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                Some(0),
+                Vec::new(),
+            )],
+            mesh(),
+        ));
+        let mut state = EditorState::new();
+        state.pie_active = true;
+        state.pie_wants_start = true;
+
+        let replacement = loaded_with(
+            vec![trs_node(
+                "other",
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                Some(0),
+                Vec::new(),
+            )],
+            mesh(),
+        );
+        try_replace_model(&mut state, &mut slot, Ok(replacement));
+        assert!(!state.pie_active, "replacement must deactivate PIE state");
+        assert!(state.pie_wants_stop, "replacement must request PIE stop");
+        assert!(!state.pie_wants_start);
+
+        // The host then drops the world on its next handle call.
+        let mut pie: Option<PieWorld> = None;
+        handle_pie_requests(&mut state, &mut pie, &slot);
+        assert!(!state.pie_wants_stop);
+        assert!(pie.is_none());
+    }
+
+    #[test]
+    fn pie_viewport_mvp_synthetic_differs_and_fox_skin_matches_static() {
+        // Synthetic: after settling at the bounds-centre spawn,
+        // the PIE MVP differs from the scene-static MVP (the PIE
+        // mesh world is the bounds-centre transform, not the node
+        // hierarchy's), and an unskinned mesh yields no matrices.
+        let loaded = pie_synthetic_loaded();
+        let mut pie = build_pie(&loaded.scene, &loaded).expect("synthetic PIE builds");
+        for _ in 0..120 {
+            step_pie(&mut pie, 1.0 / 60.0);
+        }
+        let (pie_mvp, pie_skin) = pie_viewport_mvp(
+            &loaded.scene,
+            &loaded,
+            &pie,
+            DEFAULT_YAW,
+            DEFAULT_PITCH,
+            1.0,
+        );
+        assert!(
+            pie_skin.is_none(),
+            "unskinned mesh must yield no skin matrices"
+        );
+        assert_ne!(
+            pie_mvp,
+            viewport_mvp(&loaded.scene, &loaded, DEFAULT_YAW, DEFAULT_PITCH, 1.0),
+            "settled PIE pose must change the viewport MVP"
+        );
+
+        // Fox (skinned, mesh node at the root): build_pie succeeds
+        // and pie_viewport_mvp yields skins[0] matrices from the
+        // static locals normalized by the PIE world (PIE v1 does
+        // not apply the clip pose to joints — see fn docs).
+        let fox = load_scene(&fox_glb_path()).expect("real Fox.glb must load");
+        let fox_pie = build_pie(&fox.scene, &fox).expect("Fox PIE must build");
+        assert_eq!(
+            fox_pie.mesh_node,
+            find_mesh_node(&fox.scene, fox.mesh_index).expect("Fox mesh node")
+        );
+        let skin = fox_skin(&fox.scene);
+        let (_mvp, mats) =
+            pie_viewport_mvp(&fox.scene, &fox, &fox_pie, DEFAULT_YAW, DEFAULT_PITCH, 1.0);
+        let mats = mats.expect("Fox PIE must yield skin matrices");
+        assert_eq!(mats.len(), 24);
+        let static_locals: Vec<Mat4> = fox.scene.nodes.iter().map(node_local_matrix).collect();
+        assert_eq!(
+            mats,
+            skin_matrices(&fox.scene, skin, &static_locals, fox_pie.pie_mesh_world()),
+            "PIE skin matrices are the static-locals skins normalized by pie_world"
+        );
+    }
+
+    #[test]
+    fn pie_controls_and_readonly_inspector_draw_without_click() {
+        // Viewport PIE toggle draws both with PIE inactive (Play
+        // button) and active (Stop + status); with no click input
+        // the request flags stay clear.
+        let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Viewport]);
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert!(!state.pie_wants_start && !state.pie_wants_stop);
+        assert!(!state.pie_active);
+
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Viewport]);
+        state.pie_active = true;
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert!(!state.pie_wants_start && !state.pie_wants_stop);
+
+        // Inspector with PIE active: the disabled-slider branch
+        // draws and the scene translation is untouched.
+        loaded_slot.as_mut().expect("just loaded").scene.nodes[1].translation = [0.25, -0.5, 2.0];
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
+        state.pie_active = true;
+        state.selected_node = Some(1);
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert_eq!(
+            loaded_slot.as_ref().expect("just loaded").scene.nodes[1].translation,
+            [0.25, -0.5, 2.0]
         );
     }
 
