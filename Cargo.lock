@@ -669,7 +669,10 @@ dependencies = [
 name = "dabi_cli"
 version = "0.1.0"
 dependencies = [
+ "dabi_asset_types",
+ "dabi_import",
  "dabi_platform",
+ "dabi_scene",
  "serde",
  "serde_json",
 ]
@@ -735,6 +738,13 @@ dependencies = [
 [[package]]
 name = "dabi_import_worker"
 version = "0.1.0"
+
+[[package]]
+name = "dabi_input"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "dabi_math"

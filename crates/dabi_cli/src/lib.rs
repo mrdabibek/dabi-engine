@@ -1,4 +1,4 @@
-//! Dabi CLI logic (Tier 6): `dabi doctor` environment diagnostics.
+//! Dabi CLI logic (Tier 6): `doctor`, `inspect`, and `new` commands.
 //!
 //! `doctor` reports missing prerequisites with remediation (master spec
 //! section 11) in human form by default and as machine-readable JSON
@@ -9,6 +9,13 @@
 //! and inspecting the environment/filesystem. It never panics on a
 //! probing failure; every failure mode becomes a `warn` or `fail`
 //! check with a remediation hint.
+//!
+//! `inspect` imports an asset through `dabi_import` and summarizes the
+//! canonical result ([`run_inspect`], [`InspectSummary`], rendered by
+//! [`render_inspect_human`] or as JSON). `new` scaffolds a minimal
+//! project directory ([`run_new`]): a `<name>.dabiproject` manifest
+//! (v1 shape documented there) plus an empty `scenes/main.dabiscene`
+//! written with `dabi_scene::save_scene`.
 
 #![forbid(unsafe_code)]
 
@@ -23,14 +30,22 @@ use serde::{Deserialize, Serialize};
 /// usage errors (stderr, exit 2).
 pub const USAGE: &str = "\
 Usage: dabi doctor [--json] [--strict] [--project <path>]
+       dabi inspect <path> [--json]
+       dabi new <dir>
        dabi --help
        dabi --version
 
-Dabi Engine command-line tools (doctor slice, spec section 11).
+Dabi Engine command-line tools (spec section 11).
 
 Commands:
   doctor             Report environment prerequisites: rustc, cargo,
                      Blender, GPU adapters, git, Android SDK, project
+  inspect <path>     Import an asset (glb/gltf/fbx/obj) and print a
+                     summary: meshes, nodes, vertices, triangles,
+                     materials, textures, animations, skins, diagnostics
+  new <dir>          Create a new Dabi project in <dir> (must not exist
+                     or be an empty directory): <name>.dabiproject plus
+                     scenes/main.dabiscene
 
 Options (doctor):
   --json             Machine-readable JSON report on stdout
@@ -38,10 +53,16 @@ Options (doctor):
   --project <path>   Check this project directory (must contain
                      Cargo.toml); without it, a Dabi workspace root is
                      auto-detected from the current directory
+
+Options (inspect):
+  --json             Machine-readable JSON summary on stdout
+
+Common:
   -h, --help         Show this help and exit 0
 
-Exit codes: 0 all checks ok (or only warns without --strict);
-1 a check failed (or any check warned with --strict); 2 usage error.
+Exit codes: 0 success (doctor: all checks ok, or only warns without
+--strict); 1 runtime failure (doctor: a check failed, or any check
+warned with --strict; inspect/new: the operation failed); 2 usage error.
 
 Blender detection order: $DABI_BLENDER_BIN, then `blender` on $PATH
 (probed with --version), then ~/.local/bin/blender.";
@@ -427,6 +448,230 @@ fn project_check(project: Option<&Path>, cwd: &Path) -> Check {
     }
 }
 
+/// Summary of one inspected asset: canonical counts from
+/// `dabi_import` plus its diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectSummary {
+    /// Inspected path, as displayed (lossy).
+    pub path: String,
+    /// Lowercased format/extension (`"glb"`, `"gltf"`, `"fbx"`, `"obj"`).
+    pub format: String,
+    /// Number of canonical meshes.
+    pub meshes: usize,
+    /// Number of canonical nodes.
+    pub nodes: usize,
+    /// Total vertices across all canonical meshes.
+    pub vertices: usize,
+    /// Total complete triangles across all canonical meshes.
+    pub triangles: usize,
+    /// Number of canonical materials.
+    pub materials: usize,
+    /// Number of canonical textures.
+    pub textures: usize,
+    /// Number of canonical animation clips.
+    pub animations: usize,
+    /// Number of canonical skins.
+    pub skins: usize,
+    /// Importer diagnostics (lossy/unsupported-feature notes).
+    pub diagnostics: Vec<String>,
+}
+
+impl InspectSummary {
+    /// Pretty-printed JSON form (the `inspect --json` output).
+    ///
+    /// Serialization of this plain-data struct cannot fail in
+    /// practice; the fallback keeps the CLI panic-free regardless.
+    #[must_use]
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_owned())
+    }
+}
+
+/// Human-readable rendering of an [`InspectSummary`]: one
+/// `key: value` line per count, then one `diagnostic: ...` line per
+/// importer diagnostic.
+#[must_use]
+pub fn render_inspect_human(summary: &InspectSummary) -> String {
+    let mut lines = vec![
+        format!("path: {}", summary.path),
+        format!("format: {}", summary.format),
+        format!("meshes: {}", summary.meshes),
+        format!("nodes: {}", summary.nodes),
+        format!("vertices: {}", summary.vertices),
+        format!("triangles: {}", summary.triangles),
+        format!("materials: {}", summary.materials),
+        format!("textures: {}", summary.textures),
+        format!("animations: {}", summary.animations),
+        format!("skins: {}", summary.skins),
+    ];
+    for diagnostic in &summary.diagnostics {
+        lines.push(format!("diagnostic: {diagnostic}"));
+    }
+    lines.join("\n")
+}
+
+/// Imports the asset at `path` and summarizes the canonical result.
+///
+/// Dispatch is by lowercased extension: `glb` reads the file bytes and
+/// calls `dabi_import::import_glb`; `gltf` calls
+/// `dabi_import::import_gltf(path)`; `fbx` reads bytes and calls
+/// `dabi_import::import_fbx`; `obj` reads the text and calls
+/// `dabi_import::import_obj`. For `obj`, the sibling `<stem>.mtl` file
+/// beside the OBJ is read and passed as the MTL text when it exists;
+/// otherwise `None` is passed. The OBJ `mtllib` line is *not* parsed
+/// (our OBJ importer takes an explicit `mtl_text`), so a differently
+/// named MTL referenced only from `mtllib` is not picked up — that is
+/// the documented sibling-file heuristic for this slice.
+///
+/// # Errors
+///
+/// Returns an `Err` string naming the path when the file cannot be
+/// read, when the importer rejects the file, or when the extension is
+/// unsupported (`"unsupported inspect format: ..."`). Note that
+/// `.dabiscene` / `.dabiproject` inspection is not supported in this
+/// slice and reports the unsupported-format error.
+pub fn run_inspect(path: &Path) -> Result<InspectSummary, String> {
+    let format = path
+        .extension()
+        .map_or_default(|extension| extension.to_string_lossy().to_lowercase());
+    let outcome = match format.as_str() {
+        "glb" => {
+            let bytes = std::fs::read(path)
+                .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+            dabi_import::import_glb(&bytes)
+        }
+        "gltf" => dabi_import::import_gltf(path),
+        "fbx" => {
+            let bytes = std::fs::read(path)
+                .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+            dabi_import::import_fbx(&bytes)
+        }
+        "obj" => {
+            let obj_text = std::fs::read_to_string(path)
+                .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+            // Sibling-MTL heuristic: `<stem>.mtl` beside the OBJ, if it
+            // exists, is passed explicitly (no `mtllib` parsing; see docs).
+            let mtl_text = if path.file_stem().is_some() {
+                let mtl_path = path.with_extension("mtl");
+                if mtl_path.is_file() {
+                    Some(std::fs::read_to_string(&mtl_path).map_err(|error| {
+                        format!("failed to read {}: {error}", mtl_path.display())
+                    })?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            dabi_import::import_obj(&obj_text, mtl_text.as_deref())
+        }
+        "" => {
+            return Err(format!(
+                "unsupported inspect format: {} (no extension)",
+                path.display()
+            ));
+        }
+        other => return Err(format!("unsupported inspect format: {other}")),
+    }
+    .map_err(|error| format!("failed to import {}: {error}", path.display()))?;
+
+    let scene = &outcome.scene;
+    Ok(InspectSummary {
+        path: path.display().to_string(),
+        format,
+        meshes: outcome.report.mesh_count,
+        nodes: outcome.report.node_count,
+        vertices: outcome.report.vertex_count,
+        triangles: outcome.report.triangle_count,
+        materials: scene.material_count(),
+        textures: scene.texture_count(),
+        animations: scene.animation_count(),
+        skins: scene.skin_count(),
+        diagnostics: outcome.report.diagnostics,
+    })
+}
+
+/// Project name for a `new` target directory: the directory's
+/// `file_name`, or `"dabi_project"` when it has none (e.g. `/`, `.`).
+#[must_use]
+pub fn project_name_for_dir(dir: &Path) -> String {
+    dir.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty() && name != "." && name != "..")
+        .unwrap_or_else(|| "dabi_project".to_owned())
+}
+
+/// Creates a new minimal Dabi project in `dir` and returns `dir`.
+///
+/// * If `dir` exists and is a non-empty directory (or exists and is
+///   not a directory), this is an error; an existing *empty*
+///   directory is reused. A missing `dir` is created with all parents.
+/// * The project name is `dir`'s `file_name` (see
+///   [`project_name_for_dir`]).
+/// * Writes `<dir>/<name>.dabiproject`: pretty JSON with the v1
+///   manifest shape
+///   `{"name": name, "format_version": 1, "engine_version": "0.1.0", "start_scene": "scenes/main.dabiscene"}`
+///   (no timestamps; the content is deterministic). There is no
+///   `.dabiproject` parser yet — this manifest is written, not read,
+///   in this slice.
+/// * Creates `scenes/` and writes `scenes/main.dabiscene` with
+///   `dabi_scene::save_scene` for an empty canonical scene named
+///   `"main"`.
+///
+/// # Errors
+///
+/// `"target directory exists and is not empty"` when the target is a
+/// non-empty directory; otherwise an `Err` string naming the path
+/// for read/create/write failures.
+pub fn run_new(dir: &Path) -> Result<PathBuf, String> {
+    if dir.exists() {
+        if !dir.is_dir() {
+            return Err(format!(
+                "target path exists and is not a directory: {}",
+                dir.display()
+            ));
+        }
+        let mut entries = std::fs::read_dir(dir)
+            .map_err(|error| format!("failed to read {}: {error}", dir.display()))?;
+        if entries.next().is_some() {
+            return Err("target directory exists and is not empty".to_owned());
+        }
+    } else {
+        std::fs::create_dir_all(dir)
+            .map_err(|error| format!("failed to create directory {}: {error}", dir.display()))?;
+    }
+
+    let name = project_name_for_dir(dir);
+    let manifest = serde_json::json!({
+        "name": name,
+        "format_version": 1,
+        "engine_version": "0.1.0",
+        "start_scene": "scenes/main.dabiscene",
+    });
+    let manifest_json = serde_json::to_string_pretty(&manifest)
+        .map_err(|error| format!("failed to serialize project manifest: {error}"))?;
+    let manifest_path = dir.join(format!("{name}.dabiproject"));
+    std::fs::write(&manifest_path, format!("{manifest_json}\n"))
+        .map_err(|error| format!("failed to write {}: {error}", manifest_path.display()))?;
+
+    let scenes_dir = dir.join("scenes");
+    std::fs::create_dir_all(&scenes_dir).map_err(|error| {
+        format!(
+            "failed to create directory {}: {error}",
+            scenes_dir.display()
+        )
+    })?;
+    let scene_path = scenes_dir.join("main.dabiscene");
+    let scene = dabi_asset_types::CanonicalScene {
+        name: "main".to_owned(),
+        ..dabi_asset_types::CanonicalScene::default()
+    };
+    dabi_scene::save_scene(&scene_path, &scene)
+        .map_err(|error| format!("failed to save {}: {error}", scene_path.display()))?;
+
+    Ok(dir.to_path_buf())
+}
+
 /// Parsed top-level command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliCommand {
@@ -438,6 +683,18 @@ pub enum CliCommand {
         strict: bool,
         /// Explicit project directory, if given.
         project: Option<PathBuf>,
+    },
+    /// `dabi inspect <path> [--json]`.
+    Inspect {
+        /// Asset path to inspect.
+        path: PathBuf,
+        /// Emit the JSON summary instead of the human rendering.
+        json: bool,
+    },
+    /// `dabi new <dir>`.
+    New {
+        /// Target project directory.
+        dir: PathBuf,
     },
     /// `dabi --help` / `dabi -h` / `dabi doctor --help`.
     Help,
@@ -459,16 +716,25 @@ pub enum UsageError {
     MissingFlagValue(&'static str),
     /// A positional argument was given where none is accepted.
     UnexpectedArgument(String),
+    /// A required positional argument was not given. The payload is
+    /// its placeholder spelling (e.g. `"<path>"`, `"<dir>"`).
+    MissingArgument(&'static str),
 }
 
 impl fmt::Display for UsageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingCommand => write!(f, "missing command (expected `doctor`)"),
+            Self::MissingCommand => {
+                write!(
+                    f,
+                    "missing command (expected `doctor`, `inspect`, or `new`)"
+                )
+            }
             Self::UnknownCommand(command) => write!(f, "unknown command: {command}"),
             Self::UnknownFlag(flag) => write!(f, "unknown flag: {flag}"),
             Self::MissingFlagValue(flag) => write!(f, "flag {flag} requires a value"),
             Self::UnexpectedArgument(arg) => write!(f, "unexpected argument: {arg}"),
+            Self::MissingArgument(arg) => write!(f, "missing argument: expected {arg}"),
         }
     }
 }
@@ -478,10 +744,12 @@ impl std::error::Error for UsageError {}
 /// Parses command-line arguments (excluding the program name).
 ///
 /// Hand-written (no `clap` dependency): top level accepts
-/// `--help`/`-h`, `--version`, and the `doctor` subcommand; `doctor`
-/// accepts `--json`, `--strict`, `--project <path>` (or
-/// `--project=<path>`), and `--help`/`-h`. Anything else is a
-/// [`UsageError`]. Duplicate flags: the last one wins.
+/// `--help`/`-h`, `--version`, and the `doctor`, `inspect`, and `new`
+/// subcommands; `doctor` accepts `--json`, `--strict`, `--project
+/// <path>` (or `--project=<path>`), and `--help`/`-h`; `inspect`
+/// accepts one positional `<path>` plus `--json` and `--help`/`-h`;
+/// `new` accepts one positional `<dir>` plus `--help`/`-h`. Anything
+/// else is a [`UsageError`]. Duplicate flags: the last one wins.
 pub fn parse_args(args: &[String]) -> Result<CliCommand, UsageError> {
     let Some((first, rest)) = args.split_first() else {
         return Err(UsageError::MissingCommand);
@@ -490,6 +758,8 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, UsageError> {
         "--help" | "-h" => Ok(CliCommand::Help),
         "--version" | "-V" => Ok(CliCommand::Version),
         "doctor" => parse_doctor_args(rest),
+        "inspect" => parse_inspect_args(rest),
+        "new" => parse_new_args(rest),
         other if other.starts_with('-') => Err(UsageError::UnknownFlag(other.to_owned())),
         other => Err(UsageError::UnknownCommand(other.to_owned())),
     }
@@ -528,6 +798,44 @@ fn parse_doctor_args(args: &[String]) -> Result<CliCommand, UsageError> {
     })
 }
 
+/// Parses the arguments after the `inspect` subcommand: one
+/// positional `<path>` (required) plus `--json` before or after it.
+fn parse_inspect_args(args: &[String]) -> Result<CliCommand, UsageError> {
+    let mut json = false;
+    let mut path: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(CliCommand::Help),
+            "--json" => json = true,
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                return Err(UsageError::UnknownFlag(arg.clone()));
+            }
+            _ if path.is_none() => path = Some(PathBuf::from(arg)),
+            _ => return Err(UsageError::UnexpectedArgument(arg.clone())),
+        }
+    }
+    let path = path.ok_or(UsageError::MissingArgument("<path>"))?;
+    Ok(CliCommand::Inspect { path, json })
+}
+
+/// Parses the arguments after the `new` subcommand: one positional
+/// `<dir>` (required), no flags other than `--help`/`-h`.
+fn parse_new_args(args: &[String]) -> Result<CliCommand, UsageError> {
+    let mut dir: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(CliCommand::Help),
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                return Err(UsageError::UnknownFlag(arg.clone()));
+            }
+            _ if dir.is_none() => dir = Some(PathBuf::from(arg)),
+            _ => return Err(UsageError::UnexpectedArgument(arg.clone())),
+        }
+    }
+    let dir = dir.ok_or(UsageError::MissingArgument("<dir>"))?;
+    Ok(CliCommand::New { dir })
+}
+
 /// Collects `std::env::args_os()` (skipping the program name) as
 /// lossy strings for [`parse_args`].
 #[must_use]
@@ -561,6 +869,19 @@ mod tests {
             json,
             strict,
             project: project.map(PathBuf::from),
+        }
+    }
+
+    fn inspect(path: &str, json: bool) -> CliCommand {
+        CliCommand::Inspect {
+            path: PathBuf::from(path),
+            json,
+        }
+    }
+
+    fn new_project(dir: &str) -> CliCommand {
+        CliCommand::New {
+            dir: PathBuf::from(dir),
         }
     }
 
@@ -645,10 +966,6 @@ mod tests {
             parse_args(&strings(&["bogus"])),
             Err(UsageError::UnknownCommand("bogus".to_owned()))
         );
-        assert_eq!(
-            parse_args(&strings(&["new", "my-game"])),
-            Err(UsageError::UnknownCommand("new".to_owned()))
-        );
     }
 
     #[test]
@@ -680,6 +997,86 @@ mod tests {
         assert_eq!(
             parse_args(&strings(&["doctor", "extra"])),
             Err(UsageError::UnexpectedArgument("extra".to_owned()))
+        );
+    }
+
+    #[test]
+    fn parse_inspect_variants() {
+        assert_eq!(
+            parse_args(&strings(&["inspect", "fixtures/glb/Box.glb"])),
+            Ok(inspect("fixtures/glb/Box.glb", false))
+        );
+        assert_eq!(
+            parse_args(&strings(&["inspect", "Box.glb", "--json"])),
+            Ok(inspect("Box.glb", true))
+        );
+        assert_eq!(
+            parse_args(&strings(&["inspect", "--json", "Box.glb"])),
+            Ok(inspect("Box.glb", true))
+        );
+        assert_eq!(
+            parse_args(&strings(&["inspect", "--help"])),
+            Ok(CliCommand::Help)
+        );
+    }
+
+    #[test]
+    fn parse_inspect_missing_path_is_usage_error() {
+        assert_eq!(
+            parse_args(&strings(&["inspect"])),
+            Err(UsageError::MissingArgument("<path>"))
+        );
+        assert_eq!(
+            parse_args(&strings(&["inspect", "--json"])),
+            Err(UsageError::MissingArgument("<path>"))
+        );
+    }
+
+    #[test]
+    fn parse_inspect_unknown_flag_and_extra_arg_are_usage_errors() {
+        assert_eq!(
+            parse_args(&strings(&["inspect", "Box.glb", "--bogus"])),
+            Err(UsageError::UnknownFlag("--bogus".to_owned()))
+        );
+        assert_eq!(
+            parse_args(&strings(&["inspect", "--strict", "Box.glb"])),
+            Err(UsageError::UnknownFlag("--strict".to_owned()))
+        );
+        assert_eq!(
+            parse_args(&strings(&["inspect", "a.glb", "b.glb"])),
+            Err(UsageError::UnexpectedArgument("b.glb".to_owned()))
+        );
+    }
+
+    #[test]
+    fn parse_new_variants() {
+        assert_eq!(
+            parse_args(&strings(&["new", "my-game"])),
+            Ok(new_project("my-game"))
+        );
+        assert_eq!(
+            parse_args(&strings(&["new", "a/b/c"])),
+            Ok(new_project("a/b/c"))
+        );
+        assert_eq!(
+            parse_args(&strings(&["new", "--help"])),
+            Ok(CliCommand::Help)
+        );
+    }
+
+    #[test]
+    fn parse_new_missing_dir_and_unknown_flag_are_usage_errors() {
+        assert_eq!(
+            parse_args(&strings(&["new"])),
+            Err(UsageError::MissingArgument("<dir>"))
+        );
+        assert_eq!(
+            parse_args(&strings(&["new", "--json", "my-game"])),
+            Err(UsageError::UnknownFlag("--json".to_owned()))
+        );
+        assert_eq!(
+            parse_args(&strings(&["new", "a", "b"])),
+            Err(UsageError::UnexpectedArgument("b".to_owned()))
         );
     }
 
@@ -880,6 +1277,114 @@ mod tests {
         });
         assert_eq!(found, Some(PathBuf::from("/b/blender")));
         assert_eq!(find_on_path(None, |_| true), None);
+    }
+
+    // -- Inspect / new (real repo fixtures + temp dirs) --
+
+    fn fixture(rel: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures")
+            .join(rel)
+    }
+
+    #[test]
+    fn inspect_box_glb_counts_and_render() {
+        let path = fixture("glb/Box.glb");
+        let summary = run_inspect(&path).expect("Box.glb inspects");
+        assert_eq!(summary.format, "glb");
+        assert_eq!(summary.meshes, 1);
+        assert_eq!(summary.triangles, 12);
+        let human = render_inspect_human(&summary);
+        assert!(human.contains("format: glb"), "{human}");
+        assert!(human.contains("triangles: 12"), "{human}");
+        // JSON round-trips through the derived Deserialize.
+        let json = summary.to_json_pretty();
+        let back: InspectSummary =
+            serde_json::from_str(&json).expect("inspect JSON must parse back");
+        assert_eq!(back, summary);
+    }
+
+    #[test]
+    fn inspect_fox_glb_skins_and_animations() {
+        let summary = run_inspect(&fixture("glb/Fox.glb")).expect("Fox.glb inspects");
+        assert_eq!(summary.skins, 1);
+        assert_eq!(summary.animations, 3);
+    }
+
+    #[test]
+    fn inspect_box_animated_has_one_animation() {
+        let summary =
+            run_inspect(&fixture("glb/BoxAnimated.glb")).expect("BoxAnimated.glb inspects");
+        assert_eq!(summary.animations, 1);
+    }
+
+    #[test]
+    fn inspect_cube_fbx_counts() {
+        let summary = run_inspect(&fixture("fbx/cube.fbx")).expect("cube.fbx inspects");
+        assert_eq!(summary.format, "fbx");
+        assert_eq!(summary.meshes, 1);
+    }
+
+    #[test]
+    fn inspect_triangle_obj_counts() {
+        let summary = run_inspect(&fixture("obj/triangle.obj")).expect("triangle.obj inspects");
+        assert_eq!(summary.format, "obj");
+        assert_eq!(summary.meshes, 1);
+        assert_eq!(summary.triangles, 1);
+    }
+
+    #[test]
+    fn inspect_unknown_extension_and_missing_file_err() {
+        let dir = temp_dir("inspect_unknown");
+        let xyz = dir.join("thing.xyz");
+        std::fs::write(&xyz, b"nope").expect("write xyz");
+        let error = run_inspect(&xyz).expect_err("xyz must err");
+        assert!(error.contains("unsupported inspect format"), "{error}");
+
+        let missing = dir.join("missing.glb");
+        let error = run_inspect(&missing).expect_err("missing file must err");
+        assert!(error.contains("missing.glb"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_creates_project_files_and_rejects_nonempty() {
+        let base = temp_dir("new_project");
+        let dir = base.join("myproj");
+        let created = run_new(&dir).expect("run_new creates");
+        assert_eq!(created, dir);
+
+        let manifest_path = dir.join("myproj.dabiproject");
+        let manifest_text = std::fs::read_to_string(&manifest_path).expect("manifest exists");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&manifest_text).expect("manifest parses");
+        assert_eq!(manifest["name"], "myproj");
+        assert_eq!(manifest["format_version"], 1);
+        assert_eq!(manifest["engine_version"], "0.1.0");
+        assert_eq!(manifest["start_scene"], "scenes/main.dabiscene");
+
+        let scene_path = dir.join("scenes/main.dabiscene");
+        let scene = dabi_scene::load_scene(&scene_path).expect("main scene loads");
+        assert_eq!(scene.name, "main");
+
+        let error = run_new(&dir).expect_err("second run_new must err");
+        assert_eq!(error, "target directory exists and is not empty");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn new_creates_nested_parents_and_reuses_empty_dir() {
+        let base = temp_dir("new_nested");
+        let nested = base.join("a/b/c");
+        run_new(&nested).expect("nested run_new creates parents");
+        assert!(nested.join("c.dabiproject").is_file());
+        assert!(nested.join("scenes/main.dabiscene").is_file());
+
+        let empty = base.join("emptyproj");
+        std::fs::create_dir_all(&empty).expect("empty dir");
+        run_new(&empty).expect("existing empty dir is reused");
+        assert!(empty.join("emptyproj.dabiproject").is_file());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     // -- Live host integration: shape only (statuses are host facts) --

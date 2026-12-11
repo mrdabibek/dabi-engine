@@ -19,6 +19,7 @@ members = [
     "crates/dabi_physics",
     "crates/dabi_script",
     "crates/dabi_input",
+    "crates/dabi_jobs",
     "samples/asset_gallery",
 ]
 

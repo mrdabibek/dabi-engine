@@ -1,17 +1,22 @@
 //! `dabi` CLI entry point (Tier 6).
 //!
-//! Currently implements the `doctor` command (spec section 11):
-//! environment prerequisite checks with remediation, human-readable
-//! or `--json` output. All parsing and probing logic lives in the
+//! Implements the `doctor`, `inspect`, and `new` commands (spec
+//! section 11): environment prerequisite checks, asset summary, and
+//! project scaffolding. All parsing and logic lives in the
 //! `dabi_cli` library; this file only wires argv/stdout/exit codes.
 //!
 //! Exit codes: `0` success (doctor: all checks ok, or only warns
-//! without `--strict`); `1` doctor failure (any `fail`, or any
-//! `warn` with `--strict`); `2` usage error (usage on stderr).
+//! without `--strict`); `1` runtime failure (doctor: any `fail`, or
+//! any `warn` with `--strict`; inspect/new: the operation failed,
+//! reported as `dabi: ...` on stderr); `2` usage error (usage on
+//! stderr).
 
 use std::process::ExitCode;
 
-use dabi_cli::{CliCommand, USAGE, collect_args, parse_args, run_doctor};
+use dabi_cli::{
+    CliCommand, USAGE, collect_args, parse_args, project_name_for_dir, render_inspect_human,
+    run_doctor, run_inspect, run_new,
+};
 
 fn main() -> ExitCode {
     match parse_args(&collect_args()) {
@@ -40,6 +45,34 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
+        Ok(CliCommand::Inspect { path, json }) => match run_inspect(&path) {
+            Ok(summary) => {
+                if json {
+                    println!("{}", summary.to_json_pretty());
+                } else {
+                    println!("{}", render_inspect_human(&summary));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("dabi: {error}");
+                ExitCode::from(1)
+            }
+        },
+        Ok(CliCommand::New { dir }) => match run_new(&dir) {
+            Ok(created) => {
+                println!(
+                    "created project {} ({}.dabiproject, scenes/main.dabiscene)",
+                    created.display(),
+                    project_name_for_dir(&created)
+                );
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("dabi: {error}");
+                ExitCode::from(1)
+            }
+        },
         Err(error) => {
             eprintln!("dabi: {error}");
             eprintln!();
