@@ -774,8 +774,21 @@ impl OffscreenRenderer {
     /// current fixed valid source neither trips.
     #[must_use]
     pub fn new(gpu: &GpuDevice) -> Self {
-        let device = gpu.device().clone();
-        let queue = gpu.queue().clone();
+        Self::new_from_handles(gpu.device(), gpu.queue())
+    }
+
+    /// Creates the renderer and its pipeline from raw `wgpu` handles
+    /// (cloned), for hosts that own a `Device`/`Queue` pair directly
+    /// rather than a [`GpuDevice`] — e.g. the editor's windowed host,
+    /// whose `DrawContext` exposes the shared platform device/queue.
+    ///
+    /// The handles must belong to the same device instance; the
+    /// originating [`GpuDevice`]/caller may drop its own handles
+    /// afterwards (the clones here keep it alive).
+    #[must_use]
+    pub fn new_from_handles(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let device = device.clone();
+        let queue = queue.clone();
         let (mesh_pipeline, shader_diagnostics, used_fallback_shader) =
             build_pipeline_with_fallback(&device, TARGET_FORMAT, SHADER_WGSL);
         Self {
@@ -1062,6 +1075,81 @@ impl OffscreenRenderer {
             height,
             rgba,
         })
+    }
+
+    /// Renders `mesh` into a freshly created GPU texture and returns
+    /// that texture (no CPU readback).
+    ///
+    /// The texture is `Rgba8UnormSrgb` ([`TARGET_FORMAT`]) with
+    /// `RENDER_ATTACHMENT | TEXTURE_BINDING` usage: the mesh is drawn
+    /// into its default view via the shared [`draw_mesh`] path (with
+    /// its `Clear(CLEAR_COLOR)` load op), the encoder is submitted on
+    /// this renderer's queue, and the texture is handed back.
+    ///
+    /// Contract:
+    ///
+    /// * The **caller owns the returned texture** and decides its
+    ///   lifetime (e.g. keeping it alive as an egui native texture
+    ///   until it is replaced/freed). There is no readback and no
+    ///   `COPY_SRC` usage.
+    /// * The texture is created on **this renderer's device**; it must
+    ///   only be used with that device (submitting/binding it on a
+    ///   different device is a `wgpu` validation error). Pair with
+    ///   [`Self::new_from_handles`] when the host owns the device.
+    /// * Validation beyond [`draw_mesh`]'s mesh validation is the
+    ///   size check mirrored from [`Self::render_mesh`]
+    ///   ([`Self::validate_size`]): zero dimensions (and sizes beyond
+    ///   device limits / overflow) return
+    ///   [`RenderError::InvalidSize`] before any texture is created.
+    /// * Cost note: via [`draw_mesh`], every call recreates the mesh
+    ///   pipeline and the vertex/index/uniform buffers (no cache in
+    ///   this slice) plus the target texture. Callers that re-render
+    ///   per orbit change pay that per change (see the editor's
+    ///   documented per-change cost).
+    pub fn render_mesh_texture(
+        &self,
+        mesh: &MeshData,
+        mvp: Mat4,
+        base_color: [f32; 4],
+        width: u32,
+        height: u32,
+    ) -> Result<wgpu::Texture, RenderError> {
+        self.validate_size(width, height)?;
+
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dabi viewport texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TARGET_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("dabi viewport encoder"),
+            });
+        draw_mesh(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &view,
+            TARGET_FORMAT,
+            mesh,
+            mvp,
+            base_color,
+        )?;
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        Ok(texture)
     }
 }
 
@@ -1515,6 +1603,48 @@ mod tests {
             Some([255, 0, 255, 255]),
             "fallback centre pixel must be opaque magenta"
         );
+    }
+
+    #[test]
+    fn render_mesh_texture_validates_size_and_creates_texture() {
+        let Some(gpu) = request_test_gpu() else {
+            return;
+        };
+        // Constructed from raw handles (the windowed-host path).
+        let renderer = OffscreenRenderer::new_from_handles(gpu.device(), gpu.queue());
+        let mesh = triangle_mesh();
+
+        // Zero dimensions mirror render_mesh's InvalidSize.
+        for (width, height) in [(0, 64), (64, 0), (0, 0)] {
+            let result = renderer.render_mesh_texture(
+                &mesh,
+                Mat4::IDENTITY,
+                [1.0, 0.0, 0.0, 1.0],
+                width,
+                height,
+            );
+            assert!(
+                matches!(result, Err(RenderError::InvalidSize { .. })),
+                "size {width}x{height} must be InvalidSize, got {result:?}",
+            );
+        }
+
+        // Invalid mesh still surfaces draw_mesh's InvalidMesh.
+        let mut bad = triangle_mesh();
+        bad.indices = vec![0, 1, 7];
+        let result =
+            renderer.render_mesh_texture(&bad, Mat4::IDENTITY, [1.0, 0.0, 0.0, 1.0], 64, 64);
+        assert!(
+            matches!(result, Err(RenderError::InvalidMesh(_))),
+            "out-of-bounds index must be InvalidMesh, got {result:?}"
+        );
+
+        let texture = renderer
+            .render_mesh_texture(&mesh, Mat4::IDENTITY, [0.8, 0.0, 0.0, 1.0], 64, 48)
+            .expect("valid mesh must render into a texture");
+        assert_eq!(texture.width(), 64);
+        assert_eq!(texture.height(), 48);
+        assert_eq!(texture.format(), TARGET_FORMAT);
     }
 
     #[test]

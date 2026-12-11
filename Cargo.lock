@@ -661,7 +661,11 @@ dependencies = [
 name = "dabi_editor"
 version = "0.1.0"
 dependencies = [
+ "dabi_asset_types",
+ "dabi_import",
+ "dabi_math",
  "dabi_platform",
+ "dabi_render",
  "egui",
  "egui-wgpu",
  "egui-winit",

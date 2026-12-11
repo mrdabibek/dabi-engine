@@ -3,8 +3,13 @@
 //! Modes:
 //! - (no args) windowed shell on `dabi_platform::run_windowed_full`
 //!   with manually integrated `egui-winit` events + `egui-wgpu`
-//!   rendering over the platform clear pass (ADR-0008 Option 1).
-//! - `--headless-smoke`: one real egui frame on a headless GPU device
+//!   rendering over the platform clear pass (ADR-0008 Option 1). The
+//!   model at `--model` (default `fixtures/glb/Box.glb` relative to
+//!   the current working directory) is loaded before the window loop
+//!   and rendered into the egui viewport (fixed 640x480 texture,
+//!   drag-to-orbit; re-rendered only when the orbit angles change).
+//! - `--headless-smoke [--model <path>]`: one real egui frame on a
+//!   headless GPU device plus the offscreen viewport render proof
 //!   (see `dabi_editor::run_headless_smoke`); prints the summary line
 //!   and exits 0 on success, 1 on failure. No window is created.
 //! - `--help`: usage. Unknown args exit 2.
@@ -24,28 +29,66 @@
 //! any because it creates no additional viewports).
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 
 use dabi_platform::{DrawContext, PlatformError};
 use winit::window::Window;
 
-const USAGE: &str = "usage: dabi_editor [--headless-smoke | --help]";
+/// Default model path, relative to the current working directory
+/// (documented on `--help`): the Khronos Box fixture at the repo root.
+const DEFAULT_MODEL: &str = "fixtures/glb/Box.glb";
+
+/// Windowed viewport texture size in pixels (fixed v1; displayed at
+/// 480x360 in the UI). The texture is recreated only when the orbit
+/// angles change — per-change cost is a new texture, a full
+/// `draw_mesh` pipeline/buffer creation, and egui texture
+/// deregistration/registration (see `refresh_viewport_texture`).
+const VIEWPORT_WIDTH: u32 = 640;
+const VIEWPORT_HEIGHT: u32 = 480;
+
+const USAGE: &str = "usage: dabi_editor [--model <path.glb>] [--headless-smoke | --help]";
 
 /// Parsed command-line mode. Pure parsing (`parse_args`) is
 /// unit-tested; actually opening a window is not (see crate docs).
 #[derive(Debug, PartialEq)]
 enum Mode {
-    Window,
-    HeadlessSmoke,
+    Window { model: PathBuf },
+    HeadlessSmoke { model: PathBuf },
     Help,
+}
+
+fn default_model() -> PathBuf {
+    PathBuf::from(DEFAULT_MODEL)
 }
 
 fn parse_args(args: &[String]) -> Result<Mode, ()> {
     match args {
-        [] => Ok(Mode::Window),
-        [only] if only == "--headless-smoke" => Ok(Mode::HeadlessSmoke),
+        [] => Ok(Mode::Window {
+            model: default_model(),
+        }),
+        [only] if only == "--headless-smoke" => Ok(Mode::HeadlessSmoke {
+            model: default_model(),
+        }),
         [only] if only == "--help" || only == "-h" => Ok(Mode::Help),
+        [flag, path] if flag == "--model" && !path.starts_with('-') => Ok(Mode::Window {
+            model: PathBuf::from(path),
+        }),
+        [smoke, flag, path]
+            if smoke == "--headless-smoke" && flag == "--model" && !path.starts_with('-') =>
+        {
+            Ok(Mode::HeadlessSmoke {
+                model: PathBuf::from(path),
+            })
+        }
+        [flag, path, smoke]
+            if flag == "--model" && smoke == "--headless-smoke" && !path.starts_with('-') =>
+        {
+            Ok(Mode::HeadlessSmoke {
+                model: PathBuf::from(path),
+            })
+        }
         _ => Err(()),
     }
 }
@@ -62,6 +105,28 @@ struct EditorInner {
     /// Filled from the first frame's `DrawContext::report`.
     adapter_summary: String,
     viewport_info_initialized: bool,
+    /// Model loaded before the window loop (`None` on load failure,
+    /// with `editor.load_error` set). Windowed path only.
+    model: Option<dabi_editor::LoadedModel>,
+    /// Lazy viewport mesh renderer, created once on the first
+    /// frame's shared device/queue (the platform serves one device
+    /// for the window's lifetime, same assumption as the lazy egui
+    /// renderer above).
+    mesh_renderer: Option<dabi_render::OffscreenRenderer>,
+    /// Currently registered egui viewport texture, if any.
+    viewport_texture_id: Option<egui::TextureId>,
+    /// The `wgpu` texture backing `viewport_texture_id`; kept alive
+    /// here for the registration's lifetime (the egui bind group also
+    /// holds the view).
+    viewport_wgpu_texture: Option<wgpu::Texture>,
+    /// `(yaw, pitch)` bits at the last viewport render attempt.
+    /// Compared before each frame's UI pass: a changed orbit triggers
+    /// a re-render (which then shows on the next presented frame —
+    /// with the busy-repaint loop that is the immediately following
+    /// frame); an unchanged orbit reuses the registered texture. Set
+    /// on attempt (success or failure) so a failing render is not
+    /// retried every frame — it retries on the next orbit change.
+    viewport_last_bits: Option<(u32, u32)>,
 }
 
 impl EditorInner {
@@ -73,6 +138,87 @@ impl EditorInner {
             renderer: None,
             adapter_summary: String::new(),
             viewport_info_initialized: false,
+            model: None,
+            mesh_renderer: None,
+            viewport_texture_id: None,
+            viewport_wgpu_texture: None,
+            viewport_last_bits: None,
+        }
+    }
+
+    /// Lazily create the viewport mesh renderer on the shared device.
+    fn ensure_mesh_renderer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.mesh_renderer.is_none() {
+            self.mesh_renderer = Some(dabi_render::OffscreenRenderer::new_from_handles(
+                device, queue,
+            ));
+        }
+    }
+
+    /// Re-render the viewport texture iff the orbit angles changed
+    /// since the last attempt (bits comparison on `yaw`/`pitch`).
+    ///
+    /// On change: free the old egui texture id
+    /// (`Renderer::free_texture`), render a fresh 640x480 texture via
+    /// `render_mesh_texture` at the current orbit, and register it
+    /// with `register_native_texture(device, view, FilterMode::Linear)`
+    /// (egui-wgpu 0.38, `renderer.rs:870`). Per-change cost: texture
+    /// creation + a submitted mesh draw (pipeline + buffers recreated
+    /// inside `draw_mesh`, no cache in this slice) + sampler/bind-group
+    /// creation — paid once per drag frame, never on idle frames.
+    /// On render failure the previous texture (if any) stays registered
+    /// and the error is logged to stderr; no retry until the orbit
+    /// changes again.
+    // 640/480 are exact in f32 (far below 2^24).
+    #[allow(clippy::cast_precision_loss)]
+    fn refresh_viewport_texture(&mut self, device: &wgpu::Device) {
+        let bits = (self.editor.yaw.to_bits(), self.editor.pitch.to_bits());
+        if self.viewport_last_bits == Some(bits) {
+            return;
+        }
+        if self.model.is_none() || self.mesh_renderer.is_none() {
+            return;
+        }
+        self.viewport_last_bits = Some(bits);
+        // Scoped immutable borrows produce an owned texture; the
+        // &mut registration below happens after they end.
+        let rendered = {
+            let (Some(model), Some(mesh_renderer)) = (&self.model, &self.mesh_renderer) else {
+                return;
+            };
+            let mvp = dabi_editor::orbit_mvp(
+                &model.mesh,
+                self.editor.yaw,
+                self.editor.pitch,
+                VIEWPORT_WIDTH as f32 / VIEWPORT_HEIGHT as f32,
+            );
+            mesh_renderer.render_mesh_texture(
+                &model.mesh,
+                mvp,
+                model.base_color,
+                VIEWPORT_WIDTH,
+                VIEWPORT_HEIGHT,
+            )
+        };
+        match rendered {
+            Ok(texture) => {
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                if let Some(renderer) = self.renderer.as_mut() {
+                    // Free the old registration before replacing it; the
+                    // old wgpu texture handle is dropped below (its bind
+                    // group went away with free_texture).
+                    if let Some(old_id) = self.viewport_texture_id.take() {
+                        renderer.free_texture(&old_id);
+                    }
+                    let id =
+                        renderer.register_native_texture(device, &view, wgpu::FilterMode::Linear);
+                    self.viewport_texture_id = Some(id);
+                }
+                self.viewport_wgpu_texture = Some(texture);
+            }
+            Err(error) => {
+                eprintln!("dabi_editor: viewport render failed: {error}");
+            }
         }
     }
 
@@ -211,6 +357,12 @@ fn draw_frame(
     }
     inner.ensure_egui_state(ctx.window);
     inner.ensure_renderer(ctx.device, ctx.format);
+    inner.ensure_mesh_renderer(ctx.device, ctx.queue);
+    // Re-render the viewport texture iff the orbit changed since the
+    // last attempt (a drag in the previous frame's UI pass shows up
+    // here; busy repaint presents it on the next frame).
+    inner.refresh_viewport_texture(ctx.device);
+    let viewport_texture = inner.viewport_texture_id;
 
     let EditorInner {
         editor,
@@ -219,6 +371,7 @@ fn draw_frame(
         renderer,
         adapter_summary,
         viewport_info_initialized,
+        ..
     } = &mut *inner;
 
     // Refresh viewport info, then take this frame's accumulated input.
@@ -240,7 +393,7 @@ fn draw_frame(
     };
 
     let output = egui_ctx.run_pass(raw_input, |inner_ctx| {
-        dabi_editor::draw_editor_ui(inner_ctx, editor, adapter_summary);
+        dabi_editor::draw_editor_ui(inner_ctx, editor, adapter_summary, viewport_texture);
     });
     editor.frame_count += 1;
     editor.clamp_clear_color();
@@ -298,8 +451,15 @@ fn draw_frame(
 /// Windowed shell. Event forwarding happens before platform handling
 /// (platform docs): egui-winit sees every event first; Esc/close exit
 /// stays platform-owned afterwards.
-fn run_window() -> Result<(), String> {
-    let shared = Rc::new(RefCell::new(EditorInner::new()));
+fn run_window(model_path: &std::path::Path) -> Result<(), String> {
+    let mut initial = EditorInner::new();
+    // Load before opening the window: failure keeps the shell usable
+    // with the error shown in the UI (no viewport texture).
+    match dabi_editor::load_model(model_path) {
+        Ok(loaded) => initial.model = Some(loaded),
+        Err(error) => initial.editor.load_error = Some(error),
+    }
+    let shared = Rc::new(RefCell::new(initial));
     let exit_flag = Rc::new(Cell::new(false));
 
     let events_shared = Rc::clone(&shared);
@@ -333,9 +493,15 @@ fn main() -> ExitCode {
         }
         Ok(Mode::Help) => {
             println!("{USAGE}");
+            println!(
+                "  --model <path.glb>  model to show (default {DEFAULT_MODEL}, relative to cwd)"
+            );
+            println!(
+                "  --headless-smoke    one headless egui frame + viewport render proof, then exit"
+            );
             ExitCode::SUCCESS
         }
-        Ok(Mode::HeadlessSmoke) => match dabi_editor::run_headless_smoke() {
+        Ok(Mode::HeadlessSmoke { model }) => match dabi_editor::run_headless_smoke(&model) {
             Ok(summary) => {
                 println!("headless-smoke: {summary}");
                 ExitCode::SUCCESS
@@ -345,7 +511,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Ok(Mode::Window) => match run_window() {
+        Ok(Mode::Window { model }) => match run_window(&model) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("dabi_editor: {error}");
@@ -357,21 +523,58 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, parse_args};
+    use super::{DEFAULT_MODEL, Mode, parse_args};
+    use std::path::PathBuf;
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    fn default_model() -> PathBuf {
+        PathBuf::from(DEFAULT_MODEL)
+    }
+
     #[test]
     fn parse_args_modes() {
-        assert_eq!(parse_args(&[]), Ok(Mode::Window));
+        assert_eq!(
+            parse_args(&[]),
+            Ok(Mode::Window {
+                model: default_model()
+            })
+        );
         assert_eq!(
             parse_args(&args(&["--headless-smoke"])),
-            Ok(Mode::HeadlessSmoke)
+            Ok(Mode::HeadlessSmoke {
+                model: default_model()
+            })
         );
         assert_eq!(parse_args(&args(&["--help"])), Ok(Mode::Help));
         assert_eq!(parse_args(&args(&["-h"])), Ok(Mode::Help));
+        assert_eq!(DEFAULT_MODEL, "fixtures/glb/Box.glb");
+    }
+
+    #[test]
+    fn parse_args_model_flag() {
+        // --model alone selects the windowed mode with that model.
+        assert_eq!(
+            parse_args(&args(&["--model", "custom.glb"])),
+            Ok(Mode::Window {
+                model: PathBuf::from("custom.glb")
+            })
+        );
+        // --headless-smoke uses --model when given (both orders).
+        assert_eq!(
+            parse_args(&args(&["--headless-smoke", "--model", "custom.glb"])),
+            Ok(Mode::HeadlessSmoke {
+                model: PathBuf::from("custom.glb")
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["--model", "custom.glb", "--headless-smoke"])),
+            Ok(Mode::HeadlessSmoke {
+                model: PathBuf::from("custom.glb")
+            })
+        );
     }
 
     #[test]
@@ -380,5 +583,14 @@ mod tests {
         assert_eq!(parse_args(&args(&["--window"])), Err(()));
         assert_eq!(parse_args(&args(&["--headless-smoke", "extra"])), Err(()));
         assert_eq!(parse_args(&args(&["file.glb"])), Err(()));
+        // Missing --model value, flag-like value, duplicated/unknown combos.
+        assert_eq!(parse_args(&args(&["--model"])), Err(()));
+        assert_eq!(parse_args(&args(&["--model", "--headless-smoke"])), Err(()));
+        assert_eq!(
+            parse_args(&args(&["--model", "a.glb", "--model", "b.glb"])),
+            Err(())
+        );
+        assert_eq!(parse_args(&args(&["--headless-smoke", "--model"])), Err(()));
+        assert_eq!(parse_args(&args(&["--help", "--model", "a.glb"])), Err(()));
     }
 }

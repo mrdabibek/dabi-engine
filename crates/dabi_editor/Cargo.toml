@@ -12,6 +12,13 @@ workspace = true
 
 [dependencies]
 dabi_platform = { path = "../dabi_platform" }
+# Tier 6 (app) may depend on all lower tiers (AGENTS.md DAG): editor
+# viewport loads GLB via dabi_import, renders via dabi_render, and uses
+# canonical mesh types (dabi_asset_types) + math (dabi_math).
+dabi_import = { path = "../dabi_import" }
+dabi_render = { path = "../dabi_render" }
+dabi_asset_types = { path = "../dabi_asset_types" }
+dabi_math = { path = "../dabi_math" }
 wgpu.workspace = true
 winit.workspace = true
 egui.workspace = true
