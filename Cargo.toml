@@ -15,6 +15,7 @@ members = [
     "crates/dabi_cook",
     "crates/dabi_import_worker",
     "crates/dabi_editor",
+    "crates/dabi_cli",
     "samples/asset_gallery",
 ]
 

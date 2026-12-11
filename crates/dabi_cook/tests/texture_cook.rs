@@ -9,7 +9,7 @@ use std::io::Cursor;
 
 use dabi_asset_types::{ColorSpace, TextureData, TextureSource};
 use dabi_cook::{
-    Bc7Effort, Compression, CookError, CookSettings, CookTarget, cook_key, cook_texture,
+    AstcPreset, Bc7Effort, Compression, CookError, CookSettings, CookTarget, cook_key, cook_texture,
 };
 
 /// Encodes `pixel(x, y)` as an RGBA8 PNG and wraps it as an embedded
@@ -91,6 +91,16 @@ fn bc7_settings(effort: Bc7Effort) -> CookSettings {
     CookSettings {
         compression: Compression::Bc7,
         bc7_effort: effort,
+        ..CookSettings::default()
+    }
+}
+
+/// Settings requesting ASTC 4x4 at the given preset (other fields
+/// default).
+fn astc_settings(preset: AstcPreset) -> CookSettings {
+    CookSettings {
+        compression: Compression::Astc4x4,
+        astc_preset: preset,
         ..CookSettings::default()
     }
 }
@@ -693,5 +703,193 @@ fn cook_key_distinguishes_compression_and_effort() {
     assert_ne!(
         bc7_balanced,
         cook_key(&tex, &bc7_settings(Bc7Effort::Balanced), CookTarget::Mobile)
+    );
+}
+
+#[test]
+fn astc_gradient_16x16_srgb_desktop_round_trips_through_reader() {
+    // Stage-3 probe fixture class (ctt 4x4 Medium: PSNR 40.00 dB on
+    // the 64x64 Fox, probe section 3). Decode quality is asserted in
+    // the `dabi_cook` unit tests via the encoder's own decompressor
+    // (integration tests have no ASTC decoder); here we pin the
+    // container: format, DFD (byte-compared to the ktx2 generator),
+    // and level-0 byte length.
+    let tex = gradient_texture(16, 16, ColorSpace::SRgb);
+    let cooked = cook_texture(
+        &tex,
+        &astc_settings(AstcPreset::Medium),
+        CookTarget::Desktop,
+    )
+    .expect("ASTC gradient must cook");
+
+    assert_eq!(cooked.vk_format_name, "VK_FORMAT_ASTC_4x4_SRGB_BLOCK");
+    assert_eq!(cooked.width, 16);
+    assert_eq!(cooked.height, 16);
+    // VK_FORMAT_ASTC_4x4_SRGB_BLOCK = 158 (ktx2 enums.rs:225).
+    assert_eq!(header_u32(&cooked.ktx2_bytes, 12), 158);
+    assert_eq!(header_u32(&cooked.ktx2_bytes, 16), 1, "typeSize");
+
+    let (reader, levels) = read_back(&cooked);
+    let header = reader.header();
+    assert_eq!(header.format, Some(ktx2::Format::ASTC_4x4_SRGB_BLOCK));
+    assert_eq!(header.pixel_width, 16);
+    assert_eq!(header.pixel_height, 16);
+
+    // DFD: ASTC color model, BT709, SRGB transfer, 4x4x1x1 blocks of
+    // 16 bytes, one 128-bit ASTC_DATA sample, lower 0 / upper u32::MAX.
+    let basic = reader.basic_dfd().expect("ASTC blob must carry a DFD");
+    assert_eq!(basic.color_model, Some(ktx2::ColorModel::ASTC));
+    assert_eq!(basic.color_primaries, Some(ktx2::ColorPrimaries::BT709));
+    assert_eq!(basic.transfer_function, Some(ktx2::TransferFunction::SRGB));
+    let block_dims: Vec<u8> = basic
+        .texel_block_dimensions
+        .iter()
+        .map(|d| d.get())
+        .collect();
+    assert_eq!(block_dims, vec![4, 4, 1, 1]);
+    assert_eq!(basic.bytes_planes[0], 16);
+    assert_eq!(basic.sample_information.len(), 1);
+    let sample = &basic.sample_information[0];
+    assert_eq!(sample.bit_offset, 0);
+    assert_eq!(sample.bit_length.get(), 128);
+    assert_eq!(sample.channel_type, 0, "ASTC_DATA");
+    assert_eq!(sample.sample_positions, [0, 0, 0, 0]);
+    assert_eq!(sample.lower, 0);
+    assert_eq!(sample.upper, u32::MAX);
+    assert_dfd_matches_ktx2_generator(&cooked, ktx2::Format::ASTC_4x4_SRGB_BLOCK);
+
+    // Level 0: 16 blocks * 16 B = 256 B (same block math as BC7 4x4).
+    assert_eq!(levels[0].len(), 256);
+}
+
+#[test]
+fn astc_npot_5x3_uses_actual_dims_and_padded_byte_length() {
+    let tex = solid_texture(5, 3, [90, 80, 70, 255], ColorSpace::SRgb);
+    let cooked = cook_texture(
+        &tex,
+        &astc_settings(AstcPreset::Medium),
+        CookTarget::Desktop,
+    )
+    .expect("ASTC NPOT must cook");
+    assert_eq!(cooked.width, 5);
+    assert_eq!(cooked.height, 3);
+    assert_eq!(cooked.vk_format_name, "VK_FORMAT_ASTC_4x4_SRGB_BLOCK");
+
+    let (reader, levels) = read_back(&cooked);
+    // Header reports actual dims, not the padded 8x4 encode dims.
+    assert_eq!(reader.header().pixel_width, 5);
+    assert_eq!(reader.header().pixel_height, 3);
+    // 5x3 -> padded 8x4 -> 2 blocks * 16 B = 32 B; chain 5x3, 2x1, 1x1
+    // gives three single/double-block levels.
+    assert_eq!(cooked.mip_level_count, 3);
+    assert_eq!(levels[0].len(), 32);
+    assert_eq!(levels[1].len(), 16, "2x1 padded to one block");
+    assert_eq!(levels[2].len(), 16, "1x1 padded to one block");
+}
+
+#[test]
+fn astc_on_mobile_is_stored_not_a_fallback() {
+    // Stage-3 behavior: an explicit Astc4x4 request is honored on
+    // Mobile (unlike Bc7+Mobile, which falls back to RGBA8 — see
+    // `bc7_on_mobile_falls_back_to_uncompressed_rgba8`).
+    let tex = solid_texture(4, 4, [12, 34, 56, 255], ColorSpace::SRgb);
+    let cooked = cook_texture(&tex, &astc_settings(AstcPreset::Medium), CookTarget::Mobile)
+        .expect("Mobile ASTC cook must store ASTC blocks");
+    assert_eq!(cooked.vk_format_name, "VK_FORMAT_ASTC_4x4_SRGB_BLOCK");
+    assert_eq!(header_u32(&cooked.ktx2_bytes, 12), 158);
+    let (reader, levels) = read_back(&cooked);
+    assert_eq!(
+        reader.header().format,
+        Some(ktx2::Format::ASTC_4x4_SRGB_BLOCK)
+    );
+    assert_eq!(levels[0].len(), 16, "one ASTC block, not 64 B RGBA8");
+}
+
+#[test]
+fn astc_linear_desktop_uses_unorm_block_format() {
+    let tex = solid_texture(4, 4, [10, 20, 30, 255], ColorSpace::Linear);
+    let cooked = cook_texture(
+        &tex,
+        &astc_settings(AstcPreset::Medium),
+        CookTarget::Desktop,
+    )
+    .expect("Linear ASTC must cook");
+    assert_eq!(cooked.vk_format_name, "VK_FORMAT_ASTC_4x4_UNORM_BLOCK");
+    // VK_FORMAT_ASTC_4x4_UNORM_BLOCK = 157 (ktx2 enums.rs:224).
+    assert_eq!(header_u32(&cooked.ktx2_bytes, 12), 157);
+
+    let (reader, levels) = read_back(&cooked);
+    assert_eq!(
+        reader.header().format,
+        Some(ktx2::Format::ASTC_4x4_UNORM_BLOCK)
+    );
+    assert_eq!(
+        reader.transfer_function(),
+        Some(ktx2::TransferFunction::Linear)
+    );
+    let basic = reader.basic_dfd().expect("ASTC blob must carry a DFD");
+    assert_eq!(basic.color_model, Some(ktx2::ColorModel::ASTC));
+    assert_eq!(basic.bytes_planes[0], 16);
+    // UNORM DFD = SRGB DFD with transfer LINEAR (generate.rs:572
+    // Counterpart row) — byte-compared against the ktx2 generator.
+    assert_dfd_matches_ktx2_generator(&cooked, ktx2::Format::ASTC_4x4_UNORM_BLOCK);
+    assert_eq!(levels[0].len(), 16);
+}
+
+#[test]
+fn astc_mips_16x16_store_padded_block_sizes_per_level() {
+    // Mirror of the BC7 mip test: chain 16, 8, 4, 2, 1 (five levels);
+    // ASTC byte lengths are padded-block counts: 16x16 -> 256 B,
+    // 8x8 -> 64 B, 4x4 -> 16 B, and 2x2 / 1x1 each pad up to a single
+    // 16 B block.
+    let tex = gradient_texture(16, 16, ColorSpace::SRgb);
+    let cooked = cook_texture(
+        &tex,
+        &astc_settings(AstcPreset::Medium),
+        CookTarget::Desktop,
+    )
+    .expect("ASTC mip chain must cook");
+    assert_eq!(cooked.mip_level_count, 5);
+    let (reader, levels) = read_back(&cooked);
+    assert_eq!(reader.header().level_count, 5);
+    let lengths: Vec<usize> = levels.iter().map(Vec::len).collect();
+    assert_eq!(lengths, vec![256, 64, 16, 16, 16]);
+}
+
+#[test]
+fn cook_key_distinguishes_astc_preset_compression_and_target() {
+    let tex = solid_texture(4, 4, [1, 2, 3, 255], ColorSpace::SRgb);
+    let uncompressed = cook_key(&tex, &CookSettings::default(), CookTarget::Desktop);
+    let bc7_balanced = cook_key(
+        &tex,
+        &bc7_settings(Bc7Effort::Balanced),
+        CookTarget::Desktop,
+    );
+    let astc_fast = cook_key(&tex, &astc_settings(AstcPreset::Fast), CookTarget::Desktop);
+    let astc_medium = cook_key(
+        &tex,
+        &astc_settings(AstcPreset::Medium),
+        CookTarget::Desktop,
+    );
+    let astc_thorough = cook_key(
+        &tex,
+        &astc_settings(AstcPreset::Thorough),
+        CookTarget::Desktop,
+    );
+
+    assert_ne!(uncompressed, astc_medium, "compression must change the key");
+    assert_ne!(bc7_balanced, astc_medium, "compression must change the key");
+    assert_ne!(astc_fast, astc_medium, "ASTC preset must change the key");
+    assert_ne!(
+        astc_medium, astc_thorough,
+        "ASTC preset must change the key"
+    );
+    assert_ne!(astc_fast, astc_thorough);
+    // Target still distinguishes ASTC Desktop from ASTC Mobile (same
+    // stored format family, different target) — via the settings
+    // string and the CookKey target field.
+    assert_ne!(
+        astc_medium,
+        cook_key(&tex, &astc_settings(AstcPreset::Medium), CookTarget::Mobile)
     );
 }

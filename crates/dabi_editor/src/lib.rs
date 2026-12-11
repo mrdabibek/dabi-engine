@@ -6,12 +6,15 @@
 //!   pass, the presented-frame counter, an adapter-info toggle, the
 //!   viewport orbit angles (`yaw`/`pitch`), and an optional model-load
 //!   error shown in the UI.
-//! - [`draw_editor_ui`]: one central panel with the real adapter summary
-//!   (passed in from `dabi_platform`), RGB sliders bound to
-//!   [`EditorState::clear_color`], the frame counter, a working
-//!   "Reset clear color" button, and — when the host supplies a
-//!   viewport texture id — the rendered mesh image with drag-to-orbit
-//!   (see [`apply_orbit_drag`] / [`orbit_mvp`]).
+//! - [`draw_editor_ui`]: one `egui_dock` dock area (see
+//!   [`initial_dock_state`]) with two real tabs — **Viewport** (the
+//!   rendered mesh image with drag-to-orbit when the host supplies a
+//!   viewport texture id, otherwise an "unavailable" label, plus any
+//!   model-load error) and **Inspector** (the heading, the real adapter
+//!   summary passed in from `dabi_platform`, RGB sliders bound to
+//!   [`EditorState::clear_color`], the frame counter, and a working
+//!   "Reset clear color" button). See [`apply_orbit_drag`] /
+//!   [`orbit_mvp`] for the viewport orbit.
 //! - [`load_model`]: GLB-only v1 model loading (other formats arrive
 //!   worker-converted to GLB; see `dabi_import_worker`) returning the
 //!   first mesh plus its material base color.
@@ -22,8 +25,9 @@
 //! Host contract for [`draw_editor_ui`]: call it from a
 //! `Context::run_pass` callback (or between `begin_pass`/`end_pass`),
 //! **not** from inside the `Context::run_ui` callback — it uses
-//! `Context::root_ui` to show its `CentralPanel`, and `root_ui` panics
-//! while the root `Ui` is already borrowed by `run_ui` (egui 0.38,
+//! `Context::root_ui` to host its `DockArea` (`DockArea::show_inside`
+//! needs a `Ui` filling the window), and `root_ui` panics while the
+//! root `Ui` is already borrowed by `run_ui` (egui 0.38,
 //! `src/context.rs` `root_ui` docs). `run_pass` is documented in egui
 //! 0.38 as "the same as `run_ui`, except the callback is given the
 //! `Context`".
@@ -34,14 +38,21 @@
 //!   orbit angles change (per-change cost: new texture + pipeline via
 //!   `dabi_render::draw_mesh` + egui texture registration — see
 //!   `main.rs`); orbiting is drag-only in v1 (no wheel zoom/pan).
-//! - **Docking**: no `egui_dock` in v1. The shell proves the
-//!   single-window host loop first; docking integration (with its
-//!   MIT-only license recorded) is the next slice.
+//! - **Docking (real, in-memory only)**: [`EditorState::dock_state`]
+//!   starts as [`initial_dock_state`] — Viewport and Inspector as tabs
+//!   of one leaf (Viewport active first); users can drag/split/undock
+//!   tabs via `egui_dock` 0.23 (its MIT-only license is recorded in
+//!   ADR-0008). The layout is **not persisted**: a restart returns to
+//!   the initial state. Closing a tab removes it from the dock state
+//!   (`TabViewer::on_close` → `Close`, the `egui_dock` 0.23 name for the
+//!   close hook) and there is **no reopen UI in v1** — a closed tab
+//!   stays closed until restart. The former central-panel heading now
+//!   lives at the top of the Inspector tab.
 //! - **Busy repaint**: [`draw_editor_ui`] calls `ctx.request_repaint()`
 //!   every frame and the windowed host re-requests a redraw after each
 //!   presented frame, so the v1 shell repaints continuously (capped by
 //!   the surface's `Fifo` present). Repaint-delay routing
-//!   (`repaint_delay` → winit) arrives with the docking/viewport slice.
+//!   (`repaint_delay` → winit) is deferred to a later slice.
 //! - **Esc** remains owned by `dabi_platform` after event forwarding
 //!   (see `run_windowed_full`): egui consuming Esc does not stop exit
 //!   in this shell.
@@ -75,6 +86,31 @@ pub const PITCH_LIMIT: f32 = 1.4;
 /// dark blue `dabi_platform`'s clear window uses (0.05 / 0.12 / 0.32).
 pub const DEFAULT_CLEAR_COLOR: [f32; 3] = [0.05, 0.12, 0.32];
 
+/// Dock tab identity for the Phase-3 shell. A plain enum (not UI
+/// state): `egui_dock` stores these values in its `DockState` tree and
+/// [`EditorViewer`] renders content by matching on them. `Hash` is
+/// needed for `egui::Id::unique(tab)` in the `TabViewer::id` impl,
+/// `Clone` for `DockState`'s derived `Clone`, and `PartialEq` for
+/// tab lookup APIs such as `DockState::find_tab`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EditorTab {
+    /// Mesh viewport (image + drag orbit, or unavailable label).
+    Viewport,
+    /// Heading, adapter summary, clear-color sliders, frame counter.
+    Inspector,
+}
+
+/// Fresh dock layout: both tabs in the main surface's root leaf, in
+/// the order `[Viewport, Inspector]`. `egui_dock`'s `Tree::new` makes
+/// tab index 0 active, so the Viewport content shows first and the
+/// Inspector is one tab click (or drag/split) away. In-memory only:
+/// nothing persists this layout across restarts (v1 documented
+/// limitation, see crate docs).
+#[must_use]
+pub fn initial_dock_state() -> egui_dock::DockState<EditorTab> {
+    egui_dock::DockState::new(vec![EditorTab::Viewport, EditorTab::Inspector])
+}
+
 /// Editor shell state. Pure data + `wgpu` color conversion; the GPU /
 /// window objects live in the binary (`main.rs`), not here.
 #[derive(Debug, Clone)]
@@ -100,6 +136,11 @@ pub struct EditorState {
     /// (windowed host sets it when `load_model` fails). `None` when
     /// the model loaded (or in headless contexts without a model).
     pub load_error: Option<String>,
+    /// Dock layout (tabs/splits/windows), mutated by `egui_dock` while
+    /// [`draw_editor_ui`] runs. Starts as [`initial_dock_state`]; a
+    /// tab the user closes is removed here and cannot be reopened in
+    /// v1 (no reopen UI; restart restores both tabs).
+    pub dock_state: egui_dock::DockState<EditorTab>,
 }
 
 impl Default for EditorState {
@@ -131,6 +172,7 @@ impl EditorState {
             yaw: DEFAULT_YAW,
             pitch: DEFAULT_PITCH,
             load_error: None,
+            dock_state: initial_dock_state(),
         }
     }
 
@@ -242,17 +284,110 @@ pub fn load_model(path: &Path) -> Result<LoadedModel, String> {
     })
 }
 
-/// Draw the Phase-3 shell UI for one frame: a single central panel with
-/// the heading, the real adapter summary (when
-/// [`EditorState::show_adapter_info`]), RGB sliders bound to
-/// `state.clear_color`, the frame counter, the reset button, the
-/// model-load error (when [`EditorState::load_error`] is set), and the
-/// viewport: when `viewport_texture` is `Some`, the mesh texture shown
-/// at a fixed 480x360 with `Sense::drag()` driving
-/// [`apply_orbit_drag`]; when `None`, a "Viewport texture unavailable"
-/// label (headless smoke and failed/no model loads).
+/// Per-frame viewer handed to `egui_dock`: tab content mutates
+/// [`Self::state`] while the dock layout itself lives in
+/// [`EditorState::dock_state`] (see [`draw_editor_ui`] for how the
+/// overlapping borrows are resolved). Built fresh each frame inside
+/// [`draw_editor_ui`]; `adapter_summary` is cloned from the host's
+/// `&str` parameter per frame (acceptable v1 cost: one short string).
+pub struct EditorViewer<'a> {
+    /// Editor state mutated by tab content (sliders, orbit, reset).
+    pub state: &'a mut EditorState,
+    /// Real adapter summary from `dabi_platform`'s report, owned for
+    /// the frame (see type docs).
+    pub adapter_summary: String,
+    /// Registered viewport texture, when the host has one.
+    pub viewport_texture: Option<egui::TextureId>,
+}
+
+impl egui_dock::TabViewer for EditorViewer<'_> {
+    type Tab = EditorTab;
+
+    fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
+        // `Id::unique` is egui 0.38's non-deprecated replacement for
+        // `Id::new` (deterministic hash of the source, stable across
+        // frames for the same tab).
+        egui::Id::unique(*tab)
+    }
+
+    fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
+        match *tab {
+            EditorTab::Viewport => "Viewport".into(),
+            EditorTab::Inspector => "Inspector".into(),
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        match *tab {
+            EditorTab::Viewport => {
+                if let Some(error) = &self.state.load_error {
+                    ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
+                }
+                match self.viewport_texture {
+                    Some(id) => {
+                        let response = ui.add(
+                            egui::Image::new((id, egui::vec2(480.0, 360.0)))
+                                .sense(egui::Sense::drag()),
+                        );
+                        let delta = response.drag_delta();
+                        if delta != egui::Vec2::ZERO {
+                            apply_orbit_drag(self.state, delta.x, delta.y);
+                        }
+                    }
+                    None => {
+                        ui.label("Viewport texture unavailable");
+                    }
+                }
+            }
+            EditorTab::Inspector => {
+                ui.heading("Dabi Studio — Phase 3 shell");
+                if self.state.show_adapter_info {
+                    ui.label(self.adapter_summary.as_str());
+                }
+                ui.separator();
+                ui.add(
+                    egui::Slider::new(&mut self.state.clear_color[0], 0.0..=1.0).text("clear R"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.state.clear_color[1], 0.0..=1.0).text("clear G"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.state.clear_color[2], 0.0..=1.0).text("clear B"),
+                );
+                self.state.clamp_clear_color();
+                if ui.button("Reset clear color").clicked() {
+                    self.state.reset_clear_color();
+                }
+                ui.label(format!("frame: {}", self.state.frame_count));
+            }
+        }
+    }
+
+    /// `egui_dock` 0.23's close hook (there is no `clear()` method in
+    /// this version's `TabViewer` trait — source
+    /// `widgets/tab_viewer.rs`): accept the close, so the tab is
+    /// removed from the dock state. No state cleanup is needed (tab
+    /// content is stateless views over [`EditorViewer::state`]), and
+    /// no reopen UI exists in v1 (crate-docs limitation).
+    fn on_close(
+        &mut self,
+        _tab: &mut Self::Tab,
+    ) -> egui_dock::widgets::tab_viewer::OnCloseResponse {
+        egui_dock::widgets::tab_viewer::OnCloseResponse::Close
+    }
+}
+
+/// Draw the Phase-3 shell UI for one frame as a `egui_dock` dock area
+/// with the two [`EditorTab`] tabs (see [`EditorViewer`] for tab
+/// content). The dock id is set explicitly to
+/// `Id::unique("dabi_main_dock")` — a deterministic hash stable
+/// across frames — rather than relying on `DockArea::new`'s default
+/// `Id::unique("egui_dock::DockArea")`, keeping this area's identity
+/// distinct if a second dock area ever appears.
 /// Calls `ctx.request_repaint()` (busy-repaint v1, see crate docs) and
-/// clamps `state.clear_color` before returning.
+/// clamps `state.clear_color` before returning — the clamp runs
+/// whether or not the Inspector tab is the active one this frame, so
+/// slider sanitization is never skipped for a hidden Inspector.
 ///
 /// Must be called from a `Context::run_pass` callback (see crate docs
 /// for the host contract).
@@ -264,40 +399,27 @@ pub fn draw_editor_ui(
 ) {
     ctx.request_repaint();
     ctx.root_ui(|ui| {
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("Dabi Studio — Phase 3 shell");
-            if state.show_adapter_info {
-                ui.label(adapter_summary);
-            }
-            if let Some(error) = &state.load_error {
-                ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
-            }
-            ui.separator();
-            ui.add(egui::Slider::new(&mut state.clear_color[0], 0.0..=1.0).text("clear R"));
-            ui.add(egui::Slider::new(&mut state.clear_color[1], 0.0..=1.0).text("clear G"));
-            ui.add(egui::Slider::new(&mut state.clear_color[2], 0.0..=1.0).text("clear B"));
-            state.clamp_clear_color();
-            if ui.button("Reset clear color").clicked() {
-                state.reset_clear_color();
-            }
-            ui.label(format!("frame: {}", state.frame_count));
-            ui.separator();
-            match viewport_texture {
-                Some(id) => {
-                    let response = ui.add(
-                        egui::Image::new((id, egui::vec2(480.0, 360.0))).sense(egui::Sense::drag()),
-                    );
-                    let delta = response.drag_delta();
-                    if delta != egui::Vec2::ZERO {
-                        apply_orbit_drag(state, delta.x, delta.y);
-                    }
-                }
-                None => {
-                    ui.label("Viewport texture unavailable");
-                }
-            }
-        });
+        // The viewer holds `&mut EditorState` while `DockArea` holds
+        // `&mut DockState` — overlapping borrows of the same state.
+        // Take the dock state out for the `show_inside` call (with an
+        // empty placeholder) and put the mutated layout back after
+        // the viewer is dropped.
+        let mut dock_state =
+            std::mem::replace(&mut state.dock_state, egui_dock::DockState::new(Vec::new()));
+        {
+            let mut viewer = EditorViewer {
+                state: &mut *state,
+                adapter_summary: adapter_summary.to_owned(),
+                viewport_texture,
+            };
+            egui_dock::DockArea::new(&mut dock_state)
+                .id(egui::Id::unique("dabi_main_dock"))
+                .style(egui_dock::Style::from_egui(ui.style().as_ref()))
+                .show_inside(ui, &mut viewer);
+        }
+        state.dock_state = dock_state;
     });
+    state.clamp_clear_color();
 }
 
 /// Apply every pending texture delta before painting (egui-wgpu
@@ -537,6 +659,27 @@ mod tests {
     }
 
     #[test]
+    fn initial_dock_state_contains_both_tabs_in_order() {
+        // `DockState::iter_all_tabs` is `egui_dock` 0.23's public tab
+        // enumeration API (`dock_state/mod.rs` in the crate source).
+        let dock_state = initial_dock_state();
+        let tabs: Vec<EditorTab> = dock_state.iter_all_tabs().map(|(_, tab)| *tab).collect();
+        assert_eq!(tabs, vec![EditorTab::Viewport, EditorTab::Inspector]);
+    }
+
+    #[test]
+    fn editor_state_default_has_initial_dock_state() {
+        for state in [EditorState::new(), EditorState::default()] {
+            let tabs: Vec<EditorTab> = state
+                .dock_state
+                .iter_all_tabs()
+                .map(|(_, tab)| *tab)
+                .collect();
+            assert_eq!(tabs, vec![EditorTab::Viewport, EditorTab::Inspector]);
+        }
+    }
+
+    #[test]
     fn apply_orbit_drag_moves_and_clamps_pitch() {
         let mut state = EditorState::new();
         apply_orbit_drag(&mut state, 100.0, -50.0);
@@ -739,9 +882,10 @@ mod tests {
         assert!(!output.shapes.is_empty(), "expected non-empty shapes");
         // Deltas must be cleared before drop (egui 0.38 Drop assert).
         output.drop_without_applying_deltas();
-        // egui's Slider itself sanitizes its value (NaN observed →
-        // range max), and draw_editor_ui clamps afterwards; the pure
-        // NaN→0.0 rule is pinned by clamp_clear_color_clamps_and_nan_to_zero.
+        // draw_editor_ui clamps after the DockArea show regardless of
+        // the active tab (this pass shows the Viewport tab, so the
+        // Inspector sliders are not even drawn); the pure NaN→0.0 rule
+        // is pinned by clamp_clear_color_clamps_and_nan_to_zero.
         assert_eq!(state.clear_color[0], 1.0);
         assert_eq!(state.clear_color[1], 0.0);
         assert!(

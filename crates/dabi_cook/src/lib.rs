@@ -1,27 +1,31 @@
-//! Dabi Engine texture cooking (Tier 4), Stages 1-2 per ADR-0006:
+//! Dabi Engine texture cooking (Tier 4), Stages 1-3 per ADR-0006:
 //! decode -> linear-space mip chain -> per-level encode
-//! (uncompressed RGBA8, or BC7 on desktop) -> hand-written `KTX2`.
+//! (uncompressed RGBA8, BC7 on desktop, or ASTC 4x4) -> hand-written
+//! `KTX2`.
 //!
 //! Canonical source bytes stay the source of truth (ADR-0005); a cooked
 //! blob here is a derived, regenerable artifact meant to be published to
 //! `dabi_assets` under [`cook_key`]. This crate only computes the blob
 //! and its key; it performs no I/O.
 //!
-//! # Compression / target behavior matrix (Stage 2)
+//! # Compression / target behavior matrix (Stages 2-3)
 //!
 //! [`Compression`] means "use this encoding *where the target supports
-//! it*":
+//! it*" for BC7, and an explicit request honored on either target for
+//! ASTC:
 //!
 //! | `compression` | `target` | Stored format |
 //! |---|---|---|
 //! | `Uncompressed` | Desktop or Mobile | RGBA8 (`VK_FORMAT_R8G8B8A8_SRGB` for sRGB maps, `..._UNORM` otherwise) — the Stage-1 path, byte-identical |
 //! | `Bc7` | Desktop | BC7 blocks (`VK_FORMAT_BC7_SRGB_BLOCK` for sRGB maps, `VK_FORMAT_BC7_UNORM_BLOCK` otherwise), encoded per mip level with [`Bc7Effort`] |
-//! | `Bc7` | Mobile | **Uncompressed RGBA8 fallback** (Stage 2 has no ASTC/ETC2 mobile encoder yet; see Limitations) |
+//! | `Bc7` | Mobile | **Uncompressed RGBA8 fallback** (no ETC2 mobile encoding yet; see Limitations) |
+//! | `Astc4x4` | Desktop or Mobile | ASTC 4x4 blocks (`VK_FORMAT_ASTC_4x4_SRGB_BLOCK` for sRGB maps, `VK_FORMAT_ASTC_4x4_UNORM_BLOCK` otherwise), encoded per mip level with [`AstcPreset`] — the explicit request is honored on both targets (Desktop users normally pick `Bc7`) |
 //!
 //! [`CookedTexture::vk_format_name`] always reports the format actually
 //! stored, so a caller can see the Mobile fallback happened. A BC7
-//! *encode failure* on Desktop is a [`CookError::Encode`] — it never
-//! silently substitutes RGBA8 (ADR-0006 failure modes).
+//! *encode failure* on Desktop, or an ASTC encode failure on either
+//! target, is a [`CookError::Encode`] — it never silently substitutes
+//! another format (ADR-0006 failure modes).
 //!
 //! BC7 blocks come from the pinned `texture-compressor` 0.2.4 crate
 //! (workspace pin: `default-features = false, features = ["std"]`, the
@@ -31,6 +35,17 @@
 //! dependency itself (same rationale as the `ufbx` FFI); this crate's
 //! own code stays `#![forbid(unsafe_code)]`. `bcdec_rs` is a
 //! dev-dependency only, used by tests as an independent BC7 decoder.
+//!
+//! ASTC 4x4 blocks come from the pinned `ctt-astcenc` 0.6.1 crate
+//! (workspace pin; vendored ARM astcenc C++ built via `cc`, no `CMake` —
+//! Stage-3 probe `docs/research/texture-astc-stage3-probe.md` section
+//! 3). Its public API is safe: `config_init` / `Context::new` /
+//! `Context::compress` are safe `fn`s, and the only FFI-shaped value
+//! this crate constructs is the bindgen `astcenc_image` struct with a
+//! one-element slice-pointer array (the probe's usage) — no `unsafe`
+//! blocks in this crate, so `#![forbid(unsafe_code)]` holds on our
+//! side. Block size is 4x4 only in v1; larger blocks (6x6 etc.) are a
+//! future settings choice with their own `vkFormat`.
 //!
 //! # Color handling (ADR-0006, `KTX2` spec section 3.10.2)
 //!
@@ -86,7 +101,10 @@
 //!   ADR-0006/research) for sRGB maps and `VK_FORMAT_R8G8B8A8_UNORM`
 //!   (37) otherwise. BC7 levels use `VK_FORMAT_BC7_SRGB_BLOCK` (146,
 //!   `enums.rs:213`) for sRGB maps and `VK_FORMAT_BC7_UNORM_BLOCK`
-//!   (145, `enums.rs:212`) otherwise.
+//!   (145, `enums.rs:212`) otherwise. ASTC 4x4 levels use
+//!   `VK_FORMAT_ASTC_4x4_SRGB_BLOCK` (158, `enums.rs:225`) for sRGB
+//!   maps and `VK_FORMAT_ASTC_4x4_UNORM_BLOCK` (157,
+//!   `enums.rs:224`) otherwise.
 //! - `typeSize` is 1: `KTX2` spec section 3.3 requires the byte size of
 //!   a single (8-bit) component for unpacked formats, and the `ktx2`
 //!   DFD builder table likewise gives `type_size = 1` for
@@ -100,11 +118,12 @@
 //!   level preceded by `mipPadding` aligning it to
 //!   `lcm(texel_block_size, 4)` bytes: 4 for RGBA8 (every level length
 //!   is a multiple of 4, so padding is normally zero there) and 16 for
-//!   BC7 (every level length is a multiple of 16, so padding is
-//!   normally zero except possibly before the first stored level).
+//!   BC7 and ASTC (every level length is a multiple of 16, so padding
+//!   is normally zero except possibly before the first stored level).
 //!   The header `pixelWidth`/`pixelHeight` are always the base level's
-//!   *actual* texel dimensions, even for BC7 levels whose encoded byte
-//!   length is computed from dimensions padded up to a multiple of 4.
+//!   *actual* texel dimensions, even for BC7/ASTC levels whose encoded
+//!   byte length is computed from dimensions padded up to a multiple
+//!   of 4.
 //! - The `DFD` is one basic block. For `R8G8B8A8` it is 92 bytes
 //!   (incl. the leading total-size field): vendor 0 / descriptor 0 /
 //!   version 2 header, `KHR_DF_MODEL_RGBSDA` (1),
@@ -128,7 +147,16 @@
 //!   positions `[0,0,0,0]`, lower 0, upper `0xFFFFFFFF`, from
 //!   `compressed_lower_upper(Unorm)`). Tests byte-compare both BC7
 //!   DFDs against the `ktx2` crate's own generator.
-//! - BC7 level padding: each level's RGBA8 bytes are padded up to
+//! - For ASTC 4x4 the `DFD` is likewise 44 bytes with the same shape
+//!   (probe section 2.1, byte-identical to the `ktx2` 0.5.0 generator
+//!   in `src/dfd/generate.rs:572-573` — `ASTC_4x4_UNORM_BLOCK` uses
+//!   the `Counterpart` transfer (LINEAR) and `ASTC_4x4_SRGB_BLOCK`
+//!   uses SRGB, both `Cm::ASTC` (162), texel block 4x4x1x1, 16
+//!   bytes/block, `Dt::Unorm`, one `ASTC_DATA` (0) sample): only the
+//!   color-model byte (162 vs BC7's 134) and the transfer selection
+//!   differ from BC7. Tests byte-compare both ASTC DFDs against the
+//!   `ktx2` crate's own generator.
+//! - BC7/ASTC level padding: each level's RGBA8 bytes are padded up to
 //!   multiple-of-4 dimensions by edge replication (coordinates
 //!   clamped to the source bounds) before encoding, so a 5x3 level
 //!   encodes as 8x4 = 2 blocks = 32 bytes. (The encoder replicates
@@ -142,21 +170,24 @@
 //! this implementation follows the spec/`ktx2`-crate evidence, and the
 //! tests assert the spec values through `ktx2::Reader`.
 //!
-//! # Limitations (Stages 1-2, by design)
+//! # Limitations (Stages 1-3, by design)
 //!
-//! No ASTC/ETC2 mobile compression yet (ADR-0006 Stage 3, blocked on
-//! encoder proof + device): `Bc7` on the Mobile target therefore
-//! falls back to uncompressed RGBA8, as documented in the matrix
-//! above. No supercompression, no normal-map renormalization. GPU
-//! upload/sampling of the BC7 blobs (wgpu `TEXTURE_COMPRESSION_BC`
-//! feature negotiation) is a renderer-slice concern and is not
-//! verified here; the BC7 container + blocks are verified by the
-//! `ktx2` Reader and the independent `bcdec_rs` decoder in tests.
-//! `Bc7Effort` is recorded in the cook key even for
-//! [`Compression::Uncompressed`] (where it does not affect blob
-//! bytes), keeping the settings string canonical; the pinned BC7
-//! encoder backend identity is fixed by the exact workspace
-//! dependency pin, so a future backend change must also update the
+//! ASTC is 4x4 blocks only in v1 (6x6 and larger are a future settings
+//! choice); there is no ETC2 mobile compression yet, so `Bc7` on the
+//! Mobile target still falls back to uncompressed RGBA8, as documented
+//! in the matrix above. No supercompression, no normal-map
+//! renormalization. GPU upload/sampling of the BC7/ASTC blobs (wgpu
+//! `TEXTURE_COMPRESSION_BC` / `TEXTURE_COMPRESSION_ASTC` feature
+//! negotiation) is a renderer-slice concern and is not verified here
+//! (this host has no mobile device); the BC7 container + blocks are
+//! verified by the `ktx2` Reader and the independent `bcdec_rs`
+//! decoder in tests, and the ASTC container + blocks by the `ktx2`
+//! Reader plus `ctt-astcenc`'s own decompressor in unit tests.
+//! `Bc7Effort` and `AstcPreset` are recorded in the cook key even for
+//! [`Compression::Uncompressed`] (where they do not affect blob
+//! bytes), keeping the settings string canonical; the pinned BC7/ASTC
+//! encoder backend identities are fixed by the exact workspace
+//! dependency pins, so a future backend change must also update the
 //! settings string or schema (see [`cook_key`]). External textures
 //! are not fetched: [`cook_texture`] rejects them, while [`cook_key`]
 //! still hashes their relative path deterministically.
@@ -170,10 +201,10 @@ use dabi_assets::CookKey;
 
 /// Cooked-output schema version, folded into [`cook_key`]. Bump on any
 /// `KTX2` writer layout change (old blobs stay addressable under their
-/// old keys). Stage 2 keeps this at 1: the container layout is
-/// unchanged (same header/index/DFD sections for both encodings), and
-/// BC7 blobs are distinguished from uncompressed ones by the
-/// compression/effort fields in the settings string (see
+/// old keys). Stages 2-3 keep this at 1: the container layout is
+/// unchanged (same header/index/DFD sections for every encoding), and
+/// BC7/ASTC blobs are distinguished from uncompressed ones by the
+/// compression/effort/preset fields in the settings string (see
 /// [`cook_key`]), so existing uncompressed keys' schema component is
 /// preserved.
 const COOK_SCHEMA_VERSION: u32 = 1;
@@ -189,6 +220,10 @@ const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
 const VK_FORMAT_BC7_SRGB_BLOCK: u32 = 146;
 /// `VK_FORMAT_BC7_UNORM_BLOCK` (`ktx2` 0.5.0 `enums.rs:212`: value 145).
 const VK_FORMAT_BC7_UNORM_BLOCK: u32 = 145;
+/// `VK_FORMAT_ASTC_4x4_SRGB_BLOCK` (`ktx2` 0.5.0 `enums.rs:225`: value 158).
+const VK_FORMAT_ASTC_4X4_SRGB_BLOCK: u32 = 158;
+/// `VK_FORMAT_ASTC_4x4_UNORM_BLOCK` (`ktx2` 0.5.0 `enums.rs:224`: value 157).
+const VK_FORMAT_ASTC_4X4_UNORM_BLOCK: u32 = 157;
 
 /// `KTX2` file identifier (`«KTX 20»`), spec section 3.1.
 const KTX2_IDENTIFIER: [u8; 12] = [
@@ -211,12 +246,17 @@ const DFD_BLOCK_LEN: usize = DFD_LEN - 4;
 /// field) + 8 (block header) + 16 (fixed basic fields) + 16 (the one
 /// 128-bit sample).
 const DFD_BC7_LEN: usize = 44;
+/// Total `DFD` size for our single basic ASTC 4x4 block: same 44-byte
+/// shape as BC7 (only the color-model byte differs).
+const DFD_ASTC_LEN: usize = 44;
 
 /// `mipPadding` alignment for uncompressed RGBA8 levels:
 /// `lcm(texel_block_size = 4, 4)`.
 const LEVEL_ALIGNMENT_RGBA8: u64 = 4;
 /// `mipPadding` alignment for BC7 levels: `lcm(16, 4)`.
 const LEVEL_ALIGNMENT_BC7: u64 = 16;
+/// `mipPadding` alignment for ASTC levels: `lcm(16, 4)`.
+const LEVEL_ALIGNMENT_ASTC: u64 = 16;
 
 /// Block-compression encoding requested for a cook: "use where the
 /// target supports it" (see the crate-level behavior matrix).
@@ -227,8 +267,12 @@ pub enum Compression {
     #[default]
     Uncompressed,
     /// Store BC7 blocks on Desktop; fall back to uncompressed RGBA8
-    /// on Mobile (no mobile ASTC/ETC2 encoder in Stage 2).
+    /// on Mobile (no ETC2 mobile encoder yet).
     Bc7,
+    /// Store ASTC 4x4 blocks on either target (explicit request
+    /// honored; Desktop users normally pick [`Compression::Bc7`]).
+    /// Block size is 4x4 only in v1.
+    Astc4x4,
 }
 
 impl Compression {
@@ -238,6 +282,7 @@ impl Compression {
         match self {
             Self::Uncompressed => "uncompressed",
             Self::Bc7 => "bc7",
+            Self::Astc4x4 => "astc4x4",
         }
     }
 }
@@ -293,16 +338,64 @@ impl fmt::Display for Bc7Effort {
     }
 }
 
+/// ASTC encoder search preset (maps to `ctt-astcenc`'s `Preset`).
+/// Only affects blobs when [`Compression::Astc4x4`] is requested; it
+/// is still recorded in the cook key otherwise. Defaults to
+/// [`AstcPreset::Medium`] (the Stage-3 probe's recommended default:
+/// 40.00 dB PSNR on the 64x64 Fox fixture at 4x4, vs 40.35 dB for
+/// Thorough at ~2.2x the encode time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AstcPreset {
+    /// Limited search (`ctt-astcenc` `Preset::Fast`, quality 10.0).
+    Fast,
+    /// Intermediate search budget (default; `Preset::Medium`, 60.0).
+    #[default]
+    Medium,
+    /// Broader search (`Preset::Thorough`, 98.0; slowest).
+    Thorough,
+}
+
+impl AstcPreset {
+    /// Stable settings/key string for this preset.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Medium => "medium",
+            Self::Thorough => "thorough",
+        }
+    }
+
+    /// The pinned `ctt-astcenc` preset this maps to (registry source
+    /// `src/lib.rs`: `Fast`/`Medium`/`Thorough` are the named points
+    /// 10.0/60.0/98.0 of the continuous quality knob).
+    const fn to_ctt_preset(self) -> ctt_astcenc::Preset {
+        match self {
+            Self::Fast => ctt_astcenc::Preset::Fast,
+            Self::Medium => ctt_astcenc::Preset::Medium,
+            Self::Thorough => ctt_astcenc::Preset::Thorough,
+        }
+    }
+}
+
+impl fmt::Display for AstcPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Target platform family a texture is cooked for (ADR-0006).
-/// `Desktop` is the only target where BC7 is stored in Stage 2;
-/// `Mobile` currently stores the uncompressed blob even when BC7 is
-/// requested (documented fallback, ASTC/ETC2 is Stage 3). The target
-/// is always recorded in the cook key.
+/// `Desktop` is the only target where BC7 is stored; `Mobile` stores
+/// the uncompressed blob when BC7 is requested (documented fallback —
+/// there is no ETC2 encoder yet). ASTC 4x4 is stored on either target
+/// when explicitly requested. The target is always recorded in the
+/// cook key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CookTarget {
-    /// Desktop (BC7 when [`Compression::Bc7`] is requested).
+    /// Desktop (BC7 when [`Compression::Bc7`] is requested; ASTC 4x4
+    /// when [`Compression::Astc4x4`] is requested).
     Desktop,
-    /// Mobile (ASTC/ETC2 in a later stage; BC7 falls back to RGBA8).
+    /// Mobile (ASTC 4x4 when requested; BC7 falls back to RGBA8).
     Mobile,
 }
 
@@ -338,17 +431,21 @@ pub struct CookSettings {
     /// [`Compression::Bc7`] on Desktop. Defaults to
     /// [`Bc7Effort::Balanced`].
     pub bc7_effort: Bc7Effort,
+    /// ASTC encoder preset, used when `compression` is
+    /// [`Compression::Astc4x4`]. Defaults to [`AstcPreset::Medium`].
+    pub astc_preset: AstcPreset,
 }
 
 impl Default for CookSettings {
     /// Mipmaps on, longest side capped at 4096, uncompressed RGBA8,
-    /// BC7 effort Balanced.
+    /// BC7 effort Balanced, ASTC preset Medium.
     fn default() -> Self {
         Self {
             generate_mipmaps: true,
             max_dimension: 4096,
             compression: Compression::Uncompressed,
             bc7_effort: Bc7Effort::Balanced,
+            astc_preset: AstcPreset::Medium,
         }
     }
 }
@@ -371,7 +468,10 @@ pub struct CookedTexture {
     /// uncompressed encoding — including the documented Mobile
     /// fallback when BC7 was requested — or
     /// `"VK_FORMAT_BC7_SRGB_BLOCK"` (sRGB) /
-    /// `"VK_FORMAT_BC7_UNORM_BLOCK"` (otherwise) for stored BC7.
+    /// `"VK_FORMAT_BC7_UNORM_BLOCK"` (otherwise) for stored BC7, or
+    /// `"VK_FORMAT_ASTC_4x4_SRGB_BLOCK"` (sRGB) /
+    /// `"VK_FORMAT_ASTC_4x4_UNORM_BLOCK"` (otherwise) for stored
+    /// ASTC 4x4.
     pub vk_format_name: &'static str,
 }
 
@@ -409,8 +509,8 @@ pub enum CookError {
 /// - [`CookError::InvalidDimensions`] if `settings.max_dimension` is 0
 ///   or the decoded image has a zero dimension.
 /// - [`CookError::Encode`] if a level size or file offset overflows,
-///   or if BC7 encoding fails on Desktop (never a silent RGBA8
-///   substitution).
+///   or if BC7 encoding fails on Desktop / ASTC encoding fails on
+///   either target (never a silent substitution).
 pub fn cook_texture(
     tex: &TextureData,
     settings: &CookSettings,
@@ -513,7 +613,8 @@ pub fn cook_texture(
 /// The stored level encoding resolved from `(compression, target,
 /// color space)` — see the crate-level behavior matrix. BC7 is
 /// effective only on Desktop when requested; Mobile falls back to
-/// uncompressed RGBA8.
+/// uncompressed RGBA8. ASTC 4x4 is effective on either target when
+/// requested.
 struct StoredEncoding {
     vk_format: u32,
     vk_format_name: &'static str,
@@ -523,14 +624,39 @@ struct StoredEncoding {
 }
 
 /// Resolves the stored encoding for `encoded_levels` (packed RGBA8
-/// per level) and, when BC7 is effective, encodes every level to BC7
-/// blocks. Encoder failures propagate as [`CookError::Encode`].
+/// per level) and, when BC7 (Desktop) or ASTC 4x4 (either target) is
+/// effective, encodes every level to blocks of that format. Encoder
+/// failures propagate as [`CookError::Encode`].
 fn resolve_stored_encoding(
     encoded_levels: Vec<LevelBytes>,
     srgb: bool,
     settings: CookSettings,
     target: CookTarget,
 ) -> Result<StoredEncoding, CookError> {
+    if matches!(settings.compression, Compression::Astc4x4) {
+        let mut astc_levels = Vec::with_capacity(encoded_levels.len());
+        for level in &encoded_levels {
+            astc_levels.push(encode_level_astc(level, settings.astc_preset, srgb)?);
+        }
+        let (vk_format, vk_format_name) = if srgb {
+            (
+                VK_FORMAT_ASTC_4X4_SRGB_BLOCK,
+                "VK_FORMAT_ASTC_4x4_SRGB_BLOCK",
+            )
+        } else {
+            (
+                VK_FORMAT_ASTC_4X4_UNORM_BLOCK,
+                "VK_FORMAT_ASTC_4x4_UNORM_BLOCK",
+            )
+        };
+        return Ok(StoredEncoding {
+            vk_format,
+            vk_format_name,
+            dfd: dfd_bytes_astc(srgb).to_vec(),
+            level_alignment: LEVEL_ALIGNMENT_ASTC,
+            levels: astc_levels,
+        });
+    }
     let use_bc7 =
         matches!(settings.compression, Compression::Bc7) && matches!(target, CookTarget::Desktop);
     if !use_bc7 {
@@ -581,18 +707,19 @@ fn resolve_stored_encoding(
 ///   must bump it or the schema below),
 /// - settings string built manually (this crate does not depend on
 ///   `serde_json`):
-///   `format!("mips={};max={};target={};compression={};effort={}")`,
-///   e.g. `"mips=true;max=4096;target=desktop;compression=bc7;effort=balanced"`
-///   or `"mips=true;max=4096;target=mobile;compression=uncompressed;effort=balanced"`.
-///   Compression and effort are always recorded (Stage-2 format;
-///   Stage-1 keys used the shorter `mips=...;max=...;target=...`
-///   string, so uncompressed keys changed when this format was
+///   `format!("mips={};max={};target={};compression={};effort={};astc_preset={}")`,
+///   e.g. `"mips=true;max=4096;target=desktop;compression=bc7;effort=balanced;astc_preset=medium"`
+///   or `"mips=true;max=4096;target=mobile;compression=uncompressed;effort=balanced;astc_preset=medium"`.
+///   Compression, effort and ASTC preset are always recorded
+///   (Stage-3 format; Stage-1 keys used the shorter
+///   `mips=...;max=...;target=...` string and Stage-2 keys lacked the
+///   `astc_preset` field, so keys changed when this format was
 ///   introduced — old blobs stay addressable under their old keys).
-///   Effort is recorded even for uncompressed cooks, where it does
-///   not affect blob bytes, keeping the string canonical.
-/// - schema version 1 (unchanged in Stage 2: the container layout is
-///   the same for both encodings, and compression/effort above
-///   distinguish BC7 blobs), and the target string
+///   Effort/preset are recorded even for uncompressed cooks, where
+///   they do not affect blob bytes, keeping the string canonical.
+/// - schema version 1 (unchanged in Stages 2-3: the container layout
+///   is the same for every encoding, and compression/effort/preset
+///   above distinguish BC7/ASTC blobs), and the target string
 ///   (`"desktop"`/`"mobile"`).
 #[must_use]
 pub fn cook_key(tex: &TextureData, settings: &CookSettings, target: CookTarget) -> CookKey {
@@ -606,12 +733,13 @@ pub fn cook_key(tex: &TextureData, settings: &CookSettings, target: CookTarget) 
         color_space_label(tex.color_space).as_bytes(),
     ]);
     let settings_str = format!(
-        "mips={};max={};target={};compression={};effort={}",
+        "mips={};max={};target={};compression={};effort={};astc_preset={}",
         settings.generate_mipmaps,
         settings.max_dimension,
         target.as_str(),
         settings.compression.as_str(),
-        settings.bc7_effort.as_str()
+        settings.bc7_effort.as_str(),
+        settings.astc_preset.as_str()
     );
     CookKey::compute(
         folded.as_bytes(),
@@ -763,8 +891,8 @@ fn mip_chain_dimensions(width: u32, height: u32, generate_mipmaps: bool) -> Vec<
 }
 
 /// One encoded mip level: actual texel dimensions plus the stored
-/// level bytes (packed RGBA8 for the uncompressed encoding, BC7
-/// blocks for the BC7 encoding — `data.len()` is then
+/// level bytes (packed RGBA8 for the uncompressed encoding, BC7 or
+/// ASTC blocks for those encodings — `data.len()` is then
 /// `ceil(w/4) * ceil(h/4) * 16`, not `w * h * 4`).
 struct LevelBytes {
     width: u32,
@@ -818,7 +946,7 @@ fn pad_rgba_to_block_multiple(
 ) -> Result<(Vec<u8>, u32, u32), CookError> {
     if width == 0 || height == 0 {
         return Err(CookError::Encode(format!(
-            "cannot BC7-pad a {width}x{height} level"
+            "cannot block-pad a {width}x{height} level"
         )));
     }
     if rgba.len() != checked_rgba_len(width, height)? {
@@ -902,6 +1030,80 @@ fn encode_level_bc7(level: &LevelBytes, effort: Bc7Effort) -> Result<LevelBytes,
             blocks.len()
         )));
     }
+    Ok(LevelBytes {
+        width: level.width,
+        height: level.height,
+        data: blocks,
+    })
+}
+
+/// Encodes one RGBA8 mip level to ASTC 4x4 blocks with the pinned
+/// `ctt-astcenc` encoder, mirroring [`encode_level_bc7`]: the level is
+/// first padded to multiple-of-4 dimensions by edge replication (see
+/// [`pad_rgba_to_block_multiple`]), so the returned level keeps the
+/// actual dimensions and `data.len() == ceil(w/4) * ceil(h/4) * 16`.
+///
+/// Profile follows the color space: sRGB maps encode with
+/// `Profile::LdrSrgb` (8-bit sRGB-gamma RGB, linear alpha), Linear /
+/// Unknown maps with `Profile::Ldr` (8-bit linear LDR), matching the
+/// `*_SRGB_BLOCK` / `*_UNORM_BLOCK` vkFormats respectively. Both use
+/// `Flags::USE_DECODE_UNORM8` (runtime sampling as unorm8, the common
+/// color-texture path; the Stage-3 probe's usage). A fresh encoder
+/// context is created per level — context reuse across levels was not
+/// probed, so none is assumed. Encoder failures are
+/// [`CookError::Encode`] — never a silent fallback to another format
+/// for an explicit [`Compression::Astc4x4`] request.
+fn encode_level_astc(
+    level: &LevelBytes,
+    preset: AstcPreset,
+    srgb: bool,
+) -> Result<LevelBytes, CookError> {
+    let context = format!("{}x{}", level.width, level.height);
+    let (mut padded, padded_w, padded_h) =
+        pad_rgba_to_block_multiple(&level.data, level.width, level.height)?;
+    let blocks_x = usize::try_from(padded_w)
+        .map_err(|_| CookError::Encode("ASTC padded width overflows usize".to_owned()))?
+        / 4;
+    let blocks_y = usize::try_from(padded_h)
+        .map_err(|_| CookError::Encode("ASTC padded height overflows usize".to_owned()))?
+        / 4;
+    let expected = blocks_x
+        .checked_mul(blocks_y)
+        .and_then(|blocks| blocks.checked_mul(16))
+        .ok_or_else(|| CookError::Encode("ASTC encoded length overflows".to_owned()))?;
+    let profile = if srgb {
+        ctt_astcenc::Profile::LdrSrgb
+    } else {
+        ctt_astcenc::Profile::Ldr
+    };
+    let config = ctt_astcenc::config_init(
+        profile,
+        4,
+        4,
+        1,
+        preset.to_ctt_preset(),
+        ctt_astcenc::Flags::USE_DECODE_UNORM8,
+    )
+    .map_err(|err| CookError::Encode(format!("ASTC encode config failed for {context}: {err}")))?;
+    let mut encoder = ctt_astcenc::Context::new(&config).map_err(|err| {
+        CookError::Encode(format!("ASTC encode context failed for {context}: {err}"))
+    })?;
+    // The bindgen image struct carries a pointer to a one-element
+    // pointer array (the probe's usage); both the pixel buffer and the
+    // pointer array outlive the `compress` call below.
+    let mut ptrs = [std::ptr::null_mut::<std::ffi::c_void>()];
+    ptrs[0] = padded.as_mut_ptr().cast::<std::ffi::c_void>();
+    let mut image = ctt_astcenc::bindings::astcenc_image {
+        dim_x: padded_w,
+        dim_y: padded_h,
+        dim_z: 1,
+        data_type: ctt_astcenc::bindings::astcenc_type_ASTCENC_TYPE_U8,
+        data: ptrs.as_mut_ptr(),
+    };
+    let mut blocks = vec![0_u8; expected];
+    encoder
+        .compress(&mut image, ctt_astcenc::Swizzle::IDENTITY, &mut blocks)
+        .map_err(|err| CookError::Encode(format!("ASTC encode failed for {context}: {err}")))?;
     Ok(LevelBytes {
         width: level.width,
         height: level.height,
@@ -1107,6 +1309,26 @@ fn dfd_bytes(srgb: bool) -> [u8; DFD_LEN] {
 /// crate's generator, pinned by tests). `srgb` selects the transfer
 /// function (SRGB=2 vs LINEAR=1); everything else is identical.
 fn dfd_bytes_bc7(srgb: bool) -> [u8; DFD_BC7_LEN] {
+    // Color model BC7 = 134 (`ktx2` 0.5.0 `enums.rs`).
+    dfd_bytes_block_compressed(134, srgb)
+}
+
+/// The 44-byte `DFD` section (total-size field + one basic block)
+/// for ASTC 4x4, following the layout documented at crate level
+/// (`ktx2` 0.5.0 `dfd/generate.rs:572-573`; byte-identical to that
+/// crate's generator, pinned by tests — the Stage-3 probe validated
+/// the SRGB bytes the same way). `srgb` selects the transfer
+/// function (SRGB=2 vs LINEAR=1 for the UNORM counterpart); the
+/// color model is ASTC (162).
+fn dfd_bytes_astc(srgb: bool) -> [u8; DFD_ASTC_LEN] {
+    dfd_bytes_block_compressed(162, srgb)
+}
+
+/// Shared 44-byte `DFD` construction for the 4x4 block-compressed
+/// encodings (BC7 and ASTC), which differ only in the color-model
+/// byte (`generate.rs` rows for both use texel block [4,4,1], 16
+/// bytes/block, `Dt::Unorm`, one channel-0 sample).
+fn dfd_bytes_block_compressed(color_model: u8, srgb: bool) -> [u8; DFD_BC7_LEN] {
     let mut dfd = [0_u8; DFD_BC7_LEN];
     // dfdTotalSize=44, then block header: vendorId|descriptorType<<17
     // = 0, versionNumber = 2, descriptorBlockSize = 40.
@@ -1117,10 +1339,10 @@ fn dfd_bytes_bc7(srgb: bool) -> [u8; DFD_BC7_LEN] {
             .unwrap_or(u16::MAX)
             .to_le_bytes(),
     );
-    // Basic fixed fields: colorModel BC7=134, primaries BT709=1,
-    // transfer SRGB=2 / LINEAR=1, flags straight alpha=0,
+    // Basic fixed fields: colorModel BC7=134 / ASTC=162, primaries
+    // BT709=1, transfer SRGB=2 / LINEAR=1, flags straight alpha=0,
     // texelBlockDimensions-1 = [3,3,0,0], bytesPlanes = [16,0,...].
-    dfd[12] = 134;
+    dfd[12] = color_model;
     dfd[13] = 1;
     dfd[14] = if srgb { 2 } else { 1 };
     dfd[15] = 0;
@@ -1128,19 +1350,20 @@ fn dfd_bytes_bc7(srgb: bool) -> [u8; DFD_BC7_LEN] {
     dfd[17] = 3;
     dfd[20] = 16;
     // The one sample: bitOffset 0, bitLength 128 (stored minus 1),
-    // channel BC_COLOR=0 with no qualifiers, positions all zero,
-    // lower 0, upper 0xFFFFFFFF (Unorm compressed bounds).
+    // channel 0 (BC_COLOR / ASTC_DATA) with no qualifiers, positions
+    // all zero, lower 0, upper 0xFFFFFFFF (Unorm compressed bounds).
     dfd[30] = 127;
     dfd[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
     dfd
 }
 
 /// Serializes the hand-written `KTX2` container (see crate docs for
-/// the layout). Shared by both encodings: the caller supplies the
+/// the layout). Shared by every encoding: the caller supplies the
 /// `vk_format`, the exact `DFD` section bytes (92-byte RGBA8 or
-/// 44-byte BC7), and the level `level_alignment` for `mipPadding`
-/// (4 for RGBA8, 16 for BC7). `levels` are in base-first order with
-/// their actual dimensions; data is written smallest-first.
+/// 44-byte BC7/ASTC), and the level `level_alignment` for
+/// `mipPadding` (4 for RGBA8, 16 for BC7/ASTC). `levels` are in
+/// base-first order with their actual dimensions; data is written
+/// smallest-first.
 fn write_ktx2(
     levels: &[LevelBytes],
     vk_format: u32,
@@ -1415,5 +1638,152 @@ mod tests {
         let (same, same_w, same_h) = pad_rgba_to_block_multiple(&padded[..16 * 4], 4, 4).unwrap();
         assert_eq!((same_w, same_h), (4, 4));
         assert_eq!(&same[..], &padded[..16 * 4]);
+    }
+
+    #[test]
+    fn astc_preset_defaults_and_strings_are_stable() {
+        assert_eq!(AstcPreset::default(), AstcPreset::Medium);
+        assert_eq!(Compression::Astc4x4.as_str(), "astc4x4");
+        assert_eq!(AstcPreset::Fast.as_str(), "fast");
+        assert_eq!(AstcPreset::Medium.as_str(), "medium");
+        assert_eq!(AstcPreset::Thorough.as_str(), "thorough");
+        assert_eq!(AstcPreset::Medium.to_string(), "medium");
+        assert_eq!(CookSettings::default().astc_preset, AstcPreset::Medium);
+    }
+
+    #[test]
+    fn dfd_astc_layout_for_srgb_and_unorm() {
+        // Expected bytes from the Stage-3 probe (docs/research/
+        // texture-astc-stage3-probe.md section 2.1): byte-identical
+        // to the ktx2 0.5.0 generator (`dfd/generate.rs:572-573`);
+        // integration tests re-check this against the crate generator
+        // itself. Same shape as BC7 except color model 162 (ASTC).
+        let expected_srgb: [u8; 44] = [
+            44, 0, 0, 0, 0, 0, 0, 0, 2, 0, 40, 0, 162, 1, 2, 0, 3, 3, 0, 0, 16, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 127, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255,
+        ];
+        assert_eq!(dfd_bytes_astc(true), expected_srgb);
+
+        let unorm = dfd_bytes_astc(false);
+        assert_eq!(unorm[14], 1, "transfer LINEAR for ASTC_4x4_UNORM_BLOCK");
+        let mut expected_unorm = expected_srgb;
+        expected_unorm[14] = 1;
+        assert_eq!(unorm, expected_unorm);
+    }
+
+    /// Decodes ASTC 4x4 blocks with the pinned encoder's own
+    /// decompressor (test-only quality oracle; `ctt-astcenc` is a
+    /// normal dependency of this crate, so it is visible here).
+    /// `width`/`height` are the *padded* encode dimensions.
+    fn decode_astc_4x4_for_test(blocks: &[u8], width: u32, height: u32, srgb: bool) -> Vec<u8> {
+        let profile = if srgb {
+            ctt_astcenc::Profile::LdrSrgb
+        } else {
+            ctt_astcenc::Profile::Ldr
+        };
+        let config = ctt_astcenc::config_init(
+            profile,
+            4,
+            4,
+            1,
+            ctt_astcenc::Preset::Medium,
+            ctt_astcenc::Flags::USE_DECODE_UNORM8,
+        )
+        .expect("ASTC test config must init");
+        let mut decoder = ctt_astcenc::Context::new(&config).expect("ASTC test context must init");
+        let mut out = vec![0_u8; (width * height * 4) as usize];
+        let mut ptrs = [std::ptr::null_mut::<std::ffi::c_void>()];
+        ptrs[0] = out.as_mut_ptr().cast::<std::ffi::c_void>();
+        let mut image = ctt_astcenc::bindings::astcenc_image {
+            dim_x: width,
+            dim_y: height,
+            dim_z: 1,
+            data_type: ctt_astcenc::bindings::astcenc_type_ASTCENC_TYPE_U8,
+            data: ptrs.as_mut_ptr(),
+        };
+        decoder
+            .decompress(blocks, &mut image, ctt_astcenc::Swizzle::IDENTITY)
+            .expect("ASTC test decompress must succeed");
+        out
+    }
+
+    /// Root-mean-square per-byte error between two RGBA8 buffers.
+    #[allow(clippy::cast_precision_loss)]
+    fn rmse(source: &[u8], decoded: &[u8]) -> f64 {
+        assert_eq!(source.len(), decoded.len());
+        let sum: f64 = source
+            .iter()
+            .zip(decoded)
+            .map(|(&s, &d)| {
+                let diff = f64::from(s) - f64::from(d);
+                diff * diff
+            })
+            .sum();
+        (sum / source.len() as f64).sqrt()
+    }
+
+    #[test]
+    fn astc_gradient_16x16_decodes_with_rmse_within_tolerance() {
+        // Same synthetic gradient as the BC7 integration fixture
+        // (`R=x*17, G=y*17, B=(x+y)*8 mod 256, A=255`). The Stage-3
+        // probe measured Medium at PSNR 40.00 dB (MSE 6.50, i.e.
+        // RMSE ~2.55) on the 64x64 Fox fixture; for this gradient we
+        // assert the documented tolerance RMSE <= 12 per byte, not
+        // exact decoded bytes: ASTC is lossy.
+        let mut source = Vec::with_capacity(16 * 16 * 4);
+        for y in 0..16_u32 {
+            for x in 0..16_u32 {
+                source.extend_from_slice(&[
+                    u8::try_from(x * 17).expect("gradient channel must fit in u8"),
+                    u8::try_from(y * 17).expect("gradient channel must fit in u8"),
+                    u8::try_from((x + y) * 8 % 256).expect("gradient channel must fit in u8"),
+                    255,
+                ]);
+            }
+        }
+        let level = LevelBytes {
+            width: 16,
+            height: 16,
+            data: source.clone(),
+        };
+        let encoded = encode_level_astc(&level, AstcPreset::Medium, true).unwrap();
+        assert_eq!(encoded.data.len(), 256, "16x16 ASTC level is 16 blocks");
+        let decoded = decode_astc_4x4_for_test(&encoded.data, 16, 16, true);
+        let error = rmse(&source, &decoded);
+        println!("ASTC 4x4 Medium 16x16 gradient RMSE={error:.3} (tolerance 12.0)");
+        assert!(
+            error <= 12.0,
+            "ASTC Medium RMSE {error} exceeds documented tolerance 12.0"
+        );
+    }
+
+    #[test]
+    fn astc_solid_4x4_decodes_close_to_source() {
+        let color = [37_u8, 200, 99, 255];
+        let mut source = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            source.extend_from_slice(&color);
+        }
+        let level = LevelBytes {
+            width: 4,
+            height: 4,
+            data: source.clone(),
+        };
+        let encoded = encode_level_astc(&level, AstcPreset::Medium, true).unwrap();
+        assert_eq!(encoded.data.len(), 16, "one ASTC block");
+        let decoded = decode_astc_4x4_for_test(&encoded.data, 4, 4, true);
+        // Center texel (2, 2) must be within +/-3 per channel of the
+        // source (a solid block has a near-exact ASTC representation;
+        // the encoder's own decompressor is the oracle here).
+        let center = (2 * 4 + 2) * 4;
+        for channel in 0..4 {
+            let diff = i32::from(decoded[center + channel]) - i32::from(color[channel]);
+            assert!(
+                diff.abs() <= 3,
+                "decoded center channel {channel} {} differs from source {} by {diff}",
+                decoded[center + channel],
+                color[channel]
+            );
+        }
     }
 }

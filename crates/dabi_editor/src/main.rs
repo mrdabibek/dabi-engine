@@ -20,13 +20,16 @@
 //! development/testing (per task rule); a user-desktop run with a
 //! screenshot is the spec §9 proof step, pending authorization.
 //!
-//! V1 limitations (documented in the lib crate docs): no docking yet
-//! (single central panel), busy repaint (the draw callback re-requests
-//! a redraw after every presented frame, on top of egui's per-frame
-//! `request_repaint`), Esc-to-exit owned by the platform after event
-//! forwarding, and only `ViewportCommand::Close` is acted on (all
-//! other viewport commands are ignored in v1 — this shell never emits
-//! any because it creates no additional viewports).
+//! V1 limitations (documented in the lib crate docs): docking is
+//! real but in-memory only (two tabs — Viewport/Inspector — in one
+//! `egui_dock` area; a closed tab cannot be reopened until restart),
+//! busy repaint (the draw callback re-requests a redraw after every
+//! presented frame, on top of egui's per-frame `request_repaint`),
+//! Esc-to-exit owned by the platform after event forwarding, and only
+//! `ViewportCommand::Close` is acted on (all other viewport commands
+//! are ignored in v1 — this shell never emits any because it creates
+//! no additional OS viewports; `egui_dock` undocked tabs float as
+//! in-window `egui::Window`s).
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
