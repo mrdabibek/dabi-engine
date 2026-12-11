@@ -104,17 +104,16 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | `.dabipak` bundle v1 (in `dabi_assets::pack`) | VERIFIED (scoped) | 16 tests; deterministic sorted index, SHA-256 payload checks, overlap/OOB validation |
 | egui editor-stack probe | VERIFIED (research) | egui 0.38 requires wgpu ^30 — NO wgpu-31-compatible release exists (compile probes A/B/C); ADR-0008 PROPOSED: manual egui-wgpu in our loop + workspace pin rollback 31→30.0.2 |
 
-Workspace gate: 382 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Phase 3 editor shell (`dabi_editor`: egui 0.38 in `run_windowed_full` host) | VERIFIED (headless) / windowed IMPLEMENTED-UNVERIFIED | lead re-run smoke: shapes=22 renderer_ok=true on RTX 3070; clear sliders wired to real clear pass; GUI not launched (user-desktop proof pending) |
 
-DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests, golden
-byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED, ADR-0003 amended.
-API deltas fixed: `TextureFormat::is_srgb` (was `has_srgb_suffix`),
-`TextureDescriptor` field removed.
+Workspace gate: 390 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+
+DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
+golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
+ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
+`has_srgb_suffix`), `TextureDescriptor` field removed.
 
 ## Next action
 
-Phase 3 first editor slice: new Tier-6 `dabi_editor` crate — egui-wgpu 0.38 +
-egui-winit manually integrated into `run_windowed` host (single wgpu 30 device),
-real state-wired first window (adapter report + clear-color sliders driving the
-real clear pass). Runtime GUI proof needs user-desktop launch (compile/headless
-verification only in-agent).
+Editor viewport mesh (imported Box.glb rendered into egui viewport w/ orbit
+state) + ASTC Stage-3 encode probe (parallel). Docking after viewport proves out.

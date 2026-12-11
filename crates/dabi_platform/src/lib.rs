@@ -2,7 +2,9 @@
 //!
 //! Phase 1 slice scope (honest): adapter enumeration, headless device
 //! creation, a clear-only window demo, and a reusable callback-driven
-//! windowed runner ([`run_windowed`]). Mesh drawing itself lives in
+//! windowed runner ([`run_windowed`], [`run_windowed_full`] with event
+//! forwarding + caller exit flag for editor integrations). Mesh
+//! drawing itself lives in
 //! higher tiers; callers (e.g. samples) wire it in through the draw
 //! callback. This Tier-1 crate does not depend on `dabi_render`.
 //!
@@ -30,6 +32,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use winit::{
@@ -247,6 +250,12 @@ pub struct DrawContext<'a> {
     pub height: u32,
     /// Configured surface format (the first sRGB format offered).
     pub format: wgpu::TextureFormat,
+    /// Report of the adapter this frame's device was created from
+    /// (populated from the adapter at surface setup; the same data
+    /// `GpuDevice::report` carries in headless mode).
+    pub report: &'a AdapterReport,
+    /// The window being drawn into.
+    pub window: &'a Window,
 }
 
 /// Solid dark-blue clear color used by the windowed demo.
@@ -288,7 +297,7 @@ enum FrameOutcome {
     FatalValidation,
 }
 
-struct WindowedApp<F> {
+struct WindowedApp<'a, F, E> {
     title: String,
     window: Option<Arc<Window>>,
     surface: Option<wgpu::Surface<'static>>,
@@ -297,15 +306,19 @@ struct WindowedApp<F> {
     surface_format: Option<wgpu::TextureFormat>,
     present_mode: Option<wgpu::PresentMode>,
     alpha_mode: Option<wgpu::CompositeAlphaMode>,
+    adapter_report: Option<AdapterReport>,
     error: Option<PlatformError>,
     draw: Option<F>,
+    events: Option<E>,
+    exit_flag: &'a Cell<bool>,
 }
 
-impl<F> WindowedApp<F>
+impl<'a, F, E> WindowedApp<'a, F, E>
 where
     F: FnMut(&DrawContext) -> Result<(), PlatformError>,
+    E: FnMut(&WindowEvent, &Window),
 {
-    fn new(title: &str, draw: F) -> Self {
+    fn new(title: &str, draw: F, events: E, exit_flag: &'a Cell<bool>) -> Self {
         Self {
             title: title.to_owned(),
             window: None,
@@ -315,8 +328,11 @@ where
             surface_format: None,
             present_mode: None,
             alpha_mode: None,
+            adapter_report: None,
             error: None,
             draw: Some(draw),
+            events: Some(events),
+            exit_flag,
         }
     }
 
@@ -396,11 +412,16 @@ where
                     return;
                 };
                 let draw_result = {
-                    let (Some(device), Some(queue)) = (self.device.as_ref(), self.queue.as_ref())
-                    else {
+                    let (Some(device), Some(queue), Some(report), Some(window)) = (
+                        self.device.as_ref(),
+                        self.queue.as_ref(),
+                        self.adapter_report.as_ref(),
+                        self.window.as_ref(),
+                    ) else {
                         self.draw = Some(draw);
                         return;
                     };
+                    let window: &Window = window;
                     let ctx = DrawContext {
                         device,
                         queue,
@@ -408,6 +429,8 @@ where
                         width: size.width,
                         height: size.height,
                         format,
+                        report,
+                        window,
                     };
                     draw(&ctx)
                 };
@@ -419,6 +442,9 @@ where
                         }
                         if suboptimal {
                             self.configure(size);
+                        }
+                        if self.exit_flag.get() {
+                            event_loop.exit();
                         }
                     }
                     Err(error) => {
@@ -445,9 +471,10 @@ where
     }
 }
 
-impl<F> ApplicationHandler for WindowedApp<F>
+impl<F, E> ApplicationHandler for WindowedApp<'_, F, E>
 where
     F: FnMut(&DrawContext) -> Result<(), PlatformError>,
+    E: FnMut(&WindowEvent, &Window),
 {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() || self.error.is_some() {
@@ -502,6 +529,7 @@ where
             }
         };
         eprintln!("dabi_platform: {}", gpu.report().summary());
+        let report = gpu.report().clone();
         let GpuDevice { device, queue, .. } = gpu;
 
         let capabilities = surface.get_capabilities(&adapter);
@@ -533,6 +561,7 @@ where
         self.surface_format = Some(format);
         self.present_mode = Some(present_mode);
         self.alpha_mode = Some(alpha_mode);
+        self.adapter_report = Some(report);
         self.device = Some(device);
         self.queue = Some(queue);
         self.surface = Some(surface);
@@ -552,6 +581,22 @@ where
         if let Some(window) = self.window.as_ref()
             && window.id() != window_id
         {
+            return;
+        }
+
+        // Forward the event first (documented order): the caller's
+        // handler (e.g. egui-winit) sees every event before any
+        // platform-owned handling below. Consequences in v1: Esc and
+        // CloseRequested still exit the loop even when the caller
+        // consumed the event (Esc-to-exit is platform-owned), and a
+        // `Resized` event reaches the caller before the surface is
+        // reconfigured.
+        if let (Some(window), Some(mut events)) = (self.window.as_ref(), self.events.take()) {
+            events(&event, window);
+            self.events = Some(events);
+        }
+        if self.exit_flag.get() {
+            event_loop.exit();
             return;
         }
 
@@ -603,9 +648,42 @@ pub fn run_windowed<F>(title: &str, draw: F) -> Result<(), PlatformError>
 where
     F: FnMut(&DrawContext) -> Result<(), PlatformError>,
 {
+    let exit_flag = Cell::new(false);
+    run_windowed_full(title, draw, |_event, _window| {}, &exit_flag)
+}
+
+/// Run a windowed loop like [`run_windowed`], additionally forwarding
+/// every window event to `events` and honoring `exit_flag`.
+///
+/// Event order (documented, v1): for each `WindowEvent` aimed at the
+/// host window, `events(event, window)` runs **first**; only then does
+/// the platform apply its own handling (surface reconfigure on
+/// `Resized`, draw on `RedrawRequested`, exit on Esc / close). Esc
+/// handling is platform-owned: Esc exits the loop even if `events`
+/// consumed the event (e.g. egui-winit reporting it consumed). After
+/// forwarding each event, and after each completed redraw/present, the
+/// platform checks `exit_flag`: if it is `true` the loop exits with
+/// `Ok` (before any remaining platform handling of that event). This
+/// lets a caller request exit from either the event handler or the
+/// draw callback (e.g. an egui `ViewportCommand::Close` seen while
+/// painting) without owning the event loop.
+///
+/// `exit_flag` is borrowed for the whole run; the caller keeps it
+/// (typically in an `Rc<Cell<bool>>` also captured by the callbacks)
+/// and the loop may return `Ok` while it is still set.
+pub fn run_windowed_full<F, E>(
+    title: &str,
+    draw: F,
+    events: E,
+    exit_flag: &Cell<bool>,
+) -> Result<(), PlatformError>
+where
+    F: FnMut(&DrawContext) -> Result<(), PlatformError>,
+    E: FnMut(&WindowEvent, &Window),
+{
     let event_loop =
         EventLoop::new().map_err(|error| PlatformError::WindowFailed(error.to_string()))?;
-    let mut app = WindowedApp::new(title, draw);
+    let mut app = WindowedApp::new(title, draw, events, exit_flag);
     match event_loop.run_app(&mut app) {
         Ok(()) => {}
         Err(error) => {
