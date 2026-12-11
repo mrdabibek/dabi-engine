@@ -236,7 +236,7 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Gizmo placement fix (fit-only MVP for projection) and first `dabi_net`
-slice (custom UDP transport + PacketSim + snapshot codec per ADR-0014) —
-parallel. GPU ASTC upload remains blocked (no ARM device; emulator
-translation only). Windowed runtime still needs user-desktop confirmation.
+Snapshot replication codec + `arena_mp` headless 8-client authoritative sim
+(Phase 8 gate rehearsal) and directional shadow mapping in PBR — parallel.
+GPU ASTC upload remains blocked (no ARM device; emulator translation only).
+Windowed runtime still needs user-desktop confirmation.

@@ -30,6 +30,7 @@ members = [
     "samples/asset_gallery",
     "samples/action_3d",
     "samples/platformer_2d",
+    "samples/arena_mp",
 ]
 
 [workspace.package]
