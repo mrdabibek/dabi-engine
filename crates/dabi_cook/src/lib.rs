@@ -1,4 +1,958 @@
-//! Dabi Engine texture cooking (Tier 4). Stage 1 per ADR-0006.
-//! See `PROGRESS.md`.
+//! Dabi Engine texture cooking (Tier 4), Stage 1 per ADR-0006:
+//! decode -> linear-space mip chain -> hand-written uncompressed `KTX2`.
+//!
+//! Canonical source bytes stay the source of truth (ADR-0005); a cooked
+//! blob here is a derived, regenerable artifact meant to be published to
+//! `dabi_assets` under [`cook_key`]. This crate only computes the blob
+//! and its key; it performs no I/O.
+//!
+//! # Color handling (ADR-0006, `KTX2` spec section 3.10.2)
+//!
+//! For [`ColorSpace::SRgb`] textures the mip chain follows the spec rule
+//! EOTF -> scale -> EOTF^-1: the decoded level is linearized with the
+//! exact piecewise sRGB EOTF (256-entry lookup table, built per cook),
+//! all scaling happens on linear `f32` RGB, and each level is re-encoded
+//! to sRGB bytes. Filtering gamma-encoded bytes directly would darken
+//! high-contrast edges; the checkerboard test proves the linear path.
+//! Alpha is never gamma-converted (straight alpha, filtered as-is).
+//!
+//! For [`ColorSpace::Linear`] and [`ColorSpace::Unknown`] textures the
+//! data is scaled in its stored (encoded) space and stored as
+//! `VK_FORMAT_R8G8B8A8_UNORM`. Unknown is treated as-is, per ADR-0006:
+//! unlabeled data is never guessed to be sRGB.
+//!
+//! # Scaling choices (documented, deterministic)
+//!
+//! - `max_dimension` cap (when exceeded, before any mip level): an
+//!   area-average (box) resample of the working `f32` buffer in the
+//!   working color space, with exact integer overlap weights (see
+//!   `resize_area`). A box filter is used instead of the `image` crate's
+//!   Triangle resize because the resample must happen on linear `f32`
+//!   values for sRGB maps, which the `u8`-oriented `imageops::resize`
+//!   path cannot do without an intermediate quantization.
+//! - Mip halving: a strict 2x2 box average (four taps, fixed order).
+//!   Destination pixel `(dx, dy)` averages source taps `(2dx, 2dy)`,
+//!   `(2dx+1, 2dy)`, `(2dx, 2dy+1)`, `(2dx+1, 2dy+1)` with each tap
+//!   coordinate clamped to the source bounds, so a 1-wide or 1-tall
+//!   source dimension duplicates its single row/column (the average is
+//!   then of duplicated taps, which is exact). Level dimensions follow
+//!   the `KTX2` spec formula (`floor(dim * 2^-p)`, clamped to >= 1):
+//!   `next = max(1, dim / 2)` with integer floor division. Because a 2x2
+//!   footprint is anchored at even coordinates, an odd source dimension
+//!   greater than 1 drops its trailing row/column at the next level
+//!   (e.g. 5x3 -> 2x1 -> 1x1); this is the documented consequence of
+//!   floor dimensions plus 2x2 blocks and is pinned by tests.
+//!
+//! # `KTX2` container (hand-written, `supercompressionScheme = 0`)
+//!
+//! Layout facts are taken from the `KTX2` specification (fetched
+//! 2026-12-11, `docs/research/texture-cook-ktx2.md` section 2) and
+//! cross-checked against the `ktx2` 0.5.0 crate source in the local
+//! registry (`enums.rs` for `VkFormat` values, `dfd/mod.rs` and
+//! `dfd/generate.rs` for the basic `DFD` block layout, `lib.rs` for the
+//! header/level-index layout) and against the upstream sample
+//! `test_tex.ktx2` parsed in the research note:
+//!
+//! - Identifier `AB 4B 54 58 20 32 30 BB 0D 0A 1A 0A`, then the 80-byte
+//!   header, then a level index of `levelCount` 24-byte entries.
+//! - `vkFormat` is `VK_FORMAT_R8G8B8A8_SRGB` (43 in `ktx2` `enums.rs`:
+//!   `R8G8B8A8_SRGB = 43`; also ADR-0006/research) for sRGB maps and
+//!   `VK_FORMAT_R8G8B8A8_UNORM` (37) otherwise.
+//! - `typeSize` is 1: `KTX2` spec section 3.3 requires the byte size of
+//!   a single (8-bit) component for unpacked formats, and the `ktx2`
+//!   DFD builder table likewise gives `type_size = 1` for
+//!   `R8G8B8A8_*` (confirmed by the upstream sample's `typeSize = 1`).
+//! - `layerCount` is 0: spec section 3.5 requires 0 for non-array
+//!   textures (the upstream sample also writes 0).
+//! - `levelCount` is the explicit stored count (>= 1); in `KTX2` a
+//!   stored `0` would instead mean "1 level, generate the rest".
+//! - Level index entry 0 is the base (largest) level, but level *data*
+//!   is stored smallest-first in the file (spec section 3.7), each
+//!   level preceded by `mipPadding` aligning it to
+//!   `lcm(texel_block_size = 4, 4) = 4` bytes. Every RGBA8 level length
+//!   is a multiple of 4, so padding is normally zero bytes here.
+//! - The `DFD` is one basic block (92 bytes incl. the leading total-size
+//!   field) for `R8G8B8A8`: vendor 0 / descriptor 0 / version 2 header,
+//!   `KHR_DF_MODEL_RGBSDA` (1), `KHR_DF_PRIMARIES_BT709` (1), transfer
+//!   `KHR_DF_TRANSFER_SRGB` (2) or `LINEAR` (1), straight-alpha flag 0,
+//!   texel block dimensions 1x1x1x1, `bytesPlane0 = 4`, and four
+//!   8-bit samples at bit offsets 0/8/16/24 with channel ids
+//!   R/G/B/alpha (0/1/2/15), lower 0, upper 255. For sRGB formats the
+//!   alpha sample carries the `KHR_DF_SAMPLE_DATATYPE_LINEAR` qualifier
+//!   (alpha is stored linearly), matching the `ktx2` builder table.
+//! - Key/value data and supercompression global data are empty
+//!   (offset 0, length 0, per spec sections 3.9.3-3.9.6).
+//!
+//! Note: two values suggested during planning (`typeSize = 4`,
+//! `layerCount = 1`, and `VkFormat` 44) contradict the spec facts above;
+//! this implementation follows the spec/`ktx2`-crate evidence, and the
+//! tests assert the spec values through `ktx2::Reader`.
+//!
+//! # Limitations (Stage 1, by design)
+//!
+//! Uncompressed RGBA8 only: no BC7 (desktop) or ASTC/ETC2 (mobile)
+//! blocks yet (ADR-0006 stages 2-3), no supercompression, no normal-map
+//! renormalization, and both [`CookTarget`]s currently produce the same
+//! blob bytes (the target is recorded in the cook key). External
+//! textures are not fetched: [`cook_texture`] rejects them, while
+//! [`cook_key`] still hashes their relative path deterministically.
 
 #![forbid(unsafe_code)]
+
+use std::fmt;
+
+use dabi_asset_types::{ColorSpace, TextureData, TextureSource};
+use dabi_assets::CookKey;
+
+/// Cooked-output schema version, folded into [`cook_key`]. Bump on any
+/// `KTX2` writer layout change (old blobs stay addressable under their
+/// old keys).
+const COOK_SCHEMA_VERSION: u32 = 1;
+
+/// Encoder identity folded into [`cook_key`].
+const ENCODER_ID: &str = "dabi_cook";
+
+/// `VK_FORMAT_R8G8B8A8_SRGB` (`ktx2` 0.5.0 `enums.rs`: value 43).
+const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43;
+/// `VK_FORMAT_R8G8B8A8_UNORM` (`ktx2` 0.5.0 `enums.rs`: value 37).
+const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
+
+/// `KTX2` file identifier (`«KTX 20»`), spec section 3.1.
+const KTX2_IDENTIFIER: [u8; 12] = [
+    0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
+];
+
+/// Size of the `KTX2` header including the identifier, in bytes.
+const HEADER_LEN: usize = 80;
+/// Size of one level-index entry (`byteOffset`, `byteLength`,
+/// `uncompressedByteLength`, each `u64` little-endian).
+const LEVEL_INDEX_LEN: usize = 24;
+/// Total `DFD` size for our single basic `R8G8B8A8` block:
+/// 4 (total-size field) + 8 (block header) + 16 (fixed basic fields)
+/// + 4 * 16 (samples).
+const DFD_LEN: usize = 92;
+/// `descriptorBlockSize` of the basic block (everything after the
+/// 4-byte total-size field).
+const DFD_BLOCK_LEN: usize = DFD_LEN - 4;
+
+/// Target platform family a texture is cooked for (ADR-0006). Stage 1
+/// writes the same uncompressed blob for both targets; the target is
+/// recorded in the cook key so later compressed stages (BC7 desktop,
+/// ASTC/ETC2 mobile) can produce distinct blobs per target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CookTarget {
+    /// Desktop (BC7 in a later stage).
+    Desktop,
+    /// Mobile (ASTC/ETC2 in a later stage).
+    Mobile,
+}
+
+impl CookTarget {
+    /// Stable settings/key string for this target.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Mobile => "mobile",
+        }
+    }
+}
+
+impl fmt::Display for CookTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Settings for one cook (recorded in the cook key; see [`cook_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CookSettings {
+    /// Whether to generate the full mip chain down to 1x1.
+    pub generate_mipmaps: bool,
+    /// Cap on the longest decoded side, applied before mip generation.
+    /// Must be > 0.
+    pub max_dimension: u32,
+}
+
+impl Default for CookSettings {
+    /// Mipmaps on, longest side capped at 4096.
+    fn default() -> Self {
+        Self {
+            generate_mipmaps: true,
+            max_dimension: 4096,
+        }
+    }
+}
+
+/// A cooked texture: one hand-written uncompressed `KTX2` blob plus its
+/// base-level dimensions and format name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookedTexture {
+    /// Complete `KTX2` file bytes.
+    pub ktx2_bytes: Vec<u8>,
+    /// Base-level width in texels (after the `max_dimension` cap).
+    pub width: u32,
+    /// Base-level height in texels (after the `max_dimension` cap).
+    pub height: u32,
+    /// Number of stored mip levels (>= 1).
+    pub mip_level_count: u32,
+    /// Vulkan format name of the stored levels:
+    /// `"VK_FORMAT_R8G8B8A8_SRGB"` for sRGB maps,
+    /// `"VK_FORMAT_R8G8B8A8_UNORM"` otherwise.
+    pub vk_format_name: &'static str,
+}
+
+/// Errors from [`cook_texture`]. Cooking never substitutes a fallback
+/// blob silently (ADR-0006 failure modes).
+#[derive(Debug, thiserror::Error)]
+pub enum CookError {
+    /// The texture source is `External`; Stage 1 cooks embedded bytes
+    /// only and importers never fetch external files.
+    #[error("external texture sources cannot be cooked in Stage 1 (embedded bytes required)")]
+    ExternalTexture,
+    /// The embedded bytes could not be decoded as PNG/JPEG (including
+    /// empty bytes). The payload names the texture when it has a name.
+    #[error("failed to decode texture: {0}")]
+    Decode(String),
+    /// Zero or otherwise invalid dimensions in settings or source.
+    #[error("invalid texture dimensions: {0}")]
+    InvalidDimensions(String),
+    /// The cooked levels could not be encoded into a `KTX2` container
+    /// (size overflow or an internal layout invariant failure).
+    #[error("failed to encode texture: {0}")]
+    Encode(String),
+}
+
+/// Decodes `tex`, applies the `max_dimension` cap, builds the mip chain
+/// (see crate docs for the color-space and filter rules) and wraps the
+/// levels in an uncompressed `KTX2` container.
+///
+/// The `target` does not change Stage-1 blob bytes (both targets are
+/// uncompressed RGBA8 today); it is part of the API so callers cook and
+/// key per target from the start.
+///
+/// # Errors
+///
+/// - [`CookError::ExternalTexture`] if `tex.source` is external.
+/// - [`CookError::Decode`] if the embedded bytes are empty or are not a
+///   decodable PNG/JPEG.
+/// - [`CookError::InvalidDimensions`] if `settings.max_dimension` is 0
+///   or the decoded image has a zero dimension.
+/// - [`CookError::Encode`] if a level size or file offset overflows.
+pub fn cook_texture(
+    tex: &TextureData,
+    settings: &CookSettings,
+    target: CookTarget,
+) -> Result<CookedTexture, CookError> {
+    // Stage 1: identical uncompressed blob for both targets (see docs).
+    let _ = target;
+
+    if settings.max_dimension == 0 {
+        return Err(CookError::InvalidDimensions(
+            "max_dimension must be greater than 0".to_owned(),
+        ));
+    }
+
+    let bytes = match &tex.source {
+        TextureSource::Embedded { bytes, .. } => bytes.as_slice(),
+        TextureSource::External { .. } => return Err(CookError::ExternalTexture),
+    };
+    if bytes.is_empty() {
+        return Err(CookError::Decode(decode_context(
+            tex,
+            "empty texture bytes".to_owned(),
+        )));
+    }
+
+    // `image` sniffs the format from the magic bytes (features: png,
+    // jpeg only); the recorded MIME type is advisory and ignored.
+    let decoded = image::load_from_memory(bytes)
+        .map_err(|err| CookError::Decode(decode_context(tex, err.to_string())))?;
+    let width = decoded.width();
+    let height = decoded.height();
+    if width == 0 || height == 0 {
+        return Err(CookError::InvalidDimensions(format!(
+            "decoded texture is {width}x{height}"
+        )));
+    }
+
+    let srgb = tex.color_space == ColorSpace::SRgb;
+    let rgba8 = decoded.to_rgba8().into_raw();
+    let expected_len = checked_rgba_len(width, height)?;
+    if rgba8.len() != expected_len {
+        return Err(CookError::Encode(format!(
+            "decoded RGBA8 length {} does not match {width}x{height} (expected {expected_len})",
+            rgba8.len()
+        )));
+    }
+
+    // Working buffer: straight-alpha RGBA as `f32` in 0.0..=1.0. For
+    // sRGB maps RGB is linear (EOTF applied); otherwise it is the
+    // stored-space value. Alpha is byte/255 in both cases.
+    let base_pixels = working_pixels(&rgba8, srgb)?;
+
+    // Cap the longest side before generating mips (area-average box in
+    // working space; see crate docs for the filter choice).
+    let (capped_w, capped_h) = capped_dimensions(width, height, settings.max_dimension);
+    let base_pixels = if (capped_w, capped_h) == (width, height) {
+        base_pixels
+    } else {
+        resize_area(&base_pixels, width, height, capped_w, capped_h)?
+    };
+
+    // Mip chain in working space, then encode each level back to bytes.
+    let chain = mip_chain_dimensions(capped_w, capped_h, settings.generate_mipmaps);
+    let mut working_levels: Vec<Vec<[f32; 4]>> = Vec::with_capacity(chain.len());
+    working_levels.push(base_pixels);
+    let mut prev_w = capped_w;
+    let mut prev_h = capped_h;
+    for &(next_w, next_h) in chain.iter().skip(1) {
+        let prev = working_levels
+            .last()
+            .ok_or_else(|| CookError::Encode("mip chain lost its previous level".to_owned()))?;
+        let downscaled = box_downscale_half(prev, prev_w, prev_h, next_w, next_h)?;
+        working_levels.push(downscaled);
+        prev_w = next_w;
+        prev_h = next_h;
+    }
+
+    let mut encoded_levels: Vec<LevelBytes> = Vec::with_capacity(chain.len());
+    for (&(level_w, level_h), pixels) in chain.iter().zip(working_levels.iter()) {
+        encoded_levels.push(encode_level(pixels, level_w, level_h, srgb)?);
+    }
+    let mip_level_count = u32::try_from(encoded_levels.len())
+        .map_err(|_| CookError::Encode("too many mip levels".to_owned()))?;
+
+    let (vk_format, vk_format_name) = if srgb {
+        (VK_FORMAT_R8G8B8A8_SRGB, "VK_FORMAT_R8G8B8A8_SRGB")
+    } else {
+        (VK_FORMAT_R8G8B8A8_UNORM, "VK_FORMAT_R8G8B8A8_UNORM")
+    };
+    let ktx2_bytes = write_ktx2(&encoded_levels, vk_format, srgb)?;
+
+    Ok(CookedTexture {
+        ktx2_bytes,
+        width: capped_w,
+        height: capped_h,
+        mip_level_count,
+        vk_format_name,
+    })
+}
+
+/// Computes the deterministic cook key for `tex` under `settings` and
+/// `target` (spec section 6.3; ADR-0006 "`CookKey` integration").
+///
+/// This is [`CookKey::compute`] from `dabi_assets` with:
+///
+/// - source input: a folded digest (via `dabi_assets::hash_parts`) over
+///   the embedded bytes (or, for external textures, the relative-path
+///   bytes), the texture name, and the color-space label, so a rename
+///   or relabel invalidates the cooked blob per ADR-0006. For external
+///   textures the path bytes stand in for pixel bytes, keeping the key
+///   deterministic even though [`cook_texture`] itself rejects them.
+/// - importer id `"dabi_cook"`, importer version
+///   `env!("CARGO_PKG_VERSION")` (the crate version; encoder changes
+///   must bump it or the schema below),
+/// - settings string built manually (this crate does not depend on
+///   `serde_json`): `format!("mips={};max={};target={}")`, e.g.
+///   `"mips=true;max=4096;target=desktop"`,
+/// - schema version 1, and the target string (`"desktop"`/`"mobile"`).
+#[must_use]
+pub fn cook_key(tex: &TextureData, settings: &CookSettings, target: CookTarget) -> CookKey {
+    let primary: &[u8] = match &tex.source {
+        TextureSource::Embedded { bytes, .. } => bytes.as_slice(),
+        TextureSource::External { relative_path } => relative_path.as_bytes(),
+    };
+    let folded = dabi_assets::hash_parts(&[
+        primary,
+        tex.name.as_bytes(),
+        color_space_label(tex.color_space).as_bytes(),
+    ]);
+    let settings_str = format!(
+        "mips={};max={};target={}",
+        settings.generate_mipmaps,
+        settings.max_dimension,
+        target.as_str()
+    );
+    CookKey::compute(
+        folded.as_bytes(),
+        ENCODER_ID,
+        env!("CARGO_PKG_VERSION"),
+        &settings_str,
+        COOK_SCHEMA_VERSION,
+        target.as_str(),
+    )
+}
+
+/// Stable label for a color space, folded into the cook key.
+const fn color_space_label(color_space: ColorSpace) -> &'static str {
+    match color_space {
+        ColorSpace::SRgb => "srgb",
+        ColorSpace::Linear => "linear",
+        ColorSpace::Unknown => "unknown",
+    }
+}
+
+/// Prefixes a decode failure with the texture name when it has one, so
+/// errors name the offending texture (ADR-0006 failure modes).
+fn decode_context(tex: &TextureData, message: String) -> String {
+    if tex.name.is_empty() {
+        message
+    } else {
+        format!("{}: {message}", tex.name)
+    }
+}
+
+/// `width * height * 4` with overflow reported as an encode error.
+fn checked_rgba_len(width: u32, height: u32) -> Result<usize, CookError> {
+    let pixels = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .ok_or_else(|| CookError::Encode("texture pixel count overflows usize".to_owned()))?;
+    pixels
+        .checked_mul(4)
+        .ok_or_else(|| CookError::Encode("texture byte length overflows usize".to_owned()))
+}
+
+/// Exact piecewise sRGB EOTF (IEC 61966-2-1) as a 256-entry table:
+/// `c / 12.92` for `c <= 0.04045`, else `((c + 0.055) / 1.055)^2.4`,
+/// with `c = byte / 255`.
+fn srgb_to_linear_lut() -> [f32; 256] {
+    let mut lut = [0.0_f32; 256];
+    for byte in 0..=255_u8 {
+        let c = f32::from(byte) / 255.0;
+        lut[usize::from(byte)] = if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        };
+    }
+    lut
+}
+
+/// Multiplies a 0.0..=1.0 working value by 255, rounds, and clamps into
+/// a byte. The value is clamped before the cast, so the cast cannot
+/// truncate an out-of-range value.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn encode_straight_byte(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Inverse sRGB EOTF for one linear channel (exact piecewise form):
+/// `12.92 * l` for `l <= 0.003_130_8`, else
+/// `1.055 * l^(1/2.4) - 0.055`, then quantized like
+/// [`encode_straight_byte`].
+fn encode_srgb_byte(linear: f32) -> u8 {
+    let linear = linear.clamp(0.0, 1.0);
+    let encoded = if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    encode_straight_byte(encoded)
+}
+
+/// Converts decoded RGBA8 bytes to the working `f32` buffer (see
+/// [`cook_texture`] for the space rules; alpha is byte/255 always).
+fn working_pixels(rgba8: &[u8], srgb: bool) -> Result<Vec<[f32; 4]>, CookError> {
+    let (pixels, remainder) = rgba8.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err(CookError::Encode(
+            "decoded RGBA8 length is not a multiple of 4".to_owned(),
+        ));
+    }
+    let lut = if srgb {
+        Some(srgb_to_linear_lut())
+    } else {
+        None
+    };
+    let mut out = Vec::with_capacity(pixels.len());
+    for px in pixels {
+        let convert = |byte: u8| -> f32 {
+            let v = f32::from(byte) / 255.0;
+            match lut {
+                Some(table) => table[usize::from(byte)],
+                None => v,
+            }
+        };
+        out.push([
+            convert(px[0]),
+            convert(px[1]),
+            convert(px[2]),
+            f32::from(px[3]) / 255.0,
+        ]);
+    }
+    Ok(out)
+}
+
+/// Dimensions after applying the `max_dimension` cap: unchanged when
+/// both sides fit, otherwise the longest side becomes exactly
+/// `max_dimension` and the other side scales proportionally (rounded
+/// half-up, at least 1). `max_dimension` must be > 0.
+fn capped_dimensions(width: u32, height: u32, max_dimension: u32) -> (u32, u32) {
+    fn scaled(other: u32, longest: u32, max_dimension: u32) -> u32 {
+        let numerator = u64::from(other) * u64::from(max_dimension) + u64::from(longest / 2);
+        let quotient = numerator / u64::from(longest);
+        u32::try_from(quotient).unwrap_or(u32::MAX).max(1)
+    }
+    if width <= max_dimension && height <= max_dimension {
+        return (width, height);
+    }
+    if width >= height {
+        (max_dimension, scaled(height, width, max_dimension))
+    } else {
+        (scaled(width, height, max_dimension), max_dimension)
+    }
+}
+
+/// The full level-size sequence: base first, then repeatedly
+/// `max(1, dim / 2)` (floor, the `KTX2` spec formula clamped at 1)
+/// down to 1x1, or just the base level when `generate_mipmaps` is
+/// false. Both dimensions must be >= 1.
+fn mip_chain_dimensions(width: u32, height: u32, generate_mipmaps: bool) -> Vec<(u32, u32)> {
+    let mut chain = vec![(width, height)];
+    if !generate_mipmaps {
+        return chain;
+    }
+    let mut current = (width, height);
+    while current != (1, 1) {
+        let next = ((current.0 / 2).max(1), (current.1 / 2).max(1));
+        chain.push(next);
+        current = next;
+    }
+    chain
+}
+
+/// One encoded mip level: dimensions plus packed RGBA8 row bytes.
+struct LevelBytes {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+/// Encodes one working-space level back to RGBA8 bytes. For sRGB maps
+/// RGB goes through the inverse EOTF; alpha is always straight.
+fn encode_level(
+    pixels: &[[f32; 4]],
+    width: u32,
+    height: u32,
+    srgb: bool,
+) -> Result<LevelBytes, CookError> {
+    if pixels.len() != checked_rgba_len(width, height)? / 4 {
+        return Err(CookError::Encode(format!(
+            "working level {width}x{height} has {} pixels",
+            pixels.len()
+        )));
+    }
+    let mut rgba = Vec::with_capacity(pixels.len() * 4);
+    for px in pixels {
+        if srgb {
+            rgba.push(encode_srgb_byte(px[0]));
+            rgba.push(encode_srgb_byte(px[1]));
+            rgba.push(encode_srgb_byte(px[2]));
+        } else {
+            rgba.push(encode_straight_byte(px[0]));
+            rgba.push(encode_straight_byte(px[1]));
+            rgba.push(encode_straight_byte(px[2]));
+        }
+        rgba.push(encode_straight_byte(px[3]));
+    }
+    Ok(LevelBytes {
+        width,
+        height,
+        rgba,
+    })
+}
+
+/// Halves a working level with a strict 2x2 box average (see crate docs
+/// for the exact footprint and edge rules). `dst` dimensions must be
+/// `mip_chain_dimensions` successors of `src`.
+fn box_downscale_half(
+    src: &[[f32; 4]],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<[f32; 4]>, CookError> {
+    // Fixed tap order (0,0), (1,0), (0,1), (1,1) keeps sums deterministic.
+    const TAPS: [(u32, u32); 4] = [(0, 0), (1, 0), (0, 1), (1, 1)];
+    if src.len() != checked_rgba_len(src_w, src_h)? / 4 {
+        return Err(CookError::Encode(format!(
+            "source level {src_w}x{src_h} has {} pixels",
+            src.len()
+        )));
+    }
+    let src_w_usize = usize::try_from(src_w)
+        .map_err(|_| CookError::Encode("width overflows usize".to_owned()))?;
+    let mut out = Vec::with_capacity(
+        usize::try_from(dst_w)
+            .unwrap_or(usize::MAX)
+            .checked_mul(usize::try_from(dst_h).unwrap_or(usize::MAX))
+            .ok_or_else(|| CookError::Encode("destination pixel count overflows".to_owned()))?,
+    );
+    for dy in 0..dst_h {
+        for dx in 0..dst_w {
+            let mut sum = [0.0_f32; 4];
+            for &(tap_x, tap_y) in &TAPS {
+                let sx = (u64::from(dx) * 2 + u64::from(tap_x)).min(u64::from(src_w - 1));
+                let sy = (u64::from(dy) * 2 + u64::from(tap_y)).min(u64::from(src_h - 1));
+                let sx = usize::try_from(sx)
+                    .map_err(|_| CookError::Encode("tap x overflows usize".to_owned()))?;
+                let sy = usize::try_from(sy)
+                    .map_err(|_| CookError::Encode("tap y overflows usize".to_owned()))?;
+                let index = sy
+                    .checked_mul(src_w_usize)
+                    .and_then(|row| row.checked_add(sx))
+                    .ok_or_else(|| CookError::Encode("tap index overflows".to_owned()))?;
+                let px = src
+                    .get(index)
+                    .ok_or_else(|| CookError::Encode("tap index out of bounds".to_owned()))?;
+                for channel in 0..4 {
+                    sum[channel] += px[channel];
+                }
+            }
+            out.push([sum[0] * 0.25, sum[1] * 0.25, sum[2] * 0.25, sum[3] * 0.25]);
+        }
+    }
+    Ok(out)
+}
+
+/// Area-average (box) resample to arbitrary destination dimensions,
+/// used only for the `max_dimension` cap. Overlap weights are computed
+/// in exact integer arithmetic: source pixel `sx` spans
+/// `[sx*dst_w, (sx+1)*dst_w)` and destination pixel `dx` covers
+/// `[dx*src_w, (dx+1)*src_w)` in coordinates scaled by `dst_w` (and
+/// likewise for y), so each weight is an exact integer overlap and the
+/// weights for one destination pixel sum to `src_w * src_h`.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn resize_area(
+    src: &[[f32; 4]],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<[f32; 4]>, CookError> {
+    if src.len() != checked_rgba_len(src_w, src_h)? / 4 {
+        return Err(CookError::Encode(format!(
+            "source level {src_w}x{src_h} has {} pixels",
+            src.len()
+        )));
+    }
+    if (src_w, src_h) == (dst_w, dst_h) {
+        return Ok(src.to_vec());
+    }
+    let dst_len = usize::try_from(dst_w)
+        .unwrap_or(usize::MAX)
+        .checked_mul(usize::try_from(dst_h).unwrap_or(usize::MAX))
+        .ok_or_else(|| CookError::Encode("destination pixel count overflows".to_owned()))?;
+    let total_weight = u64::from(src_w)
+        .checked_mul(u64::from(src_h))
+        .ok_or_else(|| CookError::Encode("area weight overflows".to_owned()))?;
+    let total_f64 = total_weight as f64;
+    let src_w_usize = usize::try_from(src_w)
+        .map_err(|_| CookError::Encode("width overflows usize".to_owned()))?;
+
+    let mut out = Vec::with_capacity(dst_len);
+    for dy in 0..dst_h {
+        let row_span_start = u64::from(dy) * u64::from(src_h);
+        let row_span_end = u64::from(dy + 1) * u64::from(src_h);
+        let tap_row_first = row_span_start / u64::from(dst_h);
+        let tap_row_end = row_span_end.div_ceil(u64::from(dst_h));
+        for dx in 0..dst_w {
+            let col_span_start = u64::from(dx) * u64::from(src_w);
+            let col_span_end = u64::from(dx + 1) * u64::from(src_w);
+            let tap_col_first = col_span_start / u64::from(dst_w);
+            let tap_col_last = col_span_end.div_ceil(u64::from(dst_w));
+            let mut accum = [0.0_f64; 4];
+            let mut tap_row = tap_row_first;
+            while tap_row < tap_row_end {
+                let overlap_y = (tap_row + 1)
+                    .saturating_mul(u64::from(dst_h))
+                    .min(row_span_end)
+                    .saturating_sub((tap_row * u64::from(dst_h)).max(row_span_start));
+                let mut tap_col = tap_col_first;
+                while tap_col < tap_col_last {
+                    let overlap_x = (tap_col + 1)
+                        .saturating_mul(u64::from(dst_w))
+                        .min(col_span_end)
+                        .saturating_sub((tap_col * u64::from(dst_w)).max(col_span_start));
+                    let weight = overlap_x
+                        .checked_mul(overlap_y)
+                        .ok_or_else(|| CookError::Encode("area weight overflows".to_owned()))?;
+                    if weight > 0 {
+                        let index = usize::try_from(tap_row)
+                            .unwrap_or(usize::MAX)
+                            .checked_mul(src_w_usize)
+                            .and_then(|row| {
+                                usize::try_from(tap_col)
+                                    .ok()
+                                    .and_then(|x| row.checked_add(x))
+                            })
+                            .ok_or_else(|| {
+                                CookError::Encode("area tap index overflows".to_owned())
+                            })?;
+                        let px = src.get(index).ok_or_else(|| {
+                            CookError::Encode("area tap index out of bounds".to_owned())
+                        })?;
+                        let weight_f64 = weight as f64;
+                        for channel in 0..4 {
+                            accum[channel] += f64::from(px[channel]) * weight_f64;
+                        }
+                    }
+                    tap_col += 1;
+                }
+                tap_row += 1;
+            }
+            out.push([
+                (accum[0] / total_f64) as f32,
+                (accum[1] / total_f64) as f32,
+                (accum[2] / total_f64) as f32,
+                (accum[3] / total_f64) as f32,
+            ]);
+        }
+    }
+    Ok(out)
+}
+
+/// The 92-byte `DFD` section (total-size field + one basic block) for
+/// uncompressed `R8G8B8A8`, following the layout documented at crate
+/// level. `srgb` selects the transfer function and the alpha sample's
+/// `LINEAR` qualifier.
+fn dfd_bytes(srgb: bool) -> [u8; DFD_LEN] {
+    // Sample channel ids in bit-offset order: R, G, B, alpha.
+    const CHANNELS: [u8; 4] = [0, 1, 2, 15];
+    let mut dfd = [0_u8; DFD_LEN];
+    // dfdTotalSize, then block header: vendorId|descriptorType<<17 = 0,
+    // versionNumber = 2, descriptorBlockSize = 88.
+    dfd[0..4].copy_from_slice(&u32::try_from(DFD_LEN).unwrap_or(u32::MAX).to_le_bytes());
+    dfd[8..10].copy_from_slice(&2_u16.to_le_bytes());
+    dfd[10..12].copy_from_slice(
+        &u16::try_from(DFD_BLOCK_LEN)
+            .unwrap_or(u16::MAX)
+            .to_le_bytes(),
+    );
+    // Basic fixed fields: colorModel RGBSDA=1, primaries BT709=1,
+    // transfer SRGB=2 / LINEAR=1, flags straight alpha=0,
+    // texelBlockDimensions-1 = [0,0,0,0], bytesPlanes = [4,0,...].
+    dfd[12] = 1;
+    dfd[13] = 1;
+    dfd[14] = if srgb { 2 } else { 1 };
+    dfd[15] = 0;
+    dfd[20] = 4;
+    // Samples: R,G,B,A at bit offsets 0,8,16,24; 8 bits each (stored
+    // minus 1); positions all zero; lower 0, upper 255.
+    for (i, &channel) in CHANNELS.iter().enumerate() {
+        let start = 28 + i * 16;
+        let bit_offset = u16::try_from(i * 8).unwrap_or(u16::MAX);
+        dfd[start..start + 2].copy_from_slice(&bit_offset.to_le_bytes());
+        dfd[start + 2] = 7; // bitLength 8, stored minus 1
+        // Alpha keeps the LINEAR qualifier (1<<4 in this byte) only for
+        // sRGB formats, where alpha is stored linearly.
+        let qualifiers: u8 = u8::from(srgb && channel == 15);
+        dfd[start + 3] = channel | (qualifiers << 4);
+        dfd[start + 8..start + 12].copy_from_slice(&0_u32.to_le_bytes());
+        dfd[start + 12..start + 16].copy_from_slice(&255_u32.to_le_bytes());
+    }
+    dfd
+}
+
+/// Serializes the hand-written `KTX2` container (see crate docs for the
+/// layout). `levels` are in base-first order; data is written
+/// smallest-first with 4-byte alignment padding between levels.
+fn write_ktx2(levels: &[LevelBytes], vk_format: u32, srgb: bool) -> Result<Vec<u8>, CookError> {
+    let base = levels
+        .first()
+        .ok_or_else(|| CookError::Encode("no mip levels to write".to_owned()))?;
+    let level_count = levels.len();
+    let dfd_offset = HEADER_LEN + level_count * LEVEL_INDEX_LEN;
+    let data_start = dfd_offset + DFD_LEN;
+
+    // File offsets per level (base-first order). Data is stored
+    // smallest-first, each level aligned up to 4 bytes with mipPadding.
+    let mut offsets = vec![0_u64; level_count];
+    let mut cursor = u64::try_from(data_start)
+        .map_err(|_| CookError::Encode("data offset overflows u64".to_owned()))?;
+    for (index, level) in levels.iter().enumerate().rev() {
+        let padding = (4 - cursor % 4) % 4;
+        cursor += padding;
+        offsets[index] = cursor;
+        cursor += u64::try_from(level.rgba.len())
+            .map_err(|_| CookError::Encode("level length overflows u64".to_owned()))?;
+    }
+    let total_len = usize::try_from(cursor)
+        .map_err(|_| CookError::Encode("KTX2 file length overflows usize".to_owned()))?;
+    let dfd_offset_u32 = u32::try_from(dfd_offset)
+        .map_err(|_| CookError::Encode("DFD offset overflows u32".to_owned()))?;
+
+    let mut out: Vec<u8> = Vec::with_capacity(total_len);
+    // Header (80 bytes).
+    let mut header = [0_u8; HEADER_LEN];
+    header[0..12].copy_from_slice(&KTX2_IDENTIFIER);
+    let put_u32 = |header: &mut [u8; HEADER_LEN], at: usize, value: u32| {
+        header[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    put_u32(&mut header, 12, vk_format);
+    put_u32(&mut header, 16, 1); // typeSize: one 8-bit component
+    put_u32(&mut header, 20, base.width);
+    put_u32(&mut header, 24, base.height);
+    put_u32(&mut header, 28, 0); // pixelDepth: 2D
+    put_u32(&mut header, 32, 0); // layerCount: non-array (spec 3.5)
+    put_u32(&mut header, 36, 1); // faceCount
+    put_u32(
+        &mut header,
+        40,
+        u32::try_from(level_count).unwrap_or(u32::MAX),
+    );
+    put_u32(&mut header, 44, 0); // supercompressionScheme: none
+    put_u32(&mut header, 48, dfd_offset_u32);
+    put_u32(&mut header, 52, u32::try_from(DFD_LEN).unwrap_or(u32::MAX));
+    // kvd/sgd offsets and lengths stay 0 (absent sections).
+    out.extend_from_slice(&header);
+
+    // Level index (base first): byteOffset, byteLength,
+    // uncompressedByteLength (equal to byteLength for scheme 0).
+    for (index, level) in levels.iter().enumerate() {
+        let length = u64::try_from(level.rgba.len()).unwrap_or(u64::MAX);
+        out.extend_from_slice(&offsets[index].to_le_bytes());
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(&length.to_le_bytes());
+    }
+
+    // DFD section.
+    out.extend_from_slice(&dfd_bytes(srgb));
+
+    // Mip level array: smallest first, 4-byte aligned, zero padding.
+    for (index, level) in levels.iter().enumerate().rev() {
+        let target = usize::try_from(offsets[index]).unwrap_or(usize::MAX);
+        if out.len() > target {
+            return Err(CookError::Encode(
+                "level offset overlaps previously written data".to_owned(),
+            ));
+        }
+        out.resize(target, 0);
+        out.extend_from_slice(&level.rgba);
+    }
+    if out.len() != total_len {
+        return Err(CookError::Encode(format!(
+            "written length {} does not match planned length {total_len}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_default_is_mips_on_and_4096() {
+        let settings = CookSettings::default();
+        assert!(settings.generate_mipmaps);
+        assert_eq!(settings.max_dimension, 4096);
+    }
+
+    #[test]
+    fn target_strings_are_stable() {
+        assert_eq!(CookTarget::Desktop.as_str(), "desktop");
+        assert_eq!(CookTarget::Mobile.as_str(), "mobile");
+        assert_eq!(CookTarget::Desktop.to_string(), "desktop");
+        assert_eq!(CookTarget::Mobile.to_string(), "mobile");
+    }
+
+    #[test]
+    fn srgb_lut_roundtrips_all_256_values() {
+        let lut = srgb_to_linear_lut();
+        for byte in 0..=255_u8 {
+            assert_eq!(
+                encode_srgb_byte(lut[usize::from(byte)]),
+                byte,
+                "sRGB byte {byte} did not round-trip"
+            );
+        }
+        // Piecewise anchors: black and white are exact.
+        assert!((lut[0] - 0.0).abs() < 1e-7);
+        assert!((lut[255] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn straight_byte_encode_clamps_and_rounds() {
+        assert_eq!(encode_straight_byte(0.0), 0);
+        assert_eq!(encode_straight_byte(1.0), 255);
+        assert_eq!(encode_straight_byte(0.5), 128);
+        assert_eq!(encode_straight_byte(-3.0), 0);
+        assert_eq!(encode_straight_byte(9.0), 255);
+    }
+
+    #[test]
+    fn capped_dimensions_cases() {
+        assert_eq!(capped_dimensions(1024, 512, 4096), (1024, 512));
+        assert_eq!(capped_dimensions(4, 4, 2), (2, 2));
+        assert_eq!(capped_dimensions(10, 3, 5), (5, 2));
+        assert_eq!(capped_dimensions(3, 10, 5), (2, 5));
+        assert_eq!(capped_dimensions(7, 7, 7), (7, 7));
+        // A very thin image keeps at least 1 texel on the short side.
+        assert_eq!(capped_dimensions(100, 1, 10), (10, 1));
+    }
+
+    #[test]
+    fn mip_chain_dimension_sequences() {
+        assert_eq!(
+            mip_chain_dimensions(4, 4, true),
+            vec![(4, 4), (2, 2), (1, 1)]
+        );
+        assert_eq!(
+            mip_chain_dimensions(5, 3, true),
+            vec![(5, 3), (2, 1), (1, 1)]
+        );
+        assert_eq!(mip_chain_dimensions(1, 1, true), vec![(1, 1)]);
+        assert_eq!(mip_chain_dimensions(8, 8, false), vec![(8, 8)]);
+        assert_eq!(
+            mip_chain_dimensions(1, 5, true),
+            vec![(1, 5), (1, 2), (1, 1)]
+        );
+        assert_eq!(
+            mip_chain_dimensions(1024, 1024, true).len(),
+            11,
+            "1024x1024 must produce an 11-level chain"
+        );
+    }
+
+    #[test]
+    fn dfd_layout_for_srgb_and_unorm() {
+        let srgb_dfd = dfd_bytes(true);
+        assert_eq!(srgb_dfd.len(), 92);
+        // Total size field and block header.
+        assert_eq!(u32::from_le_bytes(srgb_dfd[0..4].try_into().unwrap()), 92);
+        assert_eq!(u16::from_le_bytes(srgb_dfd[8..10].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(srgb_dfd[10..12].try_into().unwrap()), 88);
+        // Basic fields.
+        assert_eq!(srgb_dfd[12], 1, "color model RGBSDA");
+        assert_eq!(srgb_dfd[13], 1, "primaries BT709");
+        assert_eq!(srgb_dfd[14], 2, "transfer SRGB");
+        assert_eq!(srgb_dfd[15], 0, "straight alpha");
+        assert_eq!(&srgb_dfd[16..20], &[0, 0, 0, 0]);
+        assert_eq!(srgb_dfd[20], 4, "bytesPlane0");
+        // Alpha sample carries the LINEAR qualifier (channel 15 | 1<<4).
+        assert_eq!(srgb_dfd[28 + 3 * 16 + 3], 15 | (1 << 4));
+
+        let unorm_dfd = dfd_bytes(false);
+        assert_eq!(unorm_dfd[14], 1, "transfer LINEAR");
+        assert_eq!(unorm_dfd[28 + 3 * 16 + 3], 15);
+    }
+
+    #[test]
+    fn box_downscale_half_averages_2x2_blocks() {
+        // 2x2 [[1,0],[0,0]] per channel (alpha all 1) -> 1x1 average.
+        let src = [
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let out = box_downscale_half(&src, 2, 2, 1, 1).unwrap();
+        assert_eq!(out.len(), 1);
+        assert!((out[0][0] - 0.25).abs() < 1e-7);
+        assert!((out[0][3] - 1.0).abs() < 1e-7);
+    }
+}

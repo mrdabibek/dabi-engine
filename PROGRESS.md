@@ -95,10 +95,11 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | FBX skin import (ufbx clusters) + Blender skinned fixture | VERIFIED (scoped) | sha256 `50ad8d80…`; top-4 verbatim weights, IBM column conversion pinned by non-symmetric fixture matrix |
 | Texture-cook feasibility (KTX2) | VERIFIED (research) | ADR-0006 PROPOSED + research note: `image` 0.25.10 decode/mips probe PASS, `ktx2` 0.5.0 reader-only, basis-universal native encode PASS in probe; Stage-1 uncompressed KTX2 writer is next implementation |
 
-Workspace gate: 309 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Stage-1 texture cook `dabi_cook` (uncompressed KTX2 + linear mips) | VERIFIED (scoped) | 18 tests; Fox PNG -> 1024² KTX2/11 levels lead-verified (`file` identifies valid R8G8B8A8_SRGB; vkFormat 43) |
+
+Workspace gate: 327 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 ## Next action
 
-Stage-1 texture cook in new Tier-4 `dabi_cook`: `image` decode -> linear-space
-mip chain -> hand-written uncompressed KTX2 (validated by ktx2 Reader in tests) ->
-then Phase 3 editor MVP (egui probe).
+Automated golden comparison test + USD/Blend converter research + BC7 Stage-2
+probe (parallel). Phase 3 editor (egui) after Phase 2 converter decisions.
