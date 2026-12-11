@@ -16,7 +16,11 @@
 //!   (spec §6.2: reject unsupported required extensions with a clear report).
 //!   `extensionsUsed` entries are noted in diagnostics; no extension
 //!   importers exist yet.
-//! * Accessors (only buffer 0 / the BIN chunk; other buffers are an error):
+//! * Accessors (for GLB: only buffer 0 / the BIN chunk; other buffers are
+//!   an error. The shared machinery behind [`import_glb`] and
+//!   [`import_gltf`] resolves each `bufferView` against the actual buffer
+//!   slices it is handed, so external glTF buffers are indexed the same
+//!   way):
 //!
 //!   | `componentType` | meaning     | supported use            |
 //!   |-----------------|-------------|--------------------------|
@@ -47,6 +51,44 @@
 //!   morph `targets`, when present, are reported as diagnostics and not
 //!   imported in Phase 1 (never silently dropped; spec §6.3).
 //!
+//! # External glTF import (Phase 2 slice)
+//!
+//! [`import_gltf`] reads a text glTF 2.0 (`.gltf`) JSON file plus the
+//! external buffer files it declares, then feeds both through the same
+//! `import_from_json` machinery as GLB (buffer 0 = BIN chunk for GLB;
+//! buffer *i* = the file named by `buffers[i].uri` for external glTF).
+//! Rules, per spec §6.6 (paths, URI schemes, bounded reads):
+//!
+//! * The JSON file is capped at [`MAX_GLTF_JSON_BYTES`] (16 MiB); larger
+//!   input is [`ImportError::InputTooLarge`].
+//! * Every declared buffer must carry a `uri`; a missing one is
+//!   [`ImportError::ExternalBufferRequired`].
+//! * Buffer URIs are treated as plain relative filesystem paths, never
+//!   fetched and never percent-decoded. Any URI containing `%`, a
+//!   backslash, a `://` scheme, a `data:` URI, a Windows drive prefix
+//!   (`C:`), any URI scheme (a `:` before the first `/`), an absolute
+//!   path (leading `/`), or a `..` component is a hard error
+//!   ([`ImportError::UnsupportedBufferUri`]). The normalized target must
+//!   stay inside the `.gltf` file's directory (checked lexically and,
+//!   when the target exists, after canonicalization so symlinks that
+//!   escape the directory are rejected too).
+//! * Buffer reads are bounded by the declared `byteLength`: at most that
+//!   many bytes are read from each file and only those bytes are used.
+//!   A file shorter than `byteLength` is [`ImportError::Truncated`]
+//!   (`expected` = declared length, `actual` = bytes read); a longer
+//!   file is silently cut to the declared length.
+//! * Declared buffers are loaded (and their URIs validated) even when no
+//!   accessor references them — the `buffers` array is authoritative.
+//! * `images` (and their files) are never read in this slice: a present
+//!   `images` array yields one `images not imported` diagnostic and the
+//!   meshes still import. `data:`-URI buffers and percent-encoded URIs
+//!   are unsupported (hard errors above), and a resolver abstraction for
+//!   non-filesystem buffer sources is future work — only filesystem
+//!   paths are accepted here.
+//! * A GLB whose JSON chunk declares a `uri` for buffer 0 (invalid per
+//!   the glTF spec) keeps the Phase 1 behavior — the BIN chunk is used —
+//!   plus a diagnostic noting the ignored `uri`.
+//!
 //! # OBJ import (Phase 2 slice)
 //!
 //! [`import_obj`] parses a Wavefront OBJ text (plus an optional, caller-
@@ -66,6 +108,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
 use dabi_asset_types::{CanonicalScene, MaterialData, MeshData, NodeData};
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -76,6 +121,16 @@ pub use obj::{OBJ_SCENE_NAME, import_obj};
 
 /// Scene name assigned to every GLB import in this Phase 1 slice.
 pub const IMPORTED_SCENE_NAME: &str = "glb_import";
+
+/// Scene name assigned to every external glTF (`.gltf`) import.
+pub const GLTF_IMPORTED_SCENE_NAME: &str = "gltf_import";
+
+/// Maximum accepted size of an external glTF JSON file (16 MiB).
+///
+/// Larger files are rejected with [`ImportError::InputTooLarge`] before
+/// their content is parsed. GLB inputs are in-memory slices and are not
+/// subject to this cap (the caller already holds them in memory).
+pub const MAX_GLTF_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
 /// GLB header magic: ASCII `glTF` as a little-endian `u32`.
 const GLB_MAGIC: u32 = 0x4654_6C67;
@@ -94,7 +149,7 @@ const COMPONENT_F32: u32 = 5126;
 
 const MODE_TRIANGLES: u64 = 4;
 
-/// Errors returned by [`import_glb`].
+/// Errors returned by [`import_glb`], [`import_gltf`] and [`import_obj`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ImportError {
     /// The first four bytes are not the GLB magic `glTF`.
@@ -106,8 +161,13 @@ pub enum ImportError {
     /// The input (or a chunk within it) ends before the declared length.
     ///
     /// For the header-length mismatch, `expected` is the total length stored
-    /// in the GLB header and `actual` is the input length.
-    #[error("truncated GLB: expected {expected} bytes, got {actual} bytes")]
+    /// in the GLB header and `actual` is the input length. For an external
+    /// glTF buffer file, `expected` is the buffer's declared `byteLength`
+    /// and `actual` is the number of bytes the file actually yielded
+    /// (the file was shorter than declared). The display wording is
+    /// deliberately container-neutral (`truncated input`) because this
+    /// variant now covers both GLB containers and external buffer files.
+    #[error("truncated input: expected {expected} bytes, got {actual} bytes")]
     Truncated {
         /// Required byte count (see the variant docs for the header case).
         expected: usize,
@@ -168,6 +228,51 @@ pub enum ImportError {
         /// Static explanation of why the line is invalid.
         message: &'static str,
     },
+    /// An external glTF JSON file exceeds [`MAX_GLTF_JSON_BYTES`].
+    #[error("input too large: {kind} is {size} bytes (max {max} bytes)")]
+    InputTooLarge {
+        /// What was too large (e.g. `"glTF JSON"`).
+        kind: &'static str,
+        /// Observed size in bytes.
+        size: u64,
+        /// Maximum accepted size in bytes.
+        max: u64,
+    },
+    /// An external glTF buffer declares no `uri`, so there is no file to
+    /// load it from (in a `.gltf` file every buffer must be external; the
+    /// embedded BIN chunk exists only in GLB containers).
+    #[error("external glTF buffer {buffer} has no uri")]
+    ExternalBufferRequired {
+        /// Index of the buffer missing its `uri`.
+        buffer: usize,
+    },
+    /// An external glTF buffer `uri` violates the path/URI safety rules
+    /// (see the [`import_gltf`] documentation): percent-encoding,
+    /// backslash separators, URI schemes (including `data:` and remote
+    /// `://` URIs), Windows drive prefixes, absolute paths, `..`
+    /// components, or a target resolving outside the `.gltf` directory.
+    /// This is always a hard error — the importer never fetches,
+    /// decodes, or escapes to such a URI.
+    #[error("unsupported buffer uri for buffer {buffer}: {uri} ({reason})")]
+    UnsupportedBufferUri {
+        /// Index of the buffer whose `uri` was rejected.
+        buffer: usize,
+        /// The rejected `uri`, verbatim.
+        uri: String,
+        /// Static explanation of which rule rejected it.
+        reason: &'static str,
+    },
+    /// Reading a file failed (the `.gltf` file itself, a buffer file it
+    /// declares, or resolving the `.gltf` parent directory). Carries the
+    /// path and the OS error message as strings so this error type can
+    /// stay `Eq` (an `io::Error` payload could not).
+    #[error("I/O error reading {path}: {message}")]
+    Io {
+        /// Path that could not be read, as displayed.
+        path: String,
+        /// The underlying OS error message.
+        message: String,
+    },
 }
 
 /// Summary of a successful import: final canonical counts plus diagnostics.
@@ -194,7 +299,8 @@ pub struct ImportReport {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportOutcome {
     /// The normalized canonical scene (scene name `"glb_import"` for GLB
-    /// imports, [`OBJ_SCENE_NAME`] for OBJ imports).
+    /// imports, [`GLTF_IMPORTED_SCENE_NAME`] for external glTF imports,
+    /// [`OBJ_SCENE_NAME`] for OBJ imports).
     pub scene: CanonicalScene,
     /// Counts and diagnostics describing the import.
     pub report: ImportReport,
@@ -211,6 +317,79 @@ pub fn import_glb(bytes: &[u8]) -> Result<ImportOutcome, ImportError> {
     let (json_bytes, bin) = parse_glb_container(bytes)?;
     let json: Value = serde_json::from_slice(json_bytes)
         .map_err(|error| ImportError::InvalidJson(error.to_string()))?;
+    // Buffer 0 is the BIN chunk; no BIN chunk means an empty buffer set,
+    // which the shared machinery reports as `MissingChunk("BIN")` when an
+    // accessor actually needs buffer 0 (preserving the Phase 1 error).
+    let buffers: Vec<&[u8]> = match bin {
+        Some(data) => vec![data],
+        None => Vec::new(),
+    };
+    import_from_json(&json, &buffers, JsonSource::Glb, IMPORTED_SCENE_NAME)
+}
+
+/// Imports an external glTF 2.0 (`.gltf` JSON plus separate buffer files)
+/// from the filesystem into canonical Dabi scene data.
+///
+/// The JSON file is bounded by [`MAX_GLTF_JSON_BYTES`]. Each declared
+/// buffer's `uri` is validated as a plain relative path (see the crate
+/// documentation for the full rule list — percent-encoded, absolute,
+/// `..`-containing, backslash, drive-letter, scheme and `data:` URIs are
+/// all hard [`ImportError::UnsupportedBufferUri`] errors), resolved
+/// against the `.gltf` file's parent directory, and read with a bound of
+/// its declared `byteLength`. Mesh geometry is then imported through
+/// exactly the same accessor machinery as [`import_glb`]; `images` are
+/// reported (`images not imported`) and never read. The scene name is
+/// [`GLTF_IMPORTED_SCENE_NAME`] (`"gltf_import"`).
+pub fn import_gltf(gltf_path: &Path) -> Result<ImportOutcome, ImportError> {
+    let json_bytes = read_gltf_json(gltf_path)?;
+    let json: Value = serde_json::from_slice(&json_bytes)
+        .map_err(|error| ImportError::InvalidJson(error.to_string()))?;
+    let base_dir = match gltf_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    // Validate required extensions and load every declared buffer before
+    // handing the JSON to the shared machinery (which re-checks the
+    // extensions; that check is cheap and keeps one code path).
+    let buffers_owned = {
+        let Some(root) = json.as_object() else {
+            return Err(ImportError::InvalidJson(
+                "top-level JSON must be an object".to_owned(),
+            ));
+        };
+        reject_required_extensions(root)?;
+        load_external_buffers(root, &base_dir)?
+    };
+    let buffers: Vec<&[u8]> = buffers_owned.iter().map(Vec::as_slice).collect();
+    import_from_json(
+        &json,
+        &buffers,
+        JsonSource::ExternalGltf,
+        GLTF_IMPORTED_SCENE_NAME,
+    )
+}
+
+/// Which container a [`Value`] being imported came from. The shared
+/// machinery differs between sources only where the formats themselves
+/// differ: GLB buffer 0 is the embedded BIN chunk, and external glTF
+/// buffers were already loaded from files (with Phase 2 image handling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonSource {
+    Glb,
+    ExternalGltf,
+}
+
+/// Shared glTF-JSON import used by both [`import_glb`] (buffers = the BIN
+/// chunk, or empty when absent) and [`import_gltf`] (buffers = the loaded
+/// external files, in declaration order). Inputs are borrowed: the
+/// outcome owns its scene/material data outright, so nothing here needs
+/// to consume the JSON or the buffer list.
+fn import_from_json(
+    json: &Value,
+    buffers: &[&[u8]],
+    source: JsonSource,
+    scene_name: &str,
+) -> Result<ImportOutcome, ImportError> {
     let Some(root) = json.as_object() else {
         return Err(ImportError::InvalidJson(
             "top-level JSON must be an object".to_owned(),
@@ -220,16 +399,23 @@ pub fn import_glb(bytes: &[u8]) -> Result<ImportOutcome, ImportError> {
     reject_required_extensions(root)?;
     let mut diagnostics = Vec::new();
     note_extensions_used(root, &mut diagnostics);
-    note_unsupported_top_level(root, &mut diagnostics);
+    note_unsupported_top_level(root, &mut diagnostics, source);
+    if source == JsonSource::Glb {
+        note_glb_buffer_uri(root, &mut diagnostics);
+    }
 
     let materials = parse_materials(root, &mut diagnostics)?;
-    let (meshes, mesh_map) = parse_meshes(root, bin, materials.len(), &mut diagnostics)?;
+    let buffer_set = BufferSet {
+        slices: buffers,
+        glb_single_bin: source == JsonSource::Glb,
+    };
+    let (meshes, mesh_map) = parse_meshes(root, &buffer_set, materials.len(), &mut diagnostics)?;
     let nodes = parse_nodes(root, &mesh_map, &mut diagnostics)?;
 
     let triangle_count: usize = meshes.iter().map(MeshData::triangle_count).sum();
     let vertex_count: usize = meshes.iter().map(MeshData::vertex_count).sum();
     let scene = CanonicalScene {
-        name: IMPORTED_SCENE_NAME.to_owned(),
+        name: scene_name.to_owned(),
         nodes,
         meshes,
         materials,
@@ -242,6 +428,237 @@ pub fn import_glb(bytes: &[u8]) -> Result<ImportOutcome, ImportError> {
         diagnostics,
     };
     Ok(ImportOutcome { scene, report })
+}
+
+/// Maps an `io::Error` at `path` to [`ImportError::Io`].
+fn io_import_error(path: &Path, error: &std::io::Error) -> ImportError {
+    ImportError::Io {
+        path: path.display().to_string(),
+        message: error.to_string(),
+    }
+}
+
+/// Reads a `.gltf` JSON file, rejecting anything over
+/// [`MAX_GLTF_JSON_BYTES`] before parsing. The size check uses file
+/// metadata first (so an oversized file is rejected without reading it),
+/// then re-checks the bytes actually read (bounded at max + 1) in case
+/// the file changed between the two.
+fn read_gltf_json(path: &Path) -> Result<Vec<u8>, ImportError> {
+    let metadata = std::fs::metadata(path).map_err(|error| io_import_error(path, &error))?;
+    if metadata.len() > MAX_GLTF_JSON_BYTES {
+        return Err(ImportError::InputTooLarge {
+            kind: "glTF JSON",
+            size: metadata.len(),
+            max: MAX_GLTF_JSON_BYTES,
+        });
+    }
+    let file = std::fs::File::open(path).map_err(|error| io_import_error(path, &error))?;
+    let mut limited = file.take(MAX_GLTF_JSON_BYTES + 1);
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|error| io_import_error(path, &error))?;
+    if bytes.len() as u64 > MAX_GLTF_JSON_BYTES {
+        return Err(ImportError::InputTooLarge {
+            kind: "glTF JSON",
+            size: metadata.len(),
+            max: MAX_GLTF_JSON_BYTES,
+        });
+    }
+    Ok(bytes)
+}
+
+/// Loads every buffer declared in an external glTF document.
+///
+/// Declaration order is preserved (buffer *i* of the result is
+/// `buffers[i]`). Each entry must be an object with a `uri` and a
+/// `byteLength`; the URI is validated by [`validate_buffer_uri`],
+/// resolved under `base_dir`, containment-checked, and read bounded by
+/// the declared length (see the crate documentation). A file shorter
+/// than `byteLength` accumulates as many bytes as it has and is then
+/// reported as [`ImportError::Truncated`].
+fn load_external_buffers(
+    root: &Map<String, Value>,
+    base_dir: &Path,
+) -> Result<Vec<Vec<u8>>, ImportError> {
+    let Some(buffers_value) = root.get("buffers") else {
+        return Ok(Vec::new());
+    };
+    let Some(buffers) = buffers_value.as_array() else {
+        return Err(ImportError::InvalidJson(
+            "buffers must be an array".to_owned(),
+        ));
+    };
+    if buffers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let canonical_base = base_dir
+        .canonicalize()
+        .map_err(|error| io_import_error(base_dir, &error))?;
+    let mut out = Vec::with_capacity(buffers.len());
+    for (buffer, entry) in buffers.iter().enumerate() {
+        let Some(buffer_obj) = entry.as_object() else {
+            return Err(ImportError::InvalidJson(format!(
+                "buffer {buffer} must be an object"
+            )));
+        };
+        let uri = match buffer_obj.get("uri") {
+            None => return Err(ImportError::ExternalBufferRequired { buffer }),
+            Some(Value::String(text)) => text,
+            Some(_) => {
+                return Err(ImportError::InvalidJson(format!(
+                    "buffer {buffer} uri must be a string"
+                )));
+            }
+        };
+        let byte_length = buffer_obj
+            .get("byteLength")
+            .and_then(json_usize)
+            .ok_or_else(|| {
+                ImportError::InvalidJson(format!("buffer {buffer} missing byteLength"))
+            })?;
+        let relative = validate_buffer_uri(uri, buffer)?;
+        let resolved = base_dir.join(&relative);
+        // Containment, defense in depth: the lexical join under the
+        // canonicalized base must stay under it (trivially true for the
+        // normal components validate_buffer_uri returns, but kept as the
+        // explicit invariant), and — when the target exists — its
+        // canonical form must too, which rejects escaping symlinks.
+        let outside = |uri: &str| ImportError::UnsupportedBufferUri {
+            buffer,
+            uri: uri.to_owned(),
+            reason: "buffer uri resolves outside the glTF directory",
+        };
+        if !canonical_base.join(&relative).starts_with(&canonical_base) {
+            return Err(outside(uri));
+        }
+        if let Ok(canonical_resolved) = resolved.canonicalize()
+            && !canonical_resolved.starts_with(&canonical_base)
+        {
+            return Err(outside(uri));
+        }
+        let data = read_external_buffer(&resolved, byte_length)?;
+        if data.len() < byte_length {
+            return Err(ImportError::Truncated {
+                expected: byte_length,
+                actual: data.len(),
+            });
+        }
+        out.push(data);
+    }
+    Ok(out)
+}
+
+/// Reads at most `byte_length` bytes from `path`. Allocation grows with
+/// the bytes actually read (bounded by both the file and the declared
+/// length), never with the declared length alone, so a JSON claim of a
+/// huge `byteLength` against a small file fails cheaply as
+/// [`ImportError::Truncated`] in the caller.
+fn read_external_buffer(path: &Path, byte_length: usize) -> Result<Vec<u8>, ImportError> {
+    let file = std::fs::File::open(path).map_err(|error| io_import_error(path, &error))?;
+    let limit = u64::try_from(byte_length).unwrap_or(u64::MAX);
+    let mut limited = file.take(limit);
+    let mut data = Vec::new();
+    limited
+        .read_to_end(&mut data)
+        .map_err(|error| io_import_error(path, &error))?;
+    Ok(data)
+}
+
+/// Validates one external buffer `uri` and returns it as a normalized
+/// relative path (normal components only, `.` segments dropped).
+///
+/// Rejected (always [`ImportError::UnsupportedBufferUri`]): empty URIs,
+/// NUL bytes, any `%` (percent-encoded traversal tricks; URIs are never
+/// decoded), backslashes, `data:` URIs (case-insensitive), Windows drive
+/// prefixes (`C:`), any `scheme://`, any other scheme (a `:` before the
+/// first `/`), absolute paths (leading `/`, root or prefix components),
+/// and `..` components. The scheme rule only fires on a `:` that
+/// precedes the first `/`, so `meshes/a:b.bin` is accepted while
+/// `a:b.bin` is not — an accepted slice limitation, since such names
+/// are invalid on Windows anyway.
+fn validate_buffer_uri(uri: &str, buffer: usize) -> Result<PathBuf, ImportError> {
+    let reject = |reason: &'static str| ImportError::UnsupportedBufferUri {
+        buffer,
+        uri: uri.to_owned(),
+        reason,
+    };
+    if uri.is_empty() {
+        return Err(reject("empty buffer uri"));
+    }
+    if uri.contains('\0') {
+        return Err(reject("buffer uri contains a NUL byte"));
+    }
+    if uri.contains('%') {
+        return Err(reject("percent-encoded buffer uris are not supported"));
+    }
+    if uri.contains('\\') {
+        return Err(reject(
+            "backslash separators in buffer uris are not supported",
+        ));
+    }
+    if uri
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
+        return Err(reject("data uris are not supported in this slice"));
+    }
+    let bytes = uri.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(reject(
+            "windows drive paths in buffer uris are not supported",
+        ));
+    }
+    if uri.contains("://") {
+        return Err(reject("remote buffer uris are not supported"));
+    }
+    if let Some(colon) = uri.find(':')
+        && !uri[..colon].contains('/')
+    {
+        return Err(reject("uri schemes in buffer uris are not supported"));
+    }
+    if uri.starts_with('/') {
+        return Err(reject("absolute buffer paths are not supported"));
+    }
+    let parent_message = "parent-directory components in buffer uris are not supported";
+    let mut relative = PathBuf::new();
+    for component in Path::new(uri).components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                if part.to_str() == Some("..") {
+                    return Err(reject(parent_message));
+                }
+                relative.push(part);
+            }
+            Component::ParentDir => return Err(reject(parent_message)),
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(reject("absolute buffer paths are not supported"));
+            }
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return Err(reject("buffer uri does not name a file"));
+    }
+    Ok(relative)
+}
+
+/// Notes a `uri` declared on buffer 0 inside a GLB JSON chunk. Per the
+/// glTF specification a GLB buffer 0 must not have a `uri` (its data is
+/// the BIN chunk); Phase 1 behavior is preserved (the BIN chunk wins)
+/// and the ignored `uri` is now reported instead of silently dropped.
+fn note_glb_buffer_uri(root: &Map<String, Value>, diagnostics: &mut Vec<String>) {
+    let Some(buffers) = root.get("buffers").and_then(Value::as_array) else {
+        return;
+    };
+    let Some(first) = buffers.first().and_then(Value::as_object) else {
+        return;
+    };
+    if let Some(uri) = first.get("uri").and_then(Value::as_str) {
+        diagnostics.push(format!(
+            "buffer 0 declares uri \"{uri}\" inside a GLB container; uri ignored and BIN chunk used"
+        ));
+    }
 }
 
 /// Reads a little-endian `u32` at `offset`, or `None` when out of range.
@@ -452,13 +869,20 @@ fn note_extensions_used(root: &Map<String, Value>, diagnostics: &mut Vec<String>
 }
 
 /// Notes top-level feature arrays that Phase 1 does not import.
-fn note_unsupported_top_level(root: &Map<String, Value>, diagnostics: &mut Vec<String>) {
+///
+/// `images` is handled per source: GLB keeps the Phase 1 wording, while
+/// external glTF gets the Phase 2 diagnostic (and its files are never
+/// read — this function only ever looks at the JSON value).
+fn note_unsupported_top_level(
+    root: &Map<String, Value>,
+    diagnostics: &mut Vec<String>,
+    source: JsonSource,
+) {
     for (key, label) in [
         ("animations", "animations"),
         ("skins", "skins"),
         ("cameras", "cameras"),
         ("textures", "textures"),
-        ("images", "images"),
     ] {
         if let Some(items) = root.get(key).and_then(Value::as_array)
             && !items.is_empty()
@@ -467,6 +891,29 @@ fn note_unsupported_top_level(root: &Map<String, Value>, diagnostics: &mut Vec<S
                 "{label} are not imported in Phase 1 ({} present)",
                 items.len()
             ));
+        }
+    }
+    match source {
+        JsonSource::Glb => {
+            if let Some(items) = root.get("images").and_then(Value::as_array)
+                && !items.is_empty()
+            {
+                diagnostics.push(format!(
+                    "images are not imported in Phase 1 ({} present)",
+                    items.len()
+                ));
+            }
+        }
+        JsonSource::ExternalGltf => {
+            if root.contains_key("images") {
+                let count = root
+                    .get("images")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                diagnostics.push(format!(
+                    "external images not imported in Phase 2 slice ({count} present); image files were not read"
+                ));
+            }
         }
     }
 }
@@ -503,9 +950,40 @@ fn json_f32_array<const N: usize>(value: &Value) -> Option<[f32; N]> {
 
 /// A parsed `bufferViews[i]` definition.
 struct BufferViewDef {
+    buffer: usize,
     offset: usize,
     length: usize,
     stride: Option<usize>,
+}
+
+/// The buffer slices available to the shared JSON importer, plus whether
+/// they come from a GLB container. GLB passes at most one slice (the BIN
+/// chunk as buffer 0, or none when the chunk is absent) and keeps its
+/// Phase 1 errors; external glTF passes one slice per declared buffer.
+struct BufferSet<'a> {
+    slices: &'a [&'a [u8]],
+    glb_single_bin: bool,
+}
+
+impl<'a> BufferSet<'a> {
+    /// Resolves a `bufferViews[i].buffer` index to its bytes.
+    ///
+    /// GLB semantics are preserved exactly: a missing BIN chunk accessed
+    /// as buffer 0 is `MissingChunk("BIN")`, and any other buffer index
+    /// in a GLB is the Phase 1 `InvalidAccessor`("only buffer 0 …").
+    /// External glTF instead reports an out-of-range index generically.
+    fn slice_for(&self, buffer: usize) -> Result<&'a [u8], ImportError> {
+        match self.slices.get(buffer) {
+            Some(data) => Ok(data),
+            None if self.glb_single_bin && buffer == 0 => Err(ImportError::MissingChunk("BIN")),
+            None if self.glb_single_bin => Err(ImportError::InvalidAccessor(
+                "only buffer 0 (the GLB BIN chunk) is supported",
+            )),
+            None => Err(ImportError::InvalidAccessor(
+                "bufferView buffer index out of bounds",
+            )),
+        }
+    }
 }
 
 /// A parsed `accessors[i]` definition.
@@ -579,11 +1057,8 @@ fn get_buffer_view(
             "bufferView buffer must be a non-negative integer",
         ))?,
     };
-    if buffer != 0 {
-        return Err(ImportError::InvalidAccessor(
-            "only buffer 0 (the GLB BIN chunk) is supported",
-        ));
-    }
+    // The buffer index itself is resolved by BufferSet::slice_for, which
+    // owns the GLB-vs-external error policy for unsupported indices.
     let byte_offset = match view_obj.get("byteOffset") {
         None => 0,
         Some(value) => json_usize(value).ok_or(ImportError::InvalidAccessor(
@@ -604,6 +1079,7 @@ fn get_buffer_view(
         ))?),
     };
     Ok(BufferViewDef {
+        buffer,
         offset: byte_offset,
         length: byte_length,
         stride: byte_stride,
@@ -660,10 +1136,11 @@ fn get_accessor(root: &Map<String, Value>, index: usize) -> Result<AccessorDef, 
 }
 
 /// Parses and fully bounds-checks an accessor against its bufferView and
-/// the BIN chunk, returning everything needed to read its elements.
+/// the buffer it references, returning everything needed to read its
+/// elements (including the buffer bytes themselves).
 fn resolve_accessor<'a>(
     root: &Map<String, Value>,
-    bin: Option<&'a [u8]>,
+    buffers: &BufferSet<'a>,
     accessor_index: usize,
     expected_type: &'static str,
 ) -> Result<(AccessorDef, AccessorLayout, &'a [u8]), ImportError> {
@@ -683,9 +1160,9 @@ fn resolve_accessor<'a>(
         .buffer_view
         .ok_or(ImportError::InvalidAccessor("accessor missing bufferView"))?;
     let view = get_buffer_view(root, buffer_view_index)?;
-    let bin_data = bin.ok_or(ImportError::MissingChunk("BIN"))?;
+    let bin_data = buffers.slice_for(view.buffer)?;
 
-    // bufferView extent within the BIN chunk.
+    // bufferView extent within its buffer.
     let view_end = view
         .offset
         .checked_add(view.length)
@@ -745,7 +1222,7 @@ fn resolve_accessor<'a>(
 
 /// Returns the raw bytes of one accessor element.
 fn element_slice<'a>(
-    bin: &'a [u8],
+    data: &'a [u8],
     layout: &AccessorLayout,
     element: usize,
     accessor_index: usize,
@@ -762,12 +1239,12 @@ fn element_slice<'a>(
     let abs_end = abs_start
         .checked_add(layout.element_size)
         .ok_or_else(overflow)?;
-    bin.get(abs_start..abs_end)
+    data.get(abs_start..abs_end)
         .ok_or(ImportError::AccessorOutOfBounds {
             accessor: accessor_index,
             offset: abs_start,
             needed: layout.element_size,
-            available: bin.len().saturating_sub(abs_start),
+            available: data.len().saturating_sub(abs_start),
         })
 }
 
@@ -775,11 +1252,11 @@ fn element_slice<'a>(
 /// component to be finite.
 fn read_vec3_f32(
     root: &Map<String, Value>,
-    bin: Option<&[u8]>,
+    buffers: &BufferSet<'_>,
     accessor_index: usize,
     non_finite_message: &'static str,
 ) -> Result<Vec<[f32; 3]>, ImportError> {
-    let (accessor, layout, bin_data) = resolve_accessor(root, bin, accessor_index, "VEC3")?;
+    let (accessor, layout, bin_data) = resolve_accessor(root, buffers, accessor_index, "VEC3")?;
     if accessor.component_type != COMPONENT_F32 {
         return Err(ImportError::InvalidAccessor(
             "expected componentType 5126 (f32) for vec3 accessor",
@@ -800,10 +1277,10 @@ fn read_vec3_f32(
 /// Reads a `SCALAR` index accessor (`u16` widened to `u32`, or `u32`).
 fn read_indices(
     root: &Map<String, Value>,
-    bin: Option<&[u8]>,
+    buffers: &BufferSet<'_>,
     accessor_index: usize,
 ) -> Result<Vec<u32>, ImportError> {
-    let (accessor, layout, bin_data) = resolve_accessor(root, bin, accessor_index, "SCALAR")?;
+    let (accessor, layout, bin_data) = resolve_accessor(root, buffers, accessor_index, "SCALAR")?;
     let mut out = Vec::with_capacity(layout.count);
     match accessor.component_type {
         COMPONENT_U16 => {
@@ -942,7 +1419,7 @@ fn primitive_is_usable_triangle(
 /// (with a `missing normals` diagnostic) when it is absent.
 fn read_primitive_normals(
     root: &Map<String, Value>,
-    bin: Option<&[u8]>,
+    buffers: &BufferSet<'_>,
     attributes: &Map<String, Value>,
     position_count: usize,
     mesh_index: usize,
@@ -962,7 +1439,7 @@ fn read_primitive_normals(
                     "mesh {mesh_index} primitive {primitive_index} NORMAL must be a non-negative integer"
                 ))
             })?;
-            let read = read_vec3_f32(root, bin, normal_accessor, "non-finite normal")?;
+            let read = read_vec3_f32(root, buffers, normal_accessor, "non-finite normal")?;
             if read.len() != position_count {
                 return Err(ImportError::InvalidAccessor(
                     "normal count does not match position count",
@@ -984,7 +1461,7 @@ struct PrimitiveGeometry {
 /// indices. Returns `None` for an empty primitive (already diagnosed).
 fn read_primitive_geometry(
     root: &Map<String, Value>,
-    bin: Option<&[u8]>,
+    buffers: &BufferSet<'_>,
     primitive: &Map<String, Value>,
     mesh_index: usize,
     primitive_index: usize,
@@ -1002,10 +1479,10 @@ fn read_primitive_geometry(
             "mesh {mesh_index} primitive {primitive_index} POSITION must be a non-negative integer"
         ))
     })?;
-    let positions = read_vec3_f32(root, bin, position_accessor, "non-finite position")?;
+    let positions = read_vec3_f32(root, buffers, position_accessor, "non-finite position")?;
     let normals = read_primitive_normals(
         root,
-        bin,
+        buffers,
         attributes,
         positions.len(),
         mesh_index,
@@ -1022,7 +1499,7 @@ fn read_primitive_geometry(
             "mesh {mesh_index} primitive {primitive_index} indices must be a non-negative integer"
         ))
     })?;
-    let primitive_indices = read_indices(root, bin, indices_accessor)?;
+    let primitive_indices = read_indices(root, buffers, indices_accessor)?;
     if primitive_indices.len() % 3 != 0 {
         return Err(ImportError::InvalidAccessor(
             "index count is not a multiple of 3",
@@ -1057,7 +1534,7 @@ fn read_primitive_geometry(
 /// (`None` for omitted meshes).
 fn parse_meshes(
     root: &Map<String, Value>,
-    bin: Option<&[u8]>,
+    buffers: &BufferSet<'_>,
     material_count: usize,
     diagnostics: &mut Vec<String>,
 ) -> Result<(Vec<MeshData>, Vec<Option<usize>>), ImportError> {
@@ -1078,7 +1555,14 @@ fn parse_meshes(
                 "mesh {mesh_index} must be an object"
             )));
         };
-        match parse_one_mesh(root, bin, material_count, mesh_index, mesh_obj, diagnostics)? {
+        match parse_one_mesh(
+            root,
+            buffers,
+            material_count,
+            mesh_index,
+            mesh_obj,
+            diagnostics,
+        )? {
             Some(mesh) => {
                 mesh_map.push(Some(canonical.len()));
                 canonical.push(mesh);
@@ -1094,7 +1578,7 @@ fn parse_meshes(
 /// is omitted because it has no usable triangle primitives.
 fn parse_one_mesh(
     root: &Map<String, Value>,
-    bin: Option<&[u8]>,
+    buffers: &BufferSet<'_>,
     material_count: usize,
     mesh_index: usize,
     mesh_obj: &Map<String, Value>,
@@ -1156,7 +1640,7 @@ fn parse_one_mesh(
             indices: primitive_indices,
         }) = read_primitive_geometry(
             root,
-            bin,
+            buffers,
             primitive,
             mesh_index,
             primitive_index,
