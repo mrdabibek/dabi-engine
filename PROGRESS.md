@@ -73,12 +73,11 @@ centre pixel exactly (255,0,255)), real shader unaffected (52549 px regression).
 | glTF external resources (.gltf + .bin) in `dabi_import` | VERIFIED (scoped) | 13 new tests incl. 7 URI-traversal rejections; lexical+symlink containment; images diagnostic-only (never read) |
 | FBX feasibility probe (ufbx) | VERIFIED (research) | `docs/research/fbx-ufbx-probe.md`: official `ufbx` crate 0.11.7 (MIT OR Unlicense, bundles C 0.24.0) builds+loads real FBX in probe; recommendation adopt exact pin `=0.11.7`, safe API only |
 | FBX fixture (generated) | VERIFIED (generated) | `fixtures/fbx/cube.fbx` via committed Blender generator script, sha256 in MANIFEST; probe proved same-method file loads via ufbx crate |
-| FBX importer slice | PLANNED | next: ufbx safe-API → CanonicalScene translation in `dabi_import`, garbage-input clean error, fixture test |
+| FBX importer (`ufbx = "=0.11.7"` safe wrappers) in `dabi_import` | VERIFIED (scoped) | 10 new tests; Blender cube.fbx → 1 mesh/12 tris/bounds extent 2.0 m/material (0.8,0.2,0.1) via AdjustTransforms conversion; garbage/truncated → clean Err; textures/skin/anim diagnostics; no unsafe in our code |
 
-Workspace gate: 211 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+Workspace gate: 221 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 ## Next action
 
-FBX importer in `dabi_import` using pinned `ufbx = "=0.11.7"` safe wrappers only,
-against `fixtures/fbx/cube.fbx`; textures/skin/animation as diagnostics until
-canonical types grow UV/texture fields.
+Content-addressed asset cache (`dabi_assets`, Tier 3) + ADR for canonical
+UV/texture representation (needed for the textured-FBX gate item).

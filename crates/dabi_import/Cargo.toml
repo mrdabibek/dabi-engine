@@ -14,3 +14,4 @@ dabi_asset_types = { path = "../dabi_asset_types" }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ufbx.workspace = true

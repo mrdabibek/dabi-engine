@@ -38,6 +38,9 @@ wgpu = "31.0.1"
 winit = "0.30.13"
 bytemuck = "1.25.2"
 pollster = "1.0.3"
+# Exact pin: ufbx-rust 0.11.7 bundles ufbx C 0.24.0 (probe: docs/research/fbx-ufbx-probe.md).
+# 0.Y.Z upstream may break per minor — never float this without a re-probe.
+ufbx = "=0.11.7"
 criterion = "0.8.2"
 
 [profile.dev]

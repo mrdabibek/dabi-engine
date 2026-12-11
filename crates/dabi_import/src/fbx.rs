@@ -1,0 +1,787 @@
+//! FBX import via the official `ufbx` crate's safe wrappers.
+//!
+//! The loader is `ufbx = "=0.11.7"` pinned in the workspace root (it bundles
+//! the ufbx C 0.24.0 sources and builds them with `cc`; see
+//! `docs/research/fbx-ufbx-probe.md`). This module calls only safe wrappers
+//! (`load_memory`, `triangulate_face_vec`, plain field access) and never the
+//! `*_raw` unsafe functions, so the crate-level `#![forbid(unsafe_code)]`
+//! holds. Everything is copied out of the `ufbx::SceneRoot` into owned
+//! canonical data before the scene root is dropped; no reference into the
+//! loaded scene escapes.
+
+use std::collections::HashMap;
+
+use dabi_asset_types::{CanonicalScene, MaterialData, MeshData, NodeData, compute_bounds};
+
+use crate::{ImportError, ImportOutcome, ImportReport};
+
+/// Scene name assigned to every FBX import.
+pub const FBX_SCENE_NAME: &str = "fbx_import";
+
+/// Imports an in-memory FBX file (binary or ASCII) into canonical Dabi
+/// scene data via the pinned `ufbx` crate.
+///
+/// # Loader options and space conversion (measured, not assumed)
+///
+/// * `target_axes` is set to right-handed Y-up (`right = +X`, `up = +Y`,
+///   `front = +Z`; `front` is the opposite of forward, so forward is `-Z`),
+///   matching the Dabi convention, and `target_unit_meters = 1.0`.
+/// * `space_conversion = AdjustTransforms`: ufbx folds the axis rotation
+///   and the unit ratio into the top-level nodes' `local_transform` (via
+///   its adjust transforms) and leaves mesh geometry in source units.
+///   Measured on `fixtures/fbx/cube.fbx` (Blender 5.3.0 export): the file
+///   declares `unit_meters = 0.01` with vertex positions already in meters
+///   (extent 2.0) and a node scale of 100 compensating the centimeter
+///   units. With these options the top node scale folds to 1.0
+///   (100 × 0.01), canonical mesh bounds stay extent 2.0, and the composed
+///   world extent is 2.0 m. (`ModifyGeometry` was probed and rejected for
+///   this slice: it additionally scales the geometry by the 0.01 ratio,
+///   giving mesh bounds of 0.02 for Blender-style files whose vertices are
+///   already in meters while the node scale still carries the 100×
+///   compensation.) A diagnostic records the conversion whenever the
+///   source unit or axes differ from the target.
+/// * `load_external_files = false` (the default, set explicitly): the
+///   importer never touches the filesystem; external texture references
+///   are only counted. `generate_missing_normals = false` likewise keeps
+///   missing mesh normals detectable (zero normals plus a diagnostic).
+/// * All other options stay at ufbx defaults — notably
+///   `GeometryTransformHandling::Preserve`,
+///   `InheritModeHandling::Preserve`, and `PivotHandling::Retain`
+///   (`local_transform` already has pivots baked in by ufbx). Nodes with
+///   geometry transforms or non-normal inherit modes are counted into
+///   diagnostics because canonical node TRS cannot represent them.
+///
+/// # Translation
+///
+/// * Meshes: canonical vertices are deduplicated per corner by
+///   `(position value index, normal value index)`, mirroring the OBJ
+///   importer. This preserves split normals (e.g. cube face normals)
+///   while sharing identical corners. Faces are triangulated with the
+///   crate's safe `triangulate_face_vec`; faces with fewer than 3 corners
+///   are skipped with an aggregated diagnostic. A mesh without vertex
+///   positions, or with no corners at all, is omitted with a diagnostic.
+///   Non-finite positions or normals after copy-out are a hard
+///   [`ImportError::InvalidFbxMesh`] error.
+/// * Nodes: the full ufbx node list (including the synthetic root node) is
+///   imported in order, with `local_transform` decomposed into canonical
+///   TRS (quaternions renormalized; a degenerate/non-finite quaternion
+///   falls back to identity with an aggregated diagnostic). Children and
+///   mesh references are resolved by identity against the scene lists.
+/// * Materials: the base color comes from `pbr.base_color` (multiplied by
+///   the `pbr.base_factor` scalar when present), falling back to
+///   `fbx.diffuse_color` × `fbx.diffuse_factor`, then to opaque white with
+///   a per-material diagnostic. A readable color must be finite and within
+///   `0.0..=1.0`, matching the GLB importer policy. The mesh↔material
+///   binding is not representable in `MeshData` and is reported once when
+///   any mesh or node references a material.
+///
+/// Everything else the loader exposes — textures, UV sets, animation
+/// stacks, skin/blend deformers, lights, cameras — is reported as an
+/// aggregated diagnostic with counts and is not imported in this slice.
+///
+/// # Errors
+///
+/// Any loader rejection (garbage, truncated, or empty input included)
+/// returns [`ImportError::FbxLoadFailed`] carrying the loader's error
+/// description. Copied-out data that fails validation returns
+/// [`ImportError::InvalidFbxMesh`].
+pub fn import_fbx(bytes: &[u8]) -> Result<ImportOutcome, ImportError> {
+    let scene_root = load_fbx_scene(bytes)?;
+    let scene = &*scene_root;
+
+    let mut diagnostics = Vec::new();
+    note_space_conversion(scene, &mut diagnostics);
+    note_loader_warnings(scene, &mut diagnostics);
+
+    let materials = convert_materials(scene, &mut diagnostics);
+
+    let mut mesh_counters = MeshCounters::default();
+    let mut meshes = Vec::new();
+    let mut canonical_mesh_by_scene: Vec<Option<usize>> = Vec::with_capacity(scene.meshes.count);
+    for (mesh_index, mesh) in scene.meshes.iter().enumerate() {
+        match convert_mesh(mesh, mesh_index, &mut mesh_counters)? {
+            Some(data) => {
+                canonical_mesh_by_scene.push(Some(meshes.len()));
+                meshes.push(data);
+            }
+            None => canonical_mesh_by_scene.push(None),
+        }
+    }
+    mesh_counters.push_diagnostics(&mut diagnostics);
+    let has_material_binding = scene.meshes.iter().any(|mesh| mesh.materials.count > 0);
+
+    let mut node_counters = NodeCounters::default();
+    let nodes = convert_nodes(scene, &canonical_mesh_by_scene, &mut node_counters)?;
+    node_counters.push_diagnostics(&mut diagnostics);
+
+    if has_material_binding || node_counters.has_material_binding {
+        diagnostics
+            .push("material assignment not bound to mesh in canonical data (Phase 2)".to_owned());
+    }
+    note_unsupported_scene_features(scene, &mut diagnostics);
+
+    let scene_out = CanonicalScene {
+        name: FBX_SCENE_NAME.to_owned(),
+        nodes,
+        meshes,
+        materials,
+    };
+    let report = ImportReport {
+        mesh_count: scene_out.mesh_count(),
+        node_count: scene_out.node_count(),
+        triangle_count: scene_out.triangle_count(),
+        vertex_count: scene_out.meshes.iter().map(MeshData::vertex_count).sum(),
+        diagnostics,
+    };
+    Ok(ImportOutcome {
+        scene: scene_out,
+        report,
+    })
+}
+
+/// Loads `bytes` through the safe `ufbx::load_memory` wrapper with the
+/// loader options documented on [`import_fbx`].
+fn load_fbx_scene(bytes: &[u8]) -> Result<ufbx::SceneRoot, ImportError> {
+    // Dabi target space: right-handed, Y-up, `-Z` forward, meters.
+    // (`front` is the opposite of forward, hence `+Z` here.) This is the
+    // same mapping as ufbx's own `ufbx_axes_right_handed_y_up` constant,
+    // spelled out so the convention is visible at the call site. Every
+    // other option stays at its ufbx default.
+    let opts = ufbx::LoadOpts {
+        target_axes: ufbx::CoordinateAxes {
+            right: ufbx::CoordinateAxis::PositiveX,
+            up: ufbx::CoordinateAxis::PositiveY,
+            front: ufbx::CoordinateAxis::PositiveZ,
+        },
+        target_unit_meters: 1.0,
+        space_conversion: ufbx::SpaceConversion::AdjustTransforms,
+        load_external_files: false,
+        generate_missing_normals: false,
+        ..ufbx::LoadOpts::default()
+    };
+    ufbx::load_memory(bytes, opts).map_err(|error| {
+        let description: &str = error.description.as_ref();
+        if description.is_empty() {
+            ImportError::FbxLoadFailed(format!("{:?}", error.type_))
+        } else {
+            ImportError::FbxLoadFailed(description.to_owned())
+        }
+    })
+}
+
+/// Records one diagnostic when the source axes or unit differ from the
+/// Dabi target the loader options convert to.
+fn note_space_conversion(scene: &ufbx::Scene, diagnostics: &mut Vec<String>) {
+    let axes = &scene.settings.axes;
+    let axes_differ = axes.right != ufbx::CoordinateAxis::PositiveX
+        || axes.up != ufbx::CoordinateAxis::PositiveY
+        || axes.front != ufbx::CoordinateAxis::PositiveZ;
+    let unit = scene.settings.unit_meters;
+    let unit_differs = unit.is_finite() && (unit - 1.0).abs() > f64::EPSILON;
+    if axes_differ || unit_differs {
+        diagnostics.push(format!(
+            "fbx space conversion applied (AdjustTransforms): source axes \
+             right={:?} up={:?} front={:?} and unit_meters={unit} converted to \
+             RH Y-up (+X/+Y/+Z front) with 1.0 m units",
+            axes.right, axes.up, axes.front
+        ));
+    }
+}
+
+/// Records ufbx load warnings (loader-side, non-fatal) as one diagnostic.
+fn note_loader_warnings(scene: &ufbx::Scene, diagnostics: &mut Vec<String>) {
+    let occurrences: usize = scene
+        .metadata
+        .warnings
+        .iter()
+        .map(|warning| warning.count)
+        .sum();
+    if occurrences > 0 {
+        diagnostics.push(format!(
+            "ufbx reported {occurrences} warning(s) while loading this file"
+        ));
+    }
+}
+
+/// Aggregated mesh-conversion counters, flushed as diagnostics afterwards.
+#[derive(Debug, Default)]
+struct MeshCounters {
+    meshes_without_positions: usize,
+    empty_meshes: usize,
+    missing_normal_meshes: usize,
+    uv_meshes: usize,
+    reversed_winding_meshes: usize,
+    degenerate_faces: usize,
+}
+
+impl MeshCounters {
+    fn push_diagnostics(&self, diagnostics: &mut Vec<String>) {
+        if self.meshes_without_positions > 0 {
+            diagnostics.push(format!(
+                "meshes without vertex positions omitted ({} mesh(es))",
+                self.meshes_without_positions
+            ));
+        }
+        if self.empty_meshes > 0 {
+            diagnostics.push(format!(
+                "empty meshes omitted ({} mesh(es))",
+                self.empty_meshes
+            ));
+        }
+        if self.missing_normal_meshes > 0 {
+            diagnostics.push(format!(
+                "missing vertex normals in {} mesh(es); zero normals substituted",
+                self.missing_normal_meshes
+            ));
+        }
+        if self.uv_meshes > 0 {
+            diagnostics.push(
+                "uv coordinates present but not imported (no canonical UV field yet)".to_owned(),
+            );
+        }
+        if self.reversed_winding_meshes > 0 {
+            diagnostics.push(format!(
+                "meshes with reversed winding imported as-is ({} mesh(es))",
+                self.reversed_winding_meshes
+            ));
+        }
+        if self.degenerate_faces > 0 {
+            diagnostics.push(format!(
+                "degenerate faces with fewer than 3 vertices skipped ({} face(s))",
+                self.degenerate_faces
+            ));
+        }
+    }
+}
+
+/// Aggregated node-conversion counters, flushed as diagnostics afterwards.
+#[derive(Debug, Default)]
+struct NodeCounters {
+    invalid_quaternions: usize,
+    geometry_transform_nodes: usize,
+    non_normal_inherit_nodes: usize,
+    unresolved_children: usize,
+    has_material_binding: bool,
+}
+
+impl NodeCounters {
+    fn push_diagnostics(&self, diagnostics: &mut Vec<String>) {
+        if self.invalid_quaternions > 0 {
+            diagnostics.push(format!(
+                "nodes with invalid rotation quaternions imported with identity rotation ({} node(s))",
+                self.invalid_quaternions
+            ));
+        }
+        if self.geometry_transform_nodes > 0 {
+            diagnostics.push(format!(
+                "geometry transforms are not applied in this slice ({} node(s) have one)",
+                self.geometry_transform_nodes
+            ));
+        }
+        if self.non_normal_inherit_nodes > 0 {
+            diagnostics.push(format!(
+                "non-normal transform inherit modes are not represented ({} node(s))",
+                self.non_normal_inherit_nodes
+            ));
+        }
+        if self.unresolved_children > 0 {
+            diagnostics.push(format!(
+                "node children not found in the scene node list were dropped ({} reference(s))",
+                self.unresolved_children
+            ));
+        }
+    }
+}
+
+/// Converts one ufbx mesh, or returns `None` (with a counter bumped) when
+/// the mesh carries no usable geometry.
+fn convert_mesh(
+    mesh: &ufbx::Mesh,
+    mesh_index: usize,
+    counters: &mut MeshCounters,
+) -> Result<Option<MeshData>, ImportError> {
+    let raw_name: &str = mesh.element.name.as_ref();
+    if !mesh.vertex_position.exists {
+        counters.meshes_without_positions += 1;
+        return Ok(None);
+    }
+    if mesh.num_indices == 0 {
+        counters.empty_meshes += 1;
+        return Ok(None);
+    }
+    let has_normals = mesh.vertex_normal.exists;
+    if !has_normals {
+        counters.missing_normal_meshes += 1;
+    }
+    if mesh.uv_sets.count > 0 || mesh.vertex_uv.exists {
+        counters.uv_meshes += 1;
+    }
+    if mesh.reversed_winding {
+        counters.reversed_winding_meshes += 1;
+    }
+
+    let name = if raw_name.is_empty() {
+        format!("mesh{mesh_index}")
+    } else {
+        raw_name.to_owned()
+    };
+
+    let (positions, normals, corner_canonical) =
+        build_canonical_vertices(mesh, &name, has_normals)?;
+    let indices = triangulate_mesh(mesh, &name, &corner_canonical, counters)?;
+
+    let (bounds_min, bounds_max) = compute_bounds(&positions);
+    Ok(Some(MeshData {
+        name,
+        positions,
+        normals,
+        indices,
+        bounds_min,
+        bounds_max,
+    }))
+}
+
+/// Output of [`build_canonical_vertices`]: positions, normals, and the
+/// per-corner canonical vertex index for each corner.
+type CanonicalVertices = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>);
+
+/// Builds deduplicated canonical vertices by walking every face corner:
+/// the dedup key is the corner's `(position value index, normal value
+/// index)` pair, so identical corners share a vertex while split normals
+/// stay split. Returns the positions, normals, and the per-corner
+/// canonical index for each of the mesh's `num_indices` corners.
+fn build_canonical_vertices(
+    mesh: &ufbx::Mesh,
+    name: &str,
+    has_normals: bool,
+) -> Result<CanonicalVertices, ImportError> {
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut dedup: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut corner_canonical: Vec<u32> = Vec::with_capacity(mesh.num_indices);
+    for corner in 0..mesh.num_indices {
+        let pos_idx = *mesh
+            .vertex_position
+            .indices
+            .get(corner)
+            .ok_or_else(|| invalid_mesh(name, "vertex position index out of bounds"))?;
+        let normal_idx = if has_normals {
+            *mesh
+                .vertex_normal
+                .indices
+                .get(corner)
+                .ok_or_else(|| invalid_mesh(name, "vertex normal index out of bounds"))?
+        } else {
+            u32::MAX
+        };
+        let key = (pos_idx, normal_idx);
+        let canonical = if let Some(&existing) = dedup.get(&key) {
+            existing
+        } else {
+            let value = mesh
+                .vertex_position
+                .values
+                .get(usize::try_from(pos_idx).unwrap_or(usize::MAX))
+                .ok_or_else(|| invalid_mesh(name, "vertex position index out of bounds"))?;
+            let position = vec3_to_array(value)
+                .ok_or_else(|| invalid_mesh(name, "non-finite vertex position"))?;
+            let normal = if has_normals {
+                let normal_value = mesh
+                    .vertex_normal
+                    .values
+                    .get(usize::try_from(normal_idx).unwrap_or(usize::MAX))
+                    .ok_or_else(|| invalid_mesh(name, "vertex normal index out of bounds"))?;
+                vec3_to_array(normal_value)
+                    .ok_or_else(|| invalid_mesh(name, "non-finite vertex normal"))?
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+            let index = u32::try_from(positions.len())
+                .map_err(|_| invalid_mesh(name, "vertex count exceeds u32 range"))?;
+            positions.push(position);
+            normals.push(normal);
+            dedup.insert(key, index);
+            index
+        };
+        corner_canonical.push(canonical);
+    }
+    Ok((positions, normals, corner_canonical))
+}
+
+/// Triangulates every face into canonical indices. `triangulate_face_vec`
+/// writes corner indices (`index_begin`-relative into the shared corner
+/// arrays; measured on the cube fixture: the face at begin=4 yields
+/// `[4, 5, 6, 6, 7, 4]`), which are mapped back through
+/// `corner_canonical`.
+fn triangulate_mesh(
+    mesh: &ufbx::Mesh,
+    name: &str,
+    corner_canonical: &[u32],
+    counters: &mut MeshCounters,
+) -> Result<Vec<u32>, ImportError> {
+    let mut indices: Vec<u32> = Vec::new();
+    let mut scratch: Vec<u32> = Vec::new();
+    for face in &mesh.faces {
+        if face.num_indices < 3 {
+            counters.degenerate_faces += 1;
+            continue;
+        }
+        let begin = usize::try_from(face.index_begin)
+            .map_err(|_| invalid_mesh(name, "face index range out of bounds"))?;
+        let count = usize::try_from(face.num_indices)
+            .map_err(|_| invalid_mesh(name, "face index range out of bounds"))?;
+        let end = begin
+            .checked_add(count)
+            .ok_or_else(|| invalid_mesh(name, "face index range out of bounds"))?;
+        if end > mesh.vertex_indices.len() || end > corner_canonical.len() {
+            return Err(invalid_mesh(name, "face index range out of bounds"));
+        }
+        scratch.clear();
+        ufbx::triangulate_face_vec(&mut scratch, mesh, *face);
+        for &corner_index in &scratch {
+            let corner = usize::try_from(corner_index)
+                .map_err(|_| invalid_mesh(name, "triangulated index out of bounds"))?;
+            let canonical = corner_canonical
+                .get(corner)
+                .copied()
+                .ok_or_else(|| invalid_mesh(name, "triangulated index out of bounds"))?;
+            indices.push(canonical);
+        }
+    }
+    Ok(indices)
+}
+
+/// Builds an [`ImportError::InvalidFbxMesh`] naming `mesh_name`.
+fn invalid_mesh(mesh_name: &str, problem: &str) -> ImportError {
+    ImportError::InvalidFbxMesh(format!("mesh '{mesh_name}': {problem}"))
+}
+
+/// Converts the scene node tree, resolving children/mesh references by
+/// identity against the scene's own node/mesh lists.
+fn convert_nodes(
+    scene: &ufbx::Scene,
+    canonical_mesh_by_scene: &[Option<usize>],
+    counters: &mut NodeCounters,
+) -> Result<Vec<NodeData>, ImportError> {
+    // `RefList::iter` goes through the slice `Deref` and yields `&Ref<T>`;
+    // deref explicitly to get the `&T` identities used for `ptr::eq`.
+    let node_refs: Vec<&ufbx::Node> = scene.nodes.iter().map(|node_ref| &**node_ref).collect();
+    let mesh_refs: Vec<&ufbx::Mesh> = scene.meshes.iter().map(|mesh_ref| &**mesh_ref).collect();
+    let mut out = Vec::with_capacity(node_refs.len());
+    for node in &node_refs {
+        let raw_name: &str = node.element.name.as_ref();
+        let transform = node.local_transform;
+        let translation = vec3_to_array(&transform.translation).ok_or_else(|| {
+            ImportError::InvalidFbxMesh(format!("node '{raw_name}': non-finite translation"))
+        })?;
+        let scale = vec3_to_array(&transform.scale).ok_or_else(|| {
+            ImportError::InvalidFbxMesh(format!("node '{raw_name}': non-finite scale"))
+        })?;
+        let quat = normalize_quat([
+            transform.rotation.x,
+            transform.rotation.y,
+            transform.rotation.z,
+            transform.rotation.w,
+        ]);
+        let rotation_xyzw = if let Some(quat) = quat {
+            quat
+        } else {
+            counters.invalid_quaternions += 1;
+            [0.0, 0.0, 0.0, 1.0]
+        };
+        if node.has_geometry_transform {
+            counters.geometry_transform_nodes += 1;
+        }
+        if node.inherit_mode != ufbx::InheritMode::Normal {
+            counters.non_normal_inherit_nodes += 1;
+        }
+        if node.materials.count > 0 {
+            counters.has_material_binding = true;
+        }
+        let mesh_index = node.mesh.as_deref().and_then(|mesh_ref| {
+            let scene_pos = mesh_refs
+                .iter()
+                .position(|candidate| std::ptr::eq(*candidate, mesh_ref))?;
+            canonical_mesh_by_scene.get(scene_pos).copied().flatten()
+        });
+        let mut children = Vec::with_capacity(node.children.count);
+        for child in node.children.iter() {
+            match node_refs
+                .iter()
+                .position(|candidate| std::ptr::eq(*candidate, &raw const **child))
+            {
+                Some(index) => children.push(index),
+                None => counters.unresolved_children += 1,
+            }
+        }
+        out.push(NodeData {
+            name: raw_name.to_owned(),
+            translation,
+            rotation_xyzw,
+            scale,
+            mesh: mesh_index,
+            children,
+        });
+    }
+    Ok(out)
+}
+
+/// Converts scene materials, applying the documented color priority and
+/// the white-fallback policy. Fallback diagnostics are appended here.
+fn convert_materials(scene: &ufbx::Scene, diagnostics: &mut Vec<String>) -> Vec<MaterialData> {
+    let mut out = Vec::with_capacity(scene.materials.count);
+    for (index, material) in scene.materials.iter().enumerate() {
+        let raw_name: &str = material.element.name.as_ref();
+        let base_color_factor = if let Some(color) = material_base_color(material) {
+            color
+        } else {
+            if raw_name.is_empty() {
+                diagnostics.push(format!(
+                    "material {index} has no readable base color; using default white"
+                ));
+            } else {
+                diagnostics.push(format!(
+                    "material '{raw_name}' has no readable base color; using default white"
+                ));
+            }
+            MaterialData::default().base_color_factor
+        };
+        out.push(MaterialData {
+            name: raw_name.to_owned(),
+            base_color_factor,
+        });
+    }
+    out
+}
+
+/// Reads the canonical base-color factor from a ufbx material: unified
+/// PBR `base_color` × `base_factor` scalar first, then the builtin FBX
+/// `diffuse_color` × `diffuse_factor`. Returns `None` when neither maps
+/// holds a finite in-range color (the caller then falls back to white
+/// with a diagnostic, mirroring the GLB importer).
+fn material_base_color(material: &ufbx::Material) -> Option<[f32; 4]> {
+    let (map, factor_map) = if material.pbr.base_color.has_value {
+        (&material.pbr.base_color, &material.pbr.base_factor)
+    } else if material.fbx.diffuse_color.has_value {
+        (&material.fbx.diffuse_color, &material.fbx.diffuse_factor)
+    } else {
+        return None;
+    };
+    if map.value_components < 3 {
+        return None;
+    }
+    let factor = if factor_map.has_value {
+        factor_map.value_vec4.x
+    } else {
+        1.0
+    };
+    let alpha = if map.value_components >= 4 {
+        map.value_vec4.w
+    } else {
+        1.0
+    };
+    validate_color_factor(
+        [map.value_vec4.x, map.value_vec4.y, map.value_vec4.z],
+        alpha,
+        factor,
+    )
+}
+
+/// Validates (and rescales) one candidate base color: every component
+/// after the scalar factor must be finite and within `0.0..=1.0`.
+fn validate_color_factor(rgb: [f64; 3], alpha: f64, factor: f64) -> Option<[f32; 4]> {
+    if !factor.is_finite() {
+        return None;
+    }
+    let mut out = [0.0_f32; 4];
+    for (slot, component) in
+        out.iter_mut()
+            .zip([rgb[0] * factor, rgb[1] * factor, rgb[2] * factor, alpha])
+    {
+        let narrowed = real_to_f32(component)?;
+        if !(0.0..=1.0).contains(&narrowed) {
+            return None;
+        }
+        *slot = narrowed;
+    }
+    Some(out)
+}
+
+/// Notes scene-level features this slice does not import, with counts.
+fn note_unsupported_scene_features(scene: &ufbx::Scene, diagnostics: &mut Vec<String>) {
+    if scene.textures.count > 0 {
+        diagnostics.push(format!(
+            "textures are not imported in Phase 2 FBX slice ({} present)",
+            scene.textures.count
+        ));
+    }
+    if scene.anim_stacks.count > 0 {
+        diagnostics.push(format!(
+            "animation stacks are not imported in Phase 2 FBX slice ({} present)",
+            scene.anim_stacks.count
+        ));
+    }
+    let skin_count = deformer_count(scene.skin_deformers.count, scene, DeformerKind::Skin);
+    if skin_count > 0 {
+        diagnostics.push(format!(
+            "skins are not imported in Phase 2 FBX slice ({skin_count} skin deformer(s) present)"
+        ));
+    }
+    let blend_count = deformer_count(scene.blend_deformers.count, scene, DeformerKind::Blend);
+    if blend_count > 0 {
+        diagnostics.push(format!(
+            "blend shapes (morphs) are not imported in Phase 2 FBX slice ({blend_count} blend deformer(s) present)"
+        ));
+    }
+    if scene.lights.count > 0 {
+        diagnostics.push(format!(
+            "lights are not imported in Phase 2 FBX slice ({} present)",
+            scene.lights.count
+        ));
+    }
+    if scene.cameras.count > 0 {
+        diagnostics.push(format!(
+            "cameras are not imported in Phase 2 FBX slice ({} present)",
+            scene.cameras.count
+        ));
+    }
+}
+
+/// Which per-mesh deformer list a scene-level count should fall back to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeformerKind {
+    Skin,
+    Blend,
+}
+
+/// Scene-level deformer count, falling back to the sum over meshes when
+/// the scene list is empty but meshes reference deformers.
+fn deformer_count(scene_count: usize, scene: &ufbx::Scene, kind: DeformerKind) -> usize {
+    if scene_count > 0 {
+        return scene_count;
+    }
+    scene
+        .meshes
+        .iter()
+        .map(|mesh| match kind {
+            DeformerKind::Skin => mesh.skin_deformers.count,
+            DeformerKind::Blend => mesh.blend_deformers.count,
+        })
+        .sum()
+}
+
+/// Converts a ufbx `Vec3` (f64 components) to finite `f32`s.
+fn vec3_to_array(value: &ufbx::Vec3) -> Option<[f32; 3]> {
+    Some([
+        real_to_f32(value.x)?,
+        real_to_f32(value.y)?,
+        real_to_f32(value.z)?,
+    ])
+}
+
+/// Narrows an `f64` to `f32`, rejecting non-finite results (including
+/// overflow of large finite values).
+#[allow(clippy::cast_possible_truncation)]
+fn real_to_f32(value: f64) -> Option<f32> {
+    let narrowed = value as f32;
+    narrowed.is_finite().then_some(narrowed)
+}
+
+/// Normalizes an `(x, y, z, w)` quaternion given as `f64`s. Returns
+/// `None` for non-finite input or a zero quaternion. Scaling by the
+/// largest component first keeps the squared length overflow-free for
+/// extreme (but finite) inputs.
+#[allow(clippy::cast_possible_truncation)]
+fn normalize_quat(quat: [f64; 4]) -> Option<[f32; 4]> {
+    if quat.iter().any(|component| !component.is_finite()) {
+        return None;
+    }
+    let max_abs = quat
+        .iter()
+        .fold(0.0_f64, |acc, component| acc.max(component.abs()));
+    if max_abs == 0.0 {
+        return None;
+    }
+    let scaled: [f64; 4] = [
+        quat[0] / max_abs,
+        quat[1] / max_abs,
+        quat[2] / max_abs,
+        quat[3] / max_abs,
+    ];
+    let len_sq: f64 = scaled.iter().map(|component| component * component).sum();
+    let inv_len = 1.0 / len_sq.sqrt();
+    let mut out = [0.0_f32; 4];
+    for (slot, component) in out.iter_mut().zip(scaled) {
+        *slot = (component * inv_len) as f32;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_to_f32_accepts_finite_and_rejects_non_finite() {
+        assert_eq!(real_to_f32(1.5), Some(1.5));
+        assert_eq!(real_to_f32(0.0), Some(0.0));
+        assert_eq!(real_to_f32(f64::NAN), None);
+        assert_eq!(real_to_f32(f64::INFINITY), None);
+        assert_eq!(real_to_f32(f64::NEG_INFINITY), None);
+        // Finite in f64 but overflows f32.
+        assert_eq!(real_to_f32(1e300), None);
+    }
+
+    #[test]
+    fn vec3_to_array_rejects_non_finite_component() {
+        assert_eq!(
+            vec3_to_array(&ufbx::Vec3 {
+                x: 1.0,
+                y: -2.0,
+                z: 0.25
+            }),
+            Some([1.0, -2.0, 0.25])
+        );
+        assert_eq!(
+            vec3_to_array(&ufbx::Vec3 {
+                x: 0.0,
+                y: f64::NAN,
+                z: 0.0
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn validate_color_factor_applies_factor_and_range() {
+        assert_eq!(
+            validate_color_factor([0.8, 0.2, 0.1], 1.0, 1.0),
+            Some([0.8, 0.2, 0.1, 1.0])
+        );
+        assert_eq!(
+            validate_color_factor([0.8, 0.2, 0.1], 1.0, 0.5),
+            Some([0.4, 0.1, 0.05, 1.0])
+        );
+        // Out-of-range and non-finite candidates are unreadable.
+        assert_eq!(validate_color_factor([1.5, 0.0, 0.0], 1.0, 1.0), None);
+        assert_eq!(validate_color_factor([0.0, 0.0, 0.0], -0.5, 1.0), None);
+        assert_eq!(validate_color_factor([f64::NAN, 0.0, 0.0], 1.0, 1.0), None);
+        assert_eq!(
+            validate_color_factor([0.0, 0.0, 0.0], 1.0, f64::INFINITY),
+            None
+        );
+    }
+
+    #[test]
+    fn normalize_quat_unit_and_degenerate_cases() {
+        assert_eq!(
+            normalize_quat([0.0, 0.0, 0.0, 2.0]),
+            Some([0.0, 0.0, 0.0, 1.0])
+        );
+        let diag = normalize_quat([1.0, 1.0, 0.0, 0.0]).expect("non-zero quat normalizes");
+        assert!((diag[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        assert!((diag[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        assert_eq!(normalize_quat([0.0, 0.0, 0.0, 0.0]), None);
+        assert_eq!(normalize_quat([f64::NAN, 0.0, 0.0, 1.0]), None);
+    }
+}

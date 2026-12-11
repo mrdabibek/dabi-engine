@@ -100,11 +100,28 @@
 //! MTL `Kd`) and its honest limitations (no canonical UV field, no
 //! mesh/material binding, no smoothing groups, external textures untouched).
 //!
+//! # FBX import (Phase 2 slice)
+//!
+//! [`import_fbx`] loads an in-memory FBX (binary or ASCII) through the
+//! official `ufbx` crate pinned at `=0.11.7` (bundling ufbx C 0.24.0; see
+//! `docs/research/fbx-ufbx-probe.md`), calling only its safe wrappers
+//! (`load_memory` and friends — never the `*_raw` unsafe functions, so this
+//! crate's `#![forbid(unsafe_code)]` holds) and copying all data out of the
+//! loaded scene before it is dropped. Space conversion targets the Dabi
+//! convention (RH, Y-up, `-Z` forward, meters) via `target_axes` /
+//! `target_unit_meters = 1.0` with `SpaceConversion::AdjustTransforms`;
+//! see the [`import_fbx`] documentation for the measured mechanism and the
+//! current limitations (no textures/UVs, skins, animation, pivots beyond
+//! what `local_transform` already bakes, or blend shapes yet — all reported
+//! as diagnostics).
+
 //! # Coordinate convention
 //!
 //! Output follows the Dabi convention (RH, Y-up, `-Z` forward, meters).
 //! glTF uses the same convention, so positions/transforms are copied without
 //! axis conversion in this slice. OBJ coordinates are likewise copied as-is.
+//! FBX coordinates/units are converted by the loader options described in
+//! the FBX section above.
 
 #![forbid(unsafe_code)]
 
@@ -115,8 +132,10 @@ use dabi_asset_types::{CanonicalScene, MaterialData, MeshData, NodeData};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+mod fbx;
 mod obj;
 
+pub use fbx::{FBX_SCENE_NAME, import_fbx};
 pub use obj::{OBJ_SCENE_NAME, import_obj};
 
 /// Scene name assigned to every GLB import in this Phase 1 slice.
@@ -149,7 +168,8 @@ const COMPONENT_F32: u32 = 5126;
 
 const MODE_TRIANGLES: u64 = 4;
 
-/// Errors returned by [`import_glb`], [`import_gltf`] and [`import_obj`].
+/// Errors returned by [`import_glb`], [`import_gltf`], [`import_obj`] and
+/// [`import_fbx`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ImportError {
     /// The first four bytes are not the GLB magic `glTF`.
@@ -273,6 +293,20 @@ pub enum ImportError {
         /// The underlying OS error message.
         message: String,
     },
+    /// The `ufbx` loader rejected the input (unrecognized format, truncated
+    /// or empty file, unsupported version, …). The payload is the loader's
+    /// error description. Produced by [`import_fbx`] for every load failure,
+    /// including empty input.
+    #[error("FBX load failed: {0}")]
+    FbxLoadFailed(String),
+    /// Data copied out of a successfully loaded FBX scene failed validation
+    /// in this importer (non-finite vertex positions/normals or node
+    /// translations/scales, an out-of-bounds vertex or face index, or a
+    /// vertex count that overflows `u32`). The payload names the mesh/node
+    /// and the problem. Validation is applied regardless of any sanitizing
+    /// the loader already performed.
+    #[error("invalid FBX mesh data: {0}")]
+    InvalidFbxMesh(String),
 }
 
 /// Summary of a successful import: final canonical counts plus diagnostics.
@@ -300,7 +334,8 @@ pub struct ImportReport {
 pub struct ImportOutcome {
     /// The normalized canonical scene (scene name `"glb_import"` for GLB
     /// imports, [`GLTF_IMPORTED_SCENE_NAME`] for external glTF imports,
-    /// [`OBJ_SCENE_NAME`] for OBJ imports).
+    /// [`OBJ_SCENE_NAME`] for OBJ imports, [`FBX_SCENE_NAME`] for FBX
+    /// imports).
     pub scene: CanonicalScene,
     /// Counts and diagnostics describing the import.
     pub report: ImportReport,
