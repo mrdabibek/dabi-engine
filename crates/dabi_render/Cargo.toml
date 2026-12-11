@@ -1,0 +1,21 @@
+[package]
+name = "dabi_render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine renderer: wgpu pipelines, offscreen render + readback (Tier 3)"
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_platform = { path = "../dabi_platform" }
+dabi_asset_types = { path = "../dabi_asset_types" }
+dabi_math = { path = "../dabi_math" }
+thiserror.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]
+pollster.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "dabi_scene_types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine scene file contracts: versioned .dabiscene schema (Tier 2)"
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_asset_types = { path = "../dabi_asset_types" }
+serde.workspace = true
+thiserror.workspace = true

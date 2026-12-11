@@ -1,0 +1,17 @@
+[package]
+name = "dabi_scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine scene persistence: atomic save/load of .dabiscene (Tier 4)"
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_asset_types = { path = "../dabi_asset_types" }
+dabi_scene_types = { path = "../dabi_scene_types" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
