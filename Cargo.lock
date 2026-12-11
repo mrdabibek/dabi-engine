@@ -196,6 +196,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "arena_mp"
+version = "0.1.0"
+dependencies = [
+ "dabi_ecs",
+ "dabi_math",
+ "dabi_net",
+ "dabi_physics",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

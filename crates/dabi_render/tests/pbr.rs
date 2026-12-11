@@ -22,10 +22,11 @@
 #![forbid(unsafe_code)]
 
 use dabi_asset_types::MeshData;
-use dabi_math::Mat4;
+use dabi_math::{Mat4, Transform3, Vec3, perspective_rh};
 use dabi_platform::{GpuDevice, PlatformError};
 use dabi_render::{
-    OffscreenRenderer, PbrMaterial, PbrMeshDraw, PbrRenderer, RenderError, SpriteTexture,
+    KEY_LIGHT_DIR, OffscreenRenderer, PbrMaterial, PbrMeshDraw, PbrRenderer, RenderError,
+    SpriteTexture, key_light_dir_normalized,
 };
 
 /// `None` means "no adapter on this machine; skip the GPU tests".
@@ -134,6 +135,185 @@ fn clear_pixel(renderer: &PbrRenderer) -> [u8; 4] {
 
 fn max_rgb(pixel: [u8; 4]) -> u8 {
     pixel[0].max(pixel[1]).max(pixel[2])
+}
+
+/// Horizontal (`+Y`-normal) quad of half-extent `half` at height
+/// `y`, for shadow receiver/occluder scenes. Empty UVs (the PBR
+/// path zero-pads the attribute; the material here is untextured).
+fn horizontal_quad_mesh(half: f32, y: f32) -> MeshData {
+    MeshData {
+        name: "pbr shadow ground quad".to_owned(),
+        positions: vec![
+            [-half, y, -half],
+            [half, y, -half],
+            [half, y, half],
+            [-half, y, half],
+        ],
+        normals: vec![[0.0, 1.0, 0.0]; 4],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        bounds_min: [-half, y, -half],
+        bounds_max: [half, y, half],
+        uvs: Vec::new(),
+        material: None,
+        joint_indices: Vec::new(),
+        joint_weights: Vec::new(),
+    }
+}
+
+/// Axis-aligned box (24 verts, outward face normals, outward
+/// winding) centred at `center` with half-extents `half`: a
+/// closed occluder whose back faces (bottom under the key
+/// light) write the shadow-map depth under the front-cull
+/// shadow pipeline.
+fn box_mesh(center: [f32; 3], half: [f32; 3]) -> MeshData {
+    // (outward normal, corner offsets in winding order; each
+    // quad's (v1-v0) x (v2-v0) points along the normal).
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        (
+            [0.0, 1.0, 0.0],
+            [
+                [-1.0, 1.0, -1.0],
+                [-1.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [1.0, 1.0, -1.0],
+            ],
+        ),
+        (
+            [0.0, -1.0, 0.0],
+            [
+                [-1.0, -1.0, 1.0],
+                [-1.0, -1.0, -1.0],
+                [1.0, -1.0, -1.0],
+                [1.0, -1.0, 1.0],
+            ],
+        ),
+        (
+            [0.0, 0.0, 1.0],
+            [
+                [-1.0, -1.0, 1.0],
+                [1.0, -1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [-1.0, 1.0, 1.0],
+            ],
+        ),
+        (
+            [0.0, 0.0, -1.0],
+            [
+                [1.0, -1.0, -1.0],
+                [-1.0, -1.0, -1.0],
+                [-1.0, 1.0, -1.0],
+                [1.0, 1.0, -1.0],
+            ],
+        ),
+        (
+            [1.0, 0.0, 0.0],
+            [
+                [1.0, -1.0, 1.0],
+                [1.0, -1.0, -1.0],
+                [1.0, 1.0, -1.0],
+                [1.0, 1.0, 1.0],
+            ],
+        ),
+        (
+            [-1.0, 0.0, 0.0],
+            [
+                [-1.0, -1.0, -1.0],
+                [-1.0, -1.0, 1.0],
+                [-1.0, 1.0, 1.0],
+                [-1.0, 1.0, -1.0],
+            ],
+        ),
+    ];
+    let mut positions = Vec::with_capacity(24);
+    let mut normals = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(36);
+    for (normal, corners) in faces {
+        let base = u32::try_from(positions.len()).expect("box vertex count fits u32");
+        for corner in corners {
+            positions.push([
+                center[0] + corner[0] * half[0],
+                center[1] + corner[1] * half[1],
+                center[2] + corner[2] * half[2],
+            ]);
+            normals.push(normal);
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    MeshData {
+        name: "pbr shadow box".to_owned(),
+        positions,
+        normals,
+        indices,
+        bounds_min: [
+            center[0] - half[0],
+            center[1] - half[1],
+            center[2] - half[2],
+        ],
+        bounds_max: [
+            center[0] + half[0],
+            center[1] + half[1],
+            center[2] + half[2],
+        ],
+        uvs: Vec::new(),
+        material: None,
+        joint_indices: Vec::new(),
+        joint_weights: Vec::new(),
+    }
+}
+
+/// Camera above/front of the shadow scenes: `mvp` + eye position.
+fn shadow_scene_camera() -> (Mat4, [f32; 3]) {
+    let eye = Vec3::new(7.0, 7.0, 9.0);
+    let view = Transform3::looking_at(eye, Vec3::new(0.0, 0.5, 0.0), Vec3::Y)
+        .to_matrix()
+        .inverse();
+    let proj = perspective_rh(50.0_f32.to_radians(), 1.0, 0.1, 100.0);
+    (proj * view, eye.to_array())
+}
+
+/// A world-space `PbrMeshDraw` (identity model/normal matrix:
+/// the test geometries are built directly in world space).
+fn scene_draw<'a>(
+    mesh: &'a MeshData,
+    material: &'a PbrMaterial<'a>,
+    mvp: Mat4,
+    camera: [f32; 3],
+) -> PbrMeshDraw<'a> {
+    PbrMeshDraw {
+        mesh,
+        mvp,
+        model: Mat4::IDENTITY,
+        normal_matrix: Mat4::IDENTITY,
+        camera_position: camera,
+        material,
+    }
+}
+
+/// Projects a world point to a pixel in a `width`x`height` image
+/// under `mvp` (NDC y-up → pixel row 0 at the top). The casts
+/// are safe here: every value is clamped into
+/// `0..=(extent - 1)` for an image extent first.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn project_pixel(mvp: &Mat4, point: [f32; 3], width: u32, height: u32) -> (u32, u32) {
+    let clip = *mvp * Vec3::from_array(point).extend(1.0);
+    assert!(clip.w > 0.0, "sample point {point:?} must be in front");
+    let ndc = clip.truncate() / clip.w;
+    let to_pixel = |ndc_value: f32, extent: u32| -> u32 {
+        let scaled = (ndc_value * 0.5 + 0.5) * extent as f32;
+        let clamped = scaled.clamp(0.0, (extent - 1) as f32);
+        clamped as u32
+    };
+    let x = to_pixel(ndc.x, width);
+    let y = {
+        let scaled = (0.5 - ndc.y * 0.5) * height as f32;
+        let clamped = scaled.clamp(0.0, (height - 1) as f32);
+        clamped as u32
+    };
+    (x, y)
 }
 
 #[test]
@@ -614,4 +794,217 @@ fn env_intensity_scales_metal_and_zero_restores_pre_ibl_black() {
         at_one,
         "env_intensity 1.0 must reproduce the default render exactly"
     );
+}
+
+/// Builds the occluder scene: a white-ceramic ground quad at
+/// `y = 0` (half-extent 4) and a closed box occluder whose
+/// bottom face is at `y = 2`, offset opposite the key-light
+/// travel so the ray from the ground origin toward the light
+/// passes through the box (the shadow centre lands on the
+/// world origin). Returns `(ground, occluder, mvp, camera)`.
+fn occluder_scene() -> (MeshData, MeshData, Mat4, [f32; 3]) {
+    assert_eq!(KEY_LIGHT_DIR, [-0.45, -1.0, -0.35]);
+    let travel = Vec3::from_array(key_light_dir_normalized());
+    // Distance along the travel ray from the box bottom (y=2)
+    // down to the ground plane (y=0).
+    let drop = 2.0_f32 / -travel.y;
+    let center = [-travel.x * drop, 2.0 + 0.6, -travel.z * drop];
+    let ground = horizontal_quad_mesh(4.0, 0.0);
+    let occluder = box_mesh(center, [1.2, 0.6, 1.2]);
+    let (mvp, camera) = shadow_scene_camera();
+    (ground, occluder, mvp, camera)
+}
+
+/// Renders the occluder scene once and returns the pixels at
+/// the shadow centre and the lit reference point.
+fn shadow_scene_pixels(
+    renderer: &PbrRenderer,
+    draws: &[PbrMeshDraw<'_>],
+    shadow_at: (u32, u32),
+    lit_at: (u32, u32),
+) -> ([u8; 4], [u8; 4]) {
+    let image = renderer
+        .render_meshes_pbr_offscreen(draws, 64, 64)
+        .expect("occluder scene render");
+    (
+        image.pixel(shadow_at.0, shadow_at.1).expect("shadow pixel"),
+        image.pixel(lit_at.0, lit_at.1).expect("lit pixel"),
+    )
+}
+
+#[test]
+fn key_light_shadow_darkens_ground_under_occluder() {
+    let Some(gpu) = request_gpu() else {
+        return;
+    };
+    eprintln!("adapter: {}", gpu.report().adapter_name);
+    let mut renderer = PbrRenderer::new(gpu.device(), gpu.queue());
+    assert!(renderer.shadows_enabled(), "shadows must default on");
+    assert_eq!(renderer.shadow_intensity(), 1.0);
+    // Env IBL off for this scene: the (v1-unshadowed) IBL terms
+    // would otherwise dominate a +Y ground normal facing the
+    // zenith sky and wash the shadow contrast below the >30%
+    // separation asserted below; with IBL off the key light
+    // dominates and the shadow effect is isolated.
+    renderer.set_env_intensity(0.0);
+    let clear = clear_pixel(&renderer);
+
+    let (ground, occluder, mvp, camera) = occluder_scene();
+    let ceramic = white_material(0.0, 0.9, None);
+    let draws = [
+        scene_draw(&ground, &ceramic, mvp, camera),
+        scene_draw(&occluder, &ceramic, mvp, camera),
+    ];
+    // Shadow centre: ground origin (the occluder was placed so
+    // the light ray from here hits it). Lit reference: a ground
+    // point on the camera side, clear of both the box's shadow
+    // and the box itself from the camera.
+    let shadow_pixel_at = project_pixel(&mvp, [0.0, 0.0, 0.0], 64, 64);
+    let lit_pixel_at = project_pixel(&mvp, [3.0, 0.0, 3.0], 64, 64);
+
+    let (shadow_full, lit_corner) =
+        shadow_scene_pixels(&renderer, &draws, shadow_pixel_at, lit_pixel_at);
+
+    // Intensity 0.5: same shadow pixel must sit strictly
+    // between the full-shadow and lit (disabled) values.
+    renderer.set_shadow_intensity(0.5);
+    let (shadow_half, _) = shadow_scene_pixels(&renderer, &draws, shadow_pixel_at, lit_pixel_at);
+
+    // Intensity 0 through the enabled path: strength 0 must
+    // reproduce the lit value at the shadow pixel exactly.
+    renderer.set_shadow_intensity(0.0);
+    let (shadow_zero, _) = shadow_scene_pixels(&renderer, &draws, shadow_pixel_at, lit_pixel_at);
+
+    // Disabled: the shadow pixel must return to its lit value.
+    renderer.set_shadow_intensity(1.0);
+    renderer.set_shadows_enabled(false);
+    let (shadow_off, lit_off) =
+        shadow_scene_pixels(&renderer, &draws, shadow_pixel_at, lit_pixel_at);
+
+    eprintln!(
+        "shadow scene pixels: shadow_at={shadow_pixel_at:?} lit_at={lit_pixel_at:?} \
+         full={shadow_full:?} half={shadow_half:?} zero={shadow_zero:?} off={shadow_off:?} \
+         lit_corner={lit_corner:?} lit_off={lit_off:?} clear={clear:?}"
+    );
+    for (what, pixel) in [
+        ("full shadow", shadow_full),
+        ("half shadow", shadow_half),
+        ("zero intensity", shadow_zero),
+        ("shadows off", shadow_off),
+        ("lit corner", lit_corner),
+    ] {
+        assert_ne!(pixel, clear, "{what} pixel must be drawn ground, not clear");
+    }
+    // Full shadow is darker than the lit corner by >30% of the
+    // lit corner's max channel. Measured on NVIDIA GeForce RTX
+    // 3070 Laptop GPU (Vulkan), 2026-12-11, with env IBL off
+    // (this test's isolation): full [115, 118, 123], half
+    // [209, 209, 210], zero/off/lit-corner all [230, 230, 230]
+    // (shadow pixel (31, 34), lit point pixel (35, 49), clear
+    // [63, 97, 153]). Before env was disabled the same scene
+    // measured full [180, 189, 210] vs lit [234, 235, 239] — a
+    // real shadow, but <30% in sRGB bytes because the
+    // unshadowed zenith IBL (blue 2.42) dominates the max
+    // channel there; the ranges below pin the env-off values.
+    for channel in 0..3 {
+        assert!(
+            (95..=140).contains(&shadow_full[channel]),
+            "full shadow channel {channel} must be in the measured range around 115-123, got {shadow_full:?}"
+        );
+        assert!(
+            (210..=250).contains(&shadow_off[channel]),
+            "lit (shadows-off) channel {channel} must be in the measured range around 230, got {shadow_off:?}"
+        );
+    }
+    assert!(
+        u32::from(max_rgb(shadow_full)) * 100 < u32::from(max_rgb(lit_corner)) * 70,
+        "shadow pixel must be >30% darker than lit corner: shadow {shadow_full:?} vs lit {lit_corner:?}"
+    );
+    // Ordering at the same pixel: full < half < lit, per channel
+    // sum (the unshadowed fill/hemisphere floor is identical in
+    // all renders; only the key term is scaled).
+    let channel_sum =
+        |pixel: [u8; 4]| u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2]);
+    assert!(
+        channel_sum(shadow_full) < channel_sum(shadow_half),
+        "half-intensity shadow must be brighter than full shadow: {shadow_half:?} vs {shadow_full:?}"
+    );
+    assert!(
+        channel_sum(shadow_half) < channel_sum(shadow_off),
+        "half-intensity shadow must be darker than shadows-off: {shadow_half:?} vs {shadow_off:?}"
+    );
+    // Intensity 0 (enabled path) and disabled reproduce the lit
+    // value at the shadow pixel exactly (strength 0 in both),
+    // and that lit value matches the lit corner within ±3 per
+    // channel (same ground material/normal; only the smooth
+    // view-dependent specular separates the two points —
+    // measured diff was 1 per channel before env was disabled).
+    assert_eq!(
+        shadow_zero, shadow_off,
+        "intensity 0 and shadows disabled must render the shadow pixel identically"
+    );
+    for channel in 0..3 {
+        assert!(
+            shadow_off[channel].abs_diff(lit_corner[channel]) <= 3,
+            "shadows-off shadow pixel channel {channel} must match lit corner within ±3: {shadow_off:?} vs {lit_corner:?}"
+        );
+    }
+    // The lit corner itself is unaffected by shadowing.
+    assert_eq!(
+        lit_corner, lit_off,
+        "lit corner pixel must be identical with shadows on and off"
+    );
+}
+
+#[test]
+fn box_top_face_shows_no_shadow_acne_variance() {
+    let Some(gpu) = request_gpu() else {
+        return;
+    };
+    let renderer = PbrRenderer::new(gpu.device(), gpu.queue());
+    assert!(renderer.shadows_enabled());
+    let clear = clear_pixel(&renderer);
+    let (mvp, camera) = shadow_scene_camera();
+    // Single closed box: its top face is the receiver. With
+    // back-face shadow depth + bias it must shade evenly (no
+    // acne stripes), up to the smooth view-dependent specular.
+    // Measured on NVIDIA GeForce RTX 3070 Laptop GPU (Vulkan),
+    // 2026-12-11: 25 top-face samples span only
+    // [209..211, 210..212, 213..215] (spread 2 per channel).
+    let mesh = box_mesh([0.0, 0.0, 0.0], [1.5, 1.0, 1.5]);
+    let ceramic = white_material(0.0, 0.9, None);
+    let image = renderer
+        .render_meshes_pbr_offscreen(&[scene_draw(&mesh, &ceramic, mvp, camera)], 64, 64)
+        .expect("single box render");
+    let mut pixels = Vec::new();
+    for x in [-0.9_f32, -0.45, 0.0, 0.45, 0.9] {
+        for z in [-0.9_f32, -0.45, 0.0, 0.45, 0.9] {
+            let (px, py) = project_pixel(&mvp, [x, 1.0, z], 64, 64);
+            let pixel = image.pixel(px, py).expect("top face pixel");
+            assert_ne!(pixel, clear, "top face sample ({x}, {z}) must be drawn");
+            pixels.push(pixel);
+        }
+    }
+    let mut min_channel = [u8::MAX; 3];
+    let mut max_channel = [0_u8; 3];
+    for pixel in &pixels {
+        for channel in 0..3 {
+            min_channel[channel] = min_channel[channel].min(pixel[channel]);
+            max_channel[channel] = max_channel[channel].max(pixel[channel]);
+        }
+    }
+    let spread: Vec<u8> = (0..3)
+        .map(|channel| max_channel[channel] - min_channel[channel])
+        .collect();
+    eprintln!(
+        "box top face: n={} min={min_channel:?} max={max_channel:?} spread={spread:?} first={:?}",
+        pixels.len(),
+        pixels[0]
+    );
+    for (channel, &value) in spread.iter().enumerate() {
+        assert!(
+            value < 12,
+            "box top face channel {channel} spread must stay < 12 (no acne), got spread {spread:?} min {min_channel:?} max {max_channel:?}"
+        );
+    }
 }

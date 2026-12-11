@@ -24,6 +24,11 @@
 //!   [`RTO_MS`], in-order delivery with reorder buffering, duplicate/stale
 //!   accounting) plus newest-wins unreliable delivery, over any transport
 //!   honouring explicit seq/ack fields.
+//! * [`snapshot`] — full (non-delta) transform snapshot codec: tick + bounded
+//!   entity count + packed id + translation/rotation/scale per entity
+//!   (48 bytes/entity), strict bounded decode.
+//! * [`test_support::FakeTransport`] — in-memory point-to-point transport
+//!   for tests/simulations (paired queues behind the same seam).
 //!
 //! Honest v1 limitations: **plaintext** UDP on trusted networks only — the
 //! session token rejects accidental cross-talk, it is not authentication
@@ -39,8 +44,12 @@
 mod codec;
 mod reliable;
 mod sim;
-#[cfg(test)]
-pub(crate) mod test_support;
+pub mod snapshot;
+/// In-memory [`FakeTransport`] for tests/simulations: a labelled test
+/// double (point-to-point paired queues, virtual-time friendly), never
+/// shipped network behaviour. Public so deterministic samples such as
+/// `arena_mp` can run the full `Transport` seam without real sockets.
+pub mod test_support;
 mod transport;
 
 pub use codec::{
@@ -49,6 +58,11 @@ pub use codec::{
 };
 pub use reliable::{RTO_MS, ReliableChannel, ReliableStats};
 pub use sim::{PacketSim, SimConfig, SimStats, XorShift32};
+pub use snapshot::{
+    EntitySnapshot, MAX_SNAPSHOT_ENTITIES, SNAPSHOT_ENTITY_LEN, SNAPSHOT_HEADER_LEN, Snapshot,
+    decode_snapshot, encode_snapshot,
+};
+pub use test_support::FakeTransport;
 pub use transport::{DEFAULT_SESSION, Transport, TransportStats, UdpTransport};
 
 #[cfg(test)]

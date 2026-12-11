@@ -103,6 +103,11 @@ pub enum NetError {
     /// Underlying socket I/O failure.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    /// Snapshot payload failed snapshot-level validation (entity-count cap,
+    /// non-finite transform value, or trailing bytes on decode). The payload
+    /// names the violated snapshot rule; it is always a `&'static str`.
+    #[error("invalid snapshot: {0}")]
+    InvalidSnapshot(&'static str),
 }
 
 /// Encode `payload` under `kind`/`header` into a fresh packet buffer.

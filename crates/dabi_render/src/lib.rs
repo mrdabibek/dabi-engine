@@ -86,8 +86,14 @@
 //! construction (no external HDR asset; single mip, no PMREM
 //! prefilter — roughness blur is approximated by a scalar in the
 //! shader), scaled by the renderer-global
-//! [`PbrRenderer::set_env_intensity`]. There is no normal
-//! mapping, shadow, or skinning in this slice, and material
+//! [`PbrRenderer::set_env_intensity`]. Directional shadow
+//! mapping v1 (key light only) renders a 2048x2048 depth map
+//! from the fixed key-light rig ([`light_view_proj`]) with a
+//! depth-only pipeline ([`SHADOW_WGSL`]) before the colour
+//! pass; the PBR fragment stage PCF-filters (3x3
+//! `textureSampleCompare`) that map against the key light
+//! only (the fill light stays unshadowed in v1). There is no
+//! normal mapping or skinning in this slice, and material
 //! metallic/roughness/exposure are per-draw parameters
 //! ([`PbrMaterial`]), not scene/material data yet.
 //! Linear radiance is multiplied by the per-material exposure and
@@ -169,6 +175,7 @@ use std::sync::mpsc::TryRecvError;
 use std::task::{Context, Poll};
 
 use dabi_asset_types::MeshData;
+use dabi_math::{Transform3, Vec3, orthographic_rh};
 use dabi_platform::GpuDevice;
 
 /// Re-exported `glam` matrix type (via `dabi_math`), used for the `MVP`.
@@ -734,6 +741,110 @@ fn fs_main(_input: VertexOutput) -> @location(0) vec4<f32> {
 }
 ";
 
+/// Key ("sun") light **travel** direction: the way the light
+/// propagates, exactly as written in [`PBR_WGSL`]
+/// (`vec3<f32>(-0.45, -1.0, -0.35)`; the shader's to-light
+/// direction is `L = -normalize(KEY_LIGHT_DIR)`). This Rust
+/// constant and the WGSL literal are the same fixed rig
+/// written twice (WGSL has no import of Rust constants); they
+/// must be edited together — the `pbr_wgsl_declares_...` unit
+/// test pins both spellings. Not normalized as stored; use
+/// [`key_light_dir_normalized`] (normalized ≈
+/// `(-0.391, -0.869, -0.304)`).
+pub const KEY_LIGHT_DIR: [f32; 3] = [-0.45, -1.0, -0.35];
+
+/// Fill light travel direction, mirroring the
+/// `vec3<f32>(0.6, -0.4, 0.5)` literal in [`PBR_WGSL`] (see
+/// [`KEY_LIGHT_DIR`] for the shared-rig rule). The fill light
+/// is never shadowed in v1 (key light only), so no CPU rig
+/// consumes this yet; it is exported as part of the documented
+/// fixed-light rig.
+pub const FILL_LIGHT_DIR: [f32; 3] = [0.6, -0.4, 0.5];
+
+/// Key light radiance, mirroring
+/// `vec3<f32>(1.0, 1.0, 1.0) * 3.0` in [`PBR_WGSL`] (see
+/// [`KEY_LIGHT_DIR`] for the shared-rig rule).
+pub const KEY_LIGHT_RADIANCE: [f32; 3] = [3.0, 3.0, 3.0];
+
+/// Fill light radiance, mirroring
+/// `vec3<f32>(0.4, 0.45, 0.55) * 0.8` in [`PBR_WGSL`] (see
+/// [`KEY_LIGHT_DIR`] for the shared-rig rule).
+pub const FILL_LIGHT_RADIANCE: [f32; 3] = [0.4 * 0.8, 0.45 * 0.8, 0.55 * 0.8];
+
+/// The key light travel direction, normalized (see
+/// [`KEY_LIGHT_DIR`]). The vector is a non-zero literal, so
+/// the normalization is always finite.
+#[must_use]
+pub fn key_light_dir_normalized() -> [f32; 3] {
+    Vec3::from_array(KEY_LIGHT_DIR).normalize().to_array()
+}
+
+/// Half-extent (meters) of the square orthographic shadow
+/// frustum used by [`light_view_proj`] in
+/// [`PbrRenderer`]'s shadow pass: the key-light shadow map
+/// covers the world square `-8..=8` (in light view space)
+/// around the origin. Fixed v1 bound (no cascades, no
+/// per-scene fitting): receivers outside the frustum are
+/// lit (the shader's out-of-frustum guard returns a shadow
+/// factor of `1.0` there).
+pub const SHADOW_EXTENT: f32 = 8.0;
+
+/// Edge length (texels) of the square shadow map texture
+/// owned by [`PbrRenderer`].
+pub const SHADOW_MAP_SIZE: u32 = 2048;
+
+/// World → key-light clip matrix for the shadow rig:
+/// orthographic projection of half-extent `shadow_extent`
+/// (see [`SHADOW_EXTENT`]) through a light camera placed at
+/// `-normalize(KEY_LIGHT_DIR) * 20.0` (i.e. 20 m from the
+/// origin opposite the travel direction, looking along the
+/// travel direction at the origin) with world `+Y` up (not
+/// parallel to the view direction: the travel direction's
+/// normalized `y` is ≈ `-0.87`).
+///
+/// The view matrix is
+/// `Transform3::looking_at(eye, origin, +Y).to_matrix().inverse()`
+/// (the `looking_at` transform is local-to-world, so its
+/// matrix inverse is the world-to-view matrix). The
+/// projection is [`orthographic_rh`] with `near = 1.0`,
+/// `far = 40.0` — the origin is at distance 20, so scene
+/// points within roughly `±19` m of the origin along the
+/// light axis stay inside the depth range — composed with a
+/// `z` remap (`z' = 0.5·z + 0.5·w`) mapping the OpenGL-style
+/// NDC `z ∈ [-1, 1]` of `orthographic_rh` to the WebGPU
+/// clip/depth range `z ∈ [0, 1]`; without the remap the
+/// depth attachment would clip everything nearer than the
+/// frustum midpoint. The origin therefore maps to NDC
+/// `(0, 0, ≈0.487)`.
+///
+/// A non-finite or non-positive `shadow_extent` falls back
+/// to [`SHADOW_EXTENT`] (documented here so a bad caller
+/// value cannot poison every draw's uniforms with NaNs).
+#[must_use]
+pub fn light_view_proj(shadow_extent: f32) -> Mat4 {
+    let extent = if shadow_extent.is_finite() && shadow_extent > 0.0 {
+        shadow_extent
+    } else {
+        SHADOW_EXTENT
+    };
+    let travel = Vec3::from_array(KEY_LIGHT_DIR).normalize();
+    let eye = -travel * 20.0;
+    let view = Transform3::looking_at(eye, Vec3::ZERO, Vec3::Y)
+        .to_matrix()
+        .inverse();
+    // OpenGL-style z [-1, 1] -> WebGPU z [0, 1] (see docs):
+    // columns are (x, 0, 0, 0), (0, y, 0, 0), (0, 0, 0.5, 0),
+    // (0, 0, 0.5, 1) in column-major `to_cols_array` order.
+    let depth_remap = Mat4::from_cols_array(&[
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 0.5, 0.0, //
+        0.0, 0.0, 0.5, 1.0,
+    ]);
+    let projection = depth_remap * orthographic_rh(-extent, extent, -extent, extent, 1.0, 40.0);
+    projection * view
+}
+
 /// Interleaved position+normal+uv vertex for the PBR pipeline;
 /// matches `@location(0/1/2)` in [`PBR_WGSL`] and
 /// [`PBR_VERTEX_LAYOUT`] below (stride 32, normal at 12, uv at 24).
@@ -781,12 +892,17 @@ const PBR_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferL
 /// of `normal_matrix`), then `cam_pos` (`xyz` = world-space camera
 /// position, `w` unused), `base_color_factor`, `params`
 /// (`x` = metallic, `y` = roughness, `z` = use-texture flag
-/// `0.0`/`1.0`, `w` = exposure), and `env_params`
+/// `0.0`/`1.0`, `w` = exposure), `env_params`
 /// (`x` = renderer-global IBL intensity from
 /// [`PbrRenderer::set_env_intensity`], `yzw` unused padding, always
-/// `0.0`). Every field is 16-byte aligned in both the Rust
-/// `#[repr(C)]` layout and WGSL's uniform layout, so the block is
-/// 256 bytes total (asserted below).
+/// `0.0`), `light_mvp` (world → key-light clip, from
+/// [`light_view_proj`]) and `shadow_params`
+/// (`x` = shadows enabled `0.0`/`1.0`, `y` = shadow intensity
+/// `0..=1` from [`PbrRenderer::set_shadow_intensity`], `zw`
+/// unused padding, always `0.0`). Every field is 16-byte
+/// aligned in both the Rust `#[repr(C)]` layout and WGSL's
+/// uniform layout, so the block is 336 bytes total (asserted
+/// below).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct PbrUniforms {
@@ -797,13 +913,15 @@ struct PbrUniforms {
     base_color_factor: [f32; 4],
     params: [f32; 4],
     env_params: [f32; 4],
+    light_mvp: [f32; 16],
+    shadow_params: [f32; 4],
 }
 
-const _: () = assert!(core::mem::size_of::<PbrUniforms>() == 256);
+const _: () = assert!(core::mem::size_of::<PbrUniforms>() == 336);
 
-/// `min_binding_size` for the PBR uniform entry (256 bytes,
+/// `min_binding_size` for the PBR uniform entry (336 bytes,
 /// asserted above).
-const PBR_UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(256) {
+const PBR_UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(336) {
     Some(size) => size,
     None => NonZeroU64::MIN,
 };
@@ -820,7 +938,12 @@ const PBR_UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(256) {
 /// filtering sampler, `@binding(3)` the environment texture
 /// (64x32 `Rgba16Float` equirect gradient, see
 /// `build_env_gradient_bytes`), `@binding(4)` its filtering
-/// sampler (repeat on U for the equirect seam, clamp on V). The
+/// sampler (repeat on U for the equirect seam, clamp on V),
+/// `@binding(5)` the 2048x2048 `Depth32Float` shadow map
+/// (`texture_depth_2d`), and `@binding(6)` its comparison
+/// sampler (`LessEqual`). The vertex stage also emits
+/// `light_pos = light_mvp * model * position` for the shadow
+/// lookup. The
 /// texture is sampled (and multiplied into
 /// `base_color_factor`) only when `params.z > 0.5`, which the CPU
 /// sets only when the material has a texture *and* the mesh has UVs
@@ -865,6 +988,21 @@ const PBR_UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(256) {
 /// (so `L = -normalize(...)`, i.e. from up/right/front) with
 /// radiance `vec3(1) * 3.0`; the fill travels along
 /// `(0.6, -0.4, 0.5)` with radiance `vec3(0.4, 0.45, 0.55) * 0.8`.
+/// Those literals are the WGSL spellings of the Rust rig
+/// constants [`KEY_LIGHT_DIR`] / [`FILL_LIGHT_DIR`] /
+/// [`KEY_LIGHT_RADIANCE`] / [`FILL_LIGHT_RADIANCE`] (the single
+/// documented source of truth, written in both languages).
+/// Shadows v1: the key light's contribution is multiplied by
+/// a 3x3-PCF `textureSampleCompare` factor against the
+/// shadow map recorded by [`SHADOW_WGSL`] (comparison
+/// `LessEqual`, reference depth biased by `0.002` in-shader,
+/// on top of the depth pipeline's constant/slope depth bias;
+/// shadow UVs outside `[0, 1]` or depths outside `[0, 1]`
+/// return factor `1.0`, i.e. lit), blended by
+/// `shadow_params.x * shadow_params.y` (enabled × intensity,
+/// see [`PbrRenderer::set_shadows_enabled`] /
+/// [`PbrRenderer::set_shadow_intensity`]). The fill light,
+/// hemisphere ambient and IBL are unshadowed in v1.
 /// Tonemapping: the linear lighting sum is multiplied by the
 /// per-material exposure (`params.w`, see [`PbrMaterial::exposure`])
 /// and passed through `aces_filmic` — the ACES filmic fitted
@@ -890,6 +1028,8 @@ struct Uniforms {
     base_color_factor: vec4<f32>,
     params: vec4<f32>,
     env_params: vec4<f32>,
+    light_mvp: mat4x4<f32>,
+    shadow_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -897,6 +1037,8 @@ struct Uniforms {
 @group(0) @binding(2) var samp: sampler;
 @group(0) @binding(3) var env_tex: texture_2d<f32>;
 @group(0) @binding(4) var env_samp: sampler;
+@group(0) @binding(5) var shadow_tex: texture_depth_2d;
+@group(0) @binding(6) var shadow_samp: sampler_comparison;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -909,6 +1051,7 @@ struct VertexOutput {
     @location(0) world_normal: vec3<f32>,
     @location(1) world_pos: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) light_pos: vec4<f32>,
 };
 
 @vertex
@@ -918,6 +1061,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     out.world_normal = (uniforms.normal_matrix * vec4<f32>(input.normal, 0.0)).xyz;
     out.world_pos = (uniforms.model * vec4<f32>(input.position, 1.0)).xyz;
     out.uv = input.uv;
+    out.light_pos = uniforms.light_mvp * uniforms.model * vec4<f32>(input.position, 1.0);
     return out;
 }
 
@@ -985,6 +1129,36 @@ fn direct_light(
     return (diffuse + specular) * radiance * ndl;
 }
 
+// Key-light shadow factor: 3x3 PCF over the shadow map.
+// light_pos is clip space in the key-light rig (ortho, w = 1,
+// depth already remapped to [0, 1] by light_view_proj on the
+// CPU); NDC y is up while texture v grows downward from the
+// first row, hence the v flip. Points outside the shadow
+// frustum (uv or depth outside [0, 1]) are lit (factor 1) —
+// with a ClampToEdge sampler an unguarded lookup would clamp
+// to the frustum edge and wrongly darken them. The reference
+// depth is biased by 0.002 (on top of the depth pipeline's
+// DepthBiasState) so a surface does not shadow itself.
+fn key_shadow_factor(light_pos: vec4<f32>) -> f32 {
+    let light_ndc = light_pos.xyz / light_pos.w;
+    let shadow_uv = vec2<f32>(light_ndc.x * 0.5 + 0.5, 0.5 - light_ndc.y * 0.5);
+    let shadow_depth = light_ndc.z;
+    if (shadow_uv.x < 0.0 || shadow_uv.x > 1.0 || shadow_uv.y < 0.0 || shadow_uv.y > 1.0
+        || shadow_depth < 0.0 || shadow_depth > 1.0) {
+        return 1.0;
+    }
+    let texel = vec2<f32>(1.0 / 2048.0);
+    let biased_depth = shadow_depth - 0.002;
+    var sum = 0.0;
+    for (var dx = -1; dx <= 1; dx++) {
+        for (var dy = -1; dy <= 1; dy++) {
+            let offset = vec2<f32>(f32(dx), f32(dy)) * texel;
+            sum += textureSampleCompare(shadow_tex, shadow_samp, shadow_uv + offset, biased_depth);
+        }
+    }
+    return sum / 9.0;
+}
+
 // ACES filmic tonemapping, fitted approximation (Stephen Hill's
 // fit, as popularised by Krzysztof Narkowicz): input colour
 // matrix, rational per-channel curve clamped to 0..=1, output
@@ -1035,7 +1209,17 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let key_radiance = vec3<f32>(1.0, 1.0, 1.0) * 3.0;
     let fill_l = -normalize(vec3<f32>(0.6, -0.4, 0.5));
     let fill_radiance = vec3<f32>(0.4, 0.45, 0.55) * 0.8;
-    var lo = direct_light(key_l, key_radiance, n, v, albedo, metallic, roughness, f0);
+    // Key light only is shadowed (v1): its contribution is
+    // scaled by mix(1, pcf, enabled * intensity) so disabling
+    // shadows (or intensity 0) reproduces the unshadowed look
+    // exactly; the fill light below stays unshadowed.
+    let shadow_strength = clamp(uniforms.shadow_params.x * uniforms.shadow_params.y, 0.0, 1.0);
+    var shadow_factor = 1.0;
+    if (shadow_strength > 0.0) {
+        let pcf = key_shadow_factor(input.light_pos);
+        shadow_factor = mix(1.0, pcf, shadow_strength);
+    }
+    var lo = direct_light(key_l, key_radiance, n, v, albedo, metallic, roughness, f0) * shadow_factor;
     lo += direct_light(fill_l, fill_radiance, n, v, albedo, metallic, roughness, f0);
     // Hemisphere ambient, diffuse only (ambient specular skipped).
     let hemi = mix(vec3<f32>(0.08), vec3<f32>(0.25), clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
@@ -1062,10 +1246,11 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 
 /// Magenta fallback for the PBR pipeline: same vertex inputs
 /// (position+normal+uv), same `@group(0)` bindings (uniforms,
-/// texture, sampler, environment texture, environment sampler)
+/// texture, sampler, environment texture, environment sampler,
+/// shadow map, shadow comparison sampler)
 /// and the same uniform layout as [`PBR_WGSL`], so it can be fed
 /// the PBR vertex buffers and bind groups without a layout
-/// mismatch. Both textures are sampled and multiplied by `0.0`
+/// mismatch. All sampled terms are multiplied by `0.0`
 /// purely to keep the texture/sampler bindings alive in the
 /// compiled shader (unused bindings would be optimized out and
 /// the fallback pipeline's layout would then reject the full PBR
@@ -1082,6 +1267,8 @@ struct Uniforms {
     base_color_factor: vec4<f32>,
     params: vec4<f32>,
     env_params: vec4<f32>,
+    light_mvp: mat4x4<f32>,
+    shadow_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -1089,6 +1276,8 @@ struct Uniforms {
 @group(0) @binding(2) var samp: sampler;
 @group(0) @binding(3) var env_tex: texture_2d<f32>;
 @group(0) @binding(4) var env_samp: sampler;
+@group(0) @binding(5) var shadow_tex: texture_depth_2d;
+@group(0) @binding(6) var shadow_samp: sampler_comparison;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -1101,6 +1290,7 @@ struct VertexOutput {
     @location(0) world_normal: vec3<f32>,
     @location(1) world_pos: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) light_pos: vec4<f32>,
 };
 
 @vertex
@@ -1110,6 +1300,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     out.world_normal = (uniforms.normal_matrix * vec4<f32>(input.normal, 0.0)).xyz;
     out.world_pos = (uniforms.model * vec4<f32>(input.position, 1.0)).xyz;
     out.uv = input.uv;
+    out.light_pos = uniforms.light_mvp * uniforms.model * vec4<f32>(input.position, 1.0);
     return out;
 }
 
@@ -1117,10 +1308,117 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let sampled = textureSample(tex, samp, input.uv);
     let env_sampled = textureSample(env_tex, env_samp, input.uv);
+    let shadow_sampled =
+        textureSampleCompare(shadow_tex, shadow_samp, vec2<f32>(0.5), 0.0);
     let magenta = vec4<f32>(1.0, 0.0, 1.0, 1.0);
-    return magenta * (1.0 + sampled.r * 0.0 + env_sampled.r * 0.0);
+    return magenta * (1.0 + sampled.r * 0.0 + env_sampled.r * 0.0 + shadow_sampled * 0.0);
 }
 ";
+
+/// Per-draw uniform block for the shadow depth pass: the
+/// world → key-light clip matrix ([`light_view_proj`]) and the
+/// draw's model matrix (128 bytes, column-major as
+/// `Mat4::to_cols_array` produces).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShadowUniforms {
+    view_proj: [f32; 16],
+    model: [f32; 16],
+}
+
+const _: () = assert!(core::mem::size_of::<ShadowUniforms>() == 128);
+
+/// `min_binding_size` for the shadow uniform entry (128 bytes).
+const SHADOW_UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(128) {
+    Some(size) => size,
+    None => NonZeroU64::MIN,
+};
+
+/// Embedded `WGSL` for the depth-only shadow pass: transforms
+/// the PBR vertex position (the same 32-byte
+/// `PBR_VERTEX_LAYOUT` buffers as the colour pass, so the
+/// unused `normal`/`uv` inputs are declared but ignored) into
+/// key-light clip space. There is no fragment stage
+/// (`fragment: None` in the pipeline): the rasterizer writes
+/// only depth into the shadow map attachment. Validated by
+/// `compile_shader_checked` via `create_shadow_pipeline_from`
+/// (there is no magenta fallback for a depth-only pass; its
+/// diagnostics are merged into the renderer's diagnostics).
+pub const SHADOW_WGSL: &str = r"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    model: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(input: VertexInput) -> @builtin(position) vec4<f32> {
+    return uniforms.view_proj * uniforms.model * vec4<f32>(input.position, 1.0);
+}
+";
+
+/// The renderer-owned key-light shadow map: one
+/// 2048x2048 `Depth32Float` texture (single mip), its default
+/// view, and its comparison sampler
+/// (`CompareFunction::LessEqual`, Linear mag/min,
+/// `ClampToEdge` on every axis; the fragment shader guards
+/// out-of-frustum lookups itself because clamping alone
+/// would darken edge texels — see `key_shadow_factor` in
+/// [`PBR_WGSL`]).
+#[derive(Debug)]
+struct ShadowMap {
+    // Held for its GPU lifetime alongside the view (mirrors
+    // `EnvMap::texture`); never read directly.
+    #[allow(dead_code)]
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+}
+
+/// Creates the [`ShadowMap`] on `device`: a
+/// [`SHADOW_MAP_SIZE`]² `Depth32Float` texture usable as both
+/// the depth attachment of the shadow pass and a depth
+/// texture binding of the colour pass.
+fn create_shadow_map(device: &wgpu::Device) -> ShadowMap {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("dabi pbr shadow map"),
+        size: wgpu::Extent3d {
+            width: SHADOW_MAP_SIZE,
+            height: SHADOW_MAP_SIZE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("dabi pbr shadow sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        compare: Some(wgpu::CompareFunction::LessEqual),
+        ..Default::default()
+    });
+    ShadowMap {
+        texture,
+        view,
+        sampler,
+    }
+}
 
 /// Encodes an `f32` as IEEE-754 binary16 bits (round-to-nearest-even
 /// for the mantissa; values beyond the finite binary16 range become
@@ -1630,15 +1928,22 @@ fn build_pbr_vertices(mesh: &MeshData) -> Result<Vec<PbrVertex>, RenderError> {
 /// clamped `(metallic, roughness)`, validated `exposure`
 /// (`params.w`), and the renderer's current `env_intensity`
 /// (`env_params.x`; validated by
-/// [`PbrRenderer::set_env_intensity`], so finite and `>= 0.0`).
+/// [`PbrRenderer::set_env_intensity`], so finite and `>= 0.0`),
+/// plus the renderer's cached `light_mvp` ([`light_view_proj`])
+/// and `shadow_params` (`x` = enabled `0.0`/`1.0`, `y` =
+/// intensity `0..=1`; both validated by the renderer setters).
 /// The use-texture flag is `1.0` only when the material carries a
 /// texture *and* the mesh has UVs (see [`PbrMaterial::texture`]).
+#[allow(clippy::too_many_arguments)]
 fn build_pbr_uniforms(
     draw: &PbrMeshDraw<'_>,
     metallic: f32,
     roughness: f32,
     exposure: f32,
     env_intensity: f32,
+    light_mvp: Mat4,
+    shadows_enabled: bool,
+    shadow_intensity: f32,
 ) -> PbrUniforms {
     let use_texture = if draw.material.texture.is_some() && draw.mesh.has_uvs() {
         1.0
@@ -1658,6 +1963,13 @@ fn build_pbr_uniforms(
         base_color_factor: draw.material.base_color_factor,
         params: [metallic, roughness, use_texture, exposure],
         env_params: [env_intensity, 0.0, 0.0, 0.0],
+        light_mvp: light_mvp.to_cols_array(),
+        shadow_params: [
+            if shadows_enabled { 1.0 } else { 0.0 },
+            shadow_intensity,
+            0.0,
+            0.0,
+        ],
     }
 }
 
@@ -2109,7 +2421,7 @@ pub(crate) fn build_sprite_pipeline_with_fallback(
     (fallback_pipeline, diagnostics, true)
 }
 
-/// The shared PBR pipeline plus its five-entry bind-group layout
+/// The shared PBR pipeline plus its seven-entry bind-group layout
 /// (mirrors [`SpritePipeline`]): built once by [`PbrRenderer`] and
 /// reused by every PBR draw (only the vertex/index/uniform buffers
 /// and bind group are per-draw in v1).
@@ -2118,9 +2430,9 @@ struct PbrPipeline {
     bind_group_layout: wgpu::BindGroupLayout,
 }
 
-/// The five `@group(0)` layout entries of the PBR pipeline, in
+/// The seven `@group(0)` layout entries of the PBR pipeline, in
 /// binding order (see [`create_pbr_pipeline_from`]).
-fn pbr_bind_group_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
+fn pbr_bind_group_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
     [
         wgpu::BindGroupLayoutEntry {
             binding: 0,
@@ -2164,6 +2476,22 @@ fn pbr_bind_group_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             count: None,
         },
+        wgpu::BindGroupLayoutEntry {
+            binding: 5,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 6,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+            count: None,
+        },
     ]
 }
 
@@ -2171,12 +2499,14 @@ fn pbr_bind_group_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
 /// fallback substitution (PBR counterpart of
 /// [`create_mesh_pipeline_from`]): same checked-compilation
 /// contract (shader compilation info + validation scope around
-/// module and pipeline creation), a five-entry bind-group layout
+/// module and pipeline creation), a seven-entry bind-group layout
 /// (`@binding(0)` uniforms vertex+fragment at
 /// [`PBR_UNIFORM_BUFFER_SIZE`] bytes, `@binding(1)` sampled float
 /// texture filterable, `@binding(2)` filtering sampler, `@binding(3)`
 /// the `Rgba16Float` environment texture filterable (core-filterable,
-/// see [`EnvMap`]), `@binding(4)` its filtering sampler; textures
+/// see [`EnvMap`]), `@binding(4)` its filtering sampler, `@binding(5)`
+/// the `Depth32Float` shadow texture (sample type `Depth`, see
+/// [`ShadowMap`]), `@binding(6)` its comparison sampler; textures
 /// and samplers fragment-only), and the 32-byte
 /// [`PBR_VERTEX_LAYOUT`].
 /// Blending is `REPLACE`, like the mesh pipelines (PBR v1 draws are
@@ -2278,6 +2608,121 @@ pub(crate) fn build_pbr_pipeline_with_fallback(
     diagnostics.errors.extend(fallback_diagnostics.errors);
     diagnostics.warnings.extend(fallback_diagnostics.warnings);
     (fallback_pipeline, diagnostics, true)
+}
+
+/// The depth-only shadow pipeline plus its one-entry
+/// bind-group layout: built once by [`PbrRenderer`] and reused
+/// by every shadow-pass draw (vertex/index/uniform buffers and
+/// the bind group are per-draw in v1, like the colour pass).
+struct ShadowPipeline {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+}
+
+/// Builds the depth-only shadow pipeline from `wgsl`, without
+/// fallback substitution (there is no colour output to make
+/// magenta): same checked-compilation contract as
+/// [`create_pbr_pipeline_from`] (compilation info + validation
+/// scope around module and pipeline creation), a one-entry
+/// layout (`@binding(0)` uniforms, vertex stage only, at
+/// [`SHADOW_UNIFORM_BUFFER_SIZE`] bytes), and the 32-byte
+/// [`PBR_VERTEX_LAYOUT`] (the shadow vertex shader declares
+/// the same three inputs as the colour shader).
+///
+/// Pipeline state, all documented choices for shadow-map v1:
+///
+/// * `fragment: None` — a depth-only pass; the rasterizer
+///   writes depth into the `Depth32Float` attachment only.
+/// * `cull_mode: Some(Face::Front)` — render back faces into
+///   the shadow map, the standard acne reduction: a closed
+///   mesh's stored depth is its far side as seen from the
+///   light, so its own front surface always compares lit.
+///   Limitation: an open single-sided sheet whose front face
+///   (`Ccw`) faces the light writes no depth and casts no
+///   shadow; closed/double geometry is unaffected.
+/// * depth bias `constant: 2, slope_scale: 1.0, clamp: 0.0`
+///   (`DepthBiasState`), on top of the fragment shader's
+///   `0.002` reference-depth bias and the `LessEqual`
+///   comparison sampler.
+/// * `depth_compare: Less` with depth writes enabled, no
+///   stencil (the format has no stencil aspect).
+pub(crate) fn create_shadow_pipeline_from(
+    device: &wgpu::Device,
+    wgsl: &str,
+) -> (ShadowPipeline, ShaderDiagnostics) {
+    let (shader, mut diagnostics) = compile_shader_checked(device, wgsl);
+
+    let entries = [wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::VERTEX,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: Some(SHADOW_UNIFORM_BUFFER_SIZE),
+        },
+        count: None,
+    }];
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("dabi shadow layout"),
+        entries: &entries,
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("dabi shadow layout"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+
+    let pipeline_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("dabi shadow pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(PBR_VERTEX_LAYOUT)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: Some(wgpu::Face::Front),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: 2,
+                slope_scale: 1.0,
+                clamp: 0.0,
+            },
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: None,
+        multiview_mask: None,
+        cache: None,
+    });
+    match poll_future_blocking(device, pipeline_scope.pop()) {
+        Some(Some(error)) => {
+            diagnostics
+                .errors
+                .push(format!("pipeline validation error: {error}"));
+        }
+        Some(None) => {}
+        None => diagnostics.errors.push(
+            "pipeline validation error scope could not be resolved on this backend".to_owned(),
+        ),
+    }
+
+    (
+        ShadowPipeline {
+            pipeline,
+            bind_group_layout,
+        },
+        diagnostics,
+    )
 }
 
 fn upload_buffer(
@@ -2445,14 +2890,16 @@ fn prepare_skinned_draw(
 }
 
 /// Uploads PBR vertex/index/uniform buffers and builds the
-/// five-binding bind group for one draw. `vertices` must already
+/// seven-binding bind group for one draw. `vertices` must already
 /// have passed [`validate_pbr_uvs`] (via `build_pbr_vertices`) and
 /// `uniforms` must come from `build_pbr_uniforms` on a validated
 /// draw; `texture` is the material's texture or the renderer's
 /// 1x1 white fallback (always bound, so the bind group is valid
-/// whether or not the shader samples this draw), and `env_map` is
+/// whether or not the shader samples this draw), `env_map` is
 /// the renderer's procedural gradient environment (always bound
-/// likewise; its contribution is scaled by `env_params.x`).
+/// likewise; its contribution is scaled by `env_params.x`), and
+/// `shadow_map` is the renderer's key-light shadow map (always
+/// bound likewise; sampled only when `shadow_params.x > 0`).
 #[allow(clippy::too_many_arguments)]
 fn prepare_pbr_draw(
     device: &wgpu::Device,
@@ -2463,6 +2910,7 @@ fn prepare_pbr_draw(
     uniforms: &PbrUniforms,
     texture: &SpriteTexture,
     env_map: &EnvMap,
+    shadow_map: &ShadowMap,
 ) -> Result<DrawData, RenderError> {
     let index_count = u32::try_from(indices.len())
         .map_err(|_| RenderError::InvalidMesh("index count exceeds u32 range"))?;
@@ -2515,7 +2963,81 @@ fn prepare_pbr_draw(
                 binding: 4,
                 resource: wgpu::BindingResource::Sampler(&env_map.sampler),
             },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&shadow_map.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(&shadow_map.sampler),
+            },
         ],
+    });
+    Ok(DrawData {
+        vertex_buffer,
+        index_buffer,
+        bind_group,
+        index_count,
+    })
+}
+
+/// Uploads shadow-pass vertex/index/uniform buffers and builds
+/// the one-binding shadow bind group for one draw. `vertices`
+/// must already have passed [`validate_pbr_uvs`] (via
+/// `build_pbr_vertices`); the uniform block is
+/// `{ view_proj: light_view_proj, model: draw.model }`. The
+/// vertex/index buffers are second uploads of the same mesh
+/// data the colour pass uploads (v1 per-draw allocation, like
+/// every other path here). Returns the shared [`DrawData`]
+/// shape (its `bind_group` is the shadow-layout group).
+#[allow(clippy::too_many_arguments)]
+fn prepare_shadow_draw(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bind_group_layout: &wgpu::BindGroupLayout,
+    vertices: &[PbrVertex],
+    indices: &[u32],
+    view_proj: Mat4,
+    model: Mat4,
+) -> Result<DrawData, RenderError> {
+    let index_count = u32::try_from(indices.len())
+        .map_err(|_| RenderError::InvalidMesh("index count exceeds u32 range"))?;
+    let vertex_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi shadow vertices",
+        bytemuck::cast_slice(vertices),
+        wgpu::BufferUsages::VERTEX,
+    );
+    let index_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi shadow indices",
+        bytemuck::cast_slice(indices),
+        wgpu::BufferUsages::INDEX,
+    );
+    let uniforms = ShadowUniforms {
+        view_proj: view_proj.to_cols_array(),
+        model: model.to_cols_array(),
+    };
+    let uniform_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi shadow uniforms",
+        bytemuck::bytes_of(&uniforms),
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("dabi shadow bind group"),
+        layout: bind_group_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &uniform_buffer,
+                offset: 0,
+                size: Some(SHADOW_UNIFORM_BUFFER_SIZE),
+            }),
+        }],
     });
     Ok(DrawData {
         vertex_buffer,
@@ -3962,7 +4484,10 @@ pub struct PbrMeshDraw<'a> {
 /// Metallic-roughness PBR renderer holding one PBR pipeline
 /// (non-skinned v1; see [`PBR_WGSL`] for the lighting model and
 /// its limitations: fixed lights, gradient-environment IBL v1
-/// from the owned procedural sky, no normal maps/shadows; ACES
+/// from the owned procedural sky, key-light-only shadows v1
+/// (fixed `±8` m frustum around the origin, no cascades, no
+/// normal maps; skinned draws are not part of this pipeline
+/// and stay on the unshadowed lambert path); ACES
 /// filmic tonemapping with per-material exposure applied).
 ///
 /// The `wgpu` device/queue handles are cloned at construction
@@ -3976,20 +4501,33 @@ pub struct PbrMeshDraw<'a> {
 /// whether or not the shader samples a texture for that draw,
 /// and the owned [`EnvMap`] gradient sky is bound on every draw
 /// (scaled by the renderer-global intensity, see
-/// [`Self::set_env_intensity`]).
+/// [`Self::set_env_intensity`]). The owned [`ShadowMap`] and
+/// depth-only shadow pipeline are likewise bound/recorded on
+/// every batch (see [`Self::set_shadows_enabled`]).
 pub struct PbrRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     format: wgpu::TextureFormat,
     pipeline: PbrPipeline,
+    shadow_pipeline: ShadowPipeline,
     used_fallback_shader: bool,
     shader_diagnostics: ShaderDiagnostics,
     white_texture: SpriteTexture,
     env_map: EnvMap,
+    shadow_map: ShadowMap,
+    /// Cached [`light_view_proj`]`(SHADOW_EXTENT)` for the
+    /// fixed rig (constant for the renderer's lifetime).
+    light_mvp: Mat4,
     /// Renderer-global IBL intensity in a `Cell` because draws
     /// take `&self` (single-threaded draw calls are documented on
     /// [`Self::set_env_intensity`]).
     env_intensity: std::cell::Cell<f32>,
+    /// Renderer-global shadow enable in a `Cell` (same reason
+    /// as `env_intensity`); default `true`.
+    shadows_enabled: std::cell::Cell<bool>,
+    /// Renderer-global shadow intensity in a `Cell` (same
+    /// reason); default `1.0`, clamped to `0..=1` at set time.
+    shadow_intensity: std::cell::Cell<f32>,
 }
 
 impl PbrRenderer {
@@ -4010,9 +4548,13 @@ impl PbrRenderer {
     /// magenta [`PBR_FALLBACK_WGSL`] pipeline would be used and
     /// observable via [`Self::fallback_active`] /
     /// [`Self::diagnostics`]. Also creates the owned 1x1 white
-    /// fallback texture bound for texture-less draws and the
+    /// fallback texture bound for texture-less draws, the
     /// owned procedural gradient [`EnvMap`] sky (with the default
-    /// IBL intensity `1.0`, see [`Self::set_env_intensity`]).
+    /// IBL intensity `1.0`, see [`Self::set_env_intensity`]), and
+    /// the owned [`ShadowMap`] + depth-only shadow pipeline
+    /// (shadows default on at intensity `1.0`, see
+    /// [`Self::set_shadows_enabled`]; shadow-shader diagnostics
+    /// are merged into [`Self::diagnostics`]).
     ///
     /// # Panics
     ///
@@ -4027,24 +4569,36 @@ impl PbrRenderer {
     ) -> Self {
         let device = device.clone();
         let queue = queue.clone();
-        let (pipeline, shader_diagnostics, used_fallback_shader) =
+        let (pipeline, mut shader_diagnostics, used_fallback_shader) =
             build_pbr_pipeline_with_fallback(&device, format, PBR_WGSL);
+        let (shadow_pipeline, shadow_diagnostics) =
+            create_shadow_pipeline_from(&device, SHADOW_WGSL);
+        shader_diagnostics.errors.extend(shadow_diagnostics.errors);
+        shader_diagnostics
+            .warnings
+            .extend(shadow_diagnostics.warnings);
         // Constant 1x1 white inputs: `from_rgba8` cannot reject
         // these (non-zero dims, exact RGBA length), so this expect
         // is unreachable barring a bug in that validation itself.
         let white_texture = SpriteTexture::from_rgba8(&device, &queue, 1, 1, &[255, 255, 255, 255])
             .expect("constant 1x1 white texture inputs are valid");
         let env_map = create_env_map(&device, &queue);
+        let shadow_map = create_shadow_map(&device);
         Self {
             device,
             queue,
             format,
             pipeline,
+            shadow_pipeline,
             used_fallback_shader,
             shader_diagnostics,
             white_texture,
             env_map,
+            shadow_map,
+            light_mvp: light_view_proj(SHADOW_EXTENT),
             env_intensity: std::cell::Cell::new(1.0),
+            shadows_enabled: std::cell::Cell::new(true),
+            shadow_intensity: std::cell::Cell::new(1.0),
         }
     }
 
@@ -4075,6 +4629,46 @@ impl PbrRenderer {
     #[must_use]
     pub fn env_intensity(&self) -> f32 {
         self.env_intensity.get()
+    }
+
+    /// Enables or disables key-light shadow mapping for every
+    /// draw (`shadow_params.x`). Enabled (the default) records
+    /// the depth-only shadow pass before each colour pass and
+    /// PCF-shadows the key light; disabled skips the shadow
+    /// pass entirely and reproduces the pre-shadow look
+    /// exactly. Takes `&mut self` for the same reason as
+    /// [`Self::set_env_intensity`].
+    pub fn set_shadows_enabled(&mut self, enabled: bool) {
+        self.shadows_enabled.set(enabled);
+    }
+
+    /// Whether key-light shadows are enabled (see
+    /// [`Self::set_shadows_enabled`]; default `true`).
+    #[must_use]
+    pub fn shadows_enabled(&self) -> bool {
+        self.shadows_enabled.get()
+    }
+
+    /// Sets the renderer-global shadow intensity
+    /// (`shadow_params.y`; `1.0` full shadow, `0.0` no shadow
+    /// effect, in between blends the key light between its
+    /// shadowed and lit values). This is a renderer-global v1
+    /// control, not per-material. Finite values are clamped
+    /// to `0..=1`; a non-finite value is **ignored** and the
+    /// previous intensity is kept (see
+    /// [`Self::shadow_intensity`]). Takes `&mut self` for the
+    /// same reason as [`Self::set_env_intensity`].
+    pub fn set_shadow_intensity(&mut self, value: f32) {
+        if value.is_finite() {
+            self.shadow_intensity.set(value.clamp(0.0, 1.0));
+        }
+    }
+
+    /// The current renderer-global shadow intensity (see
+    /// [`Self::set_shadow_intensity`]; always in `0..=1`).
+    #[must_use]
+    pub fn shadow_intensity(&self) -> f32 {
+        self.shadow_intensity.get()
     }
 
     /// `true` when this renderer's pipeline is the magenta
@@ -4126,8 +4720,16 @@ impl PbrRenderer {
         // clamped factors for upload and cannot fail in practice;
         // its error is still propagated rather than unwrapped.
         let (metallic, roughness, exposure) = validate_pbr_material(draw.material)?;
-        let uniforms =
-            build_pbr_uniforms(draw, metallic, roughness, exposure, self.env_intensity());
+        let uniforms = build_pbr_uniforms(
+            draw,
+            metallic,
+            roughness,
+            exposure,
+            self.env_intensity(),
+            self.light_mvp,
+            self.shadows_enabled(),
+            self.shadow_intensity(),
+        );
         let texture = draw.material.texture.unwrap_or(&self.white_texture);
         prepare_pbr_draw(
             &self.device,
@@ -4138,14 +4740,70 @@ impl PbrRenderer {
             &uniforms,
             texture,
             &self.env_map,
+            &self.shadow_map,
         )
     }
 
+    /// Records the depth-only shadow pass for an
+    /// already-validated batch into `encoder`: clears the
+    /// owned shadow map to depth `1.0` (fully lit), then draws
+    /// every non-empty draw with the shadow pipeline (per-draw
+    /// `{light_mvp, model}` uniforms). PBR draws are unskinned
+    /// by construction (`PbrMeshDraw` has no skin field), so
+    /// the depth pass needs no skinning; skinned meshes stay
+    /// on the lambert path and never enter either PBR pass.
+    fn record_shadow_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        draws: &[PbrMeshDraw<'_>],
+    ) -> Result<(), RenderError> {
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dabi pbr shadow pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_map.view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            for draw in draws {
+                if draw.mesh.positions.is_empty() || draw.mesh.indices.is_empty() {
+                    continue;
+                }
+                let vertices = build_pbr_vertices(draw.mesh)?;
+                let data = prepare_shadow_draw(
+                    &self.device,
+                    &self.queue,
+                    &self.shadow_pipeline.bind_group_layout,
+                    &vertices,
+                    &draw.mesh.indices,
+                    self.light_mvp,
+                    draw.model,
+                )?;
+                pass.set_pipeline(&self.shadow_pipeline.pipeline);
+                pass.set_bind_group(0, &data.bind_group, &[]);
+                pass.set_vertex_buffer(0, data.vertex_buffer.slice(..));
+                pass.set_index_buffer(data.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..data.index_count, 0, 0..1);
+            }
+        }
+        Ok(())
+    }
+
     /// Records a batch of [`PbrMeshDraw`]s into the caller-supplied
-    /// `encoder` for the target `view` in **one** render pass (does
-    /// not submit).
+    /// `encoder` for the target `view` (does not submit): when
+    /// shadows are enabled, the depth-only shadow pass
+    /// (`record_shadow_pass`) is recorded first, then
+    /// the colour pass below.
     ///
-    /// The single pass begins with `LoadOp::Clear(CLEAR_COLOR)` /
+    /// The single colour pass begins with `LoadOp::Clear(CLEAR_COLOR)` /
     /// `StoreOp::Store`; each draw then uploads its
     /// vertex/index/uniform buffers + bind group and draws indexed,
     /// in slice order (no depth buffer, so later draws win where
@@ -4171,6 +4829,13 @@ impl PbrRenderer {
     ) -> Result<(), RenderError> {
         for draw in draws {
             validate_pbr_draw(draw)?;
+        }
+        if self.shadows_enabled()
+            && draws
+                .iter()
+                .any(|draw| !draw.mesh.positions.is_empty() && !draw.mesh.indices.is_empty())
+        {
+            self.record_shadow_pass(encoder, draws)?;
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5655,6 +6320,16 @@ mod tests {
                 "{wgsl}"
             );
             assert!(wgsl.contains("env_params: vec4<f32>"), "{wgsl}");
+            assert!(wgsl.contains("light_mvp: mat4x4<f32>"), "{wgsl}");
+            assert!(wgsl.contains("shadow_params: vec4<f32>"), "{wgsl}");
+            assert!(
+                wgsl.contains("@group(0) @binding(5) var shadow_tex: texture_depth_2d;"),
+                "{wgsl}"
+            );
+            assert!(
+                wgsl.contains("@group(0) @binding(6) var shadow_samp: sampler_comparison;"),
+                "{wgsl}"
+            );
             assert!(wgsl.contains("@location(0) position: vec3<f32>"), "{wgsl}");
             assert!(wgsl.contains("@location(1) normal: vec3<f32>"), "{wgsl}");
             assert!(wgsl.contains("@location(2) uv: vec2<f32>"), "{wgsl}");
@@ -5677,6 +6352,9 @@ mod tests {
             "2.43 * x + 0.59",
             "uniforms.params.w",
             "aces_filmic(lo * exposure)",
+            "textureSampleCompare(shadow_tex, shadow_samp, shadow_uv + offset, biased_depth)",
+            "uniforms.shadow_params.x * uniforms.shadow_params.y",
+            "@location(3) light_pos: vec4<f32>",
         ] {
             assert!(PBR_WGSL.contains(needle), "PBR WGSL must contain {needle}");
         }
@@ -5686,11 +6364,13 @@ mod tests {
         assert!(PBR_FALLBACK_WGSL.contains("vec4<f32>(1.0, 0.0, 1.0, 1.0)"));
         assert!(PBR_FALLBACK_WGSL.contains("sampled.r * 0.0"));
         assert!(PBR_FALLBACK_WGSL.contains("env_sampled.r * 0.0"));
+        assert!(PBR_FALLBACK_WGSL.contains("shadow_sampled * 0.0"));
         assert!(!PBR_FALLBACK_WGSL.contains("aces_filmic"));
         // Byte layouts the pipeline declares (also compile-time
         // asserted at the definitions).
         assert_eq!(core::mem::size_of::<PbrVertex>(), 32);
-        assert_eq!(core::mem::size_of::<PbrUniforms>(), 256);
+        assert_eq!(core::mem::size_of::<PbrUniforms>(), 336);
+        assert_eq!(core::mem::size_of::<ShadowUniforms>(), 128);
     }
 
     #[test]
@@ -5980,16 +6660,23 @@ mod tests {
         let white_texture =
             SpriteTexture::from_rgba8(gpu.device(), gpu.queue(), 1, 1, &[255, 255, 255, 255])
                 .expect("white fallback texture");
+        let (shadow_pipeline, _shadow_diagnostics) =
+            create_shadow_pipeline_from(gpu.device(), SHADOW_WGSL);
         let renderer = PbrRenderer {
             device: gpu.device().clone(),
             queue: gpu.queue().clone(),
             format: TARGET_FORMAT,
             pipeline,
+            shadow_pipeline,
             used_fallback_shader: used_fallback,
             shader_diagnostics: diagnostics,
             white_texture,
             env_map: create_env_map(gpu.device(), gpu.queue()),
+            shadow_map: create_shadow_map(gpu.device()),
+            light_mvp: light_view_proj(SHADOW_EXTENT),
             env_intensity: std::cell::Cell::new(1.0),
+            shadows_enabled: std::cell::Cell::new(true),
+            shadow_intensity: std::cell::Cell::new(1.0),
         };
         assert!(renderer.fallback_active() && renderer.shader_fallback_active());
         assert!(renderer.diagnostics().has_errors());
@@ -6032,6 +6719,96 @@ mod tests {
             renderer.diagnostics()
         );
         assert_eq!(renderer.target_format(), TARGET_FORMAT);
+    }
+
+    #[test]
+    fn light_rig_consts_match_wgsl_and_light_view_proj_maps_origin() {
+        use dabi_math::Vec3;
+        // CPU consts and WGSL literals are the same documented rig.
+        assert_eq!(KEY_LIGHT_DIR, [-0.45, -1.0, -0.35]);
+        assert_eq!(FILL_LIGHT_DIR, [0.6, -0.4, 0.5]);
+        assert_eq!(KEY_LIGHT_RADIANCE, [3.0, 3.0, 3.0]);
+        assert_eq!(FILL_LIGHT_RADIANCE, [0.4 * 0.8, 0.45 * 0.8, 0.55 * 0.8]);
+        assert!(PBR_WGSL.contains("vec3<f32>(-0.45, -1.0, -0.35)"));
+        assert!(PBR_WGSL.contains("vec3<f32>(0.6, -0.4, 0.5)"));
+        assert!(PBR_WGSL.contains("vec3<f32>(1.0, 1.0, 1.0) * 3.0"));
+        assert!(PBR_WGSL.contains("vec3<f32>(0.4, 0.45, 0.55) * 0.8"));
+        // Normalized travel direction: unit length, parallel to
+        // the raw constant (cross product ~ 0).
+        let normalized = Vec3::from_array(key_light_dir_normalized());
+        assert!((normalized.length() - 1.0).abs() < 1e-6);
+        let raw = Vec3::from_array(KEY_LIGHT_DIR);
+        assert!(normalized.cross(raw).length() < 1e-6);
+        assert!(normalized.y < 0.0 && normalized.x < 0.0 && normalized.z < 0.0);
+
+        // Origin sits at the frustum centre (distance 20 of
+        // near 1 / far 40 -> remapped depth 0.5 * (1 - 1/39)).
+        let view_proj = light_view_proj(SHADOW_EXTENT);
+        let to_ndc = |point: Vec3| {
+            let clip = view_proj * point.extend(1.0);
+            (clip.truncate() / clip.w, clip.w)
+        };
+        let (origin_ndc, origin_w) = to_ndc(Vec3::ZERO);
+        assert!((origin_w - 1.0).abs() < 1e-6, "ortho w must be 1");
+        assert!(origin_ndc.x.abs() < 1e-4 && origin_ndc.y.abs() < 1e-4);
+        assert!(
+            (origin_ndc.z - 0.487_179_5).abs() < 1e-4,
+            "origin depth must be ~0.487 (20m of 1..40 remapped), got {}",
+            origin_ndc.z
+        );
+        // Toward the light is nearer (smaller depth); downstream
+        // along the travel direction to distance 40 lands on the
+        // far plane (depth ~1, still in [0, 1] after the remap).
+        let toward_light = to_ndc(-normalized * 5.0).0;
+        assert!(toward_light.z < origin_ndc.z && toward_light.z >= 0.0);
+        let farthest = to_ndc(normalized * 20.0).0;
+        assert!(
+            (farthest.z - 1.0).abs() < 1e-3,
+            "point 20m downstream must sit at the far plane, got {}",
+            farthest.z
+        );
+        // Invalid extents fall back to SHADOW_EXTENT exactly.
+        assert_eq!(light_view_proj(0.0), light_view_proj(SHADOW_EXTENT));
+        assert_eq!(light_view_proj(f32::NAN), light_view_proj(SHADOW_EXTENT));
+        assert_eq!(light_view_proj(-1.0), light_view_proj(SHADOW_EXTENT));
+    }
+
+    #[test]
+    fn shadow_good_wgsl_builds_without_errors_and_toggles_clamp() {
+        let Some(gpu) = request_test_gpu() else {
+            return;
+        };
+        let (_pipeline, diagnostics) = create_shadow_pipeline_from(gpu.device(), SHADOW_WGSL);
+        eprintln!("good shadow WGSL diagnostics: {diagnostics:?}");
+        assert!(
+            !diagnostics.has_errors(),
+            "valid shadow WGSL reported errors: {:?}",
+            diagnostics.errors
+        );
+        assert!(SHADOW_WGSL.contains("@builtin(position) vec4<f32>"));
+
+        let mut renderer = PbrRenderer::new(gpu.device(), gpu.queue());
+        assert!(renderer.shadows_enabled(), "shadows must default on");
+        assert_eq!(renderer.shadow_intensity(), 1.0);
+        renderer.set_shadows_enabled(false);
+        assert!(!renderer.shadows_enabled());
+        renderer.set_shadows_enabled(true);
+        assert!(renderer.shadows_enabled());
+        // Finite intensities clamp into 0..=1; non-finite ignored.
+        renderer.set_shadow_intensity(2.0);
+        assert_eq!(renderer.shadow_intensity(), 1.0);
+        renderer.set_shadow_intensity(-0.5);
+        assert_eq!(renderer.shadow_intensity(), 0.0);
+        renderer.set_shadow_intensity(0.5);
+        assert_eq!(renderer.shadow_intensity(), 0.5);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            renderer.set_shadow_intensity(bad);
+            assert_eq!(
+                renderer.shadow_intensity(),
+                0.5,
+                "non-finite shadow intensity must be ignored"
+            );
+        }
     }
 
     #[test]

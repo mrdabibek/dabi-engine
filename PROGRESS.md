@@ -227,7 +227,10 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | Gizmo placement fix (fit-only MVP) | VERIFIED (headless) | regression test: translated-node origin projects centre (400,300) vs old double-transform (2512,300) |
 | `dabi_net` first slice (UDP transport + PacketSim + reliable lane) | VERIFIED (scoped) | 31 tests; virtual-time E2E 50/50 in-order under 2% loss; contiguous-ack bug found+fixed during slice |
 
-Workspace gate: 1077 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| Arena replication sim (snapshot codec + 8-client headless) | VERIFIED (headless) | lead re-run identical: max_divergence 0.009953m, snapshots 94–100/100, bit-deterministic |
+| Directional shadow map (PBR key light, PCF) | VERIFIED (scoped) | shadow pixel [115,118,123] vs lit [230,230,230] measured; existing PBR pixels unchanged (bias+front-cull) |
+
+Workspace gate: 1095 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests then,
 golden byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED,
@@ -236,7 +239,7 @@ ADR-0003 amended. API deltas fixed: `TextureFormat::is_srgb` (was
 
 ## Next action
 
-Snapshot replication codec + `arena_mp` headless 8-client authoritative sim
-(Phase 8 gate rehearsal) and directional shadow mapping in PBR — parallel.
-GPU ASTC upload remains blocked (no ARM device; emulator translation only).
-Windowed runtime still needs user-desktop confirmation.
+Prefab system v1 (canonical prefabs + editor instantiate/override basics)
+and physics joints in `dabi_physics` (fixed/spherical, pendulum measured) —
+parallel. GPU ASTC upload remains blocked (no ARM device; emulator
+translation only). Windowed runtime still needs user-desktop confirmation.
