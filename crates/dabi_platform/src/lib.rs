@@ -6,15 +6,18 @@
 //! higher tiers; callers (e.g. samples) wire it in through the draw
 //! callback. This Tier-1 crate does not depend on `dabi_render`.
 //!
-//! APIs were verified against the pinned sources of `wgpu` 31.0.1 and
-//! `winit` 0.30.13 in the local cargo registry (see the crate report):
+//! APIs were verified against the pinned sources of `wgpu` 30.0.2 and
+//! `winit` 0.30.13 in the local cargo registry (workspace rolled back
+//! 31.0.1 → 30.0.2 on 2026-12-11 for egui compatibility, ADR-0008; on
+//! wgpu 30 the sRGB test is `TextureFormat::is_srgb()` instead of 31's
+//! `has_srgb_suffix()`):
 //! `InstanceDescriptor::new_without_display_handle()`,
 //! `Instance::enumerate_adapters` / `request_adapter` returning futures,
 //! `Adapter::request_device` returning a future of `(Device, Queue)`,
-//! `TextureFormat::has_srgb_suffix()`, `Queue::present`, and
+//! `Queue::present`, and
 //! `ApplicationHandler` with `ActiveEventLoop::create_window`.
 //!
-//! `wgpu` 31 `CurrentSurfaceTexture` has no `OutOfMemory` variant
+//! `CurrentSurfaceTexture` has no `OutOfMemory` variant
 //! (checked in `wgpu/src/api/surface_texture.rs`). Out-of-memory or
 //! validation failures while acquiring a surface frame surface as
 //! `CurrentSurfaceTexture::Validation` (or a lost device), which this
@@ -211,10 +214,7 @@ pub async fn request_headless_device() -> Result<GpuDevice, PlatformError> {
 }
 
 fn pick_srgb_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
-    formats
-        .iter()
-        .copied()
-        .find(wgpu::TextureFormat::has_srgb_suffix)
+    formats.iter().copied().find(wgpu::TextureFormat::is_srgb)
 }
 
 fn pick_present_mode(modes: &[wgpu::PresentMode]) -> Option<wgpu::PresentMode> {

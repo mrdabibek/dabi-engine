@@ -1030,7 +1030,6 @@ impl OffscreenRenderer {
             format: TARGET_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         });
         let view = output.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1436,7 +1435,6 @@ mod tests {
             format: TARGET_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         });
         let view = output.create_view(&wgpu::TextureViewDescriptor::default());
         let bytes_per_row = aligned_bytes_per_row(64).expect("aligned row size fits");

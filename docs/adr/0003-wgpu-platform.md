@@ -1,6 +1,9 @@
 # ADR 0003 — wgpu/winit platform stack for Phase 1
 
-Status: Accepted for Phase 1 (2026-12-11), pending first-slice runtime probe.
+Status: Accepted for Phase 1 (2026-12-11). Amended 2026-12-11: runtime probe
+VERIFIED on RTX 3070/Vulkan (adapter + device + renders); workspace wgpu pin
+rolled back 31.0.1 → 30.0.2 for egui compatibility (ADR-0008) and re-verified
+(382 tests, golden byte-identical). winit 0.30.13 unchanged.
 Scope/gates: spec §4 (default stack), §7 (capability tiers), §11 (target matrix), §13 Phase 1.
 Probe plan: `docs/research/wgpu-capability-probe-plan.md`.
 

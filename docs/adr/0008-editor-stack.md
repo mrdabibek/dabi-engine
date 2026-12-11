@@ -1,8 +1,9 @@
 # ADR 0008 — Editor stack: egui manually integrated into the single-wgpu host (pin resolution required)
 
-Status: **PROPOSED** (2026-12-11). Research + compile probes only; no
-workspace code or dependency changes in this decision. Implementation is a
-separate Phase-3 slice (scoped below).
+Status: **ACCEPTED** (2026-12-11, lead decision). Pin resolution executed same
+day: workspace wgpu rolled back 31.0.1 → 30.0.2 and fully re-verified (382
+tests pass; golden baseline byte-identical under wgpu 30 on RTX 3070/Vulkan —
+no baseline regeneration). Editor implementation is the next Phase-3 slice.
 Scope/gates: spec §4 line 127 (egui + docking + multi-window/viewport + GPU
 integration; exported gameplay must not tie to editor deps), §9 Dabi Studio
 (usability gate: real working editor, screenshot/video only from a run),

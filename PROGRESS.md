@@ -106,8 +106,15 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 
 Workspace gate: 382 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
+DONE: wgpu rollback 31.0.1 → 30.0.2 executed + re-verified (382 tests, golden
+byte-identical, renders identical 52549 px); ADR-0008 ACCEPTED, ADR-0003 amended.
+API deltas fixed: `TextureFormat::is_srgb` (was `has_srgb_suffix`),
+`TextureDescriptor` field removed.
+
 ## Next action
 
-Execute ADR-0008: roll workspace wgpu 31.0.1 → 30.0.2, re-verify platform/render
-incl. golden pixels (explain any diff before touching baselines), accept ADR;
-then Phase 3 first editor slice (egui shell in `run_windowed` host).
+Phase 3 first editor slice: new Tier-6 `dabi_editor` crate — egui-wgpu 0.38 +
+egui-winit manually integrated into `run_windowed` host (single wgpu 30 device),
+real state-wired first window (adapter report + clear-color sliders driving the
+real clear pass). Runtime GUI proof needs user-desktop launch (compile/headless
+verification only in-agent).
