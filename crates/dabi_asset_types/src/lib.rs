@@ -343,16 +343,17 @@ pub struct AnimClip {
     pub samplers: Vec<AnimSampler>,
 }
 
-/// A canonical skin (ADR-0005 representation sketch; skinning execution is
-/// deferred — matrix layout/order must be pinned by the skin slice with a
-/// nontrivial-transform fixture before importers fill these).
+/// A canonical skin (ADR-0005 representation; skinning execution is
+/// deferred — inverse bind matrices are stored in glTF MAT4 accessor
+/// order, column-major, verbatim).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct SkinData {
     /// Skin name (empty when the source provides none).
     pub name: String,
     /// Joint node indices, in joint order.
     pub joints: Vec<usize>,
-    /// Inverse bind matrices per joint (layout TBD by the skin slice).
+    /// Inverse bind matrices per joint, parallel to `joints`, in glTF
+    /// MAT4 accessor order (column-major, stored verbatim by importers).
     pub inverse_bind_matrices: Vec<[f32; 16]>,
     /// Common-root node index, if known.
     pub skeleton: Option<usize>,

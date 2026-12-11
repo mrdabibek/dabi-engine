@@ -423,16 +423,12 @@ fn invalid_json_is_rejected() {
 }
 
 #[test]
-fn missing_indices_is_rejected() {
-    // Documented Phase 1 limitation: non-indexed primitives are unsupported.
+fn missing_indices_get_sequential_indices() {
+    // Non-indexed primitives (e.g. Khronos Fox) synthesize 0..count indices.
     let json = triangle_json(5123, 6, false).replace(",\"indices\":2", "");
     let glb = assemble(&json, Some(&triangle_bin_u16()));
-    assert!(matches!(
-        import_glb(&glb),
-        Err(ImportError::InvalidAccessor(
-            "missing indices for triangle primitive"
-        ))
-    ));
+    let outcome = import_glb(&glb).expect("non-indexed triangle must import");
+    assert_eq!(outcome.scene.meshes[0].indices, vec![0, 1, 2]);
 }
 
 #[test]
@@ -1481,6 +1477,479 @@ fn unreferenced_sampler_is_stored_with_inferred_output_type() {
     );
     assert!(
         outcome.report.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 skin slice (ADR-0005) fixtures.
+//
+// Segmented builder: accessors 0/1/2 are the shared triangle
+// positions/normals/indices; accessor 3 is JOINTS_0, 4 is WEIGHTS_0 and
+// 5 is the MAT4 inverse-bind accessor. `skins_json`/`attributes_json`/
+// `nodes_json` are complete JSON values supplied by each test.
+// ---------------------------------------------------------------------------
+
+const IBM_A: [f32; 16] = [
+    1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
+];
+const IBM_B: [f32; 16] = [
+    32.0, 31.0, 30.0, 29.0, 28.0, 27.0, 26.0, 25.0, 24.0, 23.0, 22.0, 21.0, 20.0, 19.0, 18.0, 17.0,
+];
+const IDENTITY_MAT4: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+const SKIN_NODES_JSON: &str =
+    r#"[{"name":"Root","children":[1]},{"name":"Joint1"},{"name":"MeshNode","mesh":0,"skin":0}]"#;
+const SKIN_ATTRIBUTES_JSON: &str = r#"{"POSITION":0,"NORMAL":1,"JOINTS_0":3,"WEIGHTS_0":4}"#;
+const SKIN_JSON: &str = r#"[{"name":"Skin","joints":[0,1],"inverseBindMatrices":5,"skeleton":0}]"#;
+
+fn ibm_values() -> Vec<f32> {
+    let mut values = IBM_A.to_vec();
+    values.extend_from_slice(&IBM_B);
+    values
+}
+
+fn joints_u8_bytes() -> Vec<u8> {
+    [0_u8, 1, 0, 0].repeat(3)
+}
+
+fn weights_f32_bytes() -> Vec<u8> {
+    f32le(&[0.7, 0.3, 0.0, 0.0, 0.7, 0.3, 0.0, 0.0, 0.7, 0.3, 0.0, 0.0])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn skinned_triangle_glb(
+    joints: (&[u8], u32, usize),
+    weights: (&[u8], u32, usize),
+    ibm_values: &[f32],
+    ibm_count: usize,
+    skins_json: &str,
+    attributes_json: &str,
+    nodes_json: &str,
+) -> Vec<u8> {
+    let pos = f32le(&flatten(&POSITIONS));
+    let nor = f32le(&flatten(&NORMALS));
+    let idx = u16le(&[0, 1, 2]);
+    let ibm_bytes = f32le(ibm_values);
+    let (bin, views) = segment_views(&[&pos, &nor, &idx, joints.0, weights.0, &ibm_bytes]);
+    let accessors = [
+        accessor_json(0, 5126, 3, "VEC3"),
+        accessor_json(1, 5126, 3, "VEC3"),
+        accessor_json(2, 5123, 3, "SCALAR"),
+        accessor_json(3, joints.1, joints.2, "VEC4"),
+        accessor_json(4, weights.1, weights.2, "VEC4"),
+        accessor_json(5, 5126, ibm_count, "MAT4"),
+    ];
+    let meshes = format!(
+        r#"[{{"name":"Tri","primitives":[{}]}}]"#,
+        primitive_json(attributes_json, 2, 0)
+    );
+    let json = format!(
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}] ,"bufferViews":[{}],"accessors":[{}],"meshes":{meshes},"materials":{materials},"skins":{skins_json},"nodes":{nodes_json}}}"#,
+        bin.len(),
+        views.join(","),
+        accessors.join(","),
+        materials = one_material_json("Mat", ""),
+    );
+    assemble(&json, Some(&bin))
+}
+
+#[test]
+fn skinned_triangle_imports_skin_and_joint_attributes() {
+    // (a) u8 JOINTS_0 + f32 WEIGHTS_0, two distinct IBMs stored verbatim
+    // in glTF MAT4 accessor order (column-major, no transposition).
+    let glb = skinned_triangle_glb(
+        (&joints_u8_bytes(), 5121, 3),
+        (&weights_f32_bytes(), 5126, 3),
+        &ibm_values(),
+        2,
+        SKIN_JSON,
+        SKIN_ATTRIBUTES_JSON,
+        SKIN_NODES_JSON,
+    );
+    let outcome = import_glb(&glb).expect("skinned triangle GLB must import");
+    let scene = &outcome.scene;
+    assert_eq!(scene.skins.len(), 1);
+    assert_eq!(scene.skin_count(), 1);
+    let skin = &scene.skins[0];
+    assert_eq!(skin.name, "Skin");
+    assert_eq!(skin.joints, vec![0, 1]);
+    assert_eq!(skin.skeleton, Some(0));
+    // Full 16-float equality with the input order pins verbatim storage.
+    assert_eq!(skin.inverse_bind_matrices, vec![IBM_A, IBM_B]);
+    assert_eq!(skin.inverse_bind_matrices[0][1], 2.0);
+    let mesh = &scene.meshes[0];
+    assert_eq!(mesh.joint_indices, vec![[0, 1, 0, 0]; 3]);
+    assert_eq!(mesh.joint_weights, vec![[0.7, 0.3, 0.0, 0.0]; 3]);
+    assert!(mesh.has_skinning());
+    assert!(
+        outcome.report.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn ushort_joints_variant_imports() {
+    // (b) JOINTS_0 as u16 VEC4 widens to the same [u16; 4] indices.
+    let joints = u16le(&[0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0]);
+    let glb = skinned_triangle_glb(
+        (&joints, 5123, 3),
+        (&weights_f32_bytes(), 5126, 3),
+        &ibm_values(),
+        2,
+        SKIN_JSON,
+        SKIN_ATTRIBUTES_JSON,
+        SKIN_NODES_JSON,
+    );
+    let outcome = import_glb(&glb).expect("u16 JOINTS_0 GLB must import");
+    assert_eq!(outcome.scene.meshes[0].joint_indices, vec![[0, 1, 0, 0]; 3]);
+    assert!(outcome.scene.meshes[0].has_skinning());
+}
+
+#[test]
+fn normalized_weights_convert_by_component_max() {
+    // (c) u8 WEIGHTS_0: 255 -> 1.0, 128 -> 128/255 (~0.502).
+    let weights_u8 = vec![255_u8, 0, 0, 0, 128, 127, 0, 0, 0, 255, 0, 0];
+    let glb = skinned_triangle_glb(
+        (&joints_u8_bytes(), 5121, 3),
+        (&weights_u8, 5121, 3),
+        &ibm_values(),
+        2,
+        SKIN_JSON,
+        SKIN_ATTRIBUTES_JSON,
+        SKIN_NODES_JSON,
+    );
+    let outcome = import_glb(&glb).expect("u8 WEIGHTS_0 GLB must import");
+    assert_eq!(
+        outcome.scene.meshes[0].joint_weights,
+        vec![
+            [1.0, 0.0, 0.0, 0.0],
+            [128.0 / 255.0, 127.0 / 255.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+        ]
+    );
+    assert!(
+        outcome.report.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+
+    // u16 WEIGHTS_0 divides by 65535 the same way.
+    let weights_u16 = u16le(&[65535, 0, 0, 0, 32768, 32767, 0, 0, 0, 65535, 0, 0]);
+    let glb = skinned_triangle_glb(
+        (&joints_u8_bytes(), 5121, 3),
+        (&weights_u16, 5123, 3),
+        &ibm_values(),
+        2,
+        SKIN_JSON,
+        SKIN_ATTRIBUTES_JSON,
+        SKIN_NODES_JSON,
+    );
+    let outcome = import_glb(&glb).expect("u16 WEIGHTS_0 GLB must import");
+    assert_eq!(
+        outcome.scene.meshes[0].joint_weights[1],
+        [32768.0 / 65535.0, 32767.0 / 65535.0, 0.0, 0.0]
+    );
+}
+
+#[test]
+fn joints_without_weights_is_rejected() {
+    // (d) JOINTS_0 without WEIGHTS_0 (and vice versa) is a hard error.
+    let glb = skinned_triangle_glb(
+        (&joints_u8_bytes(), 5121, 3),
+        (&weights_f32_bytes(), 5126, 3),
+        &ibm_values(),
+        2,
+        SKIN_JSON,
+        r#"{"POSITION":0,"NORMAL":1,"JOINTS_0":3}"#,
+        SKIN_NODES_JSON,
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "JOINTS_0 and WEIGHTS_0 must both be present or both absent"
+        ))
+    ));
+
+    let glb = skinned_triangle_glb(
+        (&joints_u8_bytes(), 5121, 3),
+        (&weights_f32_bytes(), 5126, 3),
+        &ibm_values(),
+        2,
+        SKIN_JSON,
+        r#"{"POSITION":0,"NORMAL":1,"WEIGHTS_0":4}"#,
+        SKIN_NODES_JSON,
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "JOINTS_0 and WEIGHTS_0 must both be present or both absent"
+        ))
+    ));
+}
+
+#[test]
+fn joint_index_out_of_range_for_skin_is_rejected() {
+    // (e) Joint index 2 against a 2-joint skin, on a node carrying both
+    // mesh and skin 0.
+    let joints = [0_u8, 2, 0, 0].repeat(3);
+    let glb = skinned_triangle_glb(
+        (&joints, 5121, 3),
+        (&weights_f32_bytes(), 5126, 3),
+        &ibm_values(),
+        2,
+        SKIN_JSON,
+        SKIN_ATTRIBUTES_JSON,
+        SKIN_NODES_JSON,
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "joint index out of range for skin"
+        ))
+    ));
+}
+
+#[test]
+fn inverse_bind_matrix_count_mismatch_is_rejected() {
+    // (f) One IBM for two joints.
+    let glb = skinned_triangle_glb(
+        (&joints_u8_bytes(), 5121, 3),
+        (&weights_f32_bytes(), 5126, 3),
+        &IBM_A,
+        1,
+        SKIN_JSON,
+        SKIN_ATTRIBUTES_JSON,
+        SKIN_NODES_JSON,
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "skin inverse bind matrices count does not match joints count"
+        ))
+    ));
+}
+
+#[test]
+fn weights_not_summing_to_one_are_kept_with_one_diagnostic() {
+    // (g) Weights summing to 0.5 import verbatim with ONE aggregate
+    // diagnostic for the mesh.
+    let weights = f32le(&[0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0]);
+    let glb = skinned_triangle_glb(
+        (&joints_u8_bytes(), 5121, 3),
+        (&weights, 5126, 3),
+        &ibm_values(),
+        2,
+        SKIN_JSON,
+        SKIN_ATTRIBUTES_JSON,
+        SKIN_NODES_JSON,
+    );
+    let outcome = import_glb(&glb).expect("sum-0.5 weights GLB must import");
+    assert_eq!(
+        outcome.scene.meshes[0].joint_weights,
+        vec![[0.5, 0.0, 0.0, 0.0]; 3],
+        "weights stored verbatim, never renormalized"
+    );
+    let mentions: Vec<&String> = outcome
+        .report
+        .diagnostics
+        .iter()
+        .filter(|d| d.contains("joint weights do not sum to 1"))
+        .collect();
+    assert_eq!(
+        mentions.len(),
+        1,
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
+}
+
+#[test]
+fn skin_joint_and_skeleton_node_out_of_bounds_are_rejected() {
+    // (h) Skin joint node 99 in a 3-node scene.
+    let glb = skinned_triangle_glb(
+        (&joints_u8_bytes(), 5121, 3),
+        (&weights_f32_bytes(), 5126, 3),
+        &ibm_values(),
+        2,
+        r#"[{"name":"Skin","joints":[0,99],"inverseBindMatrices":5,"skeleton":0}]"#,
+        SKIN_ATTRIBUTES_JSON,
+        SKIN_NODES_JSON,
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "skin joint node out of bounds"
+        ))
+    ));
+
+    // Skeleton root node 99 is rejected the same way.
+    let glb = skinned_triangle_glb(
+        (&joints_u8_bytes(), 5121, 3),
+        (&weights_f32_bytes(), 5126, 3),
+        &ibm_values(),
+        2,
+        r#"[{"name":"Skin","joints":[0,1],"inverseBindMatrices":5,"skeleton":99}]"#,
+        SKIN_ATTRIBUTES_JSON,
+        SKIN_NODES_JSON,
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "skin skeleton node out of bounds"
+        ))
+    ));
+}
+
+#[test]
+fn non_finite_inverse_bind_matrix_is_rejected() {
+    // (i) NaN inside an inverse bind matrix.
+    let mut values = ibm_values();
+    values[0] = f32::NAN;
+    let glb = skinned_triangle_glb(
+        (&joints_u8_bytes(), 5121, 3),
+        (&weights_f32_bytes(), 5126, 3),
+        &values,
+        2,
+        SKIN_JSON,
+        SKIN_ATTRIBUTES_JSON,
+        SKIN_NODES_JSON,
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor(
+            "non-finite inverse bind matrix"
+        ))
+    ));
+}
+
+#[test]
+fn absent_inverse_bind_matrices_default_to_identity() {
+    // glTF §5.28.1: an absent inverseBindMatrices accessor means a 4x4
+    // identity matrix per joint.
+    let glb = skinned_triangle_glb(
+        (&joints_u8_bytes(), 5121, 3),
+        (&weights_f32_bytes(), 5126, 3),
+        &ibm_values(),
+        2,
+        r#"[{"name":"Skin","joints":[0,1],"skeleton":0}]"#,
+        SKIN_ATTRIBUTES_JSON,
+        SKIN_NODES_JSON,
+    );
+    let outcome = import_glb(&glb).expect("skin without IBM accessor must import");
+    assert_eq!(
+        outcome.scene.skins[0].inverse_bind_matrices,
+        vec![IDENTITY_MAT4, IDENTITY_MAT4]
+    );
+}
+
+#[test]
+fn node_skin_out_of_bounds_is_rejected_at_node_parse() {
+    let nodes = r#"[{"name":"Root","children":[1]},{"name":"Joint1"},{"name":"MeshNode","mesh":0,"skin":9}]"#;
+    let glb = skinned_triangle_glb(
+        (&joints_u8_bytes(), 5121, 3),
+        (&weights_f32_bytes(), 5126, 3),
+        &ibm_values(),
+        2,
+        SKIN_JSON,
+        SKIN_ATTRIBUTES_JSON,
+        nodes,
+    );
+    match import_glb(&glb) {
+        Err(ImportError::InvalidJson(message)) => {
+            assert!(message.contains("skin index 9 out of bounds"), "{message}");
+        }
+        other => panic!("expected InvalidJson skin error, got {other:?}"),
+    }
+}
+
+#[test]
+fn negative_joint_weight_is_rejected() {
+    let weights = f32le(&[
+        -0.25, 1.25, 0.0, 0.0, -0.25, 1.25, 0.0, 0.0, -0.25, 1.25, 0.0, 0.0,
+    ]);
+    let glb = skinned_triangle_glb(
+        (&joints_u8_bytes(), 5121, 3),
+        (&weights, 5126, 3),
+        &ibm_values(),
+        2,
+        SKIN_JSON,
+        SKIN_ATTRIBUTES_JSON,
+        SKIN_NODES_JSON,
+    );
+    assert!(matches!(
+        import_glb(&glb),
+        Err(ImportError::InvalidAccessor("negative joint weight"))
+    ));
+}
+
+#[test]
+fn merged_primitive_without_skinning_fills_zero_joints() {
+    // Second usable primitive carries no JOINTS_0/WEIGHTS_0: its vertices
+    // are zero-filled (mirroring the UV rule) with one diagnostic.
+    let positions2 = [[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0]];
+    let pos1 = f32le(&flatten(&POSITIONS));
+    let pos2 = f32le(&flatten(&positions2));
+    let nor = f32le(&flatten(&NORMALS));
+    let idx = u16le(&[0, 1, 2]);
+    let joints = joints_u8_bytes();
+    let weights = weights_f32_bytes();
+    let ibm_bytes = f32le(&ibm_values());
+    // Views/accessors: 0 pos1, 1 pos2, 2 nor, 3 idx, 4 joints, 5 weights, 6 ibm.
+    let (bin, views) = segment_views(&[&pos1, &pos2, &nor, &idx, &joints, &weights, &ibm_bytes]);
+    let accessors = [
+        accessor_json(0, 5126, 3, "VEC3"),
+        accessor_json(1, 5126, 3, "VEC3"),
+        accessor_json(2, 5126, 3, "VEC3"),
+        accessor_json(3, 5123, 3, "SCALAR"),
+        accessor_json(4, 5121, 3, "VEC4"),
+        accessor_json(5, 5126, 3, "VEC4"),
+        accessor_json(6, 5126, 2, "MAT4"),
+    ];
+    let meshes = format!(
+        r#"[{{"name":"Two","primitives":[{},{}]}}]"#,
+        primitive_json(
+            r#"{"POSITION":0,"NORMAL":2,"JOINTS_0":4,"WEIGHTS_0":5}"#,
+            3,
+            0
+        ),
+        primitive_json(r#"{"POSITION":1,"NORMAL":2}"#, 3, 0),
+    );
+    let json = format!(
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}] ,"bufferViews":[{}],"accessors":[{}],"meshes":{meshes},"materials":{materials},"skins":[{{"name":"Skin","joints":[0,1],"inverseBindMatrices":6,"skeleton":0}}],"nodes":{SKIN_NODES_JSON}}}"#,
+        bin.len(),
+        views.join(","),
+        accessors.join(","),
+        materials = one_material_json("Mat", ""),
+    );
+    let glb = assemble(&json, Some(&bin));
+    let outcome = import_glb(&glb).expect("merged partially-skinned mesh must import");
+    let mesh = &outcome.scene.meshes[0];
+    assert_eq!(mesh.vertex_count(), 6);
+    assert_eq!(mesh.indices, vec![0, 1, 2, 3, 4, 5]);
+    assert!(mesh.has_skinning());
+    let mut expected_joints = vec![[0, 1, 0, 0]; 3];
+    expected_joints.extend_from_slice(&[[0, 0, 0, 0]; 3]);
+    assert_eq!(mesh.joint_indices, expected_joints);
+    let mut expected_weights = vec![[0.7, 0.3, 0.0, 0.0]; 3];
+    expected_weights.extend_from_slice(&[[0.0, 0.0, 0.0, 0.0]; 3]);
+    assert_eq!(mesh.joint_weights, expected_weights);
+    assert_eq!(
+        outcome.scene.skins[0].inverse_bind_matrices,
+        vec![IBM_A, IBM_B]
+    );
+    let mentions: Vec<&String> = outcome
+        .report
+        .diagnostics
+        .iter()
+        .filter(|d| d.contains("without JOINTS_0/WEIGHTS_0"))
+        .collect();
+    assert_eq!(
+        mentions.len(),
+        1,
         "diagnostics: {:?}",
         outcome.report.diagnostics
     );

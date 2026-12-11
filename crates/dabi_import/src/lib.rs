@@ -24,10 +24,10 @@
 //!
 //!   | `componentType` | meaning     | supported use            |
 //!   |-----------------|-------------|--------------------------|
-//!   | 5126 (`f32`)    | float       | `VEC3` positions/normals, `VEC2` `TEXCOORD_0`, animation times (`SCALAR`), translation/scale (`VEC3`), rotation (`VEC4`), weights (`SCALAR`) |
+//!   | 5126 (`f32`)    | float       | `VEC3` positions/normals, `VEC2` `TEXCOORD_0`, `VEC4` `WEIGHTS_0`, `MAT4` inverse bind matrices, animation times (`SCALAR`), translation/scale (`VEC3`), rotation (`VEC4`), weights (`SCALAR`) |
 //!   | 5125 (`u32`)    | unsigned int| `SCALAR` indices         |
-//!   | 5123 (`u16`)    | unsigned short| `SCALAR` indices (widened); normalized `VEC2` `TEXCOORD_0` (÷65535) |
-//!   | 5121 (`u8`)     | unsigned byte | normalized `VEC2` `TEXCOORD_0` only (÷255) |
+//!   | 5123 (`u16`)    | unsigned short| `SCALAR` indices (widened); `VEC4` `JOINTS_0` (widened, non-normalized); normalized `VEC2` `TEXCOORD_0` / `VEC4` `WEIGHTS_0` (÷65535) |
+//!   | 5121 (`u8`)     | unsigned byte | `VEC4` `JOINTS_0` (widened, non-normalized); normalized `VEC2` `TEXCOORD_0` / `VEC4` `WEIGHTS_0` (÷255) |
 //!   | anything else   | —           | `UnsupportedComponentType` |
 //!
 //! glTF defines integer `TEXCOORD_0` accessors (`5121`/`5123`) as
@@ -58,8 +58,18 @@
 //!   `MeshData::material`: for merged primitives the FIRST usable
 //!   primitive's validated material wins, and a later usable primitive
 //!   carrying a different validated material adds a diagnostic.
+//!   `JOINTS_0`/`WEIGHTS_0` must both be present or both absent per
+//!   primitive (exactly one is a hard [`ImportError::InvalidAccessor`]);
+//!   together they fill `MeshData::joint_indices`/`joint_weights` with the
+//!   same merge re-basing as UVs (a merged primitive without them fills
+//!   `[0, 0, 0, 0]` indices/weights plus one aggregate diagnostic, and both
+//!   arrays stay empty when no usable primitive has `JOINTS_0`). See
+//!   [`read_primitive_skinning`] for component/normalization rules.
 //! * Nodes: name, TRS (with glTF defaults), mesh, children. A node `matrix`
-//!   is not imported (diagnostic; TRS fields are used instead).
+//!   is not imported (diagnostic; TRS fields are used instead). Node `skin`
+//!   indices are validated against the parsed skin table (out of bounds is
+//!   a hard error at node parse) and retained only for the post-parse
+//!   joint-range validation below — `NodeData` has no skin field.
 //! * Materials: name, `pbrMetallicRoughness.baseColorFactor`, and
 //!   `pbrMetallicRoughness.baseColorTexture` (bound into
 //!   `MaterialData::base_color_texture`); a present but malformed factor
@@ -96,9 +106,18 @@
 //!   (first wins) are skipped with diagnostics. Non-unit (but non-zero)
 //!   rotation keyframes are kept as-is with a diagnostic — never
 //!   silently normalized.
-//! * `skins`, `cameras`, `lights`, and primitive morph `targets`, when
-//!   present, are reported as diagnostics and not imported in Phase 1/2
-//!   (never silently dropped; spec §6.3).
+//! * Skins (ADR-0005): `skins[]` are parsed into
+//!   `CanonicalScene::skins` before nodes (joint/skeleton node indices
+//!   validated against the JSON `nodes` array length), and after nodes
+//!   every node carrying both `skin` and a canonical `mesh` is checked —
+//!   in node order, first violation errors — for joint indices below the
+//!   referencing skin's joint count. Inverse bind matrices are stored
+//!   verbatim in glTF `MAT4` accessor order (column-major; absent accessor
+//!   yields an identity matrix per joint, per glTF §5.28.1). Skinning is
+//!   recorded, not executed. See [`parse_skins`] for the full rules.
+//! * `cameras`, `lights`, and primitive morph `targets`, when present,
+//!   are reported as diagnostics and not imported in Phase 1/2 (never
+//!   silently dropped; spec §6.3).
 //!
 //! # External glTF import (Phase 2 slice)
 //!
@@ -182,7 +201,7 @@ use std::path::{Component, Path, PathBuf};
 
 use dabi_asset_types::{
     AnimChannel, AnimClip, AnimOutputs, AnimPath, AnimSampler, CanonicalScene, ColorSpace,
-    Interpolation, MaterialData, MeshData, NodeData, TextureData, TextureSource,
+    Interpolation, MaterialData, MeshData, NodeData, SkinData, TextureData, TextureSource,
 };
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -223,6 +242,13 @@ const COMPONENT_U32: u32 = 5125;
 const COMPONENT_F32: u32 = 5126;
 
 const MODE_TRIANGLES: u64 = 4;
+
+/// 4×4 identity matrix in glTF `MAT4` accessor order (column-major);
+/// the default inverse bind matrix per joint when a skin declares no
+/// `inverseBindMatrices` accessor (glTF §5.28.1).
+const IDENTITY_MAT4: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
 
 /// Errors returned by [`import_glb`], [`import_gltf`], [`import_obj`] and
 /// [`import_fbx`].
@@ -388,7 +414,7 @@ pub enum ImportError {
 ///
 /// Diagnostics collect every lossy or unsupported-but-tolerated decision
 /// (missing normals, skipped primitives, omitted meshes, malformed material
-/// factors, dropped sampler state, unimported skins/…). They
+/// factors, dropped sampler state, unsupported features/…). They
 /// are never used for hard errors — those are [`ImportError`]s instead.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImportReport {
@@ -524,7 +550,12 @@ fn import_from_json(
     let textures = parse_textures(root, &buffer_set, &mut diagnostics)?;
     let materials = parse_materials(root, textures.len(), &mut diagnostics)?;
     let (meshes, mesh_map) = parse_meshes(root, &buffer_set, materials.len(), &mut diagnostics)?;
-    let nodes = parse_nodes(root, &mesh_map, &mut diagnostics)?;
+    // Skins are parsed before nodes so `node.skin` indices can be
+    // validated at node parse; skin joint/skeleton indices are validated
+    // against the JSON `nodes` array length (pre-parse).
+    let skins = parse_skins(root, &buffer_set, json_node_count(root)?, &mut diagnostics)?;
+    let (nodes, node_skins) = parse_nodes(root, &mesh_map, skins.len(), &mut diagnostics)?;
+    validate_skinned_mesh_joints(&nodes, &node_skins, &meshes, &skins)?;
     // Animations are parsed after nodes so channel target nodes can be
     // validated against the canonical node table.
     let animations = parse_animations(root, &buffer_set, nodes.len(), &mut diagnostics)?;
@@ -538,7 +569,7 @@ fn import_from_json(
         materials,
         textures,
         animations,
-        skins: Vec::new(),
+        skins,
     };
     let report = ImportReport {
         mesh_count: scene.mesh_count(),
@@ -1005,8 +1036,13 @@ fn note_extensions_used(root: &Map<String, Value>, diagnostics: &mut Vec<String>
 }
 
 /// Notes top-level feature arrays that Phase 1/2 does not import:
-/// `skins`, `cameras`, and `lights`.
+/// `cameras` and `lights`.
 ///
+/// `skins` is NOT noted here anymore: since the Phase 2 skin slice it is
+/// imported by [`parse_skins`] (the former `skins are not imported in
+/// Phase 1` diagnostic is gone; skin problems are now reported
+/// specifically there — hard errors for malformed data, and node/mesh
+/// joint-range validation in [`validate_skinned_mesh_joints`]).
 /// `animations` is NOT noted here anymore: since the Phase 2 animation
 /// slice it is imported by [`parse_animations`] (the former
 /// `animations are not imported in Phase 1` diagnostic is gone;
@@ -1020,11 +1056,7 @@ fn note_extensions_used(root: &Map<String, Value>, diagnostics: &mut Vec<String>
 /// now reported by `parse_textures`/`parse_materials` specifically, and
 /// sampler state gets its own aggregate diagnostic there).
 fn note_unsupported_top_level(root: &Map<String, Value>, diagnostics: &mut Vec<String>) {
-    for (key, label) in [
-        ("skins", "skins"),
-        ("cameras", "cameras"),
-        ("lights", "lights"),
-    ] {
+    for (key, label) in [("cameras", "cameras"), ("lights", "lights")] {
         if let Some(items) = root.get(key).and_then(Value::as_array)
             && !items.is_empty()
         {
@@ -1144,6 +1176,7 @@ fn components_for_type(ty: &str) -> Result<usize, ImportError> {
         "VEC2" => Ok(2),
         "VEC3" => Ok(3),
         "VEC4" => Ok(4),
+        "MAT4" => Ok(16),
         _ => Err(ImportError::InvalidAccessor("unsupported accessor type")),
     }
 }
@@ -1154,6 +1187,7 @@ fn expected_type_message(expected: &'static str) -> &'static str {
         "VEC3" => "expected VEC3 accessor",
         "VEC2" => "expected VEC2 accessor",
         "VEC4" => "expected VEC4 accessor",
+        "MAT4" => "expected MAT4 accessor",
         "SCALAR" => "expected SCALAR accessor",
         _ => "unexpected accessor type",
     }
@@ -1505,6 +1539,149 @@ fn read_vec2_uv(
             }
         }
         other => return Err(ImportError::UnsupportedComponentType(other)),
+    }
+    Ok(out)
+}
+
+/// Reads a `MAT4`/`f32` accessor (skin inverse bind matrices), requiring
+/// every component to be finite. Values are returned verbatim in glTF
+/// accessor order (column-major: the 16 floats as stored, so element
+/// `[1]` is the second column's first component); no transposition.
+/// Tight and `byteStride`-strided layouts both go through the shared
+/// accessor machinery.
+fn read_mat4_f32(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    accessor_index: usize,
+    non_finite_message: &'static str,
+) -> Result<Vec<[f32; 16]>, ImportError> {
+    let (accessor, layout, bin_data) = resolve_accessor(root, buffers, accessor_index, "MAT4")?;
+    if accessor.component_type != COMPONENT_F32 {
+        return Err(ImportError::InvalidAccessor(
+            "expected componentType 5126 (f32) for mat4 accessor",
+        ));
+    }
+    let mut out = Vec::with_capacity(layout.count);
+    for element in 0..layout.count {
+        let bytes = element_slice(bin_data, &layout, element, accessor_index)?;
+        let mut matrix = [0.0_f32; 16];
+        for (slot, value) in matrix.iter_mut().enumerate() {
+            *value = f32_at(bytes, slot * 4)?;
+        }
+        if !matrix.iter().all(|component| component.is_finite()) {
+            return Err(ImportError::InvalidAccessor(non_finite_message));
+        }
+        out.push(matrix);
+    }
+    Ok(out)
+}
+
+/// Reads a `VEC4` `JOINTS_0` accessor (`5121` `u8` or `5123` `u16`),
+/// widening every index to `u16`. Joint indices are NOT normalized: the
+/// stored integer is the index verbatim. Any other component type is
+/// [`ImportError::InvalidAccessor`].
+fn read_joint_indices(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    accessor_index: usize,
+) -> Result<Vec<[u16; 4]>, ImportError> {
+    let (accessor, layout, bin_data) = resolve_accessor(root, buffers, accessor_index, "VEC4")?;
+    let mut out = Vec::with_capacity(layout.count);
+    match accessor.component_type {
+        COMPONENT_U8 => {
+            for element in 0..layout.count {
+                let bytes = element_slice(bin_data, &layout, element, accessor_index)?;
+                out.push([
+                    u16::from(u8_at(bytes, 0)?),
+                    u16::from(u8_at(bytes, 1)?),
+                    u16::from(u8_at(bytes, 2)?),
+                    u16::from(u8_at(bytes, 3)?),
+                ]);
+            }
+        }
+        COMPONENT_U16 => {
+            for element in 0..layout.count {
+                let bytes = element_slice(bin_data, &layout, element, accessor_index)?;
+                out.push([
+                    u16_at(bytes, 0)?,
+                    u16_at(bytes, 2)?,
+                    u16_at(bytes, 4)?,
+                    u16_at(bytes, 6)?,
+                ]);
+            }
+        }
+        _ => {
+            return Err(ImportError::InvalidAccessor(
+                "expected componentType 5121 or 5123 for JOINTS_0",
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Reads a `VEC4` `WEIGHTS_0` accessor.
+///
+/// Supported component types: `5126` (`f32`, stored verbatim; every
+/// component must be finite and non-negative — a negative `f32` weight
+/// is [`ImportError::InvalidAccessor`]), and the glTF normalized
+/// integer forms `5123` (`u16`, divided by 65535) and `5121` (`u8`,
+/// divided by 255), applied unconditionally for those component types
+/// (mirroring `TEXCOORD_0`). Sums are NOT renormalized here; a sum
+/// deviating from `1.0` is diagnosed once per merged mesh by the
+/// accumulator (see [`MeshAccumulator`]).
+fn read_joint_weights(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    accessor_index: usize,
+) -> Result<Vec<[f32; 4]>, ImportError> {
+    let (accessor, layout, bin_data) = resolve_accessor(root, buffers, accessor_index, "VEC4")?;
+    let mut out = Vec::with_capacity(layout.count);
+    match accessor.component_type {
+        COMPONENT_F32 => {
+            for element in 0..layout.count {
+                let bytes = element_slice(bin_data, &layout, element, accessor_index)?;
+                let weights = [
+                    f32_at(bytes, 0)?,
+                    f32_at(bytes, 4)?,
+                    f32_at(bytes, 8)?,
+                    f32_at(bytes, 12)?,
+                ];
+                if !weights.iter().all(|component| component.is_finite()) {
+                    return Err(ImportError::InvalidAccessor("non-finite joint weight"));
+                }
+                if weights.iter().any(|component| *component < 0.0) {
+                    return Err(ImportError::InvalidAccessor("negative joint weight"));
+                }
+                out.push(weights);
+            }
+        }
+        COMPONENT_U16 => {
+            for element in 0..layout.count {
+                let bytes = element_slice(bin_data, &layout, element, accessor_index)?;
+                out.push([
+                    f32::from(u16_at(bytes, 0)?) / 65535.0,
+                    f32::from(u16_at(bytes, 2)?) / 65535.0,
+                    f32::from(u16_at(bytes, 4)?) / 65535.0,
+                    f32::from(u16_at(bytes, 6)?) / 65535.0,
+                ]);
+            }
+        }
+        COMPONENT_U8 => {
+            for element in 0..layout.count {
+                let bytes = element_slice(bin_data, &layout, element, accessor_index)?;
+                out.push([
+                    f32::from(u8_at(bytes, 0)?) / 255.0,
+                    f32::from(u8_at(bytes, 1)?) / 255.0,
+                    f32::from(u8_at(bytes, 2)?) / 255.0,
+                    f32::from(u8_at(bytes, 3)?) / 255.0,
+                ]);
+            }
+        }
+        _ => {
+            return Err(ImportError::InvalidAccessor(
+                "expected componentType 5126, 5123, or 5121 for WEIGHTS_0",
+            ));
+        }
     }
     Ok(out)
 }
@@ -2005,6 +2182,65 @@ fn read_primitive_uvs(
     Ok(Some(read))
 }
 
+/// The paired `JOINTS_0`/`WEIGHTS_0` values of one primitive, both
+/// parallel to its positions (see [`read_primitive_skinning`]).
+struct PrimitiveSkinning {
+    joint_indices: Vec<[u16; 4]>,
+    joint_weights: Vec<[f32; 4]>,
+}
+
+/// Reads the `JOINTS_0`/`WEIGHTS_0` attributes of a primitive (ADR-0005).
+///
+/// Pairing rule: both attributes present or both absent — exactly one
+/// present is [`ImportError::InvalidAccessor`]. When present, each
+/// accessor's count must equal the position count exactly (never
+/// truncated); see [`read_joint_indices`] / [`read_joint_weights`] for
+/// the supported component types, normalization, and validation.
+/// Returns `None` when the primitive carries no skinning attributes.
+fn read_primitive_skinning(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    attributes: &Map<String, Value>,
+    position_count: usize,
+    mesh_index: usize,
+    primitive_index: usize,
+) -> Result<Option<PrimitiveSkinning>, ImportError> {
+    match (attributes.get("JOINTS_0"), attributes.get("WEIGHTS_0")) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => Err(ImportError::InvalidAccessor(
+            "JOINTS_0 and WEIGHTS_0 must both be present or both absent",
+        )),
+        (Some(joints_value), Some(weights_value)) => {
+            let joints_accessor = json_usize(joints_value).ok_or_else(|| {
+                ImportError::InvalidJson(format!(
+                    "mesh {mesh_index} primitive {primitive_index} JOINTS_0 must be a non-negative integer"
+                ))
+            })?;
+            let weights_accessor = json_usize(weights_value).ok_or_else(|| {
+                ImportError::InvalidJson(format!(
+                    "mesh {mesh_index} primitive {primitive_index} WEIGHTS_0 must be a non-negative integer"
+                ))
+            })?;
+            let joints = read_joint_indices(root, buffers, joints_accessor)?;
+            if joints.len() != position_count {
+                return Err(ImportError::InvalidAccessor(
+                    "joint indices count does not match position count",
+                ));
+            }
+            let weights = read_joint_weights(root, buffers, weights_accessor)?;
+            if weights.len() != position_count {
+                return Err(ImportError::InvalidAccessor(
+                    "joint weights count does not match position count",
+                ));
+            }
+            Ok(Some(PrimitiveSkinning {
+                joint_indices: joints,
+                joint_weights: weights,
+            }))
+        }
+    }
+}
+
 /// The validated `primitive.material` index: `Some` only when the field
 /// is a non-negative integer in bounds (malformed/out-of-bounds values
 /// were already diagnosed by [`primitive_is_usable_triangle`]).
@@ -2023,6 +2259,13 @@ struct PrimitiveGeometry {
     /// `TEXCOORD_0` values parallel to `positions`, or `None` when the
     /// primitive has no `TEXCOORD_0` attribute.
     uvs: Option<Vec<[f32; 2]>>,
+    /// `JOINTS_0` values parallel to `positions`, or `None` when the
+    /// primitive has no skinning attributes (see
+    /// [`read_primitive_skinning`]; always paired with `joint_weights`).
+    joint_indices: Option<Vec<[u16; 4]>>,
+    /// `WEIGHTS_0` values parallel to `positions`, or `None` together
+    /// with `joint_indices`.
+    joint_weights: Option<Vec<[f32; 4]>>,
     indices: Vec<u32>,
 }
 
@@ -2066,17 +2309,37 @@ fn read_primitive_geometry(
         mesh_index,
         primitive_index,
     )?;
-    let indices_value = primitive
-        .get("indices")
-        .ok_or(ImportError::InvalidAccessor(
-            "missing indices for triangle primitive",
-        ))?;
-    let indices_accessor = json_usize(indices_value).ok_or_else(|| {
-        ImportError::InvalidJson(format!(
-            "mesh {mesh_index} primitive {primitive_index} indices must be a non-negative integer"
-        ))
-    })?;
-    let primitive_indices = read_indices(root, buffers, indices_accessor)?;
+    let skinning = read_primitive_skinning(
+        root,
+        buffers,
+        attributes,
+        positions.len(),
+        mesh_index,
+        primitive_index,
+    )?;
+    let (joint_indices, joint_weights) = match skinning {
+        Some(skinning) => (Some(skinning.joint_indices), Some(skinning.joint_weights)),
+        None => (None, None),
+    };
+    // Non-indexed primitives (e.g. Khronos Fox) draw vertices in order:
+    // synthesize sequential indices instead of rejecting them.
+    let primitive_indices = if let Some(indices_value) = primitive.get("indices") {
+        let indices_accessor = json_usize(indices_value).ok_or_else(|| {
+            ImportError::InvalidJson(format!(
+                "mesh {mesh_index} primitive {primitive_index} indices must be a non-negative integer"
+            ))
+        })?;
+        read_indices(root, buffers, indices_accessor)?
+    } else {
+        if positions.len() > u32::MAX as usize {
+            return Err(ImportError::InvalidAccessor(
+                "position count exceeds u32 index space",
+            ));
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let sequential: Vec<u32> = (0..positions.len()).map(|i| i as u32).collect();
+        sequential
+    };
     if primitive_indices.len() % 3 != 0 {
         return Err(ImportError::InvalidAccessor(
             "index count is not a multiple of 3",
@@ -2103,6 +2366,8 @@ fn read_primitive_geometry(
         positions,
         normals,
         uvs,
+        joint_indices,
+        joint_weights,
         indices: primitive_indices,
     }))
 }
@@ -2158,10 +2423,18 @@ struct MeshAccumulator {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
+    joint_indices: Vec<[u16; 4]>,
+    joint_weights: Vec<[f32; 4]>,
     indices: Vec<u32>,
     usable_primitives: usize,
     any_uvs: bool,
     missing_uv_primitives: usize,
+    /// Usable primitives that carried `JOINTS_0`/`WEIGHTS_0`.
+    skinned_primitives: usize,
+    missing_skinning_primitives: usize,
+    /// Number of source vertices whose weights sum deviates from `1.0`
+    /// by more than `1e-3` (values are kept verbatim; see `finish`).
+    weights_sum_mismatches: usize,
     /// Material of the first usable primitive (validated).
     material: Option<usize>,
     differing_material: bool,
@@ -2173,10 +2446,15 @@ impl MeshAccumulator {
             positions: Vec::new(),
             normals: Vec::new(),
             uvs: Vec::new(),
+            joint_indices: Vec::new(),
+            joint_weights: Vec::new(),
             indices: Vec::new(),
             usable_primitives: 0,
             any_uvs: false,
             missing_uv_primitives: 0,
+            skinned_primitives: 0,
+            missing_skinning_primitives: 0,
+            weights_sum_mismatches: 0,
             material: None,
             differing_material: false,
         }
@@ -2185,7 +2463,10 @@ impl MeshAccumulator {
     /// Absorbs one usable primitive: material binding (first usable
     /// primitive wins; a later differing validated material is flagged),
     /// UV merge (zero-fill plus count when this primitive has no
-    /// `TEXCOORD_0`), and index re-basing.
+    /// `TEXCOORD_0`), skin merge (zero-fill plus count when this
+    /// primitive has no `JOINTS_0`/`WEIGHTS_0`; source weight sums are
+    /// checked here for the aggregate diagnostic in `finish`), and index
+    /// re-basing.
     fn absorb(
         &mut self,
         geometry: PrimitiveGeometry,
@@ -2205,6 +2486,31 @@ impl MeshAccumulator {
             self.missing_uv_primitives += 1;
             self.uvs
                 .extend(std::iter::repeat_n([0.0, 0.0], geometry.positions.len()));
+        }
+        // Skin merge mirrors the UV rule (fill is discarded at finish
+        // when no usable primitive is skinned). The weight-sum check
+        // runs on SOURCE weights only, never on the zero fill.
+        if let Some(weight_values) = &geometry.joint_weights {
+            self.weights_sum_mismatches += weight_values
+                .iter()
+                .filter(|weights| (weights.iter().sum::<f32>() - 1.0).abs() > 1e-3)
+                .count();
+        }
+        if let Some(joint_values) = geometry.joint_indices {
+            self.skinned_primitives += 1;
+            self.joint_indices.extend_from_slice(&joint_values);
+        } else {
+            self.missing_skinning_primitives += 1;
+            self.joint_indices
+                .extend(std::iter::repeat_n([0, 0, 0, 0], geometry.positions.len()));
+        }
+        if let Some(weight_values) = geometry.joint_weights {
+            self.joint_weights.extend_from_slice(&weight_values);
+        } else {
+            self.joint_weights.extend(std::iter::repeat_n(
+                [0.0, 0.0, 0.0, 0.0],
+                geometry.positions.len(),
+            ));
         }
         self.positions.extend_from_slice(&geometry.positions);
         self.normals.extend_from_slice(&geometry.normals);
@@ -2244,10 +2550,32 @@ impl MeshAccumulator {
                 count = self.missing_uv_primitives
             ));
         }
+        if self.skinned_primitives > 0 && self.missing_skinning_primitives > 0 {
+            diagnostics.push(format!(
+                "mesh {mesh_index}: {count} usable primitive(s) without JOINTS_0/WEIGHTS_0; filled [0, 0, 0, 0] joint indices and weights for their vertices",
+                count = self.missing_skinning_primitives
+            ));
+        }
+        if self.weights_sum_mismatches > 0 {
+            diagnostics.push(format!(
+                "mesh {mesh_index}: joint weights do not sum to 1 for some vertices; stored verbatim"
+            ));
+        }
         // No usable primitive carried TEXCOORD_0: `uvs` stays empty (the
         // zero-fill accumulated above is discarded) so `has_uvs()` is
-        // false.
+        // false. Same rule for joint arrays when no usable primitive
+        // carried JOINTS_0: both stay empty so `has_skinning()` is false.
         let uvs = if self.any_uvs { self.uvs } else { Vec::new() };
+        let joint_indices = if self.skinned_primitives > 0 {
+            self.joint_indices
+        } else {
+            Vec::new()
+        };
+        let joint_weights = if self.skinned_primitives > 0 {
+            self.joint_weights
+        } else {
+            Vec::new()
+        };
         let (bounds_min, bounds_max) = MeshData::compute_bounds(&self.positions);
         MeshData {
             name,
@@ -2258,8 +2586,8 @@ impl MeshAccumulator {
             bounds_max,
             uvs,
             material: self.material,
-            joint_indices: Vec::new(),
-            joint_weights: Vec::new(),
+            joint_indices,
+            joint_weights,
         }
     }
 }
@@ -2343,13 +2671,219 @@ fn parse_one_mesh(
     Ok(Some(merged.finish(name, mesh_index, diagnostics)))
 }
 
+/// Number of entries in the JSON `nodes` array (0 when absent), used to
+/// validate skin joint/skeleton indices before nodes themselves are
+/// parsed.
+fn json_node_count(root: &Map<String, Value>) -> Result<usize, ImportError> {
+    match root.get("nodes") {
+        None => Ok(0),
+        Some(value) => match value.as_array() {
+            Some(nodes) => Ok(nodes.len()),
+            None => Err(ImportError::InvalidJson(
+                "nodes must be an array".to_owned(),
+            )),
+        },
+    }
+}
+
+/// Parses `skins[]` into canonical skins (ADR-0005), before nodes.
+///
+/// Rules (all decided here and pinned by the `glb_import` tests):
+///
+/// * `name` defaults to `""` (a non-string name diagnoses and also
+///   yields `""`).
+/// * `joints` is REQUIRED: absent, non-array, empty, or containing a
+///   non-integer / out-of-bounds (`>= node_count`, the JSON `nodes`
+///   array length) entry is a hard
+///   [`ImportError::InvalidAccessor`]. Joints are stored in declaration
+///   order as node indices.
+/// * `inverseBindMatrices`, when present, must be a `MAT4`/`5126`
+///   accessor (see [`read_mat4_f32`]: tight or strided, finite) whose
+///   count EQUALS `joints.len()` — stricter than glTF's `>=` — else
+///   [`ImportError::InvalidAccessor`]. Matrices are stored verbatim in
+///   glTF accessor order (column-major). When the property is absent,
+///   each joint gets the 4×4 identity matrix, per glTF §5.28.1, so
+///   `inverse_bind_matrices.len() == joints.len()` always holds here.
+/// * `skeleton`, when present, must be a non-negative node index below
+///   `node_count`, else [`ImportError::InvalidAccessor`].
+///
+/// Skinning is recorded, not executed: no bind-pose evaluation happens
+/// in this slice.
+fn parse_skins(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    node_count: usize,
+    diagnostics: &mut Vec<String>,
+) -> Result<Vec<SkinData>, ImportError> {
+    let Some(skins_value) = root.get("skins") else {
+        return Ok(Vec::new());
+    };
+    let Some(skins) = skins_value.as_array() else {
+        return Err(ImportError::InvalidJson(
+            "skins must be an array".to_owned(),
+        ));
+    };
+    let mut out = Vec::with_capacity(skins.len());
+    for (skin_index, entry) in skins.iter().enumerate() {
+        out.push(parse_one_skin(
+            root,
+            buffers,
+            node_count,
+            skin_index,
+            entry,
+            diagnostics,
+        )?);
+    }
+    Ok(out)
+}
+
+/// Parses one `skins[i]` entry; see [`parse_skins`] for the rules.
+fn parse_one_skin(
+    root: &Map<String, Value>,
+    buffers: &BufferSet<'_>,
+    node_count: usize,
+    skin_index: usize,
+    entry: &Value,
+    diagnostics: &mut Vec<String>,
+) -> Result<SkinData, ImportError> {
+    let Some(skin_obj) = entry.as_object() else {
+        return Err(ImportError::InvalidJson(format!(
+            "skin {skin_index} must be an object"
+        )));
+    };
+    let name = match skin_obj.get("name") {
+        None => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => {
+            diagnostics.push(format!(
+                "skin {skin_index} name is not a string; using empty name"
+            ));
+            String::new()
+        }
+    };
+
+    let joints_value = skin_obj
+        .get("joints")
+        .ok_or(ImportError::InvalidAccessor("skin missing joints"))?;
+    let Some(joint_values) = joints_value.as_array() else {
+        return Err(ImportError::InvalidAccessor("skin joints must be an array"));
+    };
+    if joint_values.is_empty() {
+        return Err(ImportError::InvalidAccessor(
+            "skin joints must not be empty",
+        ));
+    }
+    let mut joints = Vec::with_capacity(joint_values.len());
+    for joint_value in joint_values {
+        let joint = json_usize(joint_value).ok_or(ImportError::InvalidAccessor(
+            "skin joint must be a non-negative integer",
+        ))?;
+        if joint >= node_count {
+            return Err(ImportError::InvalidAccessor(
+                "skin joint node out of bounds",
+            ));
+        }
+        joints.push(joint);
+    }
+
+    let skeleton = match skin_obj.get("skeleton") {
+        None => None,
+        Some(value) => {
+            let skeleton = json_usize(value).ok_or(ImportError::InvalidAccessor(
+                "skin skeleton must be a non-negative integer",
+            ))?;
+            if skeleton >= node_count {
+                return Err(ImportError::InvalidAccessor(
+                    "skin skeleton node out of bounds",
+                ));
+            }
+            Some(skeleton)
+        }
+    };
+
+    // glTF §5.28.1: when `inverseBindMatrices` is undefined, each matrix
+    // is a 4×4 identity matrix.
+    let inverse_bind_matrices = match skin_obj.get("inverseBindMatrices") {
+        None => vec![IDENTITY_MAT4; joints.len()],
+        Some(value) => {
+            let accessor_index = json_usize(value).ok_or(ImportError::InvalidAccessor(
+                "skin inverseBindMatrices must be a non-negative integer",
+            ))?;
+            let matrices = read_mat4_f32(
+                root,
+                buffers,
+                accessor_index,
+                "non-finite inverse bind matrix",
+            )?;
+            if matrices.len() != joints.len() {
+                return Err(ImportError::InvalidAccessor(
+                    "skin inverse bind matrices count does not match joints count",
+                ));
+            }
+            matrices
+        }
+    };
+
+    Ok(SkinData {
+        name,
+        joints,
+        inverse_bind_matrices,
+        skeleton,
+    })
+}
+
+/// Post-parse skinning validation: for each node (in node order) that
+/// carries both a `skin` and a canonical `mesh`, every joint index in
+/// that mesh must be below the referencing skin's joint count, else
+/// [`ImportError::InvalidAccessor`]`("joint index out of range for
+/// skin")` — the first violation in node order errors. Nodes with a
+/// skin but no (canonical) mesh, and meshes without skinning data, are
+/// not checked. Indices are in bounds by construction (validated at
+/// skin/node parse); the `get` guards keep this function panic-free
+/// regardless.
+fn validate_skinned_mesh_joints(
+    nodes: &[NodeData],
+    node_skins: &[Option<usize>],
+    meshes: &[MeshData],
+    skins: &[SkinData],
+) -> Result<(), ImportError> {
+    for (node_index, node) in nodes.iter().enumerate() {
+        let (Some(skin_index), Some(mesh_index)) =
+            (node_skins.get(node_index).copied().flatten(), node.mesh)
+        else {
+            continue;
+        };
+        let (Some(skin), Some(mesh)) = (skins.get(skin_index), meshes.get(mesh_index)) else {
+            continue;
+        };
+        for joint_indices in &mesh.joint_indices {
+            for &joint in joint_indices {
+                if usize::from(joint) >= skin.joints.len() {
+                    return Err(ImportError::InvalidAccessor(
+                        "joint index out of range for skin",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses nodes plus, in parallel, each node's raw `skin` index
+/// (`skin_count` is the already-parsed skins table length, so a
+/// `node.skin` out of bounds — or a non-integer `skin` — is a hard
+/// [`ImportError::InvalidJson`] here, mirroring the `node.mesh` policy;
+/// previously the `skin` field was silently ignored). The parallel
+/// skin list feeds [`validate_skinned_mesh_joints`]; `NodeData` itself
+/// has no skin field.
 fn parse_nodes(
     root: &Map<String, Value>,
     mesh_map: &[Option<usize>],
+    skin_count: usize,
     diagnostics: &mut Vec<String>,
-) -> Result<Vec<NodeData>, ImportError> {
+) -> Result<(Vec<NodeData>, Vec<Option<usize>>), ImportError> {
     let Some(nodes_value) = root.get("nodes") else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     let Some(nodes) = nodes_value.as_array() else {
         return Err(ImportError::InvalidJson(
@@ -2358,6 +2892,7 @@ fn parse_nodes(
     };
     let node_count = nodes.len();
     let mut out = Vec::with_capacity(node_count);
+    let mut node_skins = Vec::with_capacity(node_count);
 
     for (node_index, entry) in nodes.iter().enumerate() {
         let Some(node_obj) = entry.as_object() else {
@@ -2410,6 +2945,8 @@ fn parse_nodes(
             }
         };
 
+        let skin = parse_node_skin(node_obj, node_index, skin_count)?;
+
         let children = match node_obj.get("children") {
             None => Vec::new(),
             Some(value) => {
@@ -2444,8 +2981,35 @@ fn parse_nodes(
             mesh,
             children,
         });
+        node_skins.push(skin);
     }
-    Ok(out)
+    Ok((out, node_skins))
+}
+
+/// Parses one node's `skin` index: absent ⇒ `None`; a non-integer or
+/// out-of-bounds (`>= skin_count`) value is a hard
+/// [`ImportError::InvalidJson`], mirroring the `node.mesh` policy.
+fn parse_node_skin(
+    node_obj: &Map<String, Value>,
+    node_index: usize,
+    skin_count: usize,
+) -> Result<Option<usize>, ImportError> {
+    match node_obj.get("skin") {
+        None => Ok(None),
+        Some(value) => {
+            let skin_index = json_usize(value).ok_or_else(|| {
+                ImportError::InvalidJson(format!(
+                    "node {node_index} skin must be a non-negative integer"
+                ))
+            })?;
+            if skin_index >= skin_count {
+                return Err(ImportError::InvalidJson(format!(
+                    "node {node_index} skin index {skin_index} out of bounds"
+                )));
+            }
+            Ok(Some(skin_index))
+        }
+    }
 }
 
 fn parse_node_vec3(
@@ -2972,9 +3536,9 @@ fn infer_anim_output_path(
         "VEC3" => Ok(AnimPath::Translation),
         "VEC4" => Ok(AnimPath::Rotation),
         other => {
-            // Rejects unknown types (e.g. MAT4) with the shared
-            // accessor message; supported-but-unusable types (VEC2)
-            // fall through to the animation-specific error.
+            // Rejects unknown types with the shared accessor message;
+            // recognized-but-unusable types (VEC2, MAT4) fall through to
+            // the animation-specific error.
             components_for_type(other)?;
             Err(ImportError::InvalidAccessor(
                 "unsupported animation sampler output accessor type",
@@ -3076,8 +3640,11 @@ mod tests {
         assert_eq!(components_for_type("SCALAR").ok(), Some(1));
         assert_eq!(components_for_type("VEC2").ok(), Some(2));
         assert_eq!(components_for_type("VEC3").ok(), Some(3));
+        // MAT4 resolves (16 components) for skin inverse bind matrices;
+        // readers for other attributes still gate it by expected type.
+        assert_eq!(components_for_type("MAT4").ok(), Some(16));
         assert_eq!(
-            components_for_type("MAT4"),
+            components_for_type("MAT3"),
             Err(ImportError::InvalidAccessor("unsupported accessor type"))
         );
     }

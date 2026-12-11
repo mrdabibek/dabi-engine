@@ -88,10 +88,13 @@ texture COOK (KTX2) not started, USD/Blend converters research.
 | GLB animation import → AnimClip | VERIFIED (scoped) | 17 new tests (LINEAR/STEP/CUBICSPLINE, validation); weights channels skipped+diagnostic (morphs unsupported) |
 | Real animated fixture BoxAnimated.glb (CC-BY-4.0) | VERIFIED | sha256 `ad0d18d9…`; lead-written integration test asserts clip wiring (node2 rotation/node0 translation, LINEAR) |
 
-Workspace gate: 292 tests pass, clippy -D warnings clean (lead run 2026-12-11).
+| GLB skin import (skins/JOINTS_0/WEIGHTS_0, IBM column-major verbatim) | VERIFIED (scoped) | 13 synthetic tests; post-validation joint ranges |
+| Real Fox.glb fixture (CC0/CC-BY) + non-indexed support | VERIFIED | sha256 `d97044e7…`; lead integration test: 1 skin/24 joints, 1728 verts, weights≈1, 3 anim clips; non-indexed primitives now synthesize sequential indices |
+| FBX skins | PLANNED | diagnostic remains in FBX importer |
+
+Workspace gate: 306 tests pass, clippy -D warnings clean (lead run 2026-12-11).
 
 ## Next action
 
-Skin representation slice: MeshData joint fields (serde-default) + GLB skins
-parse (joints/inverse bind matrices/JOINTS_0/WEIGHTS_0) against the Fox
-skinned fixture; texture-cook (KTX2) design in parallel.
+Texture cook decision (KTX2 encoder crate probe) + FBX skin import via ufbx
+clusters; then Phase 3 editor MVP scaffolding (egui probe).
