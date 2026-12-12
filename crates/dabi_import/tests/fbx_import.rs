@@ -197,50 +197,59 @@ fn textured_cube_fixture_imports_embedded_texture() {
     let scene = &outcome.scene;
 
     assert_eq!(scene.meshes.len(), 1);
+    assert_eq!(outcome.report.mesh_count, 1);
+    assert_eq!(outcome.report.node_count, 2);
+    assert_eq!(outcome.report.triangle_count, 12);
     let mesh = &scene.meshes[0];
     assert!(mesh.has_uvs());
     assert_eq!(mesh.uvs.len(), mesh.positions.len());
     assert_eq!(mesh.material, Some(0));
 
-    // The packed checker image is embedded in the FBX: exactly the
-    // texture the material's PBR base color references.
-    assert!(!scene.textures.is_empty(), "expected >= 1 imported texture");
+    // The packed checker image is embedded in the FBX (binary `Content`
+    // node: 630 bytes starting with the PNG magic, probed verbatim):
+    // exactly one texture, and it is the one the material's PBR base
+    // color references.
+    assert_eq!(scene.textures.len(), 1);
     assert_eq!(scene.materials.len(), 1);
+    assert_eq!(scene.materials[0].name, "ProbeMat");
     assert_eq!(scene.materials[0].base_color_texture, Some(0));
 
     let texture = &scene.textures[0];
-    assert!(!texture.name.is_empty(), "texture name comes from filename");
+    // Canonical name is the ufbx filename (the `.fbm` relative path
+    // Blender recorded for the packed image; no extension is present).
+    assert_eq!(texture.name, "textured_cube.fbm/ProbeChecker");
     assert_eq!(texture.width, None);
     assert_eq!(texture.height, None);
     assert_eq!(texture.color_space, ColorSpace::Unknown);
     match &texture.source {
         TextureSource::Embedded { bytes, mime } => {
+            // Byte-level pin from the probe: the fixture's `Content`
+            // blob is a 630-byte PNG (4x4 IHDR), not merely "some bytes".
+            assert_eq!(bytes.len(), 630, "embedded PNG content length");
             assert!(
-                !bytes.is_empty(),
-                "embedded texture bytes must be copied out"
+                bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+                "embedded texture must start with the PNG magic prefix"
             );
-            // MIME is sniffed from the actual magic prefix of the bytes.
-            let expected_mime =
-                if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-                    Some("image/png")
-                } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-                    Some("image/jpeg")
-                } else {
-                    None
-                };
-            assert!(
-                expected_mime.is_some(),
-                "fixture texture must actually be PNG/JPEG by magic prefix"
-            );
-            assert_eq!(mime.as_deref(), expected_mime);
+            assert_eq!(mime.as_deref(), Some("image/png"));
         }
         TextureSource::External { relative_path } => {
             panic!("textured fixture texture must be embedded, got external path {relative_path:?}")
         }
     }
 
+    // Deterministic: a second import yields identical texture bytes
+    // and identical material texture indices.
+    let second = import_fbx(TEXTURED_CUBE_FBX).expect("committed textured fixture must import");
+    assert_eq!(second.scene.textures, scene.textures);
+    assert_eq!(second.scene.materials, scene.materials);
+
     let diagnostics = &outcome.report.diagnostics;
     assert!(!has_diagnostic(diagnostics, "textures are not imported"));
+    assert!(!has_diagnostic(diagnostics, "external FBX textures"));
+    assert!(!has_diagnostic(
+        diagnostics,
+        "FBX textures without embedded content"
+    ));
     assert!(!has_diagnostic(
         diagnostics,
         "uv coordinates present but not imported"
@@ -260,6 +269,11 @@ fn skinned_cube_fixture_imports_skin() {
     assert_eq!(scene.skins.len(), 1);
     assert_eq!(outcome.report.mesh_count, 1);
     assert_eq!(scene.skin_count(), 1);
+    // Regression: this fixture carries no textures (probe-verified), so
+    // the texture table stays empty and no base-color texture is bound.
+    assert_eq!(scene.textures, Vec::new());
+    assert_eq!(scene.materials.len(), 1);
+    assert_eq!(scene.materials[0].base_color_texture, None);
 
     let skin = &scene.skins[0];
     assert_eq!(skin.name, "Armature");

@@ -12,14 +12,15 @@
 //! failed, reported as `dabi: ...` on stderr); `2` usage error
 //! (usage on stderr). For `run`, the exit code is the runtime
 //! child's code when it is `>= 0`; a child killed by a signal has
-//! none (`run_scene` returns `-1`) and maps to `1` here.
+//! none (`run_scene_opts` returns `-1`) and maps to `1` here.
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use dabi_cli::{
-    CliCommand, ExportOptions, NewOptions, USAGE, collect_args, parse_args, render_export_human,
-    render_inspect_human, render_new_human, run_doctor, run_export_opts, run_inspect, run_new_opts,
-    run_scene,
+    CliCommand, ExportOptions, NewOptions, RunOptions, USAGE, collect_args, parse_args,
+    render_export_human, render_inspect_human, render_new_human, render_run_human, run_doctor,
+    run_export_opts, run_inspect, run_new_opts, run_scene_opts,
 };
 
 fn main() -> ExitCode {
@@ -89,21 +90,19 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Ok(CliCommand::Run { scene, runtime_bin }) => {
-            match run_scene(&scene, runtime_bin.as_deref(), None) {
-                // Nothing extra is printed: the child inherits stdout/stderr.
-                Ok(code) if code >= 0 => match u8::try_from(code) {
-                    Ok(byte) => ExitCode::from(byte),
-                    Err(_) => ExitCode::from(1),
-                },
-                // Signal death: no exit code (run_scene returns -1) -> 1.
-                Ok(_) => ExitCode::from(1),
-                Err(error) => {
-                    eprintln!("dabi: {error}");
-                    ExitCode::from(1)
-                }
-            }
-        }
+        Ok(CliCommand::Run {
+            scene,
+            runtime_bin,
+            save_slot,
+            slot_dir,
+        }) => dispatch_run(
+            &scene,
+            runtime_bin.as_deref(),
+            &RunOptions {
+                save_slot,
+                slot_dir,
+            },
+        ),
         Ok(CliCommand::New { dir, terrain }) => match run_new_opts(&dir, &NewOptions { terrain }) {
             Ok(created) => {
                 println!("{}", render_new_human(&created, terrain));
@@ -119,6 +118,29 @@ fn main() -> ExitCode {
             eprintln!();
             eprintln!("{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// `dabi run` dispatch: announce save-on-exit (when requested)
+/// before spawning — the child inherits stdout/stderr, so the
+/// line precedes its output; a plain run prints nothing extra —
+/// then map the child's exit code as documented in
+/// [`run_scene_opts`].
+fn dispatch_run(scene: &Path, runtime_bin: Option<&Path>, opts: &RunOptions) -> ExitCode {
+    if let Some(line) = render_run_human(opts) {
+        println!("{line}");
+    }
+    match run_scene_opts(scene, runtime_bin, None, opts) {
+        Ok(code) if code >= 0 => match u8::try_from(code) {
+            Ok(byte) => ExitCode::from(byte),
+            Err(_) => ExitCode::from(1),
+        },
+        // Signal death: no exit code (run_scene_opts returns -1) -> 1.
+        Ok(_) => ExitCode::from(1),
+        Err(error) => {
+            eprintln!("dabi: {error}");
+            ExitCode::from(1)
         }
     }
 }

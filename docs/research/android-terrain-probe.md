@@ -204,3 +204,59 @@ b8c2a6237f82c339e1b793a4fed31edcac7cc9ed33b58929f14375fa4a396e22
 (x86_64 AVD, API 37), debug-signed, no physical ARM evidence;
 pak is compile-time embedded (rebuild to change content), not
 runtime-loaded from APK assets.
+
+## Arm64 structural verification (2026-12-12)
+
+New standalone checker `tools/check_android_apk.sh [arm64|x86_64]`
+(default `arm64`; `tools/verify_android_terrain.sh` and
+`tools/build_android_apk.sh` unchanged). It duplicates the
+verify script's ~20-line fixture steps (deliberate tools-level
+duplication, noted in the checker header: `dabi new` + terrain
+`SceneFile` inject + `dabi export --target mobile` + v1-pak
+probe), builds the terrain APK with
+`DABI_ANDROID_PAK=<pak>` into `OUT_DIR` (default
+`/tmp/opencode/android-arm64-check`), builds a pristine APK
+with the env unset as negative control, then runs python3
+stdlib (zipfile/hashlib) structural checks. Preflight fails
+loud `BLOCKED` (exit 1) on missing NDK clang / build-tools /
+platform jar / python3 / cargo / rust target; observed here:
+NDK `28.2.13676358` (`aarch64-linux-android28-clang` present),
+build-tools `36.1.0`, rust targets `aarch64-linux-android` +
+`x86_64-linux-android` installed, python 3.14.10. (Probed:
+`API_LEVEL=999` → BLOCKED exit 1; `-h` exit 0; unknown ABI → 2.)
+
+Pak: 948 B, 2 entries, `terrain_present=True`;
+`scene_key=8f3ba0d09e68ecf79c8a874a882167e5cf481529654db2b11fc5ed35c67a3de9`,
+scene payload 451 B, payload sha256
+`322cbdc991beabba706849bf04c4dd25949f1841254df30a59580e29dbed36de`.
+
+| Check | Result (final run) |
+|---|---|
+| (a) zip valid; `lib/arm64-v8a/libdabi_runtime.so` present, >1 MB | PASS — terrain .so 26,261,224 B (compressed 8,027,838); pristine .so 26,260,312 B |
+| (b) pak embedded verbatim in terrain .so | PASS — full 451 B payload at offset 1,153,590 (= first-64 offset); `payload[64:256]` at 1,153,654; scene_key hex ascii at 1,153,302; payload sha256 hex ascii at 1,153,382. Pak filename `assets.dabipak` absent from .so (offset -1) — filename was never counted as evidence |
+| (c) negative control (pristine .so) | PASS — full payload, scene_key, payload-sha hex, and distinctive slice all offset -1; generic first-64 also -1. .so size delta terrain−pristine = 912 B |
+| (d) APK entries vs x86_64 known-good (modulo ABI dir) | PASS — 8 entries, no diffs either way: `AndroidManifest.xml`, `resources.arsc`, `classes.dex`, `lib/<ABI>/libdabi_runtime.so`, `lib/<ABI>/libc++_shared.so`, `META-INF/{MANIFEST.MF,ANDROIDD.SF,ANDROIDD.RSA}` |
+| (e) `apksigner verify` (build-tools 36.1.0) | PASS — `Verifies`, 1 signer (debug key) |
+
+APKs (final run; `tools/check_android_apk.sh arm64` exit 0):
+
+| APK | Bytes | sha256 |
+|---|---|---|
+| terrain `/tmp/opencode/android-arm64-check/dabi-runtime-arm64-v8a-debug.apk` | 10,342,957 | `d70c1d88cf50b66e03a047adb0d5ed94d4546cb9af6adb21660896dab36770a6` |
+| pristine `/tmp/opencode/android-arm64-check-work/apk-pristine-out/dabi-runtime-arm64-v8a-debug.apk` | 10,342,957 | `3d1d5c4de3e9f1105a13fcd359194dc29e4ef24a57a81f5544f1fd1e2e648791` |
+
+Same size, different sha256 (zip timestamps); .so sizes/offsets
+identical across both runs of the checker. First checker run
+exposed a polarity bug in the checker's own bash `if` (all
+structural lines PASS, script exit 1); fixed and re-run
+end-to-end: exit 0 (16.7 s wall, cargo incremental).
+
+**Limits — structural only, no execution.** No ARM device and
+no ARM system-image emulator was run; there is **no arm64
+execution/rendering evidence**. This proves only that the
+arm64-v8a APK builds and that `libdabi_runtime.so` contains
+the cooked terrain pak verbatim (env-driven, per the negative
+control). The x86_64 emulator render proof in the Resolution
+section above remains the only execution evidence. Debug
+signing, debug-profile cdylib, compile-time pak embedding
+(rebuild to change content) as before.

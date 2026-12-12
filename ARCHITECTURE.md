@@ -8,7 +8,10 @@ Items not yet created are marked PLANNED, not decided here.
 ## Dependency DAG
 
 Rule (spec §4, `AGENTS.md`): **a crate may depend only on earlier tiers.**
-No same-tier dependencies unless the crates are split/re-tiered with an ADR.
+No same-tier dependencies unless the crates are split/re-tiered with an ADR;
+an ordered subtier published by an ADR counts as earlier ordering within the
+same numbered tier (Tier 2 `2a`/`2b`, ADR-0018; Tier 3 `3a`/`3b`, ADR-0012),
+while same-subtier dependencies remain forbidden.
 Public interfaces travel downward into contracts crates; concrete orchestration
 sits at the top. External dependencies do not exempt internal layering.
 
@@ -23,18 +26,18 @@ spec §4 is the intended graph it is measured against:
 |---|---|---|
 | 0 | `dabi_core`, `dabi_math` (per `AGENTS.md`); spec §4 also lists `dabi_reflect_derive` here when reflection macros are justified | `dabi_core` VERIFIED (generational handles); `dabi_math` VERIFIED (glam-backed types/transforms); `dabi_reflect_derive` PLANNED — not created |
 | 1 | `dabi_ecs`, `dabi_jobs`, `dabi_reflect`, `dabi_platform`, `dabi_vfs`, `dabi_input`: world storage, scheduling, reflection, platform abstractions, paths, input | `dabi_ecs` VERIFIED (archetype slice); `dabi_jobs` VERIFIED (scoped pool v1); `dabi_reflect` VERIFIED (runtime registry; editor Inspector integrated); `dabi_platform` VERIFIED headless / windowed IMPLEMENTED-UNVERIFIED; `dabi_input` VERIFIED (scoped action maps); `dabi_vfs` PLANNED — not created |
-| 2 | `dabi_asset_types`, `dabi_render_graph`, `dabi_scene_types`, `dabi_commands`, `dabi_ai_protocol`: stable data/transaction/provider contracts | `dabi_asset_types` VERIFIED (canonical types); `dabi_render_graph` VERIFIED (seed: CPU topo-order + hazard validation, no GPU execution); `dabi_scene_types` VERIFIED † (`.dabiscene` v1 envelope); `dabi_commands` VERIFIED (scoped registry + journal); `dabi_ai_protocol` VERIFIED † (scoped contracts/state machine; provider loopback-stub) |
+| 2a | `dabi_asset_types`, `dabi_render_graph`, `dabi_commands`: stable data-contract leaves (ADR-0018) | `dabi_asset_types` VERIFIED (canonical types); `dabi_render_graph` VERIFIED (seed: CPU topo-order + hazard validation, no GPU execution); `dabi_commands` VERIFIED (scoped registry + journal) |
+| 2b | `dabi_scene_types`, `dabi_ai_protocol`: stable composite contracts over 2a (ADR-0018) | `dabi_scene_types` VERIFIED (`.dabiscene` v1 envelope); `dabi_ai_protocol` VERIFIED (scoped contracts/state machine; provider loopback-stub) |
 | 3 | `dabi_assets`, `dabi_import`, `dabi_render`, `dabi_physics`, `dabi_audio`, `dabi_anim`, `dabi_game_ai`, `dabi_ui`, `dabi_net`, `dabi_script`: independent subsystem implementations | `dabi_assets` VERIFIED (scoped cache + `.dabipak` pack); `dabi_import` VERIFIED (scoped GLB/glTF/OBJ/FBX/USD); `dabi_render` VERIFIED (offscreen/PBR/sprite slices); `dabi_physics` VERIFIED (scoped Rapier facade); `dabi_audio` VERIFIED (scoped decode/mixer/ring; cpal sink runtime UNVERIFIED); `dabi_anim` VERIFIED (sampling/pose/skin); `dabi_net` VERIFIED (scoped UDP transport/PacketSim/reliable lane); `dabi_script` VERIFIED (scoped sandboxed Luau host); `dabi_ui` is Tier 3b (ADR-0012 subtier after `dabi_render` 3a): VERIFIED headless / windowed IMPLEMENTED-UNVERIFIED; `dabi_game_ai` PLANNED — not created |
 | 4 | `dabi_scene`, `dabi_cook`, `dabi_engine`: integration, resource lifecycle, runtime scheduling (split into ordered subtiers, e.g. scene/cook before engine) | `dabi_scene` VERIFIED (atomic save/load); `dabi_cook` VERIFIED (scoped KTX2 uncompressed/BC7/ASTC cook; ASTC GPU upload UNVERIFIED — no ASTC device); `dabi_engine` PLANNED — not created |
 | 5 | `dabi_copilot`, `dabi_skill_host`, `dabi_export`: tool services consuming earlier interfaces | All PLANNED — no crates created (note: the `dabi export` command lives in `dabi_cli`, VERIFIED) |
 | 6 | `dabi_editor`, `dabi_runtime`, `dabi_cli`, `dabi_import_worker`: applications and isolation executables; runtime links only required gameplay tiers | `dabi_editor` VERIFIED (headless) / windowed IMPLEMENTED-UNVERIFIED (egui shell); `dabi_runtime` VERIFIED (headless) / windowed IMPLEMENTED-UNVERIFIED (standalone player, no `dabi_editor` dependency); `dabi_cli` VERIFIED (`doctor`/`inspect`/`new`/`export`/`run`); `dabi_import_worker` VERIFIED (Blender converter binary + `--serve` NDJSON inspect loop; editor consumption follow-up per `PROGRESS.md`) |
 
-† Known DAG deviations (tree-verified 2026-12-12; recorded, not fixed here):
-two Tier-2 same-tier edges with no ADR subtier found —
-`dabi_scene_types` → `dabi_asset_types` (`crates/dabi_scene_types/Cargo.toml`)
-and `dabi_ai_protocol` → `dabi_commands` (`crates/dabi_ai_protocol/Cargo.toml`).
-By contrast `dabi_ui` (3b) → `dabi_render` (3a) is the ADR-0012-sanctioned
-ordered subtier. Tier-6 spot-check (`cargo tree`): `dabi_editor`,
+Ordered subtiers (tree-verified 2026-12-12): Tier-2 `2b` → `2a` edges
+`dabi_scene_types` → `dabi_asset_types` and
+`dabi_ai_protocol` → `dabi_commands` are sanctioned by ADR-0018; likewise
+`dabi_ui` (3b) → `dabi_render` (3a) is the ADR-0012-sanctioned ordered
+subtier. Tier-6 spot-check (`cargo tree`): `dabi_editor`,
 `dabi_runtime`, `dabi_cli`, and `dabi_import_worker` depend only on
 Tiers 0–4 — no Tier-6→Tier-6 edges.
 

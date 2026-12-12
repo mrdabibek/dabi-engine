@@ -14,7 +14,10 @@
 //! ([`run_scene`]): the scene must exist as a file (checked before
 //! the binary is located), the binary is found with the same
 //! [`locate_runtime_binary_with`] precedence as `export --bundle`,
-//! and the child inherits stdout/stderr and is waited on. `inspect`
+//! and the child inherits stdout/stderr and is waited on.
+//! [`run_scene_opts`] additionally forwards the runtime's
+//! save-on-exit flags (`--save-slot`/`--slot-dir`, see
+//! [`RunOptions`]) after the scene argument. `inspect`
 //! imports an asset through `dabi_import` and summarizes the
 //! canonical result ([`run_inspect`], [`InspectSummary`], rendered by
 //! [`render_inspect_human`] or as JSON); a `.dabipak` bundle is
@@ -67,7 +70,7 @@ Usage: dabi doctor [--json] [--strict] [--project <path>]
        dabi inspect <path> [--json]
        dabi new <dir> [--terrain]
        dabi export <project> [--target desktop|mobile] [--out <dir>] [--bundle [--build-release]] [--runtime-bin <path>]
-       dabi run <scene> [--runtime-bin <path>]
+       dabi run <scene> [--runtime-bin <path>] [--save-slot <name> [--slot-dir <dir>]]
        dabi --help
        dabi --version
 
@@ -92,7 +95,8 @@ Commands:
                      out: <project>/dist)
   run <scene>        Launch the dabi_runtime player on <scene>
                      (windowed; the child inherits stdout/stderr;
-                     no extra args are forwarded in v1)
+                     --save-slot/--slot-dir are forwarded for
+                     save-on-exit; no other args are forwarded in v1)
 
 Options (doctor):
   --json             Machine-readable JSON report on stdout
@@ -136,6 +140,14 @@ Options (run):
                      bare dabi_runtime file in the current
                      directory; the workspace is searched from the
                      scene's directory, then the cwd)
+  --save-slot <name> Save the player's orbit/playback state on
+                     clean exit to <slot-dir>/<name>.json;
+                     forwarded to the runtime verbatim (the
+                     runtime validates the slot name; this CLI
+                     only rejects an empty or missing value)
+  --slot-dir <dir>   Save slot directory for --save-slot
+                     (default: saves, the runtime default, when
+                     omitted). Requires --save-slot.
 
 Common:
   -h, --help         Show this help and exit 0
@@ -2195,24 +2207,97 @@ fn derive_run_workspace_hint(scene: &Path) -> Option<PathBuf> {
     find_workspace_root(&cwd)
 }
 
+/// Options for [`run_scene_opts`]: the runtime's save-on-exit
+/// forwarding (`--save-slot <name>` plus an optional
+/// `--slot-dir <dir>`). These are runtime-binary flags forwarded
+/// verbatim after the scene argument; the CLI does not duplicate
+/// the runtime's slot-name validation (name charset/length stay
+/// the runtime's, validated on its side before any window opens)
+/// beyond rejecting an empty/missing value at parse time (see
+/// `parse_run_args`) and the same emptiness/dependency checks in
+/// [`run_scene_opts`] for direct library callers. Other runtime
+/// flags (`--headless-smoke`, `--clip`, …) are deliberately not
+/// forwarded by `dabi run` in v1 — only the save flags are.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunOptions {
+    /// Save slot name forwarded as `--save-slot <name>`, or `None`
+    /// for a plain run with no save-on-exit.
+    pub save_slot: Option<String>,
+    /// Save slot directory forwarded as `--slot-dir <dir>`; only
+    /// meaningful with `save_slot` (see [`run_scene_opts`]). When
+    /// `None` with a slot, no `--slot-dir` is forwarded and the
+    /// runtime applies its own default (`saves` under the working
+    /// directory).
+    pub slot_dir: Option<PathBuf>,
+}
+
+/// Human-readable one-line save announcement for a `dabi run`
+/// invocation with save-on-exit requested, or `None` when no slot
+/// was requested (the plain run prints nothing extra, keeping the
+/// output byte-identical for existing users). Format:
+/// `save-on-exit: slot=<name> dir=<dir>`, with
+/// `dir=saves (runtime default)` when no `--slot-dir` was given
+/// (`saves` mirrors the runtime's `DEFAULT_SAVE_SLOT_DIR`, which
+/// this crate deliberately does not depend on).
+#[must_use]
+pub fn render_run_human(opts: &RunOptions) -> Option<String> {
+    let slot = opts.save_slot.as_deref()?;
+    let dir = opts.slot_dir.as_ref().map_or_else(
+        || "saves (runtime default)".to_owned(),
+        |dir| dir.display().to_string(),
+    );
+    Some(format!("save-on-exit: slot={slot} dir={dir}"))
+}
+
 /// Launches the `dabi_runtime` player on `scene` and returns the
-/// child's exit code.
+/// child's exit code. Convenience form delegating to
+/// [`run_scene_opts`] with default [`RunOptions`] (no save-on-exit
+/// forwarding); see that function for the full contract.
+///
+/// # Errors
+///
+/// As [`run_scene_opts`].
+pub fn run_scene(
+    scene: &Path,
+    runtime_bin: Option<&Path>,
+    workspace_hint: Option<&Path>,
+) -> Result<i32, String> {
+    run_scene_opts(scene, runtime_bin, workspace_hint, &RunOptions::default())
+}
+
+/// Launches the `dabi_runtime` player on `scene` (with `opts`)
+/// and returns the child's exit code.
 ///
 /// Order (documented, unit-tested): the scene is validated first —
 /// it must exist as a file, else `Err("scene not found: <path>")`
-/// before any binary locate or spawn. The binary is then located
-/// with the exact V3 precedence of [`locate_runtime_binary_with`]:
-/// explicit `runtime_bin`, then `$DABI_RUNTIME_BIN`, then
-/// [`runtime_binary_candidates`] for the effective workspace hint,
-/// with `is_file` as the existence check. The effective hint is
-/// `workspace_hint` when given; otherwise it is derived by
-/// `derive_run_workspace_hint` (ancestors of the scene's canonical
-/// parent, then the cwd). An explicit binary bypasses the
-/// candidates entirely.
+/// before any binary locate or spawn. The save options are then
+/// validated for direct library callers (the CLI parser enforces
+/// the same rules as usage errors; see `parse_run_args`):
+/// `--slot-dir` without `--save-slot`, an empty slot name, or an
+/// empty slot directory each fail before any locate or spawn. The
+/// binary is then located with the exact V3 precedence of
+/// [`locate_runtime_binary_with`]: explicit `runtime_bin`, then
+/// `$DABI_RUNTIME_BIN`, then [`runtime_binary_candidates`] for the
+/// effective workspace hint, with `is_file` as the existence
+/// check. The effective hint is `workspace_hint` when given;
+/// otherwise it is derived by `derive_run_workspace_hint`
+/// (ancestors of the scene's canonical parent, then the cwd). An
+/// explicit binary bypasses the candidates entirely. This is the
+/// only runtime spawn site for `dabi run`: whether the binary was
+/// explicit, from the environment, or a workspace candidate, the
+/// argv construction below is identical (there is no build step
+/// on the `run` path — building is `export --build-release`'s
+/// `locate_bundle_source` concern).
 ///
-/// The child is spawned as `<bin> <scene>` (the runtime binary's
-/// positional scene-path contract; no `--headless-smoke`, `--clip`,
-/// or other args are forwarded in v1) and inherits this process's
+/// The child is spawned as `<bin> <scene>` followed, when `opts`
+/// requests save-on-exit, by `--save-slot <name>` and then
+/// `--slot-dir <dir>` (the latter only when given; omitted, the
+/// runtime applies its default). No `--headless-smoke`, `--clip`,
+/// or other runtime args are forwarded in v1. This append order
+/// is pinned by tests (existing scene-first order preserved, save
+/// flags appended after); the runtime's own parser is
+/// order-insensitive, so the placement is a CLI contract, not a
+/// runtime requirement. The child inherits this process's
 /// stdin/stdout/stderr. Its exit code is returned via
 /// `exit_code_of`: `-1` when the child was killed by a signal and
 /// has no code (`dabi run` maps that to process exit `1`).
@@ -2220,16 +2305,35 @@ fn derive_run_workspace_hint(scene: &Path) -> Option<PathBuf> {
 /// # Errors
 ///
 /// `Err("scene not found: <path>")` when `scene` is not an existing
-/// file; the [`locate_runtime_binary_with`] error when no usable
-/// binary exists; or `"failed to launch runtime <bin>: <error>"`
-/// when the spawn itself fails.
-pub fn run_scene(
+/// file; an `Err` naming the save flags for an invalid
+/// [`RunOptions`] combination; the
+/// [`locate_runtime_binary_with`] error when no usable binary
+/// exists; or `"failed to launch runtime <bin>: <error>"` when the
+/// spawn itself fails.
+pub fn run_scene_opts(
     scene: &Path,
     runtime_bin: Option<&Path>,
     workspace_hint: Option<&Path>,
+    opts: &RunOptions,
 ) -> Result<i32, String> {
     if !scene.is_file() {
         return Err(format!("scene not found: {}", scene.display()));
+    }
+    match &opts.save_slot {
+        Some(slot) if slot.is_empty() => {
+            return Err("--save-slot requires a non-empty slot name".to_owned());
+        }
+        None if opts.slot_dir.is_some() => {
+            return Err("flag --slot-dir requires --save-slot".to_owned());
+        }
+        _ => {}
+    }
+    if opts
+        .slot_dir
+        .as_ref()
+        .is_some_and(|dir| dir.as_os_str().is_empty())
+    {
+        return Err("--slot-dir requires a non-empty directory".to_owned());
     }
     let effective_hint = match workspace_hint {
         Some(hint) => Some(hint.to_path_buf()),
@@ -2240,8 +2344,15 @@ pub fn run_scene(
     let bin = locate_runtime_binary_with(runtime_bin, env_bin.as_deref(), &candidates, |path| {
         path.is_file()
     })?;
-    let status = Command::new(&bin)
-        .arg(scene)
+    let mut command = Command::new(&bin);
+    command.arg(scene);
+    if let Some(slot) = &opts.save_slot {
+        command.arg("--save-slot").arg(slot);
+    }
+    if let Some(dir) = &opts.slot_dir {
+        command.arg("--slot-dir").arg(dir);
+    }
+    let status = command
         .status()
         .map_err(|error| format!("failed to launch runtime {}: {error}", bin.display()))?;
     Ok(exit_code_of(status))
@@ -2738,14 +2849,21 @@ pub enum CliCommand {
         /// true.
         runtime_bin: Option<PathBuf>,
     },
-    /// `dabi run <scene> [--runtime-bin <path>]`.
+    /// `dabi run <scene> [--runtime-bin <path>] [--save-slot <name> [--slot-dir <dir>]]`.
     Run {
-        /// Scene path passed as the sole argument to the runtime.
+        /// Scene path passed as the first argument to the runtime.
         scene: PathBuf,
         /// Explicit runtime binary to launch, or `None` to locate
         /// via `$DABI_RUNTIME_BIN`/workspace candidates (see
-        /// [`run_scene`]).
+        /// [`run_scene_opts`]).
         runtime_bin: Option<PathBuf>,
+        /// Save-on-exit slot name (`--save-slot`), forwarded to
+        /// the runtime after the scene; `None` for a plain run.
+        save_slot: Option<String>,
+        /// Save slot directory (`--slot-dir`), forwarded after
+        /// `--save-slot` when given; requires `save_slot` (the
+        /// parser rejects it alone as a usage error).
+        slot_dir: Option<PathBuf>,
     },
     /// `dabi --help` / `dabi -h` / `dabi doctor --help`.
     Help,
@@ -2774,6 +2892,10 @@ pub enum UsageError {
     /// are the flag spelling (e.g. `"--target"`) and the offending
     /// value verbatim.
     InvalidFlagValue(&'static str, String),
+    /// A flag was given without another flag it requires. Payloads
+    /// are the given flag and the required flag (e.g. `"--slot-dir"`
+    /// requires `"--save-slot"` for `dabi run`).
+    RequiresFlag(&'static str, &'static str),
 }
 
 impl fmt::Display for UsageError {
@@ -2792,6 +2914,9 @@ impl fmt::Display for UsageError {
             Self::MissingArgument(arg) => write!(f, "missing argument: expected {arg}"),
             Self::InvalidFlagValue(flag, value) => {
                 write!(f, "invalid value {value:?} for flag {flag}")
+            }
+            Self::RequiresFlag(flag, required) => {
+                write!(f, "flag {flag} requires {required}")
             }
         }
     }
@@ -2814,9 +2939,13 @@ impl std::error::Error for UsageError {}
 /// `--bundle`, `--build-release` (parses without `--bundle`, then
 /// ignored), and `--runtime-bin <path>` (space or `=` forms for
 /// the value flags) and `--help`/`-h`; `run` accepts one positional
-/// `<scene>` plus `--runtime-bin <path>` (space or `=` form) and
+/// `<scene>` plus `--runtime-bin <path>`, `--save-slot <name>`, and
+/// `--slot-dir <dir>` (space or `=` form for the value flags) and
 /// `--help`/`-h`. Anything else is a [`UsageError`]. Duplicate
-/// flags: the last one wins.
+/// flags: the last one wins. For `run`, `--slot-dir` without
+/// `--save-slot` is a usage error, as are empty `--save-slot` /
+/// `--slot-dir` values; the slot name's other validation is the
+/// runtime's (see [`RunOptions`]).
 pub fn parse_args(args: &[String]) -> Result<CliCommand, UsageError> {
     let Some((first, rest)) = args.split_first() else {
         return Err(UsageError::MissingCommand);
@@ -2978,13 +3107,28 @@ fn parse_export_args(args: &[String]) -> Result<CliCommand, UsageError> {
 }
 
 /// Parses the arguments after the `run` subcommand: one positional
-/// `<scene>` (required) plus `--runtime-bin <path>` in space or `=`
-/// form, before or after the positional. Duplicate `--runtime-bin`:
-/// last wins (matching the existing export handling). No other
-/// flags are forwarded to the runtime in v1.
+/// `<scene>` (required) plus `--runtime-bin <path>`,
+/// `--save-slot <name>`, and `--slot-dir <dir>` in space or `=`
+/// form, before or after the positional. Duplicate value flags:
+/// last wins (matching the existing `--target`/`--out`/
+/// `--runtime-bin` handling; a repeated `--save-slot`/`--slot-dir`
+/// therefore forwards only its final value once, unlike the
+/// runtime binary's own duplicate rejection). Cross-flag rule,
+/// mirroring the runtime parser: `--slot-dir` without
+/// `--save-slot` is a [`UsageError::RequiresFlag`]; the missing
+/// `<scene>` error takes precedence over it (the runtime likewise
+/// requires the scene path first). Empty `--save-slot`/
+/// `--slot-dir` values (space or `=` form) are
+/// [`UsageError::InvalidFlagValue`]; a missing value is
+/// [`UsageError::MissingFlagValue`]. The slot name's charset/
+/// length validation stays the runtime's. No other runtime flags
+/// (`--headless-smoke`, `--clip`, …) are accepted or forwarded
+/// in v1.
 fn parse_run_args(args: &[String]) -> Result<CliCommand, UsageError> {
     let mut scene: Option<PathBuf> = None;
     let mut runtime_bin: Option<PathBuf> = None;
+    let mut save_slot: Option<String> = None;
+    let mut slot_dir: Option<PathBuf> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -2995,8 +3139,43 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, UsageError> {
                     .ok_or(UsageError::MissingFlagValue("--runtime-bin"))?;
                 runtime_bin = Some(PathBuf::from(value));
             }
+            "--save-slot" => {
+                let value = iter
+                    .next()
+                    .ok_or(UsageError::MissingFlagValue("--save-slot"))?;
+                if value.is_empty() {
+                    return Err(UsageError::InvalidFlagValue("--save-slot", value.clone()));
+                }
+                save_slot = Some(value.clone());
+            }
+            "--slot-dir" => {
+                let value = iter
+                    .next()
+                    .ok_or(UsageError::MissingFlagValue("--slot-dir"))?;
+                if value.is_empty() {
+                    return Err(UsageError::InvalidFlagValue("--slot-dir", value.clone()));
+                }
+                slot_dir = Some(PathBuf::from(value));
+            }
             _ if arg.starts_with("--runtime-bin=") => {
                 runtime_bin = Some(PathBuf::from(&arg["--runtime-bin=".len()..]));
+            }
+            _ if arg.starts_with("--save-slot=") => {
+                let value = &arg["--save-slot=".len()..];
+                if value.is_empty() {
+                    return Err(UsageError::InvalidFlagValue(
+                        "--save-slot",
+                        value.to_owned(),
+                    ));
+                }
+                save_slot = Some(value.to_owned());
+            }
+            _ if arg.starts_with("--slot-dir=") => {
+                let value = &arg["--slot-dir=".len()..];
+                if value.is_empty() {
+                    return Err(UsageError::InvalidFlagValue("--slot-dir", value.to_owned()));
+                }
+                slot_dir = Some(PathBuf::from(value));
             }
             _ if arg.starts_with('-') && arg.len() > 1 => {
                 return Err(UsageError::UnknownFlag(arg.clone()));
@@ -3006,7 +3185,15 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, UsageError> {
         }
     }
     let scene = scene.ok_or(UsageError::MissingArgument("<scene>"))?;
-    Ok(CliCommand::Run { scene, runtime_bin })
+    if slot_dir.is_some() && save_slot.is_none() {
+        return Err(UsageError::RequiresFlag("--slot-dir", "--save-slot"));
+    }
+    Ok(CliCommand::Run {
+        scene,
+        runtime_bin,
+        save_slot,
+        slot_dir,
+    })
 }
 
 /// Collects `std::env::args_os()` (skipping the program name) as
@@ -3552,6 +3739,22 @@ mod tests {
         CliCommand::Run {
             scene: PathBuf::from(scene),
             runtime_bin: runtime_bin.map(PathBuf::from),
+            save_slot: None,
+            slot_dir: None,
+        }
+    }
+
+    fn run_cmd_save(
+        scene: &str,
+        runtime_bin: Option<&str>,
+        save_slot: Option<&str>,
+        slot_dir: Option<&str>,
+    ) -> CliCommand {
+        CliCommand::Run {
+            scene: PathBuf::from(scene),
+            runtime_bin: runtime_bin.map(PathBuf::from),
+            save_slot: save_slot.map(str::to_owned),
+            slot_dir: slot_dir.map(PathBuf::from),
         }
     }
 
@@ -3643,6 +3846,192 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parse_run_save_slot_and_slot_dir_forms() {
+        // Space form, after the positional.
+        assert_eq!(
+            parse_args(&strings(&["run", "scene.glb", "--save-slot", "hero"])),
+            Ok(run_cmd_save("scene.glb", None, Some("hero"), None))
+        );
+        // Before the positional.
+        assert_eq!(
+            parse_args(&strings(&["run", "--save-slot", "hero", "scene.dabiscene"])),
+            Ok(run_cmd_save("scene.dabiscene", None, Some("hero"), None))
+        );
+        // Equals form.
+        assert_eq!(
+            parse_args(&strings(&["run", "scene.glb", "--save-slot=hero"])),
+            Ok(run_cmd_save("scene.glb", None, Some("hero"), None))
+        );
+        // With --slot-dir (space): appended in parse regardless of order.
+        assert_eq!(
+            parse_args(&strings(&[
+                "run",
+                "scene.glb",
+                "--save-slot",
+                "hero",
+                "--slot-dir",
+                "out/saves"
+            ])),
+            Ok(run_cmd_save(
+                "scene.glb",
+                None,
+                Some("hero"),
+                Some("out/saves")
+            ))
+        );
+        assert_eq!(
+            parse_args(&strings(&[
+                "run",
+                "--slot-dir",
+                "out/saves",
+                "--save-slot",
+                "hero",
+                "scene.glb"
+            ])),
+            Ok(run_cmd_save(
+                "scene.glb",
+                None,
+                Some("hero"),
+                Some("out/saves")
+            ))
+        );
+        // Equals forms for both, combined with --runtime-bin.
+        assert_eq!(
+            parse_args(&strings(&[
+                "run",
+                "scene.glb",
+                "--runtime-bin=/opt/dabi/dabi_runtime",
+                "--save-slot=hero",
+                "--slot-dir=out/saves"
+            ])),
+            Ok(run_cmd_save(
+                "scene.glb",
+                Some("/opt/dabi/dabi_runtime"),
+                Some("hero"),
+                Some("out/saves")
+            ))
+        );
+        // Duplicates: last wins (same rule as --target/--runtime-bin),
+        // so only the final value is ever forwarded to the runtime.
+        assert_eq!(
+            parse_args(&strings(&[
+                "run",
+                "scene.glb",
+                "--save-slot",
+                "first",
+                "--slot-dir",
+                "x",
+                "--save-slot=second",
+                "--slot-dir=y"
+            ])),
+            Ok(run_cmd_save("scene.glb", None, Some("second"), Some("y")))
+        );
+    }
+
+    #[test]
+    fn parse_run_save_flag_usage_errors() {
+        // --slot-dir without --save-slot (runtime's own rule).
+        assert_eq!(
+            parse_args(&strings(&["run", "scene.glb", "--slot-dir", "out"])),
+            Err(UsageError::RequiresFlag("--slot-dir", "--save-slot"))
+        );
+        assert_eq!(
+            parse_args(&strings(&["run", "scene.glb", "--slot-dir=out"])),
+            Err(UsageError::RequiresFlag("--slot-dir", "--save-slot"))
+        );
+        let message = UsageError::RequiresFlag("--slot-dir", "--save-slot").to_string();
+        assert!(
+            message.contains("--slot-dir") && message.contains("--save-slot"),
+            "{message}"
+        );
+        // Missing <scene> is reported before the cross-flag rule
+        // (mirrors the runtime requiring the scene path first).
+        assert_eq!(
+            parse_args(&strings(&["run", "--slot-dir", "out"])),
+            Err(UsageError::MissingArgument("<scene>"))
+        );
+        // Missing values.
+        assert_eq!(
+            parse_args(&strings(&["run", "scene.glb", "--save-slot"])),
+            Err(UsageError::MissingFlagValue("--save-slot"))
+        );
+        assert_eq!(
+            parse_args(&strings(&[
+                "run",
+                "scene.glb",
+                "--save-slot",
+                "hero",
+                "--slot-dir"
+            ])),
+            Err(UsageError::MissingFlagValue("--slot-dir"))
+        );
+        // Empty values (space and equals forms).
+        assert_eq!(
+            parse_args(&strings(&["run", "scene.glb", "--save-slot", ""])),
+            Err(UsageError::InvalidFlagValue("--save-slot", String::new()))
+        );
+        assert_eq!(
+            parse_args(&strings(&["run", "scene.glb", "--save-slot="])),
+            Err(UsageError::InvalidFlagValue("--save-slot", String::new()))
+        );
+        assert_eq!(
+            parse_args(&strings(&[
+                "run",
+                "scene.glb",
+                "--save-slot",
+                "hero",
+                "--slot-dir",
+                ""
+            ])),
+            Err(UsageError::InvalidFlagValue("--slot-dir", String::new()))
+        );
+        assert_eq!(
+            parse_args(&strings(&[
+                "run",
+                "scene.glb",
+                "--save-slot=hero",
+                "--slot-dir="
+            ])),
+            Err(UsageError::InvalidFlagValue("--slot-dir", String::new()))
+        );
+        // Unknown flags are still rejected (nothing else forwarded in v1).
+        assert_eq!(
+            parse_args(&strings(&["run", "scene.glb", "--clip", "2"])),
+            Err(UsageError::UnknownFlag("--clip".to_owned()))
+        );
+    }
+
+    #[test]
+    fn render_run_human_only_announces_save_on_exit() {
+        // No slot: no line (plain runs stay byte-identical).
+        assert_eq!(render_run_human(&RunOptions::default()), None);
+        // Slot without dir: the runtime default dir is named.
+        assert_eq!(
+            render_run_human(&RunOptions {
+                save_slot: Some("hero".to_owned()),
+                slot_dir: None,
+            }),
+            Some("save-on-exit: slot=hero dir=saves (runtime default)".to_owned())
+        );
+        // Explicit dir is shown verbatim.
+        assert_eq!(
+            render_run_human(&RunOptions {
+                save_slot: Some("hero".to_owned()),
+                slot_dir: Some(PathBuf::from("out/saves")),
+            }),
+            Some("save-on-exit: slot=hero dir=out/saves".to_owned())
+        );
+        // A slot_dir alone (unreachable via the parser) announces nothing.
+        assert_eq!(
+            render_run_human(&RunOptions {
+                save_slot: None,
+                slot_dir: Some(PathBuf::from("out")),
+            }),
+            None
+        );
+    }
+
     // -- Run command execution (fake runtime scripts, cfg(unix)) --
 
     #[cfg(unix)]
@@ -3682,6 +4071,111 @@ mod tests {
         let recorded = std::fs::read_to_string(&argv_file).expect("argv file written by script");
         let argv: Vec<&str> = recorded.lines().collect();
         assert_eq!(argv, vec![scene.display().to_string().as_str()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_scene_opts_fake_runtime_forwards_save_flags_after_scene() {
+        let dir = temp_dir("run_fake_save_argv");
+        let scene = dir.join("scene.glb");
+        std::fs::write(&scene, b"fake scene").expect("write scene file");
+        let argv_file = dir.join("argv.txt");
+        let script = write_unix_script(
+            &dir,
+            "fake_runtime_save",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nexit 7\n",
+                argv_file.display()
+            ),
+        );
+        // Both flags: scene first (legacy order), then --save-slot,
+        // then --slot-dir. Explicit fake binary bypasses candidates.
+        let code = run_scene_opts(
+            &scene,
+            Some(&script),
+            Some(Path::new("/nonexistent/dabi-test-ws")),
+            &RunOptions {
+                save_slot: Some("hero".to_owned()),
+                slot_dir: Some(PathBuf::from("out/saves")),
+            },
+        )
+        .expect("run_scene_opts with explicit fake runtime");
+        assert_eq!(code, 7);
+        let recorded = std::fs::read_to_string(&argv_file).expect("argv file written by script");
+        let argv: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            argv,
+            vec![
+                scene.display().to_string().as_str(),
+                "--save-slot",
+                "hero",
+                "--slot-dir",
+                "out/saves"
+            ]
+        );
+        // Slot only: no --slot-dir forwarded (runtime defaults it).
+        let code = run_scene_opts(
+            &scene,
+            Some(&script),
+            None,
+            &RunOptions {
+                save_slot: Some("hero".to_owned()),
+                slot_dir: None,
+            },
+        )
+        .expect("run_scene_opts slot only");
+        assert_eq!(code, 7);
+        let recorded = std::fs::read_to_string(&argv_file).expect("argv file rewritten by script");
+        let argv: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            argv,
+            vec![scene.display().to_string().as_str(), "--save-slot", "hero"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_scene_opts_invalid_save_options_err_before_spawn() {
+        let dir = temp_dir("run_invalid_save_opts");
+        let scene = dir.join("scene.glb");
+        std::fs::write(&scene, b"fake scene").expect("write scene file");
+        let marker = dir.join("spawned.marker");
+        let script = write_unix_script(
+            &dir,
+            "marker_runtime_save",
+            &format!("touch '{}'\nexit 0\n", marker.display()),
+        );
+        // --slot-dir without --save-slot.
+        let error = run_scene_opts(
+            &scene,
+            Some(&script),
+            None,
+            &RunOptions {
+                save_slot: None,
+                slot_dir: Some(PathBuf::from("out")),
+            },
+        )
+        .expect_err("slot-dir without save-slot must err before spawn");
+        assert!(
+            error.contains("--slot-dir") && error.contains("--save-slot"),
+            "{error}"
+        );
+        assert!(!marker.exists(), "runtime script must not have executed");
+        // Empty slot name.
+        let error = run_scene_opts(
+            &scene,
+            Some(&script),
+            None,
+            &RunOptions {
+                save_slot: Some(String::new()),
+                slot_dir: None,
+            },
+        )
+        .expect_err("empty slot must err before spawn");
+        assert!(error.contains("--save-slot"), "{error}");
+        assert!(!marker.exists(), "runtime script must not have executed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

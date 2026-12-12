@@ -46,9 +46,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 
-use crate::codec::{
-    MAX_PAYLOAD, NO_ACK_SENTINEL, NetError, PacketHeader, PacketKind, seq_diff, seq_newer,
-};
+use crate::codec::{MAX_PAYLOAD, NO_ACK_SENTINEL, NetError, PacketHeader, PacketKind, seq_newer};
 use crate::transport::Transport;
 
 /// Retransmission timeout: unacked reliable packets older than this (by
@@ -159,10 +157,32 @@ impl<T: Transport> ReliableChannel<T> {
                 // = ack+1, so ack+1 itself is never buffered).
                 let ack = peer.expected.wrapping_sub(1);
                 let mut bits: u32 = 0;
-                for seq in peer.buffered.keys() {
+                // Only buffered seqs inside the wrapping window
+                // [ack+2, ack+32] can set a bit, so visit exactly the
+                // present entries in that window (at most 31) instead of
+                // scanning the whole reorder buffer per outgoing packet.
+                // The window is a wrapping interval: in plain `u32`
+                // order it is one range, or two when it crosses the
+                // wrap. Emitted bits are identical either way: a seq
+                // sets bit `ahead - 2` iff it equals `ack + ahead`.
+                let lo = ack.wrapping_add(2);
+                let hi = ack.wrapping_add(32);
+                let mut visit = |seq: &u32| {
                     let ahead = seq.wrapping_sub(ack);
                     if (2..=32).contains(&ahead) {
                         bits |= 1u32 << (ahead - 2);
+                    }
+                };
+                if lo <= hi {
+                    for (seq, _) in peer.buffered.range(lo..=hi) {
+                        visit(seq);
+                    }
+                } else {
+                    for (seq, _) in peer.buffered.range(lo..) {
+                        visit(seq);
+                    }
+                    for (seq, _) in peer.buffered.range(..=hi) {
+                        visit(seq);
                     }
                 }
                 (ack, bits)
@@ -301,13 +321,56 @@ impl<T: Transport> ReliableChannel<T> {
         }
         let ack = header.ack;
         let ack_bits = header.ack_bits;
-        let acked: Vec<u32> = self
-            .unacked
-            .iter()
-            .filter(|(_, u)| u.dest == src)
-            .map(|(seq, _)| *seq)
-            .filter(|seq| remote_acked(*seq, ack, ack_bits))
-            .collect();
+        // Acked set (contiguous semantics, identical to the former
+        // per-entry `remote_acked` predicate):
+        // * Cumulative: `seq_diff(seq, ack) <= 0`, i.e. the wrapping
+        //   sub `seq - ack` lies in [2^31, 2^32) or is 0 — exactly the
+        //   present unacked seqs in the wrapping interval
+        //   [ack + 2^31, ack] for this dest. In plain `u32` order that
+        //   interval is one BTree range, or two when it crosses the
+        //   wrap; every visited entry for `src` is removed, so the
+        //   scan costs O(entries removed) instead of O(backlog) per
+        //   ack packet. (`ack + 2^31` itself has `seq_diff` ==
+        //   `i32::MIN`, covered by the inclusive interval start.)
+        // * Bitfield: seq `ack + 2 + i` for each set bit `i` in
+        //   0..=30 (bit 31 covers nothing, as before) — direct seq
+        //   lookups, present-and-dest-checked, so bits naming
+        //   never-sent or other-dest seqs are inert, as before.
+        // Duplicate, older, wrong-source, and beyond-sent acks keep
+        // their exact previous effect: the ranges/candidates above
+        // are the same predicate, just indexed by seq.
+        let mut acked: Vec<u32> = Vec::new();
+        let start = ack.wrapping_add(0x8000_0000);
+        if start <= ack {
+            acked.extend(
+                self.unacked
+                    .range(start..=ack)
+                    .filter(|(_, u)| u.dest == src)
+                    .map(|(seq, _)| *seq),
+            );
+        } else {
+            acked.extend(
+                self.unacked
+                    .range(start..)
+                    .filter(|(_, u)| u.dest == src)
+                    .map(|(seq, _)| *seq),
+            );
+            acked.extend(
+                self.unacked
+                    .range(..=ack)
+                    .filter(|(_, u)| u.dest == src)
+                    .map(|(seq, _)| *seq),
+            );
+        }
+        let mut remaining_bits = ack_bits & 0x7FFF_FFFF;
+        while remaining_bits != 0 {
+            let bit = remaining_bits.trailing_zeros();
+            let candidate = ack.wrapping_add(2 + bit);
+            if self.unacked.get(&candidate).is_some_and(|u| u.dest == src) {
+                acked.push(candidate);
+            }
+            remaining_bits &= remaining_bits - 1;
+        }
         for seq in acked {
             self.unacked.remove(&seq);
         }
@@ -387,18 +450,6 @@ impl<T: Transport> ReliableChannel<T> {
             PacketKind::Hello => {}
         }
     }
-}
-
-/// Contiguous-ack interpretation (see module docs): `seq` at or behind
-/// `ack` was delivered in order by the receiver; seqs ahead of `ack` are
-/// acked only via `ack_bits` (bit `i` covers `ack + 2 + i`).
-fn remote_acked(seq: u32, ack: u32, ack_bits: u32) -> bool {
-    let diff = seq_diff(seq, ack);
-    if diff <= 0 {
-        return true;
-    }
-    let ahead = diff.unsigned_abs();
-    (2..=32).contains(&ahead) && (ack_bits & (1u32 << (ahead - 2))) != 0
 }
 
 #[cfg(test)]
@@ -607,5 +658,224 @@ mod tests {
         ch.send_reliable(peer, b"ok", 0).expect("send ok");
         let last = ch.inner().sent.last().expect("sent");
         assert_eq!(last.2.seq, 0);
+    }
+
+    /// Inject one ack-only packet (`ack`/`ack_bits` on a Reliable header,
+    /// empty payload) from `src` and pump it through the channel. Ack-only
+    /// arrivals are never delivered, so anything surfacing is a failure.
+    fn push_ack(ch: &mut ReliableChannel<FakeTransport>, src: SocketAddr, ack: u32, bits: u32) {
+        let mut ack_header = header(0);
+        ack_header.ack = ack;
+        ack_header.ack_bits = bits;
+        ch.inner_mut()
+            .push_inbound(src, PacketKind::Reliable, ack_header, &[]);
+        assert!(
+            ch.poll_deliver(0).is_none(),
+            "ack-only must deliver nothing"
+        );
+    }
+
+    /// Behaviour-level equivalence pin for ack processing: a scripted ack
+    /// sequence (cumulative jump, bitfield acks, duplicate acks, an older
+    /// ack, an ack from the wrong source, an ack beyond every sent seq,
+    /// an ack bit naming a never-sent seq, and the no-ack sentinel) must
+    /// clear exactly the acked seqs — observable only via pending counts,
+    /// retransmit behaviour, and stats, never internals. Written before
+    /// the seq-indexed ack optimization so identical expectations must
+    /// hold on both implementations.
+    #[test]
+    fn scripted_ack_sequence_clears_exactly_the_acked_seqs() {
+        let mut ch = ReliableChannel::new(FakeTransport::new(addr(8700)));
+        let peer = peer_src();
+        let other = addr(8799);
+        for seq in 0..10u32 {
+            ch.send_reliable(peer, format!("m{seq}").as_bytes(), 0)
+                .expect("send");
+        }
+        assert_eq!(ch.pending_unacked(), 10);
+
+        // Cumulative through 2, plus bits for seqs 4 (ack+2+0) and 6
+        // (ack+2+2): clears {0,1,2,4,6}, leaves {3,5,7,8,9}.
+        push_ack(&mut ch, peer, 2, 0b101);
+        assert_eq!(ch.pending_unacked(), 5);
+        assert_eq!(ch.pending_unacked_for(peer), 5);
+
+        // Duplicate ack and an older ack clear nothing further.
+        push_ack(&mut ch, peer, 2, 0b101);
+        push_ack(&mut ch, peer, 0, 0);
+        assert_eq!(ch.pending_unacked(), 5);
+
+        // A covering ack from a different source clears nothing.
+        push_ack(&mut ch, other, 9, 0x7FFF_FFFF);
+        assert_eq!(ch.pending_unacked(), 5);
+        assert_eq!(ch.pending_unacked_for(other), 0);
+
+        // At the RTO exactly the surviving seqs retransmit, in seq order.
+        ch.tick(RTO_MS).expect("tick at rto");
+        assert_eq!(ch.stats().retransmits, 5);
+        let resent: Vec<u32> = ch
+            .inner()
+            .sent
+            .iter()
+            .skip(10)
+            .map(|(_, _, h, _)| h.seq)
+            .collect();
+        assert_eq!(resent, vec![3, 5, 7, 8, 9]);
+
+        // Cumulative jump acking every survivor (and nothing beyond sent
+        // exists yet) empties the backlog.
+        push_ack(&mut ch, peer, 9, 0);
+        assert_eq!(ch.pending_unacked(), 0);
+        assert_eq!(ch.stats().retransmits, 5);
+
+        // Fresh sends continue the same seq space (10, 11).
+        ch.send_reliable(peer, b"m10", 0).expect("send m10");
+        ch.send_reliable(peer, b"m11", 0).expect("send m11");
+        assert_eq!(ch.pending_unacked(), 2);
+
+        // The no-ack sentinel clears nothing (not even seq 10).
+        push_ack(&mut ch, peer, NO_ACK_SENTINEL, 0);
+        assert_eq!(ch.pending_unacked(), 2);
+
+        // ack=10 with bit 0 (covers never-sent seq 12): clears seq 10
+        // only; seq 11 is the ack+1 gap and is never bit/ack covered.
+        push_ack(&mut ch, peer, 10, 0b01);
+        assert_eq!(ch.pending_unacked(), 1);
+        push_ack(&mut ch, peer, 10, 0);
+        assert_eq!(ch.pending_unacked(), 1);
+
+        // Cumulative ack through 11 finally clears the gap seq.
+        push_ack(&mut ch, peer, 11, 0);
+        assert_eq!(ch.pending_unacked(), 0);
+        // Every injected ack-only packet was received and counted (9:
+        // initial, duplicate, older, wrong-source, jump, sentinel,
+        // bit-for-12, duplicate-10, final).
+        assert_eq!(ch.stats().ack_only_received, 9);
+        assert_eq!(ch.stats().reliable_delivered, 0);
+    }
+
+    /// Wraparound-adjacent sender acks: with the reliable seq counter
+    /// placed just below the `u32` wrap (test-only field setup reaching
+    /// the wrap without 2^32 sends; assertions are behavioural), a
+    /// genuine `ack == u32::MAX` *with* bits set (distinguishable from
+    /// the sentinel) must clear the pre-wrap seqs cumulatively and the
+    /// post-wrap seq named by bit 0 (`ack + 2` wraps to 1), leaving the
+    /// `ack + 1` gap seq (0) and the unbitten seq (2) to retransmit.
+    #[test]
+    fn wraparound_sender_ack_processing_matches_serial_semantics() {
+        let mut ch = ReliableChannel::new(FakeTransport::new(addr(8800)));
+        let peer = peer_src();
+        ch.tx_reliable_seq = u32::MAX - 1;
+        for payload in [b"w0".as_slice(), b"w1", b"w2", b"w3", b"w4"] {
+            ch.send_reliable(peer, payload, 0).expect("send");
+        }
+        // Seqs in flight: MAX-1, MAX, 0, 1, 2.
+        assert_eq!(ch.pending_unacked(), 5);
+
+        push_ack(&mut ch, peer, u32::MAX, 0b01);
+        assert_eq!(ch.pending_unacked(), 2);
+        // Duplicate of the same wraparound ack is inert.
+        push_ack(&mut ch, peer, u32::MAX, 0b01);
+        assert_eq!(ch.pending_unacked(), 2);
+
+        // The survivors (seqs 0 and 2) retransmit at the RTO, in order.
+        ch.tick(RTO_MS).expect("tick at rto");
+        assert_eq!(ch.stats().retransmits, 2);
+        let resent: Vec<u32> = ch
+            .inner()
+            .sent
+            .iter()
+            .skip(5)
+            .map(|(_, _, h, _)| h.seq)
+            .collect();
+        assert_eq!(resent, vec![0, 2]);
+
+        // ack=0 with bit 0 covering seq 2 clears both survivors.
+        push_ack(&mut ch, peer, 0, 0b01);
+        assert_eq!(ch.pending_unacked(), 0);
+        assert_eq!(ch.stats().ack_only_received, 3);
+    }
+
+    /// Wraparound-adjacent receiver ack fields: with `expected` placed
+    /// just below the wrap (test-only setup; assertions are the delivered
+    /// payloads and the exact ack header values emitted on the wire),
+    /// buffered seqs straddling the wrap must set the same ack bits the
+    /// contiguous-ack definition dictates, and delivery must proceed in
+    /// wrapping seq order once the gap fills.
+    #[test]
+    fn wraparound_receiver_ack_fields_cover_buffered_window() {
+        let mut ch = ReliableChannel::new(FakeTransport::new(addr(8900)));
+        let src = peer_src();
+        ch.peers.entry(src).or_default().expected = u32::MAX - 1;
+
+        let push_and_drain_none =
+            |ch: &mut ReliableChannel<FakeTransport>, seq: u32, payload: &[u8]| {
+                ch.inner_mut()
+                    .push_inbound(src, PacketKind::Reliable, header(seq), payload);
+                assert!(
+                    ch.poll_deliver(0).is_none(),
+                    "buffered arrival delivers nothing"
+                );
+            };
+
+        // expected = MAX-1, so ack = MAX-2 throughout the buffering phase.
+        // seq 0 is ack+3 -> bit 1.
+        push_and_drain_none(&mut ch, 0, b"zero");
+        // seq MAX is ack+2 -> bit 0; seq 0 keeps bit 1.
+        push_and_drain_none(&mut ch, u32::MAX, b"max");
+        // seq 2 is ack+5 (wrapping past MAX) -> bit 3.
+        push_and_drain_none(&mut ch, 2, b"two");
+        assert_eq!(ch.stats().buffered_events, 3);
+        assert_eq!(ch.stats().reliable_delivered, 0);
+
+        // Gap filler releases MAX-1, MAX, 0 in wrapping order; seq 2
+        // stays buffered (now ack+2 with ack=0 -> bit 0).
+        ch.inner_mut()
+            .push_inbound(src, PacketKind::Reliable, header(u32::MAX - 1), b"prev");
+        let mut got = Vec::new();
+        while let Some((_, kind, payload)) = ch.poll_deliver(0) {
+            assert_eq!(kind, PacketKind::Reliable);
+            got.push(payload);
+        }
+        assert_eq!(
+            got,
+            vec![b"prev".to_vec(), b"max".to_vec(), b"zero".to_vec()]
+        );
+
+        // seq 1 releases itself and the buffered seq 2.
+        ch.inner_mut()
+            .push_inbound(src, PacketKind::Reliable, header(1), b"one");
+        let mut got = Vec::new();
+        while let Some((_, kind, payload)) = ch.poll_deliver(0) {
+            assert_eq!(kind, PacketKind::Reliable);
+            got.push(payload);
+        }
+        assert_eq!(got, vec![b"one".to_vec(), b"two".to_vec()]);
+
+        // Exact ack headers emitted, one ack-only packet per arrival.
+        let emitted: Vec<(u32, u32)> = ch
+            .inner()
+            .sent
+            .iter()
+            .map(|(dest, kind, hdr, payload)| {
+                assert_eq!(*dest, src);
+                assert_eq!(*kind, PacketKind::Reliable);
+                assert!(payload.is_empty(), "ack-only payload must be empty");
+                (hdr.ack, hdr.ack_bits)
+            })
+            .collect();
+        assert_eq!(
+            emitted,
+            vec![
+                (u32::MAX - 2, 0b010),
+                (u32::MAX - 2, 0b011),
+                (u32::MAX - 2, 0b1011),
+                (0, 0b01),
+                (2, 0),
+            ]
+        );
+        assert_eq!(ch.stats().reliable_delivered, 5);
+        assert_eq!(ch.stats().ack_only_sent, 5);
+        assert_eq!(ch.stats().duplicates_dropped, 0);
     }
 }

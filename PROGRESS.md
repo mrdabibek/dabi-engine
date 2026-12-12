@@ -684,3 +684,49 @@ still needs user-desktop confirmation.
   17.25us/~68MB/s. Fixtures in-tree only; WAV skipped (no fixture).
 - Next: Tier-2 DAG subtier decision implementation, ReliableChannel
   ack-scan optimization, windowed sign-off (user), physical ARM.
+
+## 2026-08 (joint gate) — Tier-2 subtiers sanctioned, reliable ack O(n) fix, worker e2e, FBX texture pins, run save forwarding, ARM64 structural
+- Status: VERIFIED (full gate below, lead-run, incl. cargo doc).
+- VERIFIED FULL GATE (lead-run): fmt OK; clippy --workspace
+  --all-targets --locked -D warnings clean; cargo test --workspace
+  --locked = 1615 passed, 0 failed (was 1601); check --locked OK;
+  wasm32 check OK; workspace cargo doc 0 errors.
+- ADR-0018 (ACCEPTED by 0012 precedent): Tier-2 ordered subtiers
+  2a={asset_types, render_graph, commands} 2b={scene_types,
+  ai_protocol}; script-verified against cargo tree (2 internal
+  edges, acyclic, no T2->T3 or T1->T2 edges). ARCHITECTURE.md
+  violation note replaced with subtier pointer. AGENTS.md tier
+  list update remains a lead follow-up (not edited here).
+- ReliableChannel ack-path optimization (wire-identical): ack
+  processing via seq-indexed BTree ranges O(removed+set bits) was
+  O(backlog) full scans; ack_fields_for visits only the <=31-entry
+  window. Bench --quick 10k msgs: burst 243ms -> ~4-7ms, chunked
+  lossless ~2.4-3.2ms, lossy10 ~11-12ms; reliable_props wall
+  10.4s -> ~1.0s. 3 new wraparound/equivalence unit tests written
+  against pre-change code as oracle. Residue: tick RTO due-scan
+  remains O(backlog)/tick (time-keyed; no longer dominant).
+- Editor worker e2e: DABI_IMPORT_WORKER_BIN env override (first in
+  search order, empty=unset, bogus falls back in-process); real
+  subprocess driven from editor test via child-process re-exec
+  (edition-2024 set_var is unsafe + forbid) + wrapper-script marker
+  proof (queued route, marker==1), negative control (bogus path ->
+  fallback, marker unchanged). No lingering worker processes.
+  Windowed responsiveness still IMPLEMENTED-UNVERIFIED.
+- FBX embedded textures: premise outdated — extraction already
+  implemented (ufbx Texture.content -> Embedded, 64MiB cap, magic
+  sniff; External fallback). Tests strengthened to byte pins:
+  textured_cube = 630B PNG, mime image/png, material ProbeMat
+  base_color_texture=Some(0), import-twice determinism. No src change.
+- dabi run --save-slot/--slot-dir: single spawn site appends flags
+  after scene arg; CLI rejects empty/dangling/dir-without-slot
+  (usage exit 2), duplicates last-wins (parser convention);
+  charset validation stays runtime-side. Fake-runtime argv +
+  binary-level tests (137 CLI tests). No-flags output byte-identical.
+- ARM64 structural (tools/check_android_apk.sh): arm64 terrain APK
+  builds; pak payload found verbatim in .so @offset 1,153,590
+  (+scene_key/payload-sha hex), pristine negative control clean,
+  zip entries match x86_64 modulo ABI, apksigner verifies.
+  NO arm64 execution evidence (structural only, labeled as such).
+- Next: tick RTO index (optional), AGENTS.md subtier line (lead),
+  windowed sign-off (user desktop), physical ARM run (user hw),
+  ADR-0016/0017 acceptance decision (user/lead).

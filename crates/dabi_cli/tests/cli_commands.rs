@@ -769,3 +769,125 @@ fn binary_doctor_json_still_works() {
         assert!(names.contains(&expected), "missing {expected} in {names:?}");
     }
 }
+
+// -- Binary `run`: save-flag forwarding to a fake runtime --
+
+#[cfg(unix)]
+fn write_run_fake_runtime(dir: &Path, argv_file: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let script = dir.join("fake_runtime_bin");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 7\n",
+            argv_file.display()
+        ),
+    )
+    .expect("write fake runtime script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("mark fake runtime executable");
+    script
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_run_forwards_save_flags_to_fake_runtime() {
+    let dir = temp_dir("run_bin_save");
+    let scene = dir.join("scene.glb");
+    std::fs::write(&scene, b"fake scene").expect("write scene file");
+    let argv_file = dir.join("argv.txt");
+    let script = write_run_fake_runtime(&dir, &argv_file);
+    let scene_arg = scene.to_string_lossy().into_owned();
+    let script_arg = script.to_string_lossy().into_owned();
+
+    // With both save flags: argv is scene, then the forwarded flags;
+    // the binary prints the save line and propagates exit code 7.
+    let output = run_bin(&[
+        "run",
+        &scene_arg,
+        "--runtime-bin",
+        &script_arg,
+        "--save-slot",
+        "hero",
+        "--slot-dir",
+        "out/saves",
+    ]);
+    assert_eq!(output.status.code(), Some(7), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("save-on-exit: slot=hero dir=out/saves"),
+        "{}",
+        stdout(&output)
+    );
+    let recorded = std::fs::read_to_string(&argv_file).expect("argv file written by script");
+    let argv: Vec<&str> = recorded.lines().collect();
+    assert_eq!(
+        argv,
+        vec![
+            scene.display().to_string().as_str(),
+            "--save-slot",
+            "hero",
+            "--slot-dir",
+            "out/saves"
+        ]
+    );
+
+    // Without flags: argv byte-identical to the legacy form and no
+    // save line on stdout.
+    let plain = run_bin(&["run", &scene_arg, "--runtime-bin", &script_arg]);
+    assert_eq!(plain.status.code(), Some(7), "{}", stderr(&plain));
+    assert!(
+        !stdout(&plain).contains("save-on-exit"),
+        "{}",
+        stdout(&plain)
+    );
+    let recorded = std::fs::read_to_string(&argv_file).expect("argv file rewritten by script");
+    let argv: Vec<&str> = recorded.lines().collect();
+    assert_eq!(argv, vec![scene.display().to_string().as_str()]);
+
+    // Slot only: no --slot-dir forwarded (the runtime defaults it),
+    // and the announcement names the runtime default.
+    let slot_only = run_bin(&[
+        "run",
+        &scene_arg,
+        "--runtime-bin",
+        &script_arg,
+        "--save-slot",
+        "hero",
+    ]);
+    assert_eq!(slot_only.status.code(), Some(7), "{}", stderr(&slot_only));
+    assert!(
+        stdout(&slot_only).contains("save-on-exit: slot=hero dir=saves (runtime default)"),
+        "{}",
+        stdout(&slot_only)
+    );
+    let recorded = std::fs::read_to_string(&argv_file).expect("argv file rewritten by script");
+    let argv: Vec<&str> = recorded.lines().collect();
+    assert_eq!(
+        argv,
+        vec![scene.display().to_string().as_str(), "--save-slot", "hero"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn binary_run_save_flag_usage_errors_exit2() {
+    // Parse fails before any scene/runtime check, so the scene path
+    // need not exist; every case must exit 2 with usage on stderr.
+    for args in [
+        &["run", "scene.glb", "--slot-dir", "out"][..],
+        &["run", "scene.glb", "--slot-dir=out"][..],
+        &["run", "scene.glb", "--save-slot"][..],
+        &["run", "scene.glb", "--save-slot", ""][..],
+        &["run", "scene.glb", "--save-slot="][..],
+        &["run", "scene.glb", "--save-slot", "hero", "--slot-dir"][..],
+    ] {
+        let output = run_bin(args);
+        assert_eq!(output.status.code(), Some(2), "args: {args:?}");
+        assert!(stderr(&output).contains("Usage:"), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("--save-slot"),
+            "{}",
+            stderr(&output)
+        );
+    }
+}

@@ -470,6 +470,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -6903,6 +6904,11 @@ pub fn load_scene_file(path: &Path) -> Result<LoadedScene, String> {
 /// [`locate_worker_binary_in`]).
 pub const WORKER_BINARY_NAME: &str = "dabi_import_worker";
 
+/// Environment variable overriding the import-worker binary location
+/// (see [`locate_worker_binary_from`]). Checked first, before the
+/// sibling next to the editor exe and the bare-name `PATH` lookup.
+pub const WORKER_BINARY_ENV_VAR: &str = "DABI_IMPORT_WORKER_BIN";
+
 /// How long a queued worker import may run before
 /// [`poll_worker_import`] kills the child and falls back to the
 /// in-process load for that file. Generous on purpose: the worker is
@@ -7018,14 +7024,49 @@ pub fn locate_worker_binary_in(exe_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Locate the worker binary next to the running editor executable
-/// ([`std::env::current_exe`]'s parent directory); `None` when that
-/// fails or no sibling exists (see [`locate_worker_binary_in`]).
+/// Resolve the worker binary to spawn from an explicit environment
+/// override and the editor executable's directory (pure; production
+/// wiring passes [`std::env::var_os`]'s `DABI_IMPORT_WORKER_BIN`
+/// result plus `current_exe`'s parent — see [`locate_worker_binary`];
+/// mirrors [`settings_path_from`]'s pure-over-env style).
+///
+/// Search order:
+///
+/// 1. `env_override` ([`WORKER_BINARY_ENV_VAR`]) when set and
+///    non-empty — an empty value counts as unset. The override is
+///    returned **verbatim, with no existence check**: it is a hint,
+///    not a mandate, so a bogus override surfaces as a spawn failure
+///    at the call site and [`open_model_path`] falls back to the
+///    in-process load (it does not silently fall through to steps
+///    2–3 for that import).
+/// 2. A sibling next to the editor executable
+///    ([`locate_worker_binary_in`]: `<exe_dir>/dabi_import_worker`,
+///    plus `<exe_dir>/dabi_import_worker.exe` on Windows).
+///
+/// `None` means neither step found anything; the caller may still
+/// attempt step 3, spawning the bare [`WORKER_BINARY_NAME`] via
+/// `PATH` ([`open_model_path`] does exactly that).
+#[must_use]
+pub fn locate_worker_binary_from(env_override: Option<&OsStr>, exe_dir: &Path) -> Option<PathBuf> {
+    if let Some(override_path) = env_override.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(override_path));
+    }
+    locate_worker_binary_in(exe_dir)
+}
+
+/// Locate the worker binary for this process: the
+/// [`WORKER_BINARY_ENV_VAR`] override first, then a sibling next to
+/// the running editor executable ([`std::env::current_exe`]'s parent
+/// directory) — see [`locate_worker_binary_from`] for the full search
+/// order and the hint-not-a-mandate override semantics. `None` when
+/// `current_exe` (or its parent) is unavailable and no override step
+/// had a directory to resolve against, or when no sibling exists.
 #[must_use]
 pub fn locate_worker_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    locate_worker_binary_in(dir)
+    let env_override = std::env::var_os(WORKER_BINARY_ENV_VAR);
+    locate_worker_binary_from(env_override.as_deref(), dir)
 }
 
 /// Encode one worker job line (NDJSON): `path` always, `format` when
@@ -7216,9 +7257,12 @@ fn spawn_worker_session(
 /// Every attempt bumps [`EditorState::import_generation`] first, so
 /// any earlier in-flight worker response becomes stale on the spot
 /// ([`should_apply_response`]). For `.glb` files the worker is
-/// tried: the binary is located next to the editor exe
-/// ([`locate_worker_binary`]) or, failing that, by bare name via
-/// `PATH`. On success the import is queued ([`WorkerImportRoute::QueuedToWorker`])
+/// tried: the binary is located by [`locate_worker_binary`] (the
+/// `DABI_IMPORT_WORKER_BIN` env override first, then a sibling next
+/// to the editor exe — see [`locate_worker_binary_from`]) or,
+/// failing that, by bare name via `PATH`. A bogus override is not a
+/// mandate: its spawn failure falls back in-process like any other
+/// worker failure. On success the import is queued ([`WorkerImportRoute::QueuedToWorker`])
 /// and lands later through [`poll_worker_import`]; on any failure —
 /// binary absent, spawn error, thread-spawn error — the file loads
 /// in-process now ([`WorkerImportRoute::FellBackInProcess`], see
