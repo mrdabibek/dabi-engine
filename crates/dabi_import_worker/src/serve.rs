@@ -11,7 +11,7 @@
 //!
 //! - `path` (required, string): filesystem path to import.
 //! - `format` (optional, string): one of `glb`, `gltf`, `fbx`, `obj`,
-//!   `usda`, `usd`, `stl`, `ply`, `wav` (case-insensitive; a leading
+//!   `usda`, `usd`, `stl`, `ply`, `xyz`, `wav` (case-insensitive; a leading
 //!   `.` is tolerated).
 //!   When absent, dispatch is by the path's lowercased extension,
 //!   mirroring `dabi_cli::run_inspect`'s table exactly — including the
@@ -58,7 +58,7 @@ pub struct JobRequest {
     /// Filesystem path of the asset to import (required).
     pub path: String,
     /// Optional explicit format override (`glb`, `gltf`, `fbx`, `obj`,
-    /// `usda`, `usd`, `stl`, `ply`, `wav`; case-insensitive, leading
+    /// `usda`, `usd`, `stl`, `ply`, `xyz`, `wav`; case-insensitive, leading
     /// `.` tolerated).
     /// Absent means dispatch by the path's extension.
     #[serde(default)]
@@ -84,7 +84,7 @@ pub struct WorkerSummary {
     /// Inspected path, as displayed (lossy).
     pub path: String,
     /// Lowercased format actually dispatched on (`"glb"`, `"gltf"`,
-    /// `"fbx"`, `"obj"`, `"usda"`, `"usd"`, `"stl"`, `"ply"`, or
+    /// `"fbx"`, `"obj"`, `"usda"`, `"usd"`, `"stl"`, `"ply"`, `"xyz"`, or
     /// `"wav"`).
     pub format: String,
     /// Number of canonical meshes.
@@ -250,6 +250,8 @@ fn wav_summary(path: &Path, format: String) -> Result<WorkerSummary, String> {
 ///   override; by extension `.usd` is unsupported, exactly as in
 ///   `run_inspect`);
 /// - `ply`: read text, `dabi_import::import_ply`;
+/// - `xyz`: read text, `dabi_import::import_xyz` (point cloud; no
+///   faces — triangles report `0`);
 /// - `gltf`: `dabi_import::import_gltf(path)` (path-based external
 ///   buffer resolution);
 /// - `obj`: read text, sibling `<stem>.mtl` read and passed when it
@@ -326,6 +328,11 @@ fn inspect_path(
             let ply_text = std::fs::read_to_string(path)
                 .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
             dabi_import::import_ply(&ply_text)
+        }
+        "xyz" => {
+            let xyz_text = std::fs::read_to_string(path)
+                .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+            dabi_import::import_xyz(&xyz_text)
         }
         "" if from_extension => {
             return Err(format!(
@@ -531,6 +538,29 @@ mod tests {
         assert_eq!(responses[1]["ok"], true, "explicit: {}", responses[1]);
         assert_eq!(responses[1]["result"]["format"], "usd");
         assert_eq!(responses[1]["result"]["triangles"], 1);
+    }
+
+    #[test]
+    fn xyz_extension_and_explicit_format_both_import() {
+        let dir = temp_dir("xyz");
+        let path = dir.join("pts.xyz");
+        std::fs::write(&path, "# cloud\n0 0 0\n1 0 0\n0 1 0\n").expect("write xyz fixture");
+        let input = format!(
+            "{{\"path\": \"{}\"}}\n{{\"path\": \"{}\", \"format\": \".XYZ\"}}\n",
+            path.display(),
+            path.display()
+        );
+        let (count, responses) = run_loop(&input);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(count, 2);
+        assert_eq!(responses[0]["ok"], true, "ext: {}", responses[0]);
+        assert_eq!(responses[0]["result"]["format"], "xyz");
+        assert_eq!(responses[0]["result"]["meshes"], 1);
+        assert_eq!(responses[0]["result"]["vertices"], 3);
+        assert_eq!(responses[0]["result"]["triangles"], 0);
+        assert_eq!(responses[1]["ok"], true, "explicit: {}", responses[1]);
+        assert_eq!(responses[1]["result"]["format"], "xyz");
+        assert_eq!(responses[1]["result"]["vertices"], 3);
     }
 
     #[test]

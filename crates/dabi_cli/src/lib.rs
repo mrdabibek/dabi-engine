@@ -1671,6 +1671,11 @@ pub fn run_inspect(path: &Path) -> Result<InspectSummary, String> {
                 .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
             dabi_import::import_ply(&ply_text)
         }
+        "xyz" => {
+            let xyz_text = std::fs::read_to_string(path)
+                .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+            dabi_import::import_xyz(&xyz_text)
+        }
         "" => {
             return Err(format!(
                 "unsupported inspect format: {} (no extension)",
@@ -3740,6 +3745,12 @@ pub fn supported_formats() -> Vec<FormatInfo> {
             "import",
             "dabi_import::import_ply via run_inspect",
             "ASCII PLY 1.0 via inspect (binary_little_endian via dabi_import::import_ply_bytes; binary_big_endian rejected); vertex colors parsed and ignored (no MeshData field)",
+        ),
+        info(
+            "xyz",
+            "import",
+            "dabi_import::import_xyz via run_inspect",
+            "plain-text XYZ point cloud (x y z per line, # comments); extra columns beyond x y z ignored with a diagnostic; no faces — not rendered as points in v1 (no point-list renderer)",
         ),
         info(
             "wav",
@@ -6873,9 +6884,9 @@ mod tests {
     #[test]
     fn inspect_unknown_extension_and_missing_file_err() {
         let dir = temp_dir("inspect_unknown");
-        let xyz = dir.join("thing.xyz");
-        std::fs::write(&xyz, b"nope").expect("write xyz");
-        let error = run_inspect(&xyz).expect_err("xyz must err");
+        let bogus = dir.join("thing.bogus");
+        std::fs::write(&bogus, b"nope").expect("write bogus");
+        let error = run_inspect(&bogus).expect_err("bogus extension must err");
         assert!(error.contains("unsupported inspect format"), "{error}");
 
         let missing = dir.join("missing.glb");

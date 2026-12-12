@@ -244,6 +244,21 @@
 //! documentation for the exact rules; failures are
 //! [`ImportError::InvalidPly`].
 //!
+//! # XYZ point-cloud import (plain-text slice)
+//!
+//! [`import_xyz`] parses plain-text XYZ (one `x y z` point per line,
+//! `#` comments and blank lines skipped; std only, no filesystem
+//! access) into one index-less mesh named `points` plus one root
+//! node: positions in file order, zero normals with the OBJ-policy
+//! missing-normals diagnostic, empty UVs/indices, and bounds from
+//! `compute_bounds`. Extra columns beyond `x y z` (rgb/intensity/…)
+//! are ignored with one aggregate diagnostic (the PLY vertex-color
+//! policy). The v1 renderer draws indexed triangles only, so an XYZ
+//! cloud is importable/inspectable but not rendered as points in v1
+//! (a `no faces found` diagnostic states this). See the [`import_xyz`]
+//! documentation for the exact rules; failures are
+//! [`ImportError::InvalidXyz`].
+//!
 //! # WAV import (audio slice, ADR-0011)
 //!
 //! [`import_wav`] parses a WAV (RIFF/WAVE) buffer's header with a
@@ -285,6 +300,7 @@ mod obj;
 mod ply;
 mod stl;
 mod usd;
+mod xyz;
 
 /// FBX importer stub for the wasm target (ADR-0013 cooked-content
 /// slice): the `ufbx` C sources need a wasm C sysroot this toolchain
@@ -316,6 +332,7 @@ pub use obj::{OBJ_SCENE_NAME, import_obj};
 pub use ply::{PLY_SCENE_NAME, import_ply, import_ply_bytes};
 pub use stl::{STL_SCENE_NAME, import_stl};
 pub use usd::{USD_SCENE_NAME, import_usd, import_usda};
+pub use xyz::{XYZ_SCENE_NAME, import_xyz};
 
 /// Scene name assigned to every GLB import in this Phase 1 slice.
 pub const IMPORTED_SCENE_NAME: &str = "glb_import";
@@ -357,7 +374,8 @@ const IDENTITY_MAT4: [f32; 16] = [
 
 /// Errors returned by [`import_glb`], [`import_gltf`], [`import_obj`],
 /// [`import_fbx`], [`import_usda`]/[`import_usd`], [`import_wav`],
-/// [`import_stl`], and [`import_ply`]/[`import_ply_bytes`].
+/// [`import_stl`], [`import_ply`]/[`import_ply_bytes`], and
+/// [`import_xyz`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ImportError {
     /// The first four bytes are not the GLB magic `glTF`.
@@ -555,6 +573,15 @@ pub enum ImportError {
     /// [`InvalidUsd`](Self::InvalidUsd).
     #[error("invalid PLY: {0}")]
     InvalidPly(String),
+    /// A plain-text XYZ point-cloud input failed to parse in
+    /// [`import_xyz`]: a data line with fewer than three columns, an
+    /// unparseable or non-finite coordinate (`NaN`/`inf` spellings
+    /// included), or an empty/comment-only file with no points. The
+    /// payload is a dynamic detail string carrying a `line N:` prefix
+    /// where a line is implicated, mirroring
+    /// [`InvalidPly`](Self::InvalidPly).
+    #[error("invalid XYZ: {0}")]
+    InvalidXyz(String),
 }
 
 /// Summary of a successful import: final canonical counts plus diagnostics.
@@ -585,7 +612,7 @@ pub struct ImportOutcome {
     /// [`OBJ_SCENE_NAME`] for OBJ imports, [`FBX_SCENE_NAME`] for FBX
     /// imports, [`USD_SCENE_NAME`] for USD imports,
     /// [`STL_SCENE_NAME`] for STL imports, [`PLY_SCENE_NAME`] for PLY
-    /// imports).
+    /// imports, [`XYZ_SCENE_NAME`] for XYZ imports).
     pub scene: CanonicalScene,
     /// Counts and diagnostics describing the import.
     pub report: ImportReport,

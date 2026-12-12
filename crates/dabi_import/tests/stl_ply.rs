@@ -338,6 +338,75 @@ fn ply_missing_normals_zero_filled_with_diagnostic() {
     assert_eq!(outcome.report.diagnostics.len(), 1);
 }
 
+const PLY_VERTEX_ONLY: &str = "\
+ply
+format ascii 1.0
+element vertex 3
+property float x
+property float y
+property float z
+end_header
+0 0 0
+1.5 0 0
+0 2.5 0
+";
+
+#[test]
+fn ply_vertex_only_no_face_element_imports() {
+    // Vertex-only PLY (no `element face`): already supported by the
+    // face-optionality in ply.rs — indices empty, positions kept in
+    // file order, `no faces found` diagnostic (the point-cloud shape).
+    let check = |outcome: &dabi_import::ImportOutcome| {
+        assert_eq!(outcome.scene.name, PLY_SCENE_NAME);
+        let mesh = &outcome.scene.meshes[0];
+        assert_eq!(mesh.name, "mesh0");
+        assert_eq!(
+            mesh.positions,
+            vec![[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, 2.5, 0.0]]
+        );
+        assert_eq!(mesh.indices, Vec::<u32>::new());
+        assert_eq!(mesh.triangle_count(), 0);
+        assert_eq!(mesh.bounds_min, [0.0, 0.0, 0.0]);
+        assert_eq!(mesh.bounds_max, [1.5, 2.5, 0.0]);
+        assert_eq!(mesh.uvs, Vec::<[f32; 2]>::new());
+        assert_eq!(mesh.normals, vec![[0.0, 0.0, 0.0]; 3]);
+        assert_eq!(outcome.report.triangle_count, 0);
+        assert_eq!(outcome.report.vertex_count, 3);
+        assert!(has_diagnostic(
+            &outcome.report.diagnostics,
+            "missing vertex normals; zero normals substituted"
+        ));
+        assert!(has_diagnostic(
+            &outcome.report.diagnostics,
+            "no faces found"
+        ));
+        assert_eq!(outcome.report.diagnostics.len(), 2);
+    };
+    check(&import_ply(PLY_VERTEX_ONLY).expect("vertex-only ASCII PLY imports"));
+    check(
+        &import_ply_bytes(PLY_VERTEX_ONLY.as_bytes())
+            .expect("vertex-only ASCII PLY via bytes imports"),
+    );
+
+    // Binary-little-endian vertex-only body takes the same path.
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(
+        b"\
+ply
+format binary_little_endian 1.0
+element vertex 3
+property float x
+property float y
+property float z
+end_header
+",
+    );
+    for component in [0.0_f32, 0.0, 0.0, 1.5, 0.0, 0.0, 0.0, 2.5, 0.0] {
+        bytes.extend_from_slice(&component.to_le_bytes());
+    }
+    check(&import_ply_bytes(&bytes).expect("vertex-only binary PLY imports"));
+}
+
 #[test]
 fn ply_unknown_format_line_errors() {
     let ply = "\

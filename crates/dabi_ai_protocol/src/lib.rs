@@ -29,9 +29,14 @@
 //!   [`ApprovalPolicy`]/[`RunnerLimits`] gates; it computes no
 //!   plans/diffs itself (staging is bookkeeping only there) and
 //!   editor wiring is a later slice.
-//! - No editor UI, no streaming transport: [`AiEvent`] is the event
-//!   vocabulary a future transport would carry; this slice defines
-//!   the types only.
+//! - No editor UI, no provider streaming transport: [`AiEvent`] is
+//!   the event vocabulary a future transport would carry; this
+//!   slice defines the types only. The one transport shipped here
+//!   is the `mcp` module: a synchronous, newline-delimited MCP
+//!   stdio bridge over [`default_catalog`] + [`ToolExecutor`]
+//!   (see its docs for the negotiated protocol version, the error
+//!   mapping, and the executor-as-enforcement-point contract); it
+//!   applies no approval policy itself.
 //! - Local keyword retrieval (the `retrieval` module): a std-only
 //!   `BM25`-lite index over `PROGRESS.md`, `docs/adr/*.md`,
 //!   `docs/research/*.md`, and symbol-ish lines of
@@ -44,6 +49,16 @@
 //!   then inserts the context for the latest user message as a
 //!   system message at the start of the first provider round's
 //!   request, at most once per run (see the `runner` module docs).
+//! - Skill registry and activation (the `skills` module, spec
+//!   §10.3 in-crate core): a [`SkillManifest`] is plain data (a
+//!   name, a system-prompt fragment, an allowed-tool subset)
+//!   validated at registration against a [`ToolCatalog`] and held
+//!   in a [`SkillRegistry`]; a [`SkillConfig`] attached to
+//!   [`AiRunner`] (off by default) prepends the active skills'
+//!   system prompts once per run and filters offered/enforced
+//!   tools to their allowed union. **No marketplace, install, or
+//!   host/skill-host process in this slice** — those are
+//!   follow-up slices (see the `skills` module docs).
 //! - Catalog input/output schemas are hand-authored and minimal
 //!   (object with `properties` + `required` per spec §10.4). They are
 //!   real JSON Schemas a host can display and validate against later;
@@ -397,6 +412,18 @@ pub enum ProtocolError {
     /// A call or lookup named a tool that is not registered.
     #[error("unknown tool: {0}")]
     UnknownTool(String),
+    /// A run's active-skill list named a skill that is not in the
+    /// configured [`SkillRegistry`]. Raised at run start, before
+    /// any provider call (see the `skills` module docs).
+    #[error("unknown skill: {0}")]
+    UnknownSkill(String),
+    /// A provider proposed a tool that is registered in the
+    /// catalog but outside the union of the active skills'
+    /// allowed tools. Raised by [`AiRunner`] at its validation
+    /// layer, before staging/approval/execution (see the
+    /// `skills` module docs).
+    #[error("tool not allowed by active skills: {0}")]
+    ToolNotAllowedBySkills(String),
     /// Registration used a name that is already registered.
     #[error("duplicate tool: {0}")]
     DuplicateTool(String),
@@ -1366,6 +1393,33 @@ pub use runner::{
     AiRunner, ApprovalDecision, PolicyApprover, ProposalApprover, RetrievalConfig, RunnerLimits,
     RunnerOutcome, ToolExecutor,
 };
+
+/// Minimal MCP (Model Context Protocol) stdio bridge: serves a
+/// [`ToolCatalog`] over newline-delimited JSON-RPC (`initialize`,
+/// `ping`, `tools/list`, `tools/call`) through a host-supplied
+/// [`ToolExecutor`]. Transport only — no approval policy (the
+/// executor is the enforcement point) and no execution of its
+/// own. See the module docs for the fetched protocol facts
+/// (2025-11-25), the error mapping, and the non-goals.
+pub mod mcp;
+
+/// [`mcp::run_mcp_bridge`] and the negotiated-version constants,
+/// re-exported at the crate root.
+pub use mcp::{LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, run_mcp_bridge};
+
+/// Skill registry and activation (spec §10.3 in-crate core):
+/// [`SkillManifest`] data validated against a [`ToolCatalog`] at
+/// registration, held in a [`SkillRegistry`], and activated per
+/// run through [`SkillConfig`] on [`AiRunner`] (system-prompt
+/// injection + allowed-tool filtering). Marketplace/host-process/
+/// MCP surfaces are follow-ups, not this slice; see the module
+/// docs for the manifest format and activation semantics.
+pub mod skills;
+
+/// [`skills::SkillManifest`], [`skills::SkillRegistry`],
+/// [`skills::SkillConfig`], and [`skills::SkillError`],
+/// re-exported at the crate root.
+pub use skills::{SkillConfig, SkillError, SkillManifest, SkillRegistry};
 
 /// Local keyword retrieval over the repository for AI context
 /// (std-only `BM25`-lite, no embeddings): [`Retriever`] indexes

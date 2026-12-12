@@ -111,6 +111,23 @@
 //! script ECS world is still separate from any Rust-side gameplay
 //! world; the snapshot carries *values*, not world state.
 //!
+//! # Visual scripting (v1)
+//!
+//! [`VisualGraph`] is a small statement tree (event-headed linear
+//! chains plus nested conditionals — deliberately not a free-form
+//! dataflow graph yet) that compiles deterministically to a Luau
+//! chunk for the editor script-attach contract:
+//! [`generate_visual`] emits `on_start(entity)` /
+//! `on_update(entity, dt)` globals mutating the bridge's
+//! `entity.position` / `entity.scale` tables, with `dabi.log` for
+//! log nodes and an accumulated `_dabi_elapsed` local for time
+//! reads in `on_update`. Execution goes through this same host
+//! (`run` + a wrapper chunk, exactly like the editor's PIE
+//! bridge); codegen itself is pure Rust and also available on the
+//! wasm profile, where running the chunk still reports
+//! [`ScriptError::UnsupportedPlatform`]. See the `visual` module
+//! docs for the node/expression algebra and limits.
+//!
 //! # Limitations (v1, deliberate)
 //!
 //! - No JIT, no `serde`/`async` bridges, no instruction counting.
@@ -140,6 +157,7 @@
 //! future ADR-0010 follow-up, never a silent substitution.
 
 mod input;
+mod visual;
 
 #[cfg(not(target_family = "wasm"))]
 mod host;
@@ -147,6 +165,10 @@ mod host;
 mod stub;
 
 pub use input::InputSnapshot;
+pub use visual::{
+    Axis, CondExpr, MAX_VISUAL_NESTING_DEPTH, ScalarExpr, VNode, Vec3Expr, VisualGraph,
+    VisualScriptError, generate_visual,
+};
 
 #[cfg(not(target_family = "wasm"))]
 pub use host::{ScriptError, ScriptHost};

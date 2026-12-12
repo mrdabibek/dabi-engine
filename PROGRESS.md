@@ -945,3 +945,44 @@ still needs user-desktop confirmation.
   scripting, BT/navmesh-mesh, plugin host pending ADR-0016,
   QUIC pending ADR-0017, templates, tier-5 crates, docs/api) or
   user/hardware-blocked (windowed C1-C9, physical ARM, macOS).
+
+## 2026-08 (joint gate) — shader graph, visual scripting, XYZ point clouds, skills, MCP bridge
+- Status: VERIFIED (gate below, lead-run via tools/gate.sh).
+- VERIFIED FULL GATE (lead-run): ./tools/gate.sh exit 0 — fmt,
+  clippy, test, check, wasm-check, doc PASS; audit/sbom SKIP by
+  design; 1896 tests passed.
+- Shader graph v1 (dabi_render): typed nodes/ports, validation
+  (cycles/types/one-Surface/bindings), deterministic WGSL
+  fragment codegen; 18 tests incl. GPU compile of 3 graphs on
+  RTX 3070 (0 error messages). NOT wired into existing pipelines
+  (integration is the documented follow-up).
+- Visual scripting v1 (dabi_script): tree-model graph (events,
+  set/add position, set scale, log, conditional) -> deterministic
+  Luau for the editor entity contract; 15 tests incl. ScriptHost
+  execution proof (position mutations + byte-exact log roundtrip
+  through escaping). Free-form dataflow/else/loops are follow-ups.
+- XYZ point-cloud import (+ vertex-only PLY pinning): >=3-column
+  rows with aggregate extra-column diagnostic, non-finite rejected
+  per line, zero-normals OBJ-mirrored diagnostic, no-faces
+  diagnostic (not rendered as points in v1). CLI inspect/formats
+  + worker --serve dispatch wired (lead-added serve arms verified
+  live: meshes=1 triangles=0 scene returned).
+- Skills (dabi_ai_protocol): SkillRegistry (fail-fast catalog
+  validation, sorted deterministic list) + SkillConfig activation
+  mirroring RetrievalConfig (prompts in activation order before
+  retrieval; tool filtering enforced at the validation layer with
+  ToolNotAllowedBySkills, offered-list intersection per round).
+  18 tests; no-skill requests byte-identical.
+- MCP bridge: src/mcp.rs run_mcp_bridge (spec 2025-11-25 fetched
+  and cited; handshake negotiation, ping, tools/list verbatim
+  from catalog, tools/call with -32602/-32601/-32700 mapping) +
+  examples/mcp_bridge.rs (project.search executed for real;
+  other tools honestly refuse in the example). 17 tests +
+  subprocess smoke PASS. No approval policy in bridge (host
+  executor is the enforcement point, documented).
+- Coverage matrix: 64 VERIFIED / 2 IMPLEMENTED-UNVERIFIED /
+  21 PARTIAL / 2 BLOCKED / 4 MISSING (93 items). Remaining
+  MISSING: dabi_vfs, clustered/deferred lighting, plugin/WASM
+  host (ADR-0016 decision), Tier-5 crates. Everything else is
+  implemented (scoped) or blocked on user/hardware/upstream/
+  toolchain decisions recorded in the matrix.

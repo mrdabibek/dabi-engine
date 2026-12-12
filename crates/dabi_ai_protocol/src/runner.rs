@@ -142,7 +142,9 @@
 //! Before every provider round the runner replaces
 //! `req.tools` with the runner catalog's specs (cloned, sorted by
 //! name), so a stale caller-supplied tool list cannot leak into a
-//! later round. After processing calls, the runner appends, per
+//! later round; when skills are active the offered list is
+//! further intersected with their allowed-tool union (see the
+//! "Skills" section below). After processing calls, the runner appends, per
 //! call, a synthesised assistant message
 //! `called <tool>(<arguments JSON>)` followed by a tool message
 //! carrying the result JSON.
@@ -192,11 +194,66 @@
 //! the provider accounts its tokens in the reported usage that
 //! the `max_total_tokens` gate checks, exactly as for any other
 //! prompt text.
+//!
+//! # Skills (opt-in, off by default)
+//!
+//! An [`AiRunner`] built without skills (the default for
+//! [`AiRunner::new`]) behaves exactly as before: requests are
+//! byte-identical to a skill-less run. When a [`SkillConfig`] is
+//! set (see [`AiRunner::with_skills`] / [`AiRunner::set_skills`]),
+//! the runner activates skills **once per run, at run start**
+//! (skill resolution is run-start validation and precedes the
+//! budget/cancellation gates below, so a misconfigured active
+//! list fails loudly even on a run a gate would have stopped):
+//!
+//! - Active names resolve against the config's
+//!   [`SkillRegistry`] in activation order
+//!   (duplicates activate once, first occurrence wins). The first
+//!   unknown name fails the run with
+//!   [`ProtocolError::UnknownSkill`] **before any provider
+//!   call**.
+//! - Each resolved skill's system prompt is prepended as a
+//!   system message, in activation order, ahead of the host's
+//!   own messages. Like retrieved context, the messages persist
+//!   in the request for later rounds and are never re-inserted
+//!   (exactly one copy per skill per run). The total front order
+//!   is `[skill prompts…, retrieved context?, host messages…]`:
+//!   retrieval insertion shifts to the index just after the
+//!   skill messages, and stays at position 0 — bit-identical to
+//!   the pre-skills behaviour — when no skill messages were
+//!   injected. Skill prompts are ordinary prompt text for budget
+//!   purposes (the provider accounts their tokens in the usage
+//!   the `max_total_tokens` gate checks).
+//! - Tool filtering: every round's offered tools are the
+//!   intersection of the runner catalog with the union of the
+//!   active skills' allowed tools (any active skill with an
+//!   empty `tools` list — "empty means unrestricted" — lifts
+//!   the restriction entirely). The filter is also enforced at
+//!   the validation layer, because catalog validation checks
+//!   the full catalog rather than the offered list: a proposed
+//!   call to an in-catalog tool outside the union aborts the run
+//!   with [`ProtocolError::ToolNotAllowedBySkills`] before
+//!   staging, approval, or execution — the executor and the
+//!   approver never see it, and earlier results in the round
+//!   stand (the same partial-progress rule as the other abort
+//!   paths). The catalog check runs first, so a tool unknown to
+//!   the catalog at all still fails as
+//!   [`ProtocolError::UnknownTool`].
+//!
+//! With no [`SkillConfig`], an empty registry, or an empty
+//! active list, activation is a no-op. [`AiRunner::set_skills`]
+//! between runs changes activation for the *next* run only; the
+//! resolved skill set is a snapshot taken at run start.
+//! Registry/manifest semantics and non-goals (no marketplace,
+//! install, host process, or MCP in this slice) are in the
+//! `skills` module docs.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use super::skills::{SkillConfig, allowed_tool_names};
 use super::{
     AiEvent, AiProvider, AiRunRequest, ApprovalPolicy, CallLimits, CancellationToken, ChatMessage,
     ChatRole, ProtocolError, Retriever, ToolCall, ToolCatalog, ToolProposal, ToolResult, ToolSpec,
@@ -376,10 +433,16 @@ impl ProposalApprover for PolicyApprover {
 /// ([`AiRunner::new`] sets no [`RetrievalConfig`], and requests
 /// are then identical to a retrieval-less run); enable it with
 /// [`AiRunner::with_retrieval`] or [`AiRunner::set_retrieval`].
+///
+/// Skill activation is likewise **off by default**
+/// ([`AiRunner::new`] sets no [`SkillConfig`]); enable it with
+/// [`AiRunner::with_skills`] or [`AiRunner::set_skills`] (see the
+/// module docs, "Skills").
 #[derive(Clone, Debug)]
 pub struct AiRunner {
     catalog: ToolCatalog,
     retrieval: Option<RetrievalConfig>,
+    skills: Option<SkillConfig>,
 }
 
 impl AiRunner {
@@ -391,6 +454,7 @@ impl AiRunner {
         Self {
             catalog,
             retrieval: None,
+            skills: None,
         }
     }
 
@@ -402,6 +466,22 @@ impl AiRunner {
         Self {
             catalog,
             retrieval: Some(retrieval),
+            skills: None,
+        }
+    }
+
+    /// A runner over `catalog` with skill activation enabled
+    /// from `skills` (see the module docs, "Skills", for the
+    /// once-per-run injection and tool-filtering semantics).
+    /// Retrieved-context injection stays disabled; combine the
+    /// two opt-ins with [`AiRunner::set_retrieval`] /
+    /// [`AiRunner::set_skills`] after construction.
+    #[must_use]
+    pub fn with_skills(catalog: ToolCatalog, skills: SkillConfig) -> Self {
+        Self {
+            catalog,
+            retrieval: None,
+            skills: Some(skills),
         }
     }
 
@@ -417,6 +497,21 @@ impl AiRunner {
     #[must_use]
     pub fn retrieval(&self) -> Option<&RetrievalConfig> {
         self.retrieval.as_ref()
+    }
+
+    /// Enable (`Some(config)`) or disable (`None`) skill
+    /// activation for subsequent runs of this runner.
+    /// Disabling restores the exact skill-less behaviour
+    /// (unfiltered offers, nothing injected) from the next run.
+    pub fn set_skills(&mut self, skills: Option<SkillConfig>) {
+        self.skills = skills;
+    }
+
+    /// The skill configuration in force, if activation is
+    /// enabled (`None` by default).
+    #[must_use]
+    pub fn skills(&self) -> Option<&SkillConfig> {
+        self.skills.as_ref()
     }
 
     /// Drive `provider` ⇄ `executor` until completion, budget
@@ -471,6 +566,12 @@ impl AiRunner {
         cancel: &CancellationToken,
         events: &mut dyn FnMut(AiEvent),
     ) -> Result<RunnerOutcome, ProtocolError> {
+        // Skill activation is run-start validation, once per
+        // run and before any gate/provider call: resolve the
+        // active set (unknown name aborts here), inject the
+        // system prompts in activation order, and fix the
+        // allowed-tool union for the whole run.
+        let (skill_message_count, skill_allowed_tools) = self.apply_skills_once(&mut req)?;
         let call_limits = CallLimits::default();
         let mut iterations: usize = 0;
         let mut tool_calls_made: usize = 0;
@@ -499,10 +600,20 @@ impl AiRunner {
                 });
             }
 
-            req.tools = self.catalog.list().into_iter().cloned().collect();
+            req.tools = self
+                .catalog
+                .list()
+                .into_iter()
+                .filter(|tool_spec| {
+                    skill_allowed_tools
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(&tool_spec.name))
+                })
+                .cloned()
+                .collect();
             if !retrieval_attempted {
                 retrieval_attempted = true;
-                self.inject_retrieval_once(&mut req);
+                self.inject_retrieval_once(&mut req, skill_message_count);
             }
             iterations += 1;
 
@@ -538,6 +649,16 @@ impl AiRunner {
                 // oversize arguments) runs BEFORE approval and
                 // execution; failures abort the whole run.
                 self.catalog.validate_call(&call, &call_limits)?;
+                // Skill enforcement layer: catalog validation is
+                // against the full catalog, not the offered list,
+                // so the active skills' allowed union is gated
+                // here too — a filtered-out (but in-catalog) tool
+                // aborts the run before staging/approval/execution.
+                if let Some(allowed) = &skill_allowed_tools
+                    && !allowed.contains(&call.tool)
+                {
+                    return Err(ProtocolError::ToolNotAllowedBySkills(call.tool.clone()));
+                }
                 tool_calls_made += 1;
 
                 if let CallProcessed::Cancelled =
@@ -549,18 +670,49 @@ impl AiRunner {
         }
     }
 
-    /// Inject retrieved context at the START of `req.messages`
+    /// Activate the configured skills once (module docs,
+    /// "Skills"): resolve the active names in order (the first
+    /// unknown name is [`ProtocolError::UnknownSkill`], raised
+    /// before any provider call), prepend their system prompts
+    /// to `req.messages`, and return how many messages were
+    /// injected (the retrieved-context insertion offset) plus
+    /// the allowed-tool union (`None` = unrestricted: no config,
+    /// no resolved skills, or a skill with an empty `tools`
+    /// list). With no [`SkillConfig`] this is a no-op returning
+    /// `(0, None)`, leaving `req` unchanged.
+    fn apply_skills_once(
+        &self,
+        req: &mut AiRunRequest,
+    ) -> Result<(usize, Option<BTreeSet<String>>), ProtocolError> {
+        let Some(config) = &self.skills else {
+            return Ok((0, None));
+        };
+        let resolved = config.registry.resolve_active(&config.active)?;
+        let allowed = allowed_tool_names(&resolved);
+        let messages: Vec<ChatMessage> = resolved
+            .iter()
+            .map(|manifest| manifest.to_chat_message())
+            .collect();
+        let count = messages.len();
+        req.messages.splice(0..0, messages);
+        Ok((count, allowed))
+    }
+
+    /// Inject retrieved context at `insert_at` in `req.messages`
     /// (module docs, "Retrieved context"): query = latest user
     /// message, at most `top_k` hits, nothing injected when
     /// retrieval is disabled, the request has no user message, or
-    /// the context is empty. `retrieve`/`context_for` are
+    /// the context is empty. `insert_at` is the skill-message
+    /// count, so retrieved context lands after any injected
+    /// skill prompts and at position 0 exactly as before when no
+    /// skills are active. `retrieve`/`context_for` are
     /// infallible in the current `Retriever` API and there is no
     /// runner event variant for retrieval, so retrieval can never
     /// fail or annotate a run here — failure to find anything is
     /// simply no injection. The caller guarantees this runs at
     /// most once per run (first provider round only); the inserted
     /// message then persists in `req.messages` like any other.
-    fn inject_retrieval_once(&self, req: &mut AiRunRequest) {
+    fn inject_retrieval_once(&self, req: &mut AiRunRequest, insert_at: usize) {
         let Some(config) = &self.retrieval else {
             return;
         };
@@ -577,7 +729,7 @@ impl AiRunner {
         if context.is_empty() {
             return;
         }
-        req.messages.insert(0, context.to_chat_message());
+        req.messages.insert(insert_at, context.to_chat_message());
     }
 
     /// Stage → approve-or-reject → execute-or-fail for one

@@ -283,6 +283,14 @@ pub enum RenderError {
     /// [`SpriteAnimClip::validate`]).
     #[error("invalid sprite animation clip: {0}")]
     InvalidSpriteAnim(&'static str),
+    /// A shader graph cannot be validated or compiled to `WGSL`:
+    /// duplicate or unknown node ids, unknown ports, port type
+    /// mismatches, a cycle, multiple edges into one input, a missing
+    /// required input, a missing or multiple `Surface` root node, a
+    /// texture binding outside the declared texture count, or a
+    /// non-finite constant (see [`ShaderGraph::validate`]).
+    #[error("invalid shader graph: {0}")]
+    InvalidShaderGraph(String),
 }
 
 /// A tightly packed RGBA8 image produced by
@@ -2143,6 +2151,1027 @@ fn compile_shader_checked(
             .push("shader compilation info could not be resolved on this backend".to_owned()),
     }
     (shader, diagnostics)
+}
+
+use std::collections::{BTreeSet, HashMap};
+
+/// Stable identifier of a node in a [`ShaderGraph`].
+///
+/// Ids are assigned by [`ShaderGraph::add_node`] (largest existing id
+/// plus one, starting at `0`); the generated `WGSL` variable for a
+/// node is named `n<id>` (for example `n0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeId(pub u32);
+
+/// The `WGSL` type of a shader-graph value or port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShaderType {
+    /// Scalar `f32`.
+    F32,
+    /// `vec2<f32>`.
+    F32x2,
+    /// `vec3<f32>`.
+    F32x3,
+    /// `vec4<f32>`.
+    F32x4,
+    /// `bool`. Constants of this type exist in v1, but no v1
+    /// operator consumes a `bool` input (a future conditional node
+    /// will); wiring one into a numeric port is a type mismatch.
+    Bool,
+}
+
+impl ShaderType {
+    /// The `WGSL` spelling of this type (`f32`, `vec2<f32>`,
+    /// `vec3<f32>`, `vec4<f32>`, or `bool`).
+    #[must_use]
+    pub const fn wgsl_name(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F32x2 => "vec2<f32>",
+            Self::F32x3 => "vec3<f32>",
+            Self::F32x4 => "vec4<f32>",
+            Self::Bool => "bool",
+        }
+    }
+}
+
+/// Formats one `f32` as a `WGSL` float literal: the Rust `Display`
+/// spelling of the value, with `.0` appended when `Display` yields a
+/// bare integer (`1` becomes `1.0`, so the literal keeps its float
+/// type in `WGSL`). Callers validate finiteness first (see
+/// [`ShaderGraph::validate`]), so `inf`/`NaN` spellings never reach
+/// generated code.
+fn shader_graph_format_f32(value: f32) -> String {
+    let text = format!("{value}");
+    if text.contains('.') || text.contains('e') || text.contains("inf") || text.contains("NaN") {
+        text
+    } else {
+        format!("{text}.0")
+    }
+}
+
+/// A constant shader-graph value: a typed `WGSL` literal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShaderValue {
+    /// Scalar `f32`, e.g. `0.5`.
+    F32(f32),
+    /// `vec2<f32>`, e.g. `vec2<f32>(0.25, 0.75)`.
+    F32x2([f32; 2]),
+    /// `vec3<f32>`, e.g. `vec3<f32>(0.25, 0.5, 0.75)`.
+    F32x3([f32; 3]),
+    /// `vec4<f32>`, e.g. `vec4<f32>(1.0, 0.5, 0.25, 1.0)`.
+    F32x4([f32; 4]),
+    /// `bool` (`true` / `false`).
+    Bool(bool),
+}
+
+impl ShaderValue {
+    /// The [`ShaderType`] of this value.
+    #[must_use]
+    pub const fn ty(&self) -> ShaderType {
+        match self {
+            Self::F32(_) => ShaderType::F32,
+            Self::F32x2(_) => ShaderType::F32x2,
+            Self::F32x3(_) => ShaderType::F32x3,
+            Self::F32x4(_) => ShaderType::F32x4,
+            Self::Bool(_) => ShaderType::Bool,
+        }
+    }
+
+    /// The `WGSL` literal spelling of this value (floats formatted
+    /// by the `shader_graph_format_f32` helper).
+    #[must_use]
+    pub fn wgsl_literal(&self) -> String {
+        match self {
+            Self::F32(value) => shader_graph_format_f32(*value),
+            Self::F32x2(values) => format!(
+                "vec2<f32>({}, {})",
+                shader_graph_format_f32(values[0]),
+                shader_graph_format_f32(values[1])
+            ),
+            Self::F32x3(values) => format!(
+                "vec3<f32>({}, {}, {})",
+                shader_graph_format_f32(values[0]),
+                shader_graph_format_f32(values[1]),
+                shader_graph_format_f32(values[2])
+            ),
+            Self::F32x4(values) => format!(
+                "vec4<f32>({}, {}, {}, {})",
+                shader_graph_format_f32(values[0]),
+                shader_graph_format_f32(values[1]),
+                shader_graph_format_f32(values[2]),
+                shader_graph_format_f32(values[3])
+            ),
+            Self::Bool(value) => value.to_string(),
+        }
+    }
+
+    /// `true` when every float component is finite (`bool` is
+    /// always finite).
+    fn is_finite(&self) -> bool {
+        match self {
+            Self::F32(value) => value.is_finite(),
+            Self::F32x2(values) => values.iter().all(|value| value.is_finite()),
+            Self::F32x3(values) => values.iter().all(|value| value.is_finite()),
+            Self::F32x4(values) => values.iter().all(|value| value.is_finite()),
+            Self::Bool(_) => true,
+        }
+    }
+}
+
+/// Surface input port: albedo (`vec3<f32>`, required).
+pub const SURFACE_PORT_ALBEDO: u8 = 0;
+/// Surface input port: roughness (`f32`, optional, defaults to
+/// [`SurfaceOutputs::V1`] `roughness_default`).
+pub const SURFACE_PORT_ROUGHNESS: u8 = 1;
+/// Surface input port: metallic (`f32`, optional, defaults to
+/// [`SurfaceOutputs::V1`] `metallic_default`).
+pub const SURFACE_PORT_METALLIC: u8 = 2;
+/// Surface input port: emissive (`vec3<f32>`, optional, defaults to
+/// `vec3<f32>(0.0, 0.0, 0.0)`).
+pub const SURFACE_PORT_EMISSIVE: u8 = 3;
+/// Surface input port: normal (`vec3<f32>`, optional, defaults to
+/// the fragment `input.normal`).
+pub const SURFACE_PORT_NORMAL: u8 = 4;
+
+/// The typed surface ports of shader-graph v1: the material outputs
+/// the single [`ShaderNodeKind::Surface`] root accepts, named for
+/// what a future PBR integration will consume them as. In v1 the
+/// generated fragment stage returns `albedo + emissive` only;
+/// roughness/metallic/normal are emitted as (unused) `_`-prefixed
+/// variables so graphs can author them today and the follow-up PBR
+/// slice can consume them without a graph-format change. The
+/// albedo/emissive ports additionally accept `vec4<f32>` sources
+/// (generated code takes `.rgb`), so a
+/// [`ShaderNodeKind::TextureSample`] output can feed them
+/// directly; these fields name the normalized `vec3<f32>` type.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceOutputs {
+    /// Albedo port type (required input).
+    pub albedo: ShaderType,
+    /// Roughness port type (optional input).
+    pub roughness: ShaderType,
+    /// Metallic port type (optional input).
+    pub metallic: ShaderType,
+    /// Emissive port type (optional input).
+    pub emissive: ShaderType,
+    /// Normal port type (optional input).
+    pub normal: ShaderType,
+    /// Roughness emitted when the roughness port is unwired.
+    pub roughness_default: f32,
+    /// Metallic emitted when the metallic port is unwired.
+    pub metallic_default: f32,
+}
+
+impl SurfaceOutputs {
+    /// The v1 surface-port table: `vec3` albedo/emissive/normal,
+    /// `f32` roughness (default `0.5`) and metallic (default `0.0`).
+    pub const V1: Self = Self {
+        albedo: ShaderType::F32x3,
+        roughness: ShaderType::F32,
+        metallic: ShaderType::F32,
+        emissive: ShaderType::F32x3,
+        normal: ShaderType::F32x3,
+        roughness_default: 0.5,
+        metallic_default: 0.0,
+    };
+}
+
+/// The kind of a [`ShaderNode`]: a closed node set (v1). Every kind
+/// except [`ShaderNodeKind::Surface`] has exactly one output on
+/// port `0`; input ports are numbered from `0`:
+///
+/// | Kind | Inputs (port: type) | Output |
+/// |---|---|---|
+/// | `Constant { value }` | — | the value's type |
+/// | `TextureSample { texture_index }` | `0`: `vec2` uv | `vec4` |
+/// | `Fresnel` | `0`: `vec3` normal, `1`: `vec3` view dir, `2`: `f32` power | `f32` |
+/// | `Add` / `Multiply` | `0`, `1`: same numeric type | that type |
+/// | `Mix` | `0`, `1`: same numeric type, `2`: `f32` factor | input `0` type |
+/// | `Clamp` | `0`, `1`, `2`: same numeric type (value, min, max) | that type |
+/// | `Dot` | `0`, `1`: same `vec2`/`vec3`/`vec4` type | `f32` |
+/// | `Normalize` | `0`: `vec2`/`vec3`/`vec4` | that type |
+/// | `Time` | — (uniform) | `f32` seconds |
+/// | `Normal` / `ViewDir` / `Uv` | — (fragment input fields) | `vec3` / `vec3` / `vec2` |
+/// | `Surface` | see [`SurfaceOutputs`] | none (root) |
+///
+/// "Numeric" above means `f32`/`vec2`/`vec3`/`vec4`, never `bool`
+/// (see [`ShaderGraph::validate`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShaderNodeKind {
+    /// A constant literal ([`ShaderValue`]); no inputs.
+    Constant {
+        /// The constant value and its type.
+        value: ShaderValue,
+    },
+    /// Samples one pipeline-provided texture/sampler pair at the
+    /// wired UV. The graph references the pair by
+    /// `texture_index` (it owns no textures): generated bindings
+    /// are `@group(0) @binding(2 * texture_index)` (texture) and
+    /// `@binding(2 * texture_index + 1)` (sampler) — see
+    /// [`generate_fragment`] for the full allocation scheme.
+    TextureSample {
+        /// Index into the graph's declared texture count
+        /// ([`ShaderGraph::texture_count`]).
+        texture_index: u32,
+    },
+    /// Schlick-style fresnel factor `pow(clamp(1 - dot(N, V)), power)`
+    /// (both directions normalized in the generated code); input
+    /// `2` is the exponent (typically a `Constant` `f32`).
+    Fresnel,
+    /// Component-wise `a + b` (inputs `0` and `1`, same numeric type).
+    Add,
+    /// Component-wise `a * b` (inputs `0` and `1`, same numeric type).
+    Multiply,
+    /// Linear interpolation `mix(a, b, t)` (input `2` is an `f32`).
+    Mix,
+    /// `clamp(value, min, max)` (inputs `0`, `1`, `2`, same numeric type).
+    Clamp,
+    /// Dot product of two same-typed vectors (output `f32`).
+    Dot,
+    /// Normalized copy of a vector input.
+    Normalize,
+    /// Seconds from the generated `GraphUniforms` uniform block
+    /// (declared only when a `Time` node exists). No input.
+    Time,
+    /// Fragment normal: the generated `GraphIn.normal` field
+    /// (`@location(0)`). No input.
+    Normal,
+    /// View direction: the generated `GraphIn.view_dir` field
+    /// (`@location(1)`). No input.
+    ViewDir,
+    /// Texture coordinates: the generated `GraphIn.uv` field
+    /// (`@location(2)`). No input.
+    Uv,
+    /// Root node (exactly one per graph): collects the surface
+    /// ports (see [`SurfaceOutputs`]). Albedo (port
+    /// [`SURFACE_PORT_ALBEDO`]) is required; roughness, metallic,
+    /// emissive, and normal are optional with the generated
+    /// defaults documented on [`SurfaceOutputs`]. A `Surface` node
+    /// has no output port.
+    Surface,
+}
+
+/// One node of a [`ShaderGraph`]: a stable [`NodeId`] plus its kind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShaderNode {
+    /// Stable node id (assigned by [`ShaderGraph::add_node`]).
+    pub id: NodeId,
+    /// What this node computes.
+    pub kind: ShaderNodeKind,
+}
+
+/// One typed edge of a [`ShaderGraph`]: output port
+/// `from.1` of node `from.0` feeds input port `to.1` of node
+/// `to.0`. In v1 every output is on port `0` (single-output nodes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShaderEdge {
+    /// `(source node, output port)`; the port is always `0` in v1.
+    pub from: (NodeId, u8),
+    /// `(target node, input port)`.
+    pub to: (NodeId, u8),
+}
+
+impl ShaderEdge {
+    /// Builds an edge from `(node, port)` to `(node, port)`.
+    #[must_use]
+    pub const fn new(from: (NodeId, u8), to: (NodeId, u8)) -> Self {
+        Self { from, to }
+    }
+}
+
+/// A typed shader node graph (v1 data model): nodes plus typed
+/// edges, compiled to a fragment shader by [`generate_fragment`].
+///
+/// Build through [`Self::add_node`] / [`Self::add_edge`] (the
+/// builder assigns ids) or with struct literals, then call
+/// [`Self::validate`] / [`generate_fragment`] before use. `nodes`
+/// and `edges` are public for editors/serializers; validation does
+/// not trust them (hand-built graphs with duplicate ids, unknown
+/// ports, or cycles are rejected like builder-made ones).
+///
+/// `texture_count` is the declared number of pipeline-provided
+/// texture/sampler pairs: a [`ShaderNodeKind::TextureSample`] is
+/// valid only with `texture_index < texture_count`, and the
+/// generated binding allocation reserves `2 * texture_count`
+/// slots before the optional time uniform (see
+/// [`generate_fragment`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ShaderGraph {
+    /// All nodes, in authoring order (codegen reorders them
+    /// topologically; emission order is by dependency, named by id).
+    pub nodes: Vec<ShaderNode>,
+    /// All typed edges (fan-out is allowed; at most one edge per
+    /// input port).
+    pub edges: Vec<ShaderEdge>,
+    /// Declared pipeline-provided texture/sampler pair count.
+    pub texture_count: u32,
+}
+
+impl ShaderGraph {
+    /// An empty graph declaring `texture_count` texture/sampler
+    /// pairs (e.g. `ShaderGraph::with_texture_count(1)` for one
+    /// sampled texture).
+    #[must_use]
+    pub fn with_texture_count(texture_count: u32) -> Self {
+        Self {
+            texture_count,
+            ..Self::default()
+        }
+    }
+
+    /// Appends a node of `kind`, assigning the next id (largest
+    /// existing id plus one, `0` for the first node) and returning
+    /// it, so builder-made ids can never duplicate.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if an existing node already carries
+    /// [`NodeId`]`(u32::MAX)` — unreachable for any graph that fits
+    /// in memory, and the guard against silently reusing an id.
+    pub fn add_node(&mut self, kind: ShaderNodeKind) -> NodeId {
+        let next = self
+            .nodes
+            .iter()
+            .map(|node| node.id.0)
+            .max()
+            .map_or(0, |max| {
+                max.checked_add(1)
+                    .expect("shader graph node id overflows u32")
+            });
+        let id = NodeId(next);
+        self.nodes.push(ShaderNode { id, kind });
+        id
+    }
+
+    /// Appends one typed edge (validated by [`Self::validate`];
+    /// this builder does not check it, so an authoring tool can
+    /// build incrementally and validate once at the end).
+    pub fn add_edge(&mut self, edge: ShaderEdge) {
+        self.edges.push(edge);
+    }
+
+    /// Checks the graph is well-formed and compilable:
+    ///
+    /// * node ids are unique;
+    /// * exactly one [`ShaderNodeKind::Surface`] root exists;
+    /// * every [`ShaderValue`] component is finite, and every
+    ///   `TextureSample.texture_index` is `< texture_count` (with
+    ///   its generated bindings fitting in `u32`);
+    /// * every edge names existing nodes and existing ports (an
+    ///   output port only on non-`Surface` nodes, always port `0`
+    ///   in v1; input ports within the target kind's port count);
+    /// * at most one edge feeds any input port;
+    /// * the graph is acyclic (a topological order exists);
+    /// * every required input is wired (all inputs except the
+    ///   optional `Surface` ports — see [`SurfaceOutputs`]);
+    /// * port types match exactly (output type = input type, with
+    ///   the homogeneous rules of [`ShaderNodeKind`]: `Add`/`Multiply`/
+    ///   `Mix`/`Clamp` operands share one numeric type, `Dot`
+    ///   operands share one vector type, `Normalize` takes a
+    ///   vector, and `bool` is rejected by every operator).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderError::InvalidShaderGraph`] describing the
+    /// first violated rule (checked in the order above, edges in
+    /// authoring order, so the error is deterministic).
+    #[allow(clippy::too_many_lines)]
+    pub fn validate(&self) -> Result<(), RenderError> {
+        let index_by_id = shader_graph_index_by_id(self)?;
+        let surface_count = self
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.kind, ShaderNodeKind::Surface))
+            .count();
+        if surface_count != 1 {
+            return Err(shader_graph_invalid(format!(
+                "shader graph must contain exactly one Surface node, found {surface_count}"
+            )));
+        }
+        for node in &self.nodes {
+            match &node.kind {
+                ShaderNodeKind::Constant { value } => {
+                    if !value.is_finite() {
+                        return Err(shader_graph_invalid(format!(
+                            "node {}: constant value must be finite",
+                            node.id.0
+                        )));
+                    }
+                }
+                ShaderNodeKind::TextureSample { texture_index } => {
+                    if *texture_index >= self.texture_count {
+                        return Err(shader_graph_invalid(format!(
+                            "node {}: texture_index {texture_index} is outside the declared texture_count {}",
+                            node.id.0, self.texture_count
+                        )));
+                    }
+                    if texture_index
+                        .checked_mul(2)
+                        .and_then(|binding| binding.checked_add(1))
+                        .is_none()
+                    {
+                        return Err(shader_graph_invalid(format!(
+                            "node {}: texture_index {texture_index} bindings overflow u32",
+                            node.id.0
+                        )));
+                    }
+                }
+                ShaderNodeKind::Time if self.texture_count.checked_mul(2).is_none() => {
+                    return Err(shader_graph_invalid(format!(
+                        "node {}: time uniform binding overflows u32 for texture_count {}",
+                        node.id.0, self.texture_count
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let input_sources = shader_graph_input_sources(self, &index_by_id)?;
+        // Cycle check before required-input/type checks so a cyclic
+        // graph reports the cycle itself, not a missing-input
+        // consequence of the cycle.
+        let topo_order = shader_graph_topo_order(self, &index_by_id)?;
+        for node in &self.nodes {
+            let input_count = shader_graph_input_count(&node.kind);
+            for port in 0..input_count {
+                if shader_graph_input_required(&node.kind, port)
+                    && !input_sources.contains_key(&(node.id, port))
+                {
+                    return Err(shader_graph_invalid(format!(
+                        "node {}: required input port {port} is not wired",
+                        node.id.0
+                    )));
+                }
+            }
+        }
+        let resolved =
+            shader_graph_resolved_outputs(self, &index_by_id, &topo_order, &input_sources);
+        let input_type = |node_id: NodeId, port: u8| -> Option<ShaderType> {
+            input_sources
+                .get(&(node_id, port))
+                .and_then(|source| resolved.get(source).copied())
+        };
+        let type_error = |node_id: NodeId, what: &str| {
+            shader_graph_invalid(format!("node {}: {what}", node_id.0))
+        };
+        for node in &self.nodes {
+            match &node.kind {
+                ShaderNodeKind::Constant { .. }
+                | ShaderNodeKind::Time
+                | ShaderNodeKind::Normal
+                | ShaderNodeKind::ViewDir
+                | ShaderNodeKind::Uv => {}
+                ShaderNodeKind::TextureSample { .. } => {
+                    if input_type(node.id, 0) != Some(ShaderType::F32x2) {
+                        return Err(type_error(
+                            node.id,
+                            "TextureSample uv input must be vec2<f32>",
+                        ));
+                    }
+                }
+                ShaderNodeKind::Fresnel => {
+                    if input_type(node.id, 0) != Some(ShaderType::F32x3) {
+                        return Err(type_error(
+                            node.id,
+                            "Fresnel normal input must be vec3<f32>",
+                        ));
+                    }
+                    if input_type(node.id, 1) != Some(ShaderType::F32x3) {
+                        return Err(type_error(node.id, "Fresnel view input must be vec3<f32>"));
+                    }
+                    if input_type(node.id, 2) != Some(ShaderType::F32) {
+                        return Err(type_error(node.id, "Fresnel power input must be f32"));
+                    }
+                }
+                ShaderNodeKind::Add | ShaderNodeKind::Multiply => {
+                    let Some(first) = input_type(node.id, 0) else {
+                        continue;
+                    };
+                    if !shader_graph_is_numeric(first) {
+                        return Err(type_error(
+                            node.id,
+                            "Add/Multiply inputs must be numeric (f32 or a float vector)",
+                        ));
+                    }
+                    if input_type(node.id, 1) != Some(first) {
+                        return Err(type_error(
+                            node.id,
+                            "Add/Multiply second input must match the first input type",
+                        ));
+                    }
+                }
+                ShaderNodeKind::Mix => {
+                    let Some(first) = input_type(node.id, 0) else {
+                        continue;
+                    };
+                    if !shader_graph_is_numeric(first) {
+                        return Err(type_error(
+                            node.id,
+                            "Mix inputs must be numeric (f32 or a float vector)",
+                        ));
+                    }
+                    if input_type(node.id, 1) != Some(first) {
+                        return Err(type_error(
+                            node.id,
+                            "Mix second input must match the first input type",
+                        ));
+                    }
+                    if input_type(node.id, 2) != Some(ShaderType::F32) {
+                        return Err(type_error(node.id, "Mix factor input must be f32"));
+                    }
+                }
+                ShaderNodeKind::Clamp => {
+                    let Some(first) = input_type(node.id, 0) else {
+                        continue;
+                    };
+                    if !shader_graph_is_numeric(first) {
+                        return Err(type_error(
+                            node.id,
+                            "Clamp inputs must be numeric (f32 or a float vector)",
+                        ));
+                    }
+                    if input_type(node.id, 1) != Some(first)
+                        || input_type(node.id, 2) != Some(first)
+                    {
+                        return Err(type_error(
+                            node.id,
+                            "Clamp min/max inputs must match the value input type",
+                        ));
+                    }
+                }
+                ShaderNodeKind::Dot => {
+                    let Some(first) = input_type(node.id, 0) else {
+                        continue;
+                    };
+                    if !shader_graph_is_vector(first) {
+                        return Err(type_error(
+                            node.id,
+                            "Dot inputs must be float vectors (vec2<f32>, vec3<f32>, or vec4<f32>)",
+                        ));
+                    }
+                    if input_type(node.id, 1) != Some(first) {
+                        return Err(type_error(
+                            node.id,
+                            "Dot second input must match the first input type",
+                        ));
+                    }
+                }
+                ShaderNodeKind::Normalize => match input_type(node.id, 0) {
+                    Some(ty) if shader_graph_is_vector(ty) => {}
+                    _ => {
+                        return Err(type_error(
+                            node.id,
+                            "Normalize input must be a float vector (vec2<f32>, vec3<f32>, or vec4<f32>)",
+                        ));
+                    }
+                },
+                ShaderNodeKind::Surface => {
+                    // Albedo/emissive accept vec4 as well as vec3
+                    // (the generated code takes `.rgb`), so a
+                    // TextureSample output can feed them directly.
+                    let checks = [
+                        (SURFACE_PORT_ALBEDO, ShaderType::F32x3, true),
+                        (SURFACE_PORT_ROUGHNESS, ShaderType::F32, false),
+                        (SURFACE_PORT_METALLIC, ShaderType::F32, false),
+                        (SURFACE_PORT_EMISSIVE, ShaderType::F32x3, true),
+                        (SURFACE_PORT_NORMAL, ShaderType::F32x3, false),
+                    ];
+                    for (port, expected, allow_vec4) in checks {
+                        let Some(wired) = input_type(node.id, port) else {
+                            continue;
+                        };
+                        let accepted =
+                            wired == expected || (allow_vec4 && wired == ShaderType::F32x4);
+                        if !accepted {
+                            return Err(type_error(
+                                node.id,
+                                &format!(
+                                    "Surface input port {port} must be {}",
+                                    expected.wgsl_name()
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Builds the v1 `WGSL` fragment shader for a validated graph.
+///
+/// The output is deterministic (the same graph always yields the
+/// identical string): a header line, the used bindings sorted by
+/// index, one `let n<id>: <type> = <expr>;` per non-`Surface` node
+/// in topological order (ties by ascending node id), then the
+/// surface defaults and `return vec4<f32>(albedo + emissive, 1.0);`.
+/// Binding allocation in `@group(0)`: texture `i` at `@binding(2i)`
+/// and its sampler at `@binding(2i + 1)` for every *used* `i`
+/// (declared-but-unused pairs are not emitted), and — only when a
+/// [`ShaderNodeKind::Time`] node exists — the `GraphUniforms`
+/// time uniform at `@binding(2 * texture_count)`, after all
+/// declared texture/sampler slots. Float literals use Rust
+/// `Display` with a `.0` suffix when needed to stay float-typed
+/// (see `shader_graph_format_f32`).
+///
+/// V1 limits (honest scope): this is codegen + compile-checking
+/// only — it is **not** wired into the existing hand-written
+/// pipelines, and no visual editor exists. The emitted fragment
+/// shader declares a fixed `GraphIn` input struct (`@location(0)`
+/// normal, `@location(1)` `view_dir`, `@location(2)` `uv`) and
+/// `@fragment fn main`; there is no generated vertex stage (a
+/// fixed passthrough feeding `GraphIn` is the follow-up pipeline
+/// integration, which must also honour the binding allocation
+/// above). Roughness/metallic/normal surface ports are validated,
+/// defaulted, and emitted as unused `_`-prefixed variables; only
+/// albedo (+ emissive) affect the returned color. A follow-up
+/// slice owns pipeline integration (feeding `GraphIn`/bindings
+/// and consuming the roughness/metallic/normal outputs, e.g. in
+/// the existing PBR path).
+///
+/// # Errors
+///
+/// Returns every [`ShaderGraph::validate`] error unchanged, plus
+/// [`RenderError::InvalidShaderGraph`] if an internal lookup fails
+/// after validation (unreachable for a validated graph; reported
+/// rather than panicking).
+#[allow(clippy::too_many_lines)]
+pub fn generate_fragment(graph: &ShaderGraph) -> Result<String, RenderError> {
+    use std::fmt::Write as _;
+
+    graph.validate()?;
+    let index_by_id = shader_graph_index_by_id(graph)?;
+    let input_sources = shader_graph_input_sources(graph, &index_by_id)?;
+    let topo_order = shader_graph_topo_order(graph, &index_by_id)?;
+    let resolved = shader_graph_resolved_outputs(graph, &index_by_id, &topo_order, &input_sources);
+    let used_texture_indices: BTreeSet<u32> = graph
+        .nodes
+        .iter()
+        .filter_map(|node| match node.kind {
+            ShaderNodeKind::TextureSample { texture_index } => Some(texture_index),
+            _ => None,
+        })
+        .collect();
+    let uses_time = graph
+        .nodes
+        .iter()
+        .any(|node| matches!(node.kind, ShaderNodeKind::Time));
+    let surface_id = graph
+        .nodes
+        .iter()
+        .find(|node| matches!(node.kind, ShaderNodeKind::Surface))
+        .map(|node| node.id)
+        .ok_or_else(|| shader_graph_invalid("validated graph lost its Surface node".to_owned()))?;
+    let mut wgsl = String::from("// Generated by dabi_render shader graph v1.\n");
+    if !used_texture_indices.is_empty() || uses_time {
+        for texture_index in &used_texture_indices {
+            let _ = writeln!(
+                wgsl,
+                "@group(0) @binding({}) var tex{texture_index}: texture_2d<f32>;",
+                texture_index * 2
+            );
+            let _ = writeln!(
+                wgsl,
+                "@group(0) @binding({}) var samp{texture_index}: sampler;",
+                texture_index * 2 + 1
+            );
+        }
+        if uses_time {
+            wgsl.push_str("\nstruct GraphUniforms {\n    time: f32,\n};\n\n");
+            let _ = writeln!(
+                wgsl,
+                "@group(0) @binding({}) var<uniform> graph_uniforms: GraphUniforms;",
+                graph.texture_count * 2
+            );
+        }
+        wgsl.push('\n');
+    }
+    wgsl.push_str(
+        "struct GraphIn {\n    @location(0) normal: vec3<f32>,\n    @location(1) view_dir: vec3<f32>,\n    @location(2) uv: vec2<f32>,\n};\n\n@fragment\nfn main(input: GraphIn) -> @location(0) vec4<f32> {\n",
+    );
+    let node_by_id = |id: &NodeId| -> Result<&ShaderNode, RenderError> {
+        index_by_id
+            .get(id)
+            .map(|&index| &graph.nodes[index])
+            .ok_or_else(|| shader_graph_invalid(format!("validated graph lost node {}", id.0)))
+    };
+    for id in &topo_order {
+        let node = node_by_id(id)?;
+        if matches!(node.kind, ShaderNodeKind::Surface) {
+            continue;
+        }
+        let var = |port: u8| shader_graph_input_var(&input_sources, *id, port);
+        let expr = match &node.kind {
+            ShaderNodeKind::Constant { value } => value.wgsl_literal(),
+            ShaderNodeKind::TextureSample { texture_index } => format!(
+                "textureSample(tex{texture_index}, samp{texture_index}, {})",
+                var(0)?
+            ),
+            ShaderNodeKind::Fresnel => format!(
+                "pow(clamp(1.0 - dot(normalize({}), normalize({})), 0.0, 1.0), {})",
+                var(0)?,
+                var(1)?,
+                var(2)?
+            ),
+            ShaderNodeKind::Add => format!("({} + {})", var(0)?, var(1)?),
+            ShaderNodeKind::Multiply => format!("({} * {})", var(0)?, var(1)?),
+            ShaderNodeKind::Mix => {
+                format!("mix({}, {}, {})", var(0)?, var(1)?, var(2)?)
+            }
+            ShaderNodeKind::Clamp => {
+                format!("clamp({}, {}, {})", var(0)?, var(1)?, var(2)?)
+            }
+            ShaderNodeKind::Dot => format!("dot({}, {})", var(0)?, var(1)?),
+            ShaderNodeKind::Normalize => format!("normalize({})", var(0)?),
+            ShaderNodeKind::Time => "graph_uniforms.time".to_owned(),
+            ShaderNodeKind::Normal => "input.normal".to_owned(),
+            ShaderNodeKind::ViewDir => "input.view_dir".to_owned(),
+            ShaderNodeKind::Uv => "input.uv".to_owned(),
+            ShaderNodeKind::Surface => continue,
+        };
+        let output_type = resolved.get(id).copied().ok_or_else(|| {
+            shader_graph_invalid(format!(
+                "validated graph lost the output type of node {}",
+                id.0
+            ))
+        })?;
+        let _ = writeln!(
+            wgsl,
+            "    let n{}: {} = {expr};",
+            id.0,
+            output_type.wgsl_name()
+        );
+    }
+    let surface_var = |port: u8| {
+        input_sources
+            .get(&(surface_id, port))
+            .map(|source| format!("n{}", source.0))
+    };
+    // Color ports accept vec4 sources (e.g. TextureSample): take
+    // `.rgb` so the annotated vec3 lets below always type-check.
+    let surface_color_var = |port: u8| {
+        input_sources.get(&(surface_id, port)).map(|source| {
+            let var = format!("n{}", source.0);
+            if resolved.get(source) == Some(&ShaderType::F32x4) {
+                format!("{var}.rgb")
+            } else {
+                var
+            }
+        })
+    };
+    let albedo = surface_color_var(SURFACE_PORT_ALBEDO).ok_or_else(|| {
+        shader_graph_invalid("validated graph lost its Surface albedo input".to_owned())
+    })?;
+    let roughness = surface_var(SURFACE_PORT_ROUGHNESS)
+        .unwrap_or_else(|| shader_graph_format_f32(SurfaceOutputs::V1.roughness_default));
+    let metallic = surface_var(SURFACE_PORT_METALLIC)
+        .unwrap_or_else(|| shader_graph_format_f32(SurfaceOutputs::V1.metallic_default));
+    let emissive = surface_color_var(SURFACE_PORT_EMISSIVE)
+        .unwrap_or_else(|| "vec3<f32>(0.0, 0.0, 0.0)".to_owned());
+    let normal = surface_var(SURFACE_PORT_NORMAL).unwrap_or_else(|| "input.normal".to_owned());
+    let _ = writeln!(
+        wgsl,
+        "    let albedo: {} = {albedo};",
+        SurfaceOutputs::V1.albedo.wgsl_name()
+    );
+    let _ = writeln!(
+        wgsl,
+        "    let emissive: {} = {emissive};",
+        SurfaceOutputs::V1.emissive.wgsl_name()
+    );
+    let _ = writeln!(
+        wgsl,
+        "    let _roughness: {} = {roughness};",
+        SurfaceOutputs::V1.roughness.wgsl_name()
+    );
+    let _ = writeln!(
+        wgsl,
+        "    let _metallic: {} = {metallic};",
+        SurfaceOutputs::V1.metallic.wgsl_name()
+    );
+    let _ = writeln!(
+        wgsl,
+        "    let _normal: {} = {normal};",
+        SurfaceOutputs::V1.normal.wgsl_name()
+    );
+    wgsl.push_str("    return vec4<f32>(albedo + emissive, 1.0);\n}\n");
+    Ok(wgsl)
+}
+
+/// Wraps a shader-graph validation message.
+fn shader_graph_invalid(message: String) -> RenderError {
+    RenderError::InvalidShaderGraph(message)
+}
+
+/// Whether `ty` is a numeric shader type (`f32` or a float vector,
+/// never `bool`).
+fn shader_graph_is_numeric(ty: ShaderType) -> bool {
+    matches!(
+        ty,
+        ShaderType::F32 | ShaderType::F32x2 | ShaderType::F32x3 | ShaderType::F32x4
+    )
+}
+
+/// Whether `ty` is a float vector type.
+fn shader_graph_is_vector(ty: ShaderType) -> bool {
+    matches!(
+        ty,
+        ShaderType::F32x2 | ShaderType::F32x3 | ShaderType::F32x4
+    )
+}
+
+/// Number of input ports of a node kind.
+fn shader_graph_input_count(kind: &ShaderNodeKind) -> u8 {
+    match kind {
+        ShaderNodeKind::Constant { .. }
+        | ShaderNodeKind::Time
+        | ShaderNodeKind::Normal
+        | ShaderNodeKind::ViewDir
+        | ShaderNodeKind::Uv => 0,
+        ShaderNodeKind::TextureSample { .. } | ShaderNodeKind::Normalize => 1,
+        ShaderNodeKind::Add | ShaderNodeKind::Multiply | ShaderNodeKind::Dot => 2,
+        ShaderNodeKind::Fresnel | ShaderNodeKind::Mix | ShaderNodeKind::Clamp => 3,
+        ShaderNodeKind::Surface => 5,
+    }
+}
+
+/// Whether input `port` of `kind` must be wired. Only the optional
+/// `Surface` ports (see [`SurfaceOutputs`]) may be left unwired.
+fn shader_graph_input_required(kind: &ShaderNodeKind, port: u8) -> bool {
+    !matches!(kind, ShaderNodeKind::Surface) || port == SURFACE_PORT_ALBEDO
+}
+
+/// Maps each node id to its index in `graph.nodes`, rejecting
+/// duplicate ids (possible only for hand-built graphs; the builder
+/// assigns ids).
+fn shader_graph_index_by_id(graph: &ShaderGraph) -> Result<HashMap<NodeId, usize>, RenderError> {
+    let mut index_by_id = HashMap::with_capacity(graph.nodes.len());
+    for (index, node) in graph.nodes.iter().enumerate() {
+        if index_by_id.insert(node.id, index).is_some() {
+            return Err(shader_graph_invalid(format!(
+                "duplicate shader node id {}",
+                node.id.0
+            )));
+        }
+    }
+    Ok(index_by_id)
+}
+
+/// Maps each wired `(target node, input port)` to its source node,
+/// validating edge endpoints: existing nodes, an existing output
+/// port on the source (port `0`, and none on `Surface`), an
+/// existing input port on the target, and at most one edge per
+/// input port.
+fn shader_graph_input_sources(
+    graph: &ShaderGraph,
+    index_by_id: &HashMap<NodeId, usize>,
+) -> Result<HashMap<(NodeId, u8), NodeId>, RenderError> {
+    let mut input_sources: HashMap<(NodeId, u8), NodeId> = HashMap::new();
+    for edge in &graph.edges {
+        let Some(&from_index) = index_by_id.get(&edge.from.0) else {
+            return Err(shader_graph_invalid(format!(
+                "edge from unknown node {}",
+                edge.from.0.0
+            )));
+        };
+        let Some(&to_index) = index_by_id.get(&edge.to.0) else {
+            return Err(shader_graph_invalid(format!(
+                "edge to unknown node {}",
+                edge.to.0.0
+            )));
+        };
+        let from_kind = &graph.nodes[from_index].kind;
+        if matches!(from_kind, ShaderNodeKind::Surface) {
+            return Err(shader_graph_invalid(format!(
+                "node {}: Surface node has no output port",
+                edge.from.0.0
+            )));
+        }
+        if edge.from.1 != 0 {
+            return Err(shader_graph_invalid(format!(
+                "node {}: unknown output port {}",
+                edge.from.0.0, edge.from.1
+            )));
+        }
+        let to_kind = &graph.nodes[to_index].kind;
+        if edge.to.1 >= shader_graph_input_count(to_kind) {
+            return Err(shader_graph_invalid(format!(
+                "node {}: unknown input port {}",
+                edge.to.0.0, edge.to.1
+            )));
+        }
+        if input_sources.insert(edge.to, edge.from.0).is_some() {
+            return Err(shader_graph_invalid(format!(
+                "node {}: multiple edges into input port {}",
+                edge.to.0.0, edge.to.1
+            )));
+        }
+    }
+    Ok(input_sources)
+}
+
+/// Kahn topological order (dependencies first), breaking ties by
+/// ascending [`NodeId`] so the result — and therefore the generated
+/// `WGSL` — is deterministic. Fails when the remaining nodes form
+/// a cycle. Assumes edge endpoints were already validated by
+/// [`shader_graph_input_sources`].
+fn shader_graph_topo_order(
+    graph: &ShaderGraph,
+    index_by_id: &HashMap<NodeId, usize>,
+) -> Result<Vec<NodeId>, RenderError> {
+    let mut indegree = vec![0_usize; graph.nodes.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); graph.nodes.len()];
+    for edge in &graph.edges {
+        let (Some(&from_index), Some(&to_index)) =
+            (index_by_id.get(&edge.from.0), index_by_id.get(&edge.to.0))
+        else {
+            continue;
+        };
+        dependents[from_index].push(to_index);
+        indegree[to_index] += 1;
+    }
+    let mut ready: BTreeSet<(NodeId, usize)> = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| indegree[*index] == 0)
+        .map(|(index, node)| (node.id, index))
+        .collect();
+    let mut order = Vec::with_capacity(graph.nodes.len());
+    while let Some(&(id, index)) = ready.iter().next() {
+        ready.remove(&(id, index));
+        order.push(id);
+        for &dependent in &dependents[index] {
+            indegree[dependent] -= 1;
+            if indegree[dependent] == 0 {
+                ready.insert((graph.nodes[dependent].id, dependent));
+            }
+        }
+    }
+    if order.len() != graph.nodes.len() {
+        return Err(shader_graph_invalid(
+            "shader graph contains a cycle".to_owned(),
+        ));
+    }
+    Ok(order)
+}
+
+/// Resolves the output type of every non-`Surface` node in
+/// topological order (homogeneous kinds take their input `0`
+/// type). Assumes required inputs are wired and the graph is
+/// acyclic (see [`ShaderGraph::validate`]).
+fn shader_graph_resolved_outputs(
+    graph: &ShaderGraph,
+    index_by_id: &HashMap<NodeId, usize>,
+    topo_order: &[NodeId],
+    input_sources: &HashMap<(NodeId, u8), NodeId>,
+) -> HashMap<NodeId, ShaderType> {
+    let mut resolved: HashMap<NodeId, ShaderType> = HashMap::new();
+    for id in topo_order {
+        let Some(&index) = index_by_id.get(id) else {
+            continue;
+        };
+        let input0_type = input_sources
+            .get(&(*id, 0))
+            .and_then(|source| resolved.get(source).copied());
+        let output_type = match &graph.nodes[index].kind {
+            ShaderNodeKind::Constant { value } => Some(value.ty()),
+            ShaderNodeKind::TextureSample { .. } => Some(ShaderType::F32x4),
+            ShaderNodeKind::Fresnel | ShaderNodeKind::Dot | ShaderNodeKind::Time => {
+                Some(ShaderType::F32)
+            }
+            ShaderNodeKind::Normal | ShaderNodeKind::ViewDir => Some(ShaderType::F32x3),
+            ShaderNodeKind::Uv => Some(ShaderType::F32x2),
+            ShaderNodeKind::Add
+            | ShaderNodeKind::Multiply
+            | ShaderNodeKind::Mix
+            | ShaderNodeKind::Clamp
+            | ShaderNodeKind::Normalize => input0_type,
+            ShaderNodeKind::Surface => None,
+        };
+        if let Some(output_type) = output_type {
+            resolved.insert(*id, output_type);
+        }
+    }
+    resolved
+}
+
+/// The generated variable name (`n<id>`) feeding `(target, port)`.
+fn shader_graph_input_var(
+    input_sources: &HashMap<(NodeId, u8), NodeId>,
+    target: NodeId,
+    port: u8,
+) -> Result<String, RenderError> {
+    input_sources
+        .get(&(target, port))
+        .map(|source| format!("n{}", source.0))
+        .ok_or_else(|| {
+            shader_graph_invalid(format!(
+                "node {}: required input port {port} is not wired",
+                target.0
+            ))
+        })
 }
 
 /// Builds the mesh pipeline for `format` from `wgsl`, without any

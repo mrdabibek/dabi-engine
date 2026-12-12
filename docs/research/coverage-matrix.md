@@ -60,7 +60,7 @@
 | 34 | Directional shadows (PCF, key light) | §7 | VERIFIED (scoped) | Shadow rig in `dabi_render/src/lib.rs` (L817ff); PROGRESS:231 | Point/spot/CSM: no evidence — MISSING as named items |
 | 35 | Clustered/Forward+ lighting, deferred path | §7 tiers | MISSING | Grep `cluster` in `crates/dabi_render/src/` returned no implementation hits (only shadow/IBL/PBR docs above) | Forward-only today |
 | 36 | Hi-Z occlusion, instancing/indirect, LOD/impostors, GPU skinning | §7 | PARTIAL | GPU skinning VERIFIED (`crates/dabi_anim`, PROGRESS:128,188); sprite batching single-pass (PROGRESS:159) | Hi-Z/indirect/LOD generation: no evidence found in `dabi_render/src/` |
-| 37 | Shader Graph (typed nodes → WGSL) | §7, §9 | MISSING | Grep `ShaderGraph|shader graph` in `crates/` → 0 hits | Material inspector edits fields only (PROGRESS:187) |
+| 37 | Shader Graph (typed nodes → WGSL) | §7, §9 | PARTIAL | `dabi_render` shader-graph section: typed nodes/ports, validation (cycles/types/required Surface), deterministic WGSL fragment codegen; `tests/shader_graph.rs` (18 tests incl. GPU compile of minimal/fresnel/texture graphs on RTX 3070) | Codegen+compile only: not wired into existing pipelines (vertex passthrough + bind-group layout follow-up), no visual editor UI |
 | 38 | Terrain: synthesis + heightfield collider + scene persistence + editor authoring | §7, §9 | VERIFIED (scoped) | `crates/dabi_render/src/terrain.rs` + `tests/terrain.rs`; `crates/dabi_physics/tests/heightfield.rs`; `crates/dabi_editor/tests/terrain_authoring.rs`; PROGRESS:239,266,323,362,414 | Sculpt/paint tools: slider authoring only; terrain edits not undo-journaled (PROGRESS:366) |
 | 39 | Particles (compute/CPU) | §7 | VERIFIED (scoped) | `crates/dabi_render/src/particles.rs`, `tests/particles.rs`; PROGRESS:234 | Centroid-measured GPU proof; scope is the v1 emitter |
 | 40 | Sprites/tilemaps/2D renderer | §7 2D, §13 Ph5 | VERIFIED (scoped) | `SpriteTexture/SpriteRenderer`, `draw_sprites`; `crates/dabi_render/tests/sprites.rs`, `sprite_anim.rs`; PROGRESS:154,436 | 2D lights/shadows, nine-slice, tilemap *editor*: no evidence as items |
@@ -76,7 +76,7 @@
 | 50 | Audio: spatial pan/gain + graded occlusion | §8 | PARTIAL | `crates/dabi_runtime/src/lib.rs:944-1245` (`spatial_pan_gain_occluded`, `OCCLUDED_GAIN=0.25`); `crates/dabi_runtime/tests/audio_occlusion.rs`; PROGRESS:394,480 | Pan inert for mono/stereo in v1 mixer-rate design (documented L1030); no HRTF/EQ/reverb/compression (`dabi_audio/src/lib.rs:18` defers them) |
 | 51 | Luau scripting: sandboxed host (memory/interrupt/require) | §8, §13 Ph4 | VERIFIED (scoped) | `crates/dabi_script/src/host.rs` (64 MiB cap L456, interrupt L496), `tests/script_host.rs`; PROGRESS:131 | World on worker thread (Send bounds documented) |
 | 52 | Script hot reload + editor script attach/persistence | §8, §9 | PARTIAL | `require` re-executes = hot-reload mechanism (`host.rs:536`, `lib.rs:92`); editor attach `crates/dabi_editor/tests/script_attach.rs`, `script_persistence.rs`; PROGRESS:430,469 | State migration on reload not evidenced; separate-world in editor panel (documented) |
-| 53 | Visual scripting | §8, §9 | MISSING | Grep `visual script` in `crates/` → 0 hits | — |
+| 53 | Visual scripting | §8, §9 | VERIFIED (scoped) | `dabi_script` visual module: tree-model graph (events/actions/conditionals, bounded expressions) -> deterministic Luau codegen targeting the editor entity contract; `tests/visual_script.rs` (15 tests incl. ScriptHost execution proof: position writes + log roundtrip byte-exact) | v1 tree model (no free-form dataflow edges, else/loops/rotation/wait nodes are named follow-ups); no visual editor UI |
 | 54 | Plugins: native/WASM host | §8, §4 | MISSING (decision pending) | No wasmtime dep (root `Cargo.toml`), grep `wasmtime|WasmPlugin` → 0 hits; `docs/adr/0016-plugin-abi.md` PROPOSED | ADR-0016 acceptance = user/lead decision (BLOCKED-decision, §Blocked) |
 | 55 | Runtime UI (layout/text/input/caret/virtual list) | §8, §13 Ph5 | VERIFIED (headless) | `crates/dabi_ui/src/lib.rs` (Theme L104, TextInput L264, virtual list L357); PROGRESS:175,181,196,224,234 | Windowed runtime UI unverified |
 | 56 | UI i18n/RTL/IME/accessibility semantics | §8, §9 | PARTIAL | RTL shaping test exists (`lib.rs:3241` glyph draws); IME explicitly deferred (`lib.rs:19,35,338`); localization deferred (L293) | Editor localization (EN-first/Uzbek-extensible, §9): no evidence |
@@ -95,7 +95,7 @@
 | 69 | AI provider client (OpenAI-compatible, feature-gated) | §10.1, §13 Ph7 | VERIFIED (loopback stub) / real-provider UNVERIFIED | `crates/dabi_ai_protocol/src/provider.rs` (ureq, Ollama-shaped L24), `tests/provider.rs`; PROGRESS:203 | No evidence of a run against a real configured cloud/local endpoint this session |
 | 70 | AI runner (multi-turn, budgets) + retrieval (BM25-lite) | §10.2-10.3 | VERIFIED (scoped) | `src/runner.rs`, `src/retrieval.rs`; `tests/{runner_loop,runner_retrieval,retrieval}.rs`; PROGRESS:207,295,330 | Embeddings: MISSING (lexical only); runner auto-injection landed (330) |
 | 71 | AI editor panel (ASK/approvals/mutations, undoable) | §10.6, §13 Ph7 | VERIFIED (headless logic) | PROGRESS:211,215,217 (threaded bridge tests: apply+undo, stale revalidation) | Windowed click path unverified (checklist C7) |
-| 72 | AI specialists, skill marketplace/host, MCP, evals suite | §10.3, §3.3, §10.4, §10.6 | MISSING | `dabi_skill_host`/`dabi_copilot` crates absent; grep `MCP` in `crates/` → 0 hits; only `"skill.inspect"` tool *name* (`lib.rs:832`); no eval fixture dir (`ls` samples has no `ai_game_builder`) | ADR-registry/eval harness per §10.6 not evidenced |
+| 72 | AI specialists, skill marketplace/host, MCP, evals suite | §10.3, §3.3, §10.4, §10.6 | PARTIAL | Skill registry+activation in `dabi_ai_protocol` (`src/skills.rs`, fail-fast catalog validation, tool-subset enforcement at validation layer; 18 tests); MCP stdio bridge (`src/mcp.rs` + example binary, spec 2025-11-25 fetched+verified, 17 tests + subprocess smoke; example executes only project.search for real, other tools honestly refuse); golden eval suite `tests/evals.rs` (8 contracts) | No specialist agents, skill marketplace/install/host process, or MCP resources/prompts/HTTP; `dabi_skill_host`/`dabi_copilot` crates still absent |
 | 73 | Project templates (2D platformer/3D action/mobile/mp) | §9 Project Hub | PARTIAL | `dabi new --template empty\|platformer\|action\|multiplayer` (starter-scene variants: platformer ground+platforms+bodies, action props+implied terrain, multiplayer spawn markers; byte-identical default pinned); `mobile` deliberately rejected as usage error (differentiation is export packaging, not scene content) | Template = starter scene only (no sample-code copying, no mobile template) |
 | 74 | Save slots v1.1 (runtime persistence) | §5, §11 | VERIFIED (library) / windowed UNVERIFIED | `crates/dabi_runtime/tests/save_slots.rs`, `save_on_exit.rs` (20 save tests); PROGRESS:578,745,609 | Manual save-on-exit feel pending (checklist C4); `playing` persisted since v1.1 |
 | 75 | CLI `dabi` (spec §11: 17 subcommands) | §11, §13 Ph6 | PARTIAL | Implemented (8/17): `doctor/inspect/new/export/run` + `validate`/`formats`/`open` (this session; `crates/dabi_cli/tests/cli_commands.rs` validate/formats/open binary tests, 158 CLI tests); doctor 6-target report (PROGRESS:299) | `build/import/cook/test/bench/profile/plugins/skills/server`: still MISSING as commands (deliberately not faked — no filesystem-layout/subsystem contract exists for them yet) |
@@ -122,11 +122,11 @@
 
 | Status | Count |
 |---|---|
-| VERIFIED (incl. scoped/headless-qualified) | 63 |
+| VERIFIED (incl. scoped/headless-qualified) | 64 |
 | IMPLEMENTED-UNVERIFIED (primary status) | 2 |
-| PARTIAL | 19 |
+| PARTIAL | 21 |
 | BLOCKED (primary status) | 2 |
-| MISSING | 7 |
+| MISSING | 4 |
 | **Total matrix items** | **93** |
 
 (Items whose *primary* status is VERIFIED but carry a windowed/runtime caveat are counted once, under VERIFIED, with the caveat in the Limit column; the BLOCKED section below additionally lists decision/hardware blockers attached to PARTIAL/VERIFIED rows 54, 60, 78.)

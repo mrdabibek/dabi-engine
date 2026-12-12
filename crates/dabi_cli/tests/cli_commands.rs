@@ -451,9 +451,9 @@ fn binary_inspect_pak_exit0_and_corrupt_exit1() {
 #[test]
 fn inspect_unknown_extension_and_missing_file_err() {
     let dir = temp_dir("inspect_errs");
-    let xyz = dir.join("thing.xyz");
-    std::fs::write(&xyz, b"nope").expect("write xyz");
-    let error = run_inspect(&xyz).expect_err("xyz must err");
+    let bogus = dir.join("thing.bogus");
+    std::fs::write(&bogus, b"nope").expect("write bogus");
+    let error = run_inspect(&bogus).expect_err("bogus extension must err");
     assert!(error.contains("unsupported inspect format"), "{error}");
 
     let missing = dir.join("missing.glb");
