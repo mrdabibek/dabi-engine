@@ -1052,6 +1052,11 @@ dependencies = [
 [[package]]
 name = "dabi_import_worker"
 version = "0.1.0"
+dependencies = [
+ "dabi_import",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "dabi_input"

@@ -37,6 +37,22 @@
 //! On success exactly one summary line goes to stdout:
 //! `converted <input> -> <output> (<bytes> bytes, <secs>s)`.
 //!
+//! # `--serve` NDJSON mode (background import loop)
+//!
+//! `--serve` (as the sole argument) switches the binary from the
+//! one-shot conversion CLI above to a long-lived stdin/stdout job loop
+//! implemented in the library (`dabi_import_worker::serve::run_worker`):
+//! each non-blank stdin line is one JSON job
+//! `{"path": "...", "format": "glb|gltf|fbx|obj|usda|usd|wav"}`
+//! (`format` optional — extension dispatch mirrors `dabi_cli`'s
+//! `run_inspect`, including the OBJ sibling-MTL heuristic), and each job
+//! yields exactly one stdout line: `{"ok": true, "result": {...}}` with
+//! an `InspectSummary`-shaped count summary, or
+//! `{"ok": false, "error": "..."}`. A malformed job line is an error
+//! line, never fatal; EOF on stdin exits 0. Jobs run sequentially in
+//! v1 (an async pool behind the same protocol is a follow-up). This
+//! mode consumes only `dabi_import` and never invokes Blender.
+//!
 //! # Blender detection (seed of the future `dabi doctor` logic)
 //!
 //! In order, skipping candidates that do not exist:
@@ -161,6 +177,10 @@ Arguments:
   <output.glb>       Output glTF-Binary path; suffix must be .glb (case-insensitive)
 
 Options:
+  --serve            NDJSON job mode (sole argument): read path/format job
+                     lines from stdin, write one ok/result-or-error JSON line
+                     per job to stdout, exit 0 at EOF. Sequential v1;
+                     never invokes Blender (background import-inspect loop)
   --blender <path>   Blender executable (highest-priority detection source)
   --timeout <secs>   Wall-clock timeout in seconds, 1..=600 (default 60);
                      Blender is killed when it expires
@@ -318,6 +338,8 @@ enum ParseOutcome {
     Help,
     /// Valid conversion arguments.
     Convert(Box<ConvertArgs>),
+    /// `--serve` was the sole argument: run the NDJSON job loop.
+    Serve,
 }
 
 /// A usage error (printed with the usage text to stderr, exit 2). The
@@ -338,6 +360,9 @@ enum UsageError {
     TimeoutOutOfRange(u64),
     /// The output path does not end in `.glb`.
     NonGlbOutput(PathBuf),
+    /// `--serve` was combined with conversion arguments; it must be the
+    /// sole argument. The payload names the conflicting kind.
+    ServeWithOtherArgs(&'static str),
 }
 
 impl fmt::Display for UsageError {
@@ -361,6 +386,9 @@ impl fmt::Display for UsageError {
                 "output path must end in .glb (case-insensitive): {}",
                 path.display()
             ),
+            Self::ServeWithOtherArgs(kind) => {
+                write!(f, "flag --serve cannot be combined with {kind}")
+            }
         }
     }
 }
@@ -378,6 +406,8 @@ where
     let mut positionals: Vec<PathBuf> = Vec::new();
     let mut blender: Option<String> = None;
     let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
+    let mut timeout_set = false;
+    let mut serve = false;
     let mut only_positional = false;
     let mut iter = args.into_iter().peekable();
     while let Some(arg) = iter.next() {
@@ -392,6 +422,7 @@ where
         }
         match text.as_str() {
             "-h" | "--help" => return Ok(ParseOutcome::Help),
+            "--serve" => serve = true,
             "--blender" | "--timeout" => {
                 let flag: &'static str = if text == "--blender" {
                     "--blender"
@@ -403,6 +434,7 @@ where
                     blender = Some(value.to_string_lossy().into_owned());
                 } else {
                     timeout_secs = parse_timeout(&value.to_string_lossy())?;
+                    timeout_set = true;
                 }
             }
             _ if text.starts_with("--blender=") => {
@@ -410,12 +442,28 @@ where
             }
             _ if text.starts_with("--timeout=") => {
                 timeout_secs = parse_timeout(&text["--timeout=".len()..])?;
+                timeout_set = true;
             }
             _ if text.starts_with('-') && text.len() > 1 => {
                 return Err(UsageError::UnknownFlag(text));
             }
             _ => positionals.push(PathBuf::from(arg)),
         }
+    }
+    if serve {
+        // NDJSON mode is a different program shape (stdin/stdout loop);
+        // it must be the sole argument so the conversion CLI contract
+        // above stays unambiguous.
+        if !positionals.is_empty() {
+            return Err(UsageError::ServeWithOtherArgs("positional arguments"));
+        }
+        if blender.is_some() {
+            return Err(UsageError::ServeWithOtherArgs("--blender"));
+        }
+        if timeout_set {
+            return Err(UsageError::ServeWithOtherArgs("--timeout"));
+        }
+        return Ok(ParseOutcome::Serve);
     }
     if positionals.len() < 2 {
         return Err(UsageError::MissingArgs);
@@ -862,6 +910,20 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok(ParseOutcome::Convert(args)) => args,
+        Ok(ParseOutcome::Serve) => {
+            // NDJSON background loop (see crate docs): stdin jobs,
+            // stdout responses, exit 0 at EOF. Per-job failures are
+            // response lines, not process failures.
+            let stdin = std::io::stdin().lock();
+            let stdout = std::io::stdout().lock();
+            return match dabi_import_worker::serve::run_worker(stdin, stdout) {
+                Ok(_jobs) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("dabi_import_worker: serve loop failed: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Err(err) => {
             eprintln!("dabi_import_worker: {err}");
             eprintln!();
@@ -1149,6 +1211,31 @@ mod tests {
     fn parse_double_dash_forces_positionals() {
         let args = parse_ok(&["--", "-dash.fbx", "out.glb"]);
         assert_eq!(args.input, PathBuf::from("-dash.fbx"));
+    }
+
+    #[test]
+    fn parse_serve_as_sole_argument() {
+        assert_eq!(parse_args(os_args(&["--serve"])), Ok(ParseOutcome::Serve));
+    }
+
+    #[test]
+    fn parse_serve_conflicts_with_conversion_args() {
+        assert_eq!(
+            parse_args(os_args(&["--serve", "in.fbx", "out.glb"])),
+            Err(UsageError::ServeWithOtherArgs("positional arguments"))
+        );
+        assert_eq!(
+            parse_args(os_args(&["--blender", "/x/b", "--serve"])),
+            Err(UsageError::ServeWithOtherArgs("--blender"))
+        );
+        assert_eq!(
+            parse_args(os_args(&["--serve", "--timeout", "5"])),
+            Err(UsageError::ServeWithOtherArgs("--timeout"))
+        );
+        assert_eq!(
+            parse_args(os_args(&["--serve", "--timeout=5"])),
+            Err(UsageError::ServeWithOtherArgs("--timeout"))
+        );
     }
 
     // -- Blender argv construction (security invariants) --

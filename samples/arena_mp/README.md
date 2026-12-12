@@ -42,6 +42,11 @@ cargo run -q -p arena_mp -- client --server 127.0.0.1:7777 --id 1 --ticks 600
 # printed; an empty --token value is a usage error (exit 2).
 cargo run -q -p arena_mp -- server --port 7777 --ticks 600 --token arena-secret
 cargo run -q -p arena_mp -- client --server 127.0.0.1:7777 --id 1 --ticks 600 --token arena-secret
+
+# Optional distinct-client-id cap (0 = unlimited, the default; see
+# the --max-clients section below). Non-numeric/empty values are a
+# usage error (exit 2).
+cargo run -q -p arena_mp -- server --port 7777 --ticks 600 --max-clients 2
 ```
 
 The server binds one `UdpTransport` socket (session `REAL_NET_SESSION`),
@@ -145,6 +150,63 @@ still tracks the reference (`divergence_vs_reference=0.026113` in the
 measured run) — what fails it is having no authoritative snapshot at
 all (`divergence_vs_last_snapshot=none` → `inf` → exit 1).
 
+### Optional client cap (`--max-clients`)
+
+`--max-clients N` on the server caps the number of *distinct payload
+client ids* admitted over the server's lifetime (`0` = unlimited,
+the default — behaviour unchanged). The server keys clients by the
+`client_id` inside the input packet (`u8` on the wire, valid range
+`0..8` here), not by endpoint address — so this matters even though
+the token gate above is keyed by endpoint: one admitted endpoint
+could otherwise present many ids. The first input from a new id is
+admitted only while fewer than `N` distinct ids have been admitted;
+further new ids are rejected — counted in the server outcome /
+`SERVER_OK` line as `rejected_over_cap` (separate from
+`dropped_inputs`, which counts decode drops), no peer/session state
+is created for them, no snapshots are sent to them, and their inputs
+do not refresh the idle timeout. Already-admitted ids always pass.
+`--max-clients abc`, `--max-clients ""` and a missing value are usage
+errors (exit 2); the server prints `max_clients=N` in its
+`SERVER_LISTEN` line.
+
+Interaction with the physics-start gate: `expected_clients` waits for
+distinct *admitted* ids, so over-cap rejections never count toward
+it — and `expected_clients > max_clients` (both > 0) is therefore a
+bind-time config error (`expected_clients 3 exceeds max_clients 2
+...`), while `expected == max` and `max = 0` with any expected count
+bind fine. Layering vs the token gate: the `dabi_net` token gate
+runs first inside `poll_recv`, so over-cap counting applies only to
+inputs from endpoints the token gate already admitted.
+
+Limit (v1, honest): the cap is **sticky for the server lifetime** —
+there is no eviction/slot freeing, so a client that goes idle or
+leaves does not free its slot for a later new id (the run is
+tick-bounded; a restart is the way to reset the admitted set).
+Admission is first-come-first-served by first input per id.
+
+Measured (`tests/client_cap.rs`: threaded server on an ephemeral
+port, 120 ticks; repeated runs vary slightly):
+
+```text
+enforced (max=2, expected=2): inputs_received=[120, 120, 0, ...] clients_seen=[0, 1] rejected_over_cap=96 dropped_inputs=0 snapshots_sent=[21, 21, 0, ...] (ids 0/1 converge < 0.5 m, id 2 snapshots_applied=0)
+unlimited (max=0, expected=3): inputs_received=[120, 120, 120, ...] rejected_over_cap=0 (all three converge)
+sticky (max=1): over-cap client inputs_sent=120, inputs_received[1]=0, rejected_over_cap=96 (still rejected late in the run)
+token layering (gated, max=1): hellos_rejected=1 (bad-token id 0) hellos_accepted=2 admitted_peers=2 (good id 0 + good id 1 endpoints) but inputs_received=[120, 0, ...] clients_seen=[0] rejected_over_cap=96 (arena rejects id 1)
+validation: expected=3 max=2 -> bind Err("expected_clients 3 exceeds max_clients 2 (physics gate counts distinct admitted ids)")
+```
+
+Measured separate-process CLI smoke (server `--port 17987 --ticks
+120 --max-clients 1`; client 0 started first, client 1 joined while
+the server was still running):
+
+```text
+SERVER_LISTEN addr=127.0.0.1:17987 ticks=120 token_gate=off max_clients=1
+client --id 0 --ticks 120: snapshots_applied=21 divergence_vs_last_snapshot=0.168810 divergence_vs_reference=0.166018 -> exit 0
+client --id 1 --ticks 120: snapshots_applied=0 divergence_vs_last_snapshot=none -> exit 1 ("real client divergence too large: vs_last_snapshot=inf")
+SERVER_OK ticks_run=120 clients_seen=1 ... dropped_inputs=0 rejected_over_cap=94 ... (server client 0 inputs_received=119, client 1 inputs_received=0)
+--max-clients abc / "" / missing value: usage error, exit 2 (all three)
+```
+
 ## Architecture
 
 ```text
@@ -237,5 +299,7 @@ and its server ticks only clients that connect — the other players
 stay undriven); prediction does not model contacts/gravity/jumps;
 no interest management; the optional `--token` gate is a plaintext
 admission filter keyed by endpoint address, not authentication or
-encryption (see the token-gate security note above).
+encryption (see the token-gate security note above); the optional
+`--max-clients` cap is sticky for the server lifetime (no eviction
+or slot freeing in v1 — see its section above).
 See the `lib.rs` module docs for the full list.

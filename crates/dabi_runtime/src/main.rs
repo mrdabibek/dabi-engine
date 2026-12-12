@@ -28,6 +28,18 @@
 //!   failure. No window is created and no audio device is opened.
 //!   `--clip` is accepted but ignored here (the smoke always poses
 //!   clip 0).
+//! - `--save-slot <name> [--slot-dir <dir>]`: windowed only —
+//!   on clean exit the player's latest orbit/playback snapshot is
+//!   written to `<slot-dir>/<name>.json` (see
+//!   `dabi_runtime::run_windowed_loaded_scene_with_save`);
+//!   `--slot-dir` defaults to `saves` under the working directory
+//!   (`dabi_runtime::DEFAULT_SAVE_SLOT_DIR`). A bad slot name
+//!   fails before any window opens (exit 1); a save failure after
+//!   a successful run is also exit 1. The flags are rejected
+//!   (exit 2) combined with `--headless-smoke`, and `--slot-dir`
+//!   without `--save-slot` is a usage error. Save-on-exit is a
+//!   desktop-binary feature in v1 (the Android/wasm entries pass
+//!   no save config).
 //! - `--help`: usage, exit 0. A scene path is required (the
 //!   runtime player needs a scene); missing/unknown arguments
 //!   exit 2, a scene load failure exits 1 before any window opens.
@@ -63,21 +75,37 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use dabi_runtime::{
-    LoadedRuntimeScene, load_scene_any, run_headless_smoke, run_windowed_loaded_scene,
+    DEFAULT_SAVE_SLOT_DIR, LoadedRuntimeScene, SaveOnExit, load_scene_any, run_headless_smoke,
+    run_windowed_loaded_scene_with_save,
 };
 
-const USAGE: &str = "usage: dabi_runtime <scene-path> [--headless-smoke] [--clip <idx>]";
+const USAGE: &str = "usage: dabi_runtime <scene-path> [--headless-smoke] [--clip <idx>] [--save-slot <name> [--slot-dir <dir>]]";
 
 /// Parsed command-line mode. Pure parsing (`parse_args`) is
 /// unit-tested; actually opening a window is not (see crate docs).
 /// `clip_index` is the starting clip for the windowed player
 /// (clamped to range at use sites; ignored by the headless smoke,
-/// which always poses clip 0).
+/// which always poses clip 0). `WindowSave` is the windowed mode
+/// with save-on-exit (`--save-slot`, `slot_dir` already defaulted
+/// to [`DEFAULT_SAVE_SLOT_DIR`] by the parser); plain `Window`
+/// keeps its exact pre-save shape and behaviour.
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
     Help,
-    Headless { path: PathBuf, clip_index: usize },
-    Window { path: PathBuf, clip_index: usize },
+    Headless {
+        path: PathBuf,
+        clip_index: usize,
+    },
+    Window {
+        path: PathBuf,
+        clip_index: usize,
+    },
+    WindowSave {
+        path: PathBuf,
+        clip_index: usize,
+        slot: String,
+        slot_dir: PathBuf,
+    },
 }
 
 fn parse_args(args: &[String]) -> Result<Mode, ()> {
@@ -89,6 +117,8 @@ fn parse_args(args: &[String]) -> Result<Mode, ()> {
     let mut headless = false;
     let mut clip_index = 0_usize;
     let mut clip_seen = false;
+    let mut save_slot: Option<String> = None;
+    let mut slot_dir: Option<PathBuf> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -106,6 +136,18 @@ fn parse_args(args: &[String]) -> Result<Mode, ()> {
                 let value = iter.next().ok_or(())?;
                 clip_index = value.parse::<usize>().map_err(|_| ())?;
             }
+            "--save-slot" => {
+                if save_slot.is_some() {
+                    return Err(());
+                }
+                save_slot = Some(iter.next().ok_or(())?.clone());
+            }
+            "--slot-dir" => {
+                if slot_dir.is_some() {
+                    return Err(());
+                }
+                slot_dir = Some(PathBuf::from(iter.next().ok_or(())?));
+            }
             "--help" | "-h" => return Err(()),
             _ if arg.starts_with('-') => return Err(()),
             _ => {
@@ -119,6 +161,23 @@ fn parse_args(args: &[String]) -> Result<Mode, ()> {
     let Some(path) = path else {
         return Err(());
     };
+    // Save-on-exit is windowed-only: the headless smoke never runs
+    // the player loop, so there is no snapshot to save. Likewise a
+    // slot directory without a slot names nothing to write.
+    if headless && (save_slot.is_some() || slot_dir.is_some()) {
+        return Err(());
+    }
+    if let Some(slot) = save_slot {
+        return Ok(Mode::WindowSave {
+            path,
+            clip_index,
+            slot,
+            slot_dir: slot_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_SAVE_SLOT_DIR)),
+        });
+    }
+    if slot_dir.is_some() {
+        return Err(());
+    }
     Ok(if headless {
         Mode::Headless { path, clip_index }
     } else {
@@ -140,21 +199,31 @@ fn window_title(loaded: &LoadedRuntimeScene) -> String {
 
 /// Windowed player: load the scene (failure exits before any
 /// window opens — there is no UI to show the error in), then run
-/// the shared library loop ([`run_windowed_loaded_scene`], which
-/// hosts the draw/events closures on
-/// `dabi_platform::run_windowed_full`; the Android entry hosts the
-/// same closures via `run_android_loaded_scene`).
+/// the shared library loop
+/// ([`run_windowed_loaded_scene_with_save`], which hosts the
+/// draw/events closures on `dabi_platform::run_windowed_full`; the
+/// Android entry hosts the same closures via
+/// `run_android_loaded_scene`). `save` is `Some` only for
+/// `--save-slot` runs; `None` keeps the plain pre-save behaviour
+/// exactly.
 ///
 /// Runtime status: IMPLEMENTED-UNVERIFIED (not launched during
 /// development/testing; see crate docs).
-fn run_window(path: &Path, clip_index: usize) -> Result<(), String> {
+fn run_window(path: &Path, clip_index: usize, save: Option<SaveOnExit>) -> Result<(), String> {
     let loaded =
         load_scene_any(path).map_err(|error| format!("load {}: {error}", path.display()))?;
     let title = window_title(&loaded);
     println!(
         "window: opening '{title}' (Esc or close to exit; WASD/arrows orbit, Space play/pause, R resets)"
     );
-    run_windowed_loaded_scene(loaded, &title, clip_index)
+    if let Some(config) = &save {
+        println!(
+            "window: save-on-exit slot '{}' in '{}'",
+            config.slot,
+            config.slot_dir.display()
+        );
+    }
+    run_windowed_loaded_scene_with_save(loaded, &title, clip_index, save)
 }
 
 fn main() -> ExitCode {
@@ -169,6 +238,10 @@ fn main() -> ExitCode {
             println!("  <scene-path>        .glb or .dabiscene scene to play (required)");
             println!("  --headless-smoke    one headless render proof, then exit 0");
             println!("  --clip <idx>        starting animation clip in windowed mode (default 0)");
+            println!(
+                "  --save-slot <name>  save orbit/playback state on clean exit (windowed only)"
+            );
+            println!("  --slot-dir <dir>    save slot directory with --save-slot (default: saves)");
             ExitCode::SUCCESS
         }
         Ok(Mode::Headless { path, .. }) => match run_headless_smoke(&path) {
@@ -181,7 +254,19 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Ok(Mode::Window { path, clip_index }) => match run_window(&path, clip_index) {
+        Ok(Mode::Window { path, clip_index }) => match run_window(&path, clip_index, None) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("dabi_runtime: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Mode::WindowSave {
+            path,
+            clip_index,
+            slot,
+            slot_dir,
+        }) => match run_window(&path, clip_index, Some(SaveOnExit { slot_dir, slot })) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("dabi_runtime: {error}");
@@ -269,6 +354,103 @@ mod tests {
                 path: PathBuf::from("scene.glb"),
                 clip_index: 1,
             })
+        );
+    }
+
+    #[test]
+    fn parse_args_save_slot_defaults_and_explicit_slot_dir() {
+        // --save-slot without --slot-dir: default `saves` dir.
+        assert_eq!(
+            parse_args(&args(&["scene.glb", "--save-slot", "slot-1"])),
+            Ok(Mode::WindowSave {
+                path: PathBuf::from("scene.glb"),
+                clip_index: 0,
+                slot: "slot-1".to_owned(),
+                slot_dir: PathBuf::from("saves"),
+            })
+        );
+        // Explicit --slot-dir (either side of the path / flags).
+        assert_eq!(
+            parse_args(&args(&[
+                "--slot-dir",
+                "out/saves",
+                "scene.glb",
+                "--clip",
+                "2",
+                "--save-slot",
+                "hero"
+            ])),
+            Ok(Mode::WindowSave {
+                path: PathBuf::from("scene.glb"),
+                clip_index: 2,
+                slot: "hero".to_owned(),
+                slot_dir: PathBuf::from("out/saves"),
+            })
+        );
+        // Plain window mode is untouched by the save flags' absence.
+        assert_eq!(
+            parse_args(&args(&["scene.glb"])),
+            Ok(Mode::Window {
+                path: PathBuf::from("scene.glb"),
+                clip_index: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_args_rejects_bad_save_flag_combinations() {
+        // --save-slot/--slot-dir are windowed-only (the headless
+        // smoke runs no player loop, so there is nothing to save).
+        assert_eq!(
+            parse_args(&args(&[
+                "scene.glb",
+                "--headless-smoke",
+                "--save-slot",
+                "s"
+            ])),
+            Err(())
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "scene.glb",
+                "--headless-smoke",
+                "--slot-dir",
+                "out"
+            ])),
+            Err(())
+        );
+        // --slot-dir without --save-slot names nothing to write.
+        assert_eq!(
+            parse_args(&args(&["scene.glb", "--slot-dir", "out"])),
+            Err(())
+        );
+        // Duplicated flags and missing values.
+        assert_eq!(
+            parse_args(&args(&[
+                "scene.glb",
+                "--save-slot",
+                "a",
+                "--save-slot",
+                "b"
+            ])),
+            Err(())
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "scene.glb",
+                "--save-slot",
+                "a",
+                "--slot-dir",
+                "x",
+                "--slot-dir",
+                "y"
+            ])),
+            Err(())
+        );
+        assert_eq!(parse_args(&args(&["scene.glb", "--save-slot"])), Err(()));
+        assert_eq!(
+            parse_args(&args(&["scene.glb", "--save-slot", "a", "--slot-dir"])),
+            Err(())
         );
     }
 

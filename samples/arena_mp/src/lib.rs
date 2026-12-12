@@ -63,6 +63,25 @@
 //! is a plaintext admission gate only, not authentication or
 //! encryption (see the `dabi_net::SessionToken` docs).
 //!
+//! On top of that endpoint gate the server enforces an opt-in
+//! distinct-client-id cap ([`RealServerConfig::max_clients`], the
+//! `--max-clients` CLI flag): clients are keyed by the `client_id`
+//! (`u8` on the wire, valid range `0..CLIENT_COUNT`) inside the input
+//! payload, not by endpoint address, so in a tokenless/open transport
+//! one endpoint could present many ids. The first input from a new id
+//! is admitted only while fewer than `max_clients` distinct ids have
+//! been admitted (`0` = unlimited, the default); further new ids are
+//! rejected — counted in
+//! [`RealServerOutcome::rejected_over_cap`], no session/peer state is
+//! created for them, no snapshots are sent to them, and their inputs
+//! do not refresh the idle timeout or count toward the
+//! `expected_clients` physics-start gate (which waits for distinct
+//! *admitted* ids). Already-admitted ids always pass, including after
+//! going idle: the cap is sticky for the server's lifetime (no slot
+//! freeing/eviction in v1). Layering: the `dabi_net` token gate runs
+//! first inside `poll_recv`, so over-cap counting applies only to
+//! inputs from endpoints that gate already admitted.
+//!
 //! # Server
 //!
 //! `dabi_ecs::World` + `dabi_physics::PhysicsWorld`: a static ground
@@ -1217,6 +1236,24 @@ pub struct RealServerConfig {
     /// authentication or encryption (see `dabi_net::SessionToken`).
     /// Empty tokens are rejected at bind.
     pub expected_token: Option<SessionToken>,
+    /// Maximum number of distinct client ids admitted over the whole
+    /// server lifetime: `0` (the default) = unlimited (pre-cap
+    /// behaviour). When `> 0`, the first input from a new payload
+    /// `client_id` is admitted only while fewer than `max_clients`
+    /// distinct ids have been admitted; further new ids are rejected
+    /// (counted in [`RealServerOutcome::rejected_over_cap`], no peer
+    /// state created, no snapshots sent). Already-admitted ids always
+    /// pass; the cap is sticky — idle/left clients never free a slot
+    /// in v1 (the run is tick-bounded, there is no eviction). The
+    /// token gate runs first (`dabi_net` `poll_recv`), so this count
+    /// applies only to token-admitted endpoints. `expected_clients`
+    /// must not exceed a non-zero `max_clients` (rejected at bind),
+    /// because the physics-start gate counts distinct *admitted* ids
+    /// and an over-cap rejection never counts toward it. Client ids
+    /// are `u8` on the wire but only `0..CLIENT_COUNT` are valid
+    /// server-side (out-of-range ids drop as decode drops regardless
+    /// of this cap).
+    pub max_clients: usize,
 }
 
 impl Default for RealServerConfig {
@@ -1227,6 +1264,7 @@ impl Default for RealServerConfig {
             idle_timeout: Duration::from_secs(5),
             expected_clients: 0,
             expected_token: None,
+            max_clients: 0,
         }
     }
 }
@@ -1254,6 +1292,14 @@ pub struct RealServerOutcome {
     /// Datagrams dropped at decode (wrong kind / malformed input /
     /// out-of-range client id). Counted, never fatal.
     pub dropped_inputs: u64,
+    /// Well-formed inputs rejected because their payload client id was
+    /// new while `max_clients` distinct ids were already admitted
+    /// (see [`RealServerConfig::max_clients`]). Counted separately
+    /// from `dropped_inputs` (decode drops): an over-cap input is not
+    /// a decode failure, it carries no peer state, and it does not
+    /// refresh the idle timeout. Only inputs that passed the
+    /// `dabi_net` token gate can be counted here.
+    pub rejected_over_cap: u64,
     /// Admission hellos accepted by the transport gate (correct token,
     /// or any hello on an open transport). Mirrors
     /// `dabi_net::TransportStats::hellos_accepted` at end of run.
@@ -1289,8 +1335,11 @@ impl UdpArenaServer {
     /// [`UdpArenaServer::local_addr`] to the client threads).
     ///
     /// # Errors
-    /// Returns `Err` on a bind failure, `ticks == 0`, or a zero idle
-    /// timeout.
+    /// Returns `Err` on a bind failure, `ticks == 0`, a zero idle
+    /// timeout, `expected_clients > CLIENT_COUNT`, or
+    /// `expected_clients > max_clients` with a non-zero `max_clients`
+    /// (the physics gate could never be satisfied: over-cap new ids
+    /// are rejected and never count toward it).
     pub fn bind(config: RealServerConfig) -> Result<Self, String> {
         if config.ticks == 0 {
             return Err("real server ticks must be > 0".to_string());
@@ -1302,6 +1351,12 @@ impl UdpArenaServer {
             return Err(format!(
                 "expected_clients {} exceeds player count {CLIENT_COUNT}",
                 config.expected_clients
+            ));
+        }
+        if config.max_clients > 0 && config.expected_clients > config.max_clients {
+            return Err(format!(
+                "expected_clients {} exceeds max_clients {} (physics gate counts distinct admitted ids)",
+                config.expected_clients, config.max_clients
             ));
         }
         let transport = UdpTransport::with_session_and_tokens(
@@ -1347,6 +1402,7 @@ impl UdpArenaServer {
         let mut snapshots_sent: Vec<u64> = vec![0; CLIENT_COUNT];
         let mut counters = SnapshotByteCounters::default();
         let mut dropped_inputs: u64 = 0;
+        let mut rejected_over_cap: u64 = 0;
 
         let mut last_input_at = Instant::now();
         let mut deadline = Instant::now();
@@ -1373,6 +1429,23 @@ impl UdpArenaServer {
                     dropped_inputs += 1;
                     continue;
                 }
+                // Distinct-id admission cap (the token gate has
+                // already run inside `poll_recv`, so only admitted
+                // endpoints reach this point). A new id is admitted
+                // only while fewer than `max_clients` ids hold peer
+                // state; over-cap inputs create no state, are not
+                // counted in `inputs_received`, do not count toward
+                // the `expected_clients` gate below, and do not
+                // refresh `last_input_at`. Already-admitted ids
+                // (peer state present) always pass — the cap is
+                // sticky for the server lifetime, no slot freeing.
+                if self.config.max_clients > 0 && peer_addrs[index].is_none() {
+                    let admitted = peer_addrs.iter().filter(|peer| peer.is_some()).count();
+                    if admitted >= self.config.max_clients {
+                        rejected_over_cap += 1;
+                        continue;
+                    }
+                }
                 peer_addrs[index] = Some(src);
                 inputs_received[index] += 1;
                 let is_newer = match latest_input[index] {
@@ -1387,9 +1460,11 @@ impl UdpArenaServer {
 
             // Do not burn ticks (or physics steps) before the expected
             // clients arrive: the tick count starts once
-            // `expected_clients` distinct clients have sent an input
-            // (at least one), so a client started a moment after the
-            // server does not lose movement ticks to startup lag.
+            // `expected_clients` distinct *admitted* clients have sent
+            // an input (at least one), so a client started a moment
+            // after the server does not lose movement ticks to startup
+            // lag. Over-cap rejections create no peer state (see the
+            // drain above), so they never count toward this gate.
             // The idle-timeout check above bounds this wait.
             if tick == 0 {
                 let needed = self.config.expected_clients.max(1);
@@ -1463,6 +1538,7 @@ impl UdpArenaServer {
             snapshot_bytes_sent: counters.sent,
             full_bytes_baseline: counters.full_baseline,
             dropped_inputs,
+            rejected_over_cap,
             hellos_accepted: stats.hellos_accepted,
             hellos_rejected: stats.hellos_rejected,
             dropped_not_admitted: stats.dropped_not_admitted,

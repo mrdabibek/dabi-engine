@@ -595,3 +595,51 @@ still needs user-desktop confirmation.
   All version claims sourced 2026-12-12 in-doc.
 - Next: CLI save-on-exit wiring, orbit/vehicle key split in PIE,
   windowed visual sign-off (user), physical ARM (user hardware).
+
+## 2026-08 (joint gate) — save-on-exit, PIE orbit split, skinned bench, arena cap, anim transport scrub, import worker --serve
+- Status: VERIFIED (full gate below, lead-run, incl. cargo doc).
+- VERIFIED FULL GATE (lead-run): fmt OK; clippy --workspace
+  --all-targets --locked -D warnings clean; cargo test --workspace
+  --locked = 1577 passed, 0 failed (was 1530); check --locked OK;
+  wasm32 check OK; workspace cargo doc -D warnings 0 errors.
+  KNOWN FLAKE (recurring): dabi_runtime sprite_anim GPU tests
+  SIGSEGV under parallel load (Mesa EGL); passes isolated every
+  time (5/5). Watch: consider adapter-probe guard or serial test
+  flag for that binary in a future round.
+- Save-on-exit: Arc<Mutex<Option<RuntimeSaveData>>> cell captured by
+  draw closure (per-frame snapshot, only when enabled);
+  run_windowed_loaded_scene_with_save validates slot BEFORE window,
+  finalizes only after clean loop exit (window error wins, no save);
+  finalize_save take-semantics (2nd call no-op). main.rs
+  --save-slot/--slot-dir (exit 2 usage combos, exit 1 invalid slot).
+  Desktop-only v1 (android/wasm pass None). 8+2 tests; windowed run
+  IMPLEMENTED-UNVERIFIED (desktop sign-off pending).
+- PIE orbit split: keyboard_orbit_suppressed(pie, vehicle_live) —
+  WASD suppressed only when PIE+vehicle; arrows still orbit while
+  driving (per-direction physical-key reads); mouse/R untouched.
+  Measured yaw/pitch bit-identical under WASD while driving.
+- Skinned bench: shared-skeleton synthetic fixtures (J=16):
+  skinned_100/1000 entries ~=216-263 ns/entry (~13.5-16.5 ns/joint
+  matrix) quick-mode under load; flat cases unchanged ~79-90 ns/node.
+- Arena max-clients: RealServerConfig.max_clients (0=unlimited),
+  sticky admission by distinct payload client-id within 0..8 wire
+  range, rejected_over_cap counter separate from decode drops,
+  expected>max bind validation, --max-clients CLI (exit2 on bad).
+  Token layering pinned by test (net gate first, arena cap second).
+- Anim transport: probe found full transport pre-existed
+  (EditorState.playback + advance_playback mirroring runtime);
+  added set_anim_time scrub (clamp semantics, preserves playing),
+  stale-time pre-clamp on clip swap, "t / duration" label. 10 tests;
+  mid-clip pose differs bit-wise (max delta 2.52).
+- Import worker: probe found complete Blender converter binary
+  (not a stub). Added --serve NDJSON mode (run_worker loop in new
+  lib.rs/serve.rs): per-job dispatch mirroring run_inspect exactly
+  (incl. obj sibling-MTL + explicit format=usd extension), bad line
+  -> error line + continue, EOF exit 0. Parity vs dabi_cli inspect
+  asserted (Box.glb identical counts). Editor consumption of
+  --serve = follow-up. ARCHITECTURE.md tier table stale (lead-level
+  refresh noted, not edited here).
+- Lead fix: import_worker lib.rs broken [`main`] doc link demoted.
+- Next: sprite_anim EGL flake hardening, editor --serve consumption,
+  windowed sign-off (user), physical ARM (user hardware), ADR
+  adoption decisions (0016/0017 PROPOSED — user/lead call).

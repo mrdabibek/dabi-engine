@@ -4,12 +4,15 @@
 //! * (no args | `sim`) — deterministic headless 8-client simulation
 //!   ([`arena_mp::run_simulation`]), virtual time, no sockets.
 //! * `server [--addr 127.0.0.1:7777] [--port N] [--ticks N]
-//!   [--idle-timeout-ms N] [--token SECRET]` — authoritative server on
-//!   a real loopback UDP socket, wall-clock 60 Hz, bounded by
-//!   `--ticks` and the idle timeout (exits cleanly, never hangs
-//!   waiting for clients). `--token` gates admission to endpoints
-//!   that hello with that shared secret (plaintext gate only — see
-//!   the README security note); omitted = open gate.
+//!   [--idle-timeout-ms N] [--token SECRET] [--max-clients N]` —
+//!   authoritative server on a real loopback UDP socket, wall-clock
+//!   60 Hz, bounded by `--ticks` and the idle timeout (exits cleanly,
+//!   never hangs waiting for clients). `--token` gates admission to
+//!   endpoints that hello with that shared secret (plaintext gate
+//!   only — see the README security note); omitted = open gate.
+//!   `--max-clients N` caps distinct admitted payload client ids
+//!   (`0` = unlimited, the default); further new ids are rejected
+//!   (see `arena_mp::RealServerConfig::max_clients`).
 //! * `client [--server 127.0.0.1:7777] [--id N] [--ticks N]
 //!   [--token SECRET]` — one real-socket client sending the same
 //!   scripted inputs as the headless sim; prints its final predicted
@@ -35,7 +38,7 @@ use dabi_net::SessionToken;
 
 const USAGE: &str = "usage:\n\
   arena_mp [sim]\n\
-  arena_mp server [--addr 127.0.0.1:7777] [--port N] [--ticks N] [--idle-timeout-ms N] [--token SECRET]\n\
+  arena_mp server [--addr 127.0.0.1:7777] [--port N] [--ticks N] [--idle-timeout-ms N] [--token SECRET] [--max-clients N]\n\
   arena_mp client [--server 127.0.0.1:7777] [--id N] [--ticks N] [--token SECRET]";
 
 enum Mode {
@@ -46,6 +49,7 @@ enum Mode {
         ticks: u32,
         idle_timeout_ms: u64,
         token: Option<SessionToken>,
+        max_clients: usize,
     },
     Client {
         server: String,
@@ -93,6 +97,7 @@ fn parse_args(args: &[String]) -> Result<Mode, String> {
             let mut ticks: u32 = arena_mp::TOTAL_STEPS;
             let mut idle_timeout_ms: u64 = 5_000;
             let mut token: Option<SessionToken> = None;
+            let mut max_clients: usize = 0;
             let mut i = 1;
             while i < args.len() {
                 let flag = args[i].as_str();
@@ -115,6 +120,11 @@ fn parse_args(args: &[String]) -> Result<Mode, String> {
                         })?;
                     }
                     "--token" => token = Some(parse_token(value)?),
+                    "--max-clients" => {
+                        max_clients = value
+                            .parse::<usize>()
+                            .map_err(|_| format!("--max-clients expects a usize, got {value:?}"))?;
+                    }
                     other => return Err(format!("unknown server flag {other:?}")),
                 }
                 i += 2;
@@ -129,6 +139,7 @@ fn parse_args(args: &[String]) -> Result<Mode, String> {
                 ticks,
                 idle_timeout_ms,
                 token,
+                max_clients,
             })
         }
         "client" => {
@@ -201,6 +212,7 @@ fn run_server_mode(
     ticks: u32,
     idle_timeout_ms: u64,
     token: Option<SessionToken>,
+    max_clients: usize,
 ) -> Result<(), String> {
     let token_gate = token.is_some();
     let config = arena_mp::RealServerConfig {
@@ -209,11 +221,12 @@ fn run_server_mode(
         idle_timeout: Duration::from_millis(idle_timeout_ms),
         expected_clients: 0,
         expected_token: token,
+        max_clients,
     };
     let server = arena_mp::UdpArenaServer::bind(config)?;
     let local = server.local_addr()?;
     println!(
-        "SERVER_LISTEN addr={local} ticks={ticks} token_gate={}",
+        "SERVER_LISTEN addr={local} ticks={ticks} token_gate={} max_clients={max_clients}",
         if token_gate { "on" } else { "off" }
     );
     let _ = std::io::stdout().flush();
@@ -231,13 +244,14 @@ fn run_server_mode(
         .checked_div(outcome.full_bytes_baseline)
         .unwrap_or(0);
     println!(
-        "SERVER_OK ticks_run={} clients_seen={} snapshot_bytes_sent={} full_bytes_baseline={} ratio_permille={} dropped_inputs={} hellos_accepted={} hellos_rejected={} dropped_not_admitted={} admitted_peers={}",
+        "SERVER_OK ticks_run={} clients_seen={} snapshot_bytes_sent={} full_bytes_baseline={} ratio_permille={} dropped_inputs={} rejected_over_cap={} hellos_accepted={} hellos_rejected={} dropped_not_admitted={} admitted_peers={}",
         outcome.ticks_run,
         outcome.clients_seen.len(),
         outcome.snapshot_bytes_sent,
         outcome.full_bytes_baseline,
         ratio_permille,
         outcome.dropped_inputs,
+        outcome.rejected_over_cap,
         outcome.hellos_accepted,
         outcome.hellos_rejected,
         outcome.dropped_not_admitted,
@@ -319,7 +333,8 @@ fn main() -> ExitCode {
             ticks,
             idle_timeout_ms,
             token,
-        } => run_server_mode(addr, ticks, idle_timeout_ms, token),
+            max_clients,
+        } => run_server_mode(addr, ticks, idle_timeout_ms, token, max_clients),
         Mode::Client {
             server,
             id,

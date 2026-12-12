@@ -2951,6 +2951,19 @@ pub fn default_editor_map() -> InputMap {
     map
 }
 
+/// Whether the WASD portion of keyboard orbit is suppressed for
+/// this frame: only while PIE is active **and** a PIE vehicle is
+/// live ([`EditorState::pie_vehicle_live`]), when the same held
+/// WASD keys steer/throttle the vehicle through the Viewport
+/// tab's egui poll ([`vehicle_controls_from_keys`]). The arrow
+/// keys bound to the same orbit actions (and `reset_view`) are
+/// **not** suppressed and keep orbiting while driving — see
+/// [`apply_keyboard_orbit`]. Pure; unit-tested.
+#[must_use]
+pub fn keyboard_orbit_suppressed(pie_active: bool, vehicle_live: bool) -> bool {
+    pie_active && vehicle_live
+}
+
 /// Apply one presented frame of keyboard orbit to `state`'s
 /// yaw/pitch: held `orbit_left`/`orbit_right`/`orbit_up`/
 /// `orbit_down` actions move the angles by
@@ -2963,6 +2976,15 @@ pub fn default_editor_map() -> InputMap {
 /// key). Plain orbit keys never touch the target: orbiting around
 /// a frozen centre is the intended behaviour.
 ///
+/// PIE vehicle split: while PIE is active and a vehicle is live
+/// ([`keyboard_orbit_suppressed`]), the WASD half of each orbit
+/// action is skipped (those keys drive the vehicle instead, so
+/// yaw/pitch are unchanged by them); the arrow keys bound to the
+/// same actions and `reset_view` still orbit. Mouse-drag orbit
+/// ([`apply_orbit_drag`] from the viewport drag) is unaffected
+/// either way. With no live vehicle, or PIE inactive, every key
+/// behaves exactly as the pre-split bindings.
+///
 /// Frame lifecycle: this consumes edges accumulated since the last
 /// presented frame (hosts feed translated events between draws and
 /// [`draw_editor_ui`] calls this once per frame). The *caller*
@@ -2970,18 +2992,51 @@ pub fn default_editor_map() -> InputMap {
 /// [`draw_editor_ui`] does exactly that — so `reset_view` fires
 /// once per physical press, not once per frame while held.
 pub fn apply_keyboard_orbit(state: &mut EditorState) {
+    // The action-level `is_down` conflates each action's arrow
+    // key with its WASD key (see [`default_editor_map`]), so the
+    // suppressed path reads the arrows' physical state directly
+    // via `control_down` instead of skipping the whole action.
+    let wasd_suppressed = keyboard_orbit_suppressed(state.pie_active, state.pie_vehicle_live);
+    let left = if wasd_suppressed {
+        state
+            .input
+            .control_down(Control::Key(dabi_input::KeyCode::ArrowLeft))
+    } else {
+        state.input.is_down("orbit_left")
+    };
+    let right = if wasd_suppressed {
+        state
+            .input
+            .control_down(Control::Key(dabi_input::KeyCode::ArrowRight))
+    } else {
+        state.input.is_down("orbit_right")
+    };
+    let up = if wasd_suppressed {
+        state
+            .input
+            .control_down(Control::Key(dabi_input::KeyCode::ArrowUp))
+    } else {
+        state.input.is_down("orbit_up")
+    };
+    let down = if wasd_suppressed {
+        state
+            .input
+            .control_down(Control::Key(dabi_input::KeyCode::ArrowDown))
+    } else {
+        state.input.is_down("orbit_down")
+    };
     let mut dx = 0.0_f32;
     let mut dy = 0.0_f32;
-    if state.input.is_down("orbit_left") {
+    if left {
         dx -= KEYBOARD_ORBIT_STEP;
     }
-    if state.input.is_down("orbit_right") {
+    if right {
         dx += KEYBOARD_ORBIT_STEP;
     }
-    if state.input.is_down("orbit_up") {
+    if up {
         dy += KEYBOARD_ORBIT_STEP;
     }
-    if state.input.is_down("orbit_down") {
+    if down {
         dy -= KEYBOARD_ORBIT_STEP;
     }
     if dx != 0.0 || dy != 0.0 {
@@ -4550,6 +4605,33 @@ pub fn advance_playback(state: &mut EditorState, scene: &CanonicalScene, dt: f32
     if !state.playback.time.is_finite() {
         state.playback.time = 0.0;
     }
+}
+
+/// Scrub the transport to `t` seconds, clamped to
+/// `[0.0, duration]` of the active clip (see [`active_clip`];
+/// scrubbing clamps, it does not wrap — wrapping is
+/// [`advance_playback`]'s loop behaviour). The `playing` flag is
+/// preserved. A `NaN` `t` maps to `0.0`; `+inf`/`-inf` clamp to
+/// the duration / `0.0`. A zero-, negative-, or `NaN`-duration
+/// clip pins `time` to `0.0`. With no clips the state is left
+/// untouched (mirroring [`advance_playback`]'s no-clip no-op).
+pub fn set_anim_time(state: &mut EditorState, scene: &CanonicalScene, t: f32) {
+    let Some(clip) = active_clip(scene, state) else {
+        return;
+    };
+    let duration = clip_duration(clip);
+    if !matches!(
+        duration.partial_cmp(&0.0),
+        Some(core::cmp::Ordering::Greater)
+    ) {
+        state.playback.time = 0.0;
+        return;
+    }
+    state.playback.time = if t.is_nan() {
+        0.0
+    } else {
+        t.clamp(0.0, duration)
+    };
 }
 
 /// A scene loaded for the editor: the full canonical scene (kept
@@ -11441,41 +11523,60 @@ fn clip_display_label(clip: &AnimClip, index: usize) -> String {
 
 /// Draw the Viewport tab's animation transport: clip selector
 /// (selecting resets `time` to 0), Play/Pause toggle, time slider
-/// (only for a positive-duration clip), and a formatted time
-/// label. `scene.animations` must be non-empty (caller checks);
-/// `playback.clip_index` is clamped to range here at the use site.
-fn draw_transport(ui: &mut egui::Ui, scene: &CanonicalScene, playback: &mut PlaybackState) {
+/// (only for a positive-duration clip; scrubs go through
+/// [`set_anim_time`]'s clamp and preserve `playing`), and a
+/// `time / duration` label. `scene.animations` must be non-empty
+/// (caller checks — with no clips the caller shows a label and
+/// this row is not drawn); `clip_index` is clamped to range here
+/// at the use site, and a stale `time` from a previous scene /
+/// shorter clip is clamped into the active clip's range before
+/// the slider renders (a paused transport would otherwise keep
+/// posing past the end of the new clip).
+fn draw_transport(ui: &mut egui::Ui, scene: &CanonicalScene, state: &mut EditorState) {
     let last = scene.animations.len() - 1;
-    playback.clip_index = playback.clip_index.min(last);
-    let duration = clip_duration(&scene.animations[playback.clip_index]);
+    state.playback.clip_index = state.playback.clip_index.min(last);
+    let duration = clip_duration(&scene.animations[state.playback.clip_index]);
+    set_anim_time(state, scene, state.playback.time);
     ui.horizontal(|ui| {
-        let selected =
-            clip_display_label(&scene.animations[playback.clip_index], playback.clip_index);
+        let selected = clip_display_label(
+            &scene.animations[state.playback.clip_index],
+            state.playback.clip_index,
+        );
         egui::ComboBox::from_id_salt("anim_clip")
             .selected_text(selected)
             .show_ui(ui, |ui| {
                 for (index, clip) in scene.animations.iter().enumerate() {
                     let label = clip_display_label(clip, index);
                     if ui
-                        .selectable_label(playback.clip_index == index, label)
+                        .selectable_label(state.playback.clip_index == index, label)
                         .clicked()
                     {
-                        playback.clip_index = index;
-                        playback.time = 0.0;
+                        state.playback.clip_index = index;
+                        state.playback.time = 0.0;
                     }
                 }
             });
-        let play_label = if playback.playing { "Pause" } else { "Play" };
+        let play_label = if state.playback.playing {
+            "Pause"
+        } else {
+            "Play"
+        };
         if ui.button(play_label).clicked() {
-            playback.playing = !playback.playing;
+            state.playback.playing = !state.playback.playing;
         }
         if duration > 0.0 {
-            ui.add(egui::Slider::new(
-                &mut playback.time,
-                0.0..=duration.max(0.001),
-            ));
+            let mut scrub_time = state.playback.time;
+            if ui
+                .add(egui::Slider::new(
+                    &mut scrub_time,
+                    0.0..=duration.max(0.001),
+                ))
+                .changed()
+            {
+                set_anim_time(state, scene, scrub_time);
+            }
         }
-        ui.label(format!("{:.2} s", playback.time));
+        ui.label(format!("{:.2}s / {:.2}s", state.playback.time, duration));
     });
 }
 
@@ -12019,11 +12120,10 @@ impl EditorViewer<'_> {
         // value into at frame start). Guarded by egui's
         // text-entry focus report (the undo-shortcut pattern), so
         // typing WASD/Space into a focused text field drives
-        // nothing and zeroes the controls instead. Known v1
-        // limit: the pre-existing keyboard orbit also binds
-        // WASD/arrows via `dabi_input`, so held WASD orbits the
-        // camera while it drives (mouse drag orbit is
-        // unaffected; splitting the bindings is follow-up work).
+        // nothing and zeroes the controls instead. While a
+        // vehicle is live in PIE, `apply_keyboard_orbit`
+        // suppresses its WASD bindings (arrows still orbit), so
+        // held WASD drives without also orbiting the camera.
         // WASD/Space do not collide with the gizmo, whose modes
         // key off Alt/Shift/Ctrl modifiers only (and gizmo drags
         // are disabled while PIE runs anyway).
@@ -12101,7 +12201,7 @@ impl EditorViewer<'_> {
             if loaded.scene.animations.is_empty() {
                 ui.label("No animation clips in this model");
             } else {
-                draw_transport(ui, &loaded.scene, &mut state.playback);
+                draw_transport(ui, &loaded.scene, state);
             }
             // Skinning status line: the GPU-skinning note only when
             // the viewport mesh will actually take the skinned path

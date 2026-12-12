@@ -97,17 +97,23 @@
 //! path is IMPLEMENTED-UNVERIFIED on desktop: it compiles and shares
 //! the headless-verified pieces, but no GUI window was launched
 //! during development/testing.
-//! - Save slots (v1, library API): versioned (`format_version` 1),
+//! - Save slots (v1): versioned (`format_version` 1),
 //!   atomic-rename JSON persistence of player progress scalars —
 //!   [`save_data_from_state`] / [`apply_save_data`] convert between
 //!   [`RuntimeSaveData`] and the live [`OrbitState`] /
 //!   [`PlaybackState`], [`write_save`] / [`read_save`] publish and
 //!   load slot files atomically, [`save_path_for`] sanitizes slot
 //!   names, and [`list_saves`] enumerates a slot directory. The
-//!   windowed loop owns its state inside platform closures, so CLI
-//!   save-on-exit wiring is a documented follow-up, not part of v1;
-//!   see the save-slot section docs for the exact payload, limits,
-//!   and atomicity scope.
+//!   desktop binary adds save-on-exit wiring (v1, desktop only):
+//!   `--save-slot <name> [--slot-dir <dir>]` makes the windowed
+//!   player call [`run_windowed_loaded_scene_with_save`], whose draw
+//!   closure snapshots the latest orbit/playback state into a
+//!   shared cell on every presented frame and whose entry finalizes
+//!   it with [`finalize_save`] after the loop returns cleanly (a
+//!   save failure is a loud `Err`, never silently dropped). The
+//!   Android and wasm entries pass no save config in v1. See the
+//!   save-slot section docs for the exact payload, limits, and
+//!   atomicity scope.
 //!
 //! Android entry (Phase 6 slice, `cfg(target_os = "android")` only):
 //! the crate also builds as a `cdylib` (`libdabi_runtime.so`, see
@@ -154,6 +160,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 /// Frame-clock instant for the player `dt`. `std::time::Instant::
 /// now()` panics on `wasm32-unknown-unknown` (std
 /// `sys/time/unsupported.rs` — reproduced in the first headless
@@ -1824,6 +1831,21 @@ fn push_audio_chunk(
 /// this is the windowed path, the only place audible playback may
 /// start). Scenes with no audio never touch a device.
 ///
+/// Save-on-exit snapshot (desktop entry, opt-in): when
+/// `save_cell` is `Some`, the draw closure writes a fresh
+/// [`save_data_from_state`] snapshot (scene source read from the
+/// inner loaded scene, post-input orbit/playback) into the cell on
+/// every presented frame, so the cell always holds the state as of
+/// the last presented frame when the loop exits (exit itself is
+/// platform-owned — Esc/close in `dabi_platform` — and is not
+/// observable from these closures). The per-frame cost when
+/// enabled is one uncontended lock plus cloning a handful of
+/// scalars and the scene-source string; when `None` (Android,
+/// wasm, and plain desktop runs) the branch is never taken and
+/// there is no snapshot cost. The caller keeps another clone of
+/// the cell and reads it after the platform loop returns (see
+/// [`run_windowed_loaded_scene_with_save`] / [`finalize_save`]).
+///
 /// Physics setup also happens here, once, at player start:
 /// [`build_runtime_physics`] turns the scene's canonical bodies
 /// into a [`RuntimePhysics`]. Unlike audio (never fatal), an
@@ -1843,6 +1865,7 @@ fn player_callbacks(
     loaded: LoadedRuntimeScene,
     clip_index: usize,
     auto_orbit: bool,
+    save_cell: Option<SaveSnapshotCell>,
 ) -> Result<(Rc<Cell<bool>>, BoxedDraw, BoxedEvents), String> {
     let physics =
         build_runtime_physics(&loaded.scene).map_err(|error| format!("physics: {error}"))?;
@@ -1869,6 +1892,10 @@ fn player_callbacks(
     let exit_flag = Rc::new(Cell::new(false));
     let draw_shared = Rc::clone(&shared);
     let events_shared = Rc::clone(&shared);
+    // Moved into the draw closure below (the only writer); the
+    // entry variant keeps its own clone and reads it after the
+    // loop returns.
+    let draw_save_cell = save_cell;
 
     let draw: BoxedDraw = Box::new(
         move |ctx: &dabi_platform::DrawContext| -> Result<(), dabi_platform::PlatformError> {
@@ -1903,6 +1930,20 @@ fn player_callbacks(
                 auto_orbit_advance(orbit, dt);
             }
             apply_runtime_input(playback, orbit, input);
+            // Save-on-exit snapshot (opt-in, see `player_callbacks`
+            // docs): capture the post-advance, post-input state
+            // this frame draws, before any early return below, so
+            // the cell always holds the latest presented state.
+            // A poisoned lock is recovered: the snapshot was fully
+            // built before locking and this single assignment is
+            // the only write, so overwriting cannot tear it.
+            if let Some(cell) = &draw_save_cell {
+                let snapshot = save_data_from_state(&loaded.source_path, orbit, playback);
+                match cell.lock() {
+                    Ok(mut guard) => *guard = Some(snapshot),
+                    Err(poisoned) => *poisoned.into_inner() = Some(snapshot),
+                }
+            }
             let aspect = aspect_ratio(ctx.width, ctx.height);
             let physics_worlds = physics.as_ref().map(RuntimePhysics::world_matrices);
             let draws = runtime_mesh_draws(
@@ -2044,6 +2085,10 @@ fn player_callbacks(
 /// (keyboard orbit, no auto-orbit) — the loop the `dabi_runtime`
 /// binary delegates to after argument parsing and scene loading.
 ///
+/// This is [`run_windowed_loaded_scene_with_save`] with no save
+/// config: behaviour (including errors) is byte-identical to the
+/// pre-save-on-exit entry.
+///
 /// Errors are strings: `physics: …` for an invalid canonical-body
 /// definition (fatal before any window opens — the desktop binary
 /// prints it and exits 1), `window: …` wraps the platform error.
@@ -2052,9 +2097,60 @@ pub fn run_windowed_loaded_scene(
     title: &str,
     clip_index: usize,
 ) -> Result<(), String> {
-    let (exit_flag, draw, events) = player_callbacks(loaded, clip_index, false)?;
+    run_windowed_loaded_scene_with_save(loaded, title, clip_index, None)
+}
+
+/// Run the windowed player like [`run_windowed_loaded_scene`],
+/// additionally saving player state on clean exit when `save` is
+/// `Some` (the desktop binary's `--save-slot` path; Android and
+/// wasm pass no save config in v1).
+///
+/// Save-on-exit contract:
+///
+/// - The slot name is validated via [`save_path_for`] BEFORE any
+///   window opens, so a bad `--save-slot` fails fast instead of
+///   after a whole session.
+/// - When `save` is `Some`, the draw closure snapshots state into
+///   a shared cell every presented frame (see the
+///   `player_callbacks` docs); when `None`, no cell exists and
+///   there is no snapshot overhead.
+/// - After the platform loop returns `Ok`, the snapshot is
+///   finalized with [`finalize_save`]: a loop that exited before
+///   the first presented frame has no snapshot and writes nothing
+///   (`Ok`); otherwise the latest snapshot is written atomically.
+/// - A save failure after a successful run is a loud `Err` (the
+///   desktop binary prints it and exits 1) — mirroring how load
+///   errors propagate, never a silent warning-and-`Ok`.
+/// - If the platform loop itself fails (`window: …`), that error
+///   wins and no save is attempted: a failed run must not publish
+///   state from a partially presented session.
+///
+/// Errors are strings: the `physics: …` / `window: …` errors of
+/// [`run_windowed_loaded_scene`], the [`save_path_for`] slot error,
+/// or the [`finalize_save`] write error.
+// `save` is taken by value so callers can move a prepared config
+// in, mirroring `loaded`; only references to it are read here.
+#[allow(clippy::needless_pass_by_value)]
+pub fn run_windowed_loaded_scene_with_save(
+    loaded: LoadedRuntimeScene,
+    title: &str,
+    clip_index: usize,
+    save: Option<SaveOnExit>,
+) -> Result<(), String> {
+    if let Some(config) = &save {
+        // Fail fast on a bad slot name, before any window opens.
+        save_path_for(&config.slot_dir, &config.slot)?;
+    }
+    let save_cell: Option<SaveSnapshotCell> = save.as_ref().map(|_| Arc::new(Mutex::new(None)));
+    let (exit_flag, draw, events) = player_callbacks(loaded, clip_index, false, save_cell.clone())?;
     dabi_platform::run_windowed_full(title, draw, events, &exit_flag)
-        .map_err(|error| format!("window: {error}"))
+        .map_err(|error| format!("window: {error}"))?;
+    // The loop returned cleanly: publish the latest snapshot, if
+    // any. A save error here propagates loud (documented above).
+    if let (Some(config), Some(cell)) = (&save, &save_cell) {
+        finalize_save(cell, config)?;
+    }
+    Ok(())
 }
 
 /// Cooked `.dabipak` bytes embedded at build time for Android
@@ -2111,7 +2207,9 @@ pub fn embedded_demo_scene() -> Result<LoadedRuntimeScene, String> {
 /// Run the player on Android: same callbacks as
 /// [`run_windowed_loaded_scene`] (plus auto-orbit), hosted on the
 /// event loop built from `app` by
-/// `dabi_platform::run_windowed_full_android`.
+/// `dabi_platform::run_windowed_full_android`. Save-on-exit is
+/// desktop-only in v1: this entry passes no snapshot cell (its
+/// signature is deliberately untouched by the desktop wiring).
 #[cfg(target_os = "android")]
 pub fn run_android_loaded_scene(
     app: winit::platform::android::activity::AndroidApp,
@@ -2119,7 +2217,8 @@ pub fn run_android_loaded_scene(
     title: &str,
     clip_index: usize,
 ) -> Result<(), String> {
-    let (exit_flag, draw, events) = player_callbacks(loaded, clip_index, true)?;
+    // Save-on-exit is desktop-only in v1: Android passes no cell.
+    let (exit_flag, draw, events) = player_callbacks(loaded, clip_index, true, None)?;
     dabi_platform::run_windowed_full_android(app, title, draw, events, &exit_flag)
         .map_err(|error| format!("window: {error}"))
 }
@@ -2342,7 +2441,8 @@ async fn wasm_main() -> Result<(), String> {
         }
     };
     let (loaded, title) = loaded_and_title;
-    let (exit_flag, draw, events) = player_callbacks(loaded, 0, true)?;
+    // Save-on-exit is desktop-only in v1: wasm passes no cell.
+    let (exit_flag, draw, events) = player_callbacks(loaded, 0, true, None)?;
     dabi_platform::spawn_windowed_wasm(canvas, &title, draw, events, exit_flag);
     Ok(())
 }
@@ -4143,6 +4243,77 @@ pub fn apply_save_data(
     playback.clip_index = data.clip_index;
     playback.time = data.playhead_secs;
     Ok(())
+}
+
+/// Default slot directory for save-on-exit ([`SaveOnExit`]) when the
+/// caller does not choose one: the relative `saves` directory under
+/// the process working directory. The desktop binary's
+/// `--slot-dir` flag overrides it; `--save-slot` runs without
+/// `--slot-dir` land here.
+pub const DEFAULT_SAVE_SLOT_DIR: &str = "saves";
+
+/// Shared snapshot cell for save-on-exit: the draw closure (sole
+/// writer) stores the latest [`RuntimeSaveData`] snapshot on every
+/// presented frame; the entry variant that ran the loop reads it
+/// after the loop returns (see [`finalize_save`]). `Mutex` (rather
+/// than the `Rc<RefCell<…>>` the in-process player state uses)
+/// because the cell is a deliberately small standalone hand-off
+/// seam: it is created and finalized outside the closures, is
+/// poison-recoverable, and headless tests can seed and finalize it
+/// without any window/GPU state.
+pub type SaveSnapshotCell = Arc<Mutex<Option<RuntimeSaveData>>>;
+
+/// Save-on-exit configuration: where to write the final snapshot
+/// when a windowed run exits cleanly — `<slot_dir>/<slot>.json`
+/// (see [`save_path_for`] for the slot-name rules). Consumed by
+/// [`run_windowed_loaded_scene_with_save`] (desktop; Android and
+/// wasm entries pass no config in v1) and by [`finalize_save`].
+///
+/// The scene source is deliberately NOT part of this config: the
+/// snapshot already carries it, built by the draw closure from
+/// the loaded scene's own `source_path` (the closures own the
+/// loaded scene, so no copy needs capturing before the move).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveOnExit {
+    /// Directory holding slot files (created on write by
+    /// [`write_save`]); [`DEFAULT_SAVE_SLOT_DIR`] when unset.
+    pub slot_dir: PathBuf,
+    /// Slot name (`[A-Za-z0-9_-]`, 1–[`RUNTIME_SAVE_MAX_SLOT_LEN`]
+    /// chars — validated by [`save_path_for`]).
+    pub slot: String,
+}
+
+/// Finalize save-on-exit: publish the snapshot held in `cell` to
+/// the slot named by `cfg`, if any.
+///
+/// Order and semantics (pinned by `tests/save_on_exit.rs`):
+///
+/// - `cfg.slot` is validated first via [`save_path_for`]: an
+///   invalid slot is an `Err` even when the cell is empty — a bad
+///   save config is never silently dropped as a no-op.
+/// - The cell is then *taken* (`Option::take`): a second call
+///   with the same cell finds it empty and is an `Ok` no-op. The
+///   snapshot is consumed even if the write fails (the cell is
+///   an ephemeral hand-off, not a retry queue; the `Err` is the
+///   signal to surface).
+/// - Empty cell (the loop exited before the first presented
+///   frame) → `Ok(())`, and no file or directory is created.
+/// - Otherwise the snapshot is written with [`write_save`]
+///   (which re-validates the payload) and its errors propagate.
+///
+/// A poisoned cell lock is recovered via `into_inner`: the only
+/// writer stores one fully-built snapshot per lock hold, so the
+/// recovered value cannot be torn.
+pub fn finalize_save(cell: &SaveSnapshotCell, cfg: &SaveOnExit) -> Result<(), String> {
+    let path = save_path_for(&cfg.slot_dir, &cfg.slot)?;
+    let snapshot = match cell.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    let Some(data) = snapshot else {
+        return Ok(());
+    };
+    write_save(&path, &data)
 }
 
 #[cfg(test)]

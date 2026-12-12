@@ -29,6 +29,7 @@ fn real_udp_two_clients_120_ticks_converge() {
         idle_timeout: Duration::from_secs(5),
         expected_clients: 2,
         expected_token: None,
+        max_clients: 0,
     };
     let server = UdpArenaServer::bind(config).expect("bind real server");
     let server_addr = server.local_addr().expect("server local addr");

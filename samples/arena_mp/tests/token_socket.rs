@@ -42,6 +42,7 @@ fn start_server(
         idle_timeout,
         expected_clients,
         expected_token,
+        max_clients: 0,
     };
     let server = UdpArenaServer::bind(config).expect("bind token server");
     let addr = server.local_addr().expect("server local addr");
