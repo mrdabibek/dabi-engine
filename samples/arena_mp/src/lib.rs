@@ -35,8 +35,22 @@
 //! * `FakeTransport` is the labelled in-memory test/simulation transport
 //!   from `dabi_net::test_support` (paired queues behind the real
 //!   `Transport` seam) — deterministic, no sockets, no sleeps, no wall
-//!   clock. Swapping in `UdpTransport` pairs behind the same sims is the
-//!   recorded path to a real-network run; it is not exercised here.
+//!   clock.
+//!
+//! # Real-socket mode (loopback UDP)
+//!
+//! [`UdpArenaServer`] + [`run_real_client`] run the same world, scripted
+//! inputs, delta policy and reconciliation over real `UdpTransport`
+//! sockets on 127.0.0.1 at wall-clock 60 Hz (no injected delay/loss),
+//! bounded by a tick count and an idle timeout so neither side can
+//! hang. The binary exposes `server`/`client` subcommands for this
+//! mode (see `main.rs`); `tests/real_socket.rs` exercises two clients
+//! against a threaded server on an ephemeral port and asserts final
+//! divergence below the same [`MAX_DIVERGENCE`] the headless sim uses.
+//! The only nondeterminism vs the virtual run is which server tick
+//! consumes an input (0–2 ticks of loopback/scheduling lag), so
+//! real-socket finals are close to, not bit-identical with, the
+//! headless finals.
 //!
 //! # Server
 //!
@@ -135,22 +149,25 @@
 //! channel, so a lost delta makes every later delta fail decode
 //! until the next forced full (at most 9 dropped broadcasts after
 //! the loss at the 10-broadcast forced-full interval — roughly
-//! 0.9 s at 10 Hz); in-process clients driven by the same loop
-//! (not separate processes/sockets); fake transport on virtual
-//! time; client prediction is kinematic planar and does not
-//! predict physics contacts, gravity, or jumps; no interest
-//! management (every client receives every player); spawn/despawn
-//! and the reliable lane are not exercised.
+//! 0.9 s at 10 Hz); the headless run's clients are in-process on a
+//! fake transport over virtual time (the real-socket mode above is
+//! wall-clock loopback with no simulated delay/loss); client
+//! prediction is kinematic planar and does not predict physics
+//! contacts, gravity, or jumps; no interest management (every client
+//! receives every player); spawn/despawn and the reliable lane are
+//! not exercised.
 
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use dabi_ecs::{Entity, World};
 use dabi_math::{Transform3, Vec3};
 use dabi_net::{
     EntitySnapshot, FakeTransport, NO_ACK_SENTINEL, PacketKind, PacketSim, SimConfig, Snapshot,
-    Transport, decode_snapshot_any, encode_snapshot_any,
+    Transport, UdpTransport, decode_snapshot_any, encode_snapshot_any,
 };
 use dabi_physics::{
     BodyDesc, BodyId, BodyKind, ColliderShape, FIXED_DT, PhysicsBody, PhysicsWorld,
@@ -803,14 +820,10 @@ fn encode_broadcast_payload(
 /// [`encode_broadcast_payload`]), sent on the existing unreliable
 /// lane. Byte counters accumulate the payload sent and the
 /// kind-prefixed full length it is compared against.
-fn broadcast_snapshot(
-    ecs: &World,
-    players: &[PlayerRec],
-    servers: &mut [ServerEndpoint],
-    tick: u32,
-    broadcast_index: u32,
-    counters: &mut SnapshotByteCounters,
-) -> Result<(), String> {
+/// Snapshot of all players' current ECS transforms at `tick`, in
+/// player order (the real-socket clients rely on this order to find
+/// their own entity in the first snapshot they decode).
+fn build_snapshot(ecs: &World, players: &[PlayerRec], tick: u32) -> Result<Snapshot, String> {
     let mut entities = Vec::with_capacity(players.len());
     for player in players {
         let transform = ecs
@@ -823,7 +836,18 @@ fn broadcast_snapshot(
             scale: transform.scale.to_array(),
         });
     }
-    let snapshot = Snapshot { tick, entities };
+    Ok(Snapshot { tick, entities })
+}
+
+fn broadcast_snapshot(
+    ecs: &World,
+    players: &[PlayerRec],
+    servers: &mut [ServerEndpoint],
+    tick: u32,
+    broadcast_index: u32,
+    counters: &mut SnapshotByteCounters,
+) -> Result<(), String> {
+    let snapshot = build_snapshot(ecs, players, tick)?;
     for endpoint in servers.iter_mut() {
         let encoding = encode_broadcast_payload(
             &snapshot,
@@ -1066,6 +1090,546 @@ pub fn run_simulation() -> Result<SimOutcome, String> {
     settle_drain(&mut clients, &mut servers, &players);
 
     build_outcome(&ecs, &players, &clients, &snapshot_counters)
+}
+
+// ---------------------------------------------------------------------
+// Real-socket (loopback UDP) mode.
+//
+// The headless `run_simulation` above is virtual-time only. The mode
+// below runs the *same* authoritative world (`build_server_world`,
+// `drive_players`), the *same* scripted inputs (`scripted_axis`), the
+// *same* snapshot delta policy (`encode_broadcast_payload` + forced
+// fulls) and the *same* client prediction/reconciliation
+// (`apply_snapshot`) over real `UdpTransport` sockets on 127.0.0.1,
+// paced at wall-clock 60 Hz. There is no injected delay/loss/jitter
+// (loopback delivers in order per socket pair in practice, and any
+// loss still recovers via the forced-full interval because the delta
+// codec and baselines are unchanged); the only nondeterminism versus
+// the virtual run is *which server tick consumes an input* (a client
+// input may be consumed 0–2 server ticks after it was sent), so
+// phase-transition timing can shift by a tick or two — hence a
+// measured real-socket divergence, asserted against the same
+// [`MAX_DIVERGENCE`] (0.5 m) the headless sim uses, never a looser bound.
+// ---------------------------------------------------------------------
+
+/// Session token for the real-socket mode (`"AREN"`). Both ends must
+/// use it or `UdpTransport` drops every packet as wrong-session.
+pub const REAL_NET_SESSION: u32 = 0x4152_454E;
+/// Accepted final divergence (meters) for real-socket runs: exactly
+/// the headless sim's hard threshold ([`MAX_DIVERGENCE`]), exposed so
+/// binaries/tests assert the same number rather than a looser one.
+pub const REAL_MAX_DIVERGENCE_M: f32 = MAX_DIVERGENCE;
+/// Wall-clock tick period for real-socket pacing (1/60 s).
+const REAL_TICK: Duration = Duration::from_micros(16_667);
+/// How long a real client keeps draining snapshots after its last
+/// tick (real-socket analogue of the headless settle drain).
+const REAL_CLIENT_SETTLE_MS: u64 = 500;
+
+/// Euclidean distance between two positions (meters): the divergence
+/// metric `run_simulation` reports as `max_divergence`, exposed for
+/// real-socket binaries/tests.
+#[must_use]
+pub fn divergence_meters(a: [f32; 3], b: [f32; 3]) -> f32 {
+    distance3(a, b)
+}
+
+/// Sleep until the next 60 Hz deadline (advancing `deadline` by one
+/// tick); if the loop fell far behind, reset the deadline instead of
+/// bursting catch-up steps.
+fn pace_tick(deadline: &mut Instant) {
+    *deadline += REAL_TICK;
+    let now = Instant::now();
+    if *deadline > now {
+        std::thread::sleep(*deadline - now);
+    } else if now.duration_since(*deadline) > Duration::from_millis(250) {
+        *deadline = now;
+    }
+}
+
+/// Immediate-input in-process reference: run the authoritative world
+/// for `ticks` steps feeding each player its [`scripted_axis`] input
+/// directly (no transport delay/loss) and return the final server
+/// positions in player order. Real-socket finals are compared
+/// against this to measure transport-timing divergence.
+pub fn reference_server_final(ticks: u32) -> Result<Vec<[f32; 3]>, String> {
+    let (mut physics, mut ecs, players) = build_server_world()?;
+    let mut latest_input: Vec<Option<InputPacket>> = vec![None; CLIENT_COUNT];
+    let mut consumed_tick: Vec<Option<u32>> = vec![None; CLIENT_COUNT];
+    for tick in 0..ticks {
+        for (index, slot) in latest_input.iter_mut().enumerate() {
+            let (axis_x, axis_z, jump) = scripted_axis(index, tick);
+            *slot = Some(InputPacket {
+                client_id: u8::try_from(index).unwrap_or(u8::MAX),
+                tick,
+                axis_x,
+                axis_z,
+                jump,
+            });
+        }
+        drive_players(&mut physics, &players, &latest_input, &mut consumed_tick)?;
+        physics.step_fixed();
+        physics.sync_to_ecs(&mut ecs);
+        ecs.advance_tick();
+    }
+    let mut finals = Vec::with_capacity(players.len());
+    for player in &players {
+        finals.push(entity_position(&ecs, player.entity)?);
+    }
+    Ok(finals)
+}
+
+/// Configuration for [`UdpArenaServer`]. Bounded by construction: the
+/// run loop executes at most `ticks` fixed steps and stops early if
+/// no input has arrived for `idle_timeout` (counted from start, so a
+/// server started with no clients exits after that timeout instead
+/// of hanging).
+#[derive(Debug, Clone)]
+pub struct RealServerConfig {
+    /// Bind address, e.g. `"127.0.0.1:7777"` or `"127.0.0.1:0"`
+    /// (ephemeral port — read [`UdpArenaServer::local_addr`] after
+    /// bind to learn the assigned port).
+    pub bind_addr: String,
+    /// Maximum fixed steps to execute (at 60 Hz wall-clock pacing).
+    pub ticks: u32,
+    /// Exit early after this long without receiving any client input.
+    pub idle_timeout: Duration,
+    /// Clients that must have sent at least one input before tick 0
+    /// steps (0 = start on the first input from anyone). Lets tests
+    /// remove client-thread startup skew from the measurement; the
+    /// idle timeout still bounds the wait if a client never arrives.
+    pub expected_clients: usize,
+}
+
+impl Default for RealServerConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: "127.0.0.1:0".to_string(),
+            ticks: TOTAL_STEPS,
+            idle_timeout: Duration::from_secs(5),
+            expected_clients: 0,
+        }
+    }
+}
+
+/// Measured outcome of one [`UdpArenaServer::run`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RealServerOutcome {
+    /// Authoritative final positions, in player order.
+    pub server_final: Vec<[f32; 3]>,
+    /// Fixed steps actually executed (`config.ticks` unless the idle
+    /// timeout or the shutdown flag stopped the loop early).
+    pub ticks_run: u32,
+    /// Decoded input packets received per player id.
+    pub inputs_received: Vec<u64>,
+    /// Newest input tick seen per player id (`None` = never seen).
+    pub last_input_tick: Vec<Option<u32>>,
+    /// Player ids that sent at least one input.
+    pub clients_seen: Vec<u8>,
+    /// Snapshots sent per player id.
+    pub snapshots_sent: Vec<u64>,
+    /// Snapshot payload bytes sent (same delta accounting as headless).
+    pub snapshot_bytes_sent: usize,
+    /// No-delta full-payload baseline for the same broadcasts.
+    pub full_bytes_baseline: usize,
+    /// Datagrams dropped at decode (wrong kind / malformed input /
+    /// out-of-range client id). Counted, never fatal.
+    pub dropped_inputs: u64,
+}
+
+/// Authoritative arena server on a real UDP socket: drains client
+/// input envelopes over [`UdpTransport`], steps the same
+/// ECS+physics world as the headless sim, and broadcasts
+/// full/delta snapshot envelopes to every client that has sent an
+/// input. One socket serves all clients (the client id rides inside
+/// the input packet payload).
+pub struct UdpArenaServer {
+    transport: UdpTransport,
+    config: RealServerConfig,
+}
+
+impl UdpArenaServer {
+    /// Bind the UDP socket now (so an ephemeral port is known before
+    /// the run loop starts — tests bind port 0, then hand
+    /// [`UdpArenaServer::local_addr`] to the client threads).
+    ///
+    /// # Errors
+    /// Returns `Err` on a bind failure, `ticks == 0`, or a zero idle
+    /// timeout.
+    pub fn bind(config: RealServerConfig) -> Result<Self, String> {
+        if config.ticks == 0 {
+            return Err("real server ticks must be > 0".to_string());
+        }
+        if config.idle_timeout.is_zero() {
+            return Err("real server idle_timeout must be > 0".to_string());
+        }
+        if config.expected_clients > CLIENT_COUNT {
+            return Err(format!(
+                "expected_clients {} exceeds player count {CLIENT_COUNT}",
+                config.expected_clients
+            ));
+        }
+        let transport = UdpTransport::with_session(&config.bind_addr, REAL_NET_SESSION)
+            .map_err(|e| format!("bind {}: {e}", config.bind_addr))?;
+        Ok(Self { transport, config })
+    }
+
+    /// Actual bound address (resolves an ephemeral port 0).
+    ///
+    /// # Errors
+    /// Returns `Err` if the socket reports no local address.
+    pub fn local_addr(&self) -> Result<SocketAddr, String> {
+        self.transport
+            .local_addr()
+            .ok_or_else(|| "udp transport has no local address".to_string())
+    }
+
+    /// Run the tick loop: at most `config.ticks` steps at 60 Hz
+    /// wall-clock pacing, exiting early on `shutdown`, or after
+    /// `config.idle_timeout` with no received input. Never blocks
+    /// indefinitely: the socket is non-blocking (poll + deadline
+    /// sleeps), every loop iteration re-checks both exit conditions.
+    /// One final snapshot (tick `ticks_run - 1`) is broadcast on exit
+    /// when the last regular broadcast was earlier, so clients can
+    /// reconcile against the final authoritative state.
+    ///
+    /// # Errors
+    /// Returns `Err` on physics/codec/send failures.
+    #[allow(clippy::too_many_lines)] // one bounded loop: drain, wait-gate, drive, broadcast, pace
+    pub fn run(mut self, shutdown: &AtomicBool) -> Result<RealServerOutcome, String> {
+        let (mut physics, mut ecs, players) = build_server_world()?;
+        let mut latest_input: Vec<Option<InputPacket>> = vec![None; CLIENT_COUNT];
+        let mut consumed_tick: Vec<Option<u32>> = vec![None; CLIENT_COUNT];
+        let mut baselines: Vec<Option<Snapshot>> = vec![None; CLIENT_COUNT];
+        let mut peer_addrs: Vec<Option<SocketAddr>> = vec![None; CLIENT_COUNT];
+        let mut tx_seqs: Vec<u32> = vec![0; CLIENT_COUNT];
+        let mut inputs_received: Vec<u64> = vec![0; CLIENT_COUNT];
+        let mut snapshots_sent: Vec<u64> = vec![0; CLIENT_COUNT];
+        let mut counters = SnapshotByteCounters::default();
+        let mut dropped_inputs: u64 = 0;
+
+        let mut last_input_at = Instant::now();
+        let mut deadline = Instant::now();
+        let mut tick: u32 = 0;
+        while tick < self.config.ticks {
+            if shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            if last_input_at.elapsed() > self.config.idle_timeout {
+                break;
+            }
+            // Drain every datagram currently available (non-blocking).
+            while let Some((src, kind, _header, payload)) = self.transport.poll_recv(0) {
+                if kind != PacketKind::Unreliable {
+                    dropped_inputs += 1;
+                    continue;
+                }
+                let Ok(input) = decode_input_packet(&payload) else {
+                    dropped_inputs += 1;
+                    continue;
+                };
+                let index = usize::from(input.client_id);
+                if index >= CLIENT_COUNT {
+                    dropped_inputs += 1;
+                    continue;
+                }
+                peer_addrs[index] = Some(src);
+                inputs_received[index] += 1;
+                let is_newer = match latest_input[index] {
+                    None => true,
+                    Some(previous) => input.tick > previous.tick,
+                };
+                if is_newer {
+                    latest_input[index] = Some(input);
+                }
+                last_input_at = Instant::now();
+            }
+
+            // Do not burn ticks (or physics steps) before the expected
+            // clients arrive: the tick count starts once
+            // `expected_clients` distinct clients have sent an input
+            // (at least one), so a client started a moment after the
+            // server does not lose movement ticks to startup lag.
+            // The idle-timeout check above bounds this wait.
+            if tick == 0 {
+                let needed = self.config.expected_clients.max(1);
+                let seen = peer_addrs.iter().filter(|peer| peer.is_some()).count();
+                if seen < needed {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+            }
+
+            drive_players(&mut physics, &players, &latest_input, &mut consumed_tick)?;
+            physics.step_fixed();
+            physics.sync_to_ecs(&mut ecs);
+            ecs.advance_tick();
+
+            if tick.is_multiple_of(SNAPSHOT_INTERVAL_TICKS) {
+                self.broadcast_real(
+                    &ecs,
+                    &players,
+                    tick,
+                    tick / SNAPSHOT_INTERVAL_TICKS,
+                    &peer_addrs,
+                    &mut baselines,
+                    &mut tx_seqs,
+                    &mut snapshots_sent,
+                    &mut counters,
+                )?;
+            }
+            tick += 1;
+            pace_tick(&mut deadline);
+        }
+        let ticks_run = tick;
+
+        // Final snapshot so clients reconcile against the end state
+        // (skipped when the last loop broadcast already carried it).
+        if ticks_run > 0 && !(ticks_run - 1).is_multiple_of(SNAPSHOT_INTERVAL_TICKS) {
+            let broadcast_index = ticks_run / SNAPSHOT_INTERVAL_TICKS;
+            self.broadcast_real(
+                &ecs,
+                &players,
+                ticks_run - 1,
+                broadcast_index,
+                &peer_addrs,
+                &mut baselines,
+                &mut tx_seqs,
+                &mut snapshots_sent,
+                &mut counters,
+            )?;
+        }
+
+        let mut server_final = Vec::with_capacity(players.len());
+        for player in &players {
+            server_final.push(entity_position(&ecs, player.entity)?);
+        }
+        let mut last_input_tick: Vec<Option<u32>> = vec![None; CLIENT_COUNT];
+        let mut clients_seen: Vec<u8> = Vec::new();
+        for index in 0..CLIENT_COUNT {
+            if inputs_received[index] > 0 {
+                last_input_tick[index] = latest_input[index].map(|input| input.tick);
+                clients_seen.push(u8::try_from(index).unwrap_or(u8::MAX));
+            }
+        }
+        Ok(RealServerOutcome {
+            server_final,
+            ticks_run,
+            inputs_received,
+            last_input_tick,
+            clients_seen,
+            snapshots_sent,
+            snapshot_bytes_sent: counters.sent,
+            full_bytes_baseline: counters.full_baseline,
+            dropped_inputs,
+        })
+    }
+
+    /// Broadcast one snapshot to every seen peer, encoding per-client
+    /// deltas against that client's last-sent baseline (same policy
+    /// as the headless sim).
+    #[allow(clippy::too_many_arguments)]
+    fn broadcast_real(
+        &mut self,
+        ecs: &World,
+        players: &[PlayerRec],
+        tick: u32,
+        broadcast_index: u32,
+        peer_addrs: &[Option<SocketAddr>],
+        baselines: &mut [Option<Snapshot>],
+        tx_seqs: &mut [u32],
+        snapshots_sent: &mut [u64],
+        counters: &mut SnapshotByteCounters,
+    ) -> Result<(), String> {
+        let snapshot = build_snapshot(ecs, players, tick)?;
+        for index in 0..CLIENT_COUNT {
+            let Some(peer) = peer_addrs[index] else {
+                continue;
+            };
+            let encoding =
+                encode_broadcast_payload(&snapshot, baselines[index].as_ref(), broadcast_index)?;
+            self.transport
+                .send_with_seq(
+                    peer,
+                    PacketKind::Unreliable,
+                    tx_seqs[index],
+                    NO_ACK_SENTINEL,
+                    0,
+                    &encoding.payload,
+                )
+                .map_err(|e| format!("snapshot send to client {index}: {e}"))?;
+            tx_seqs[index] = tx_seqs[index].wrapping_add(1);
+            snapshots_sent[index] += 1;
+            baselines[index] = Some(snapshot.clone());
+            counters.sent = counters.sent.saturating_add(encoding.payload.len());
+            counters.full_baseline = counters.full_baseline.saturating_add(encoding.full_len);
+        }
+        Ok(())
+    }
+}
+
+/// Measured outcome of one [`run_real_client`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RealClientOutcome {
+    /// Client/player id (`0..CLIENT_COUNT`).
+    pub client_id: usize,
+    /// Kinematic predicted position after the final reconciliation.
+    pub predicted: [f32; 3],
+    /// Interpolated render position at the end of the run.
+    pub rendered: [f32; 3],
+    /// Snapshots applied (stale ticks dropped, not counted).
+    pub snapshots_applied: usize,
+    /// Snapshot payloads dropped at decode (baseline mismatch).
+    pub decode_errors: usize,
+    /// Tick of the last applied snapshot (0 if none applied).
+    pub last_snapshot_tick: u32,
+    /// Own authoritative position from the last applied snapshot.
+    pub last_authoritative: Option<[f32; 3]>,
+    /// Input packets sent (`ticks` on success — one per client tick).
+    pub inputs_sent: u32,
+}
+
+/// Drain every snapshot a real client socket currently offers,
+/// applying fresh ones (delta decode against the last applied
+/// baseline, exactly as the headless client does). The own packed
+/// entity id is learned from the first decoded snapshot: the server
+/// emits entities in player order, so it is `entities[client_id]`.
+#[allow(clippy::too_many_arguments)]
+fn drain_real_client_snapshots(
+    transport: &mut UdpTransport,
+    client: &mut ClientSim,
+    buffers: &mut InterpolationBuffers,
+    baseline: &mut Option<Snapshot>,
+    own_entity: &mut Option<u64>,
+    decode_errors: &mut usize,
+    last_authoritative: &mut Option<[f32; 3]>,
+    client_id: usize,
+    current_tick: u32,
+) {
+    while let Some((_src, kind, _header, payload)) = transport.poll_recv(0) {
+        if kind != PacketKind::Unreliable {
+            continue;
+        }
+        let snap = match decode_snapshot_any(&payload, baseline.as_ref()) {
+            Ok(snap) => snap,
+            Err(_decode) => {
+                *decode_errors += 1;
+                continue;
+            }
+        };
+        if own_entity.is_none() {
+            *own_entity = snap.entities.get(client_id).map(|entry| entry.entity);
+        }
+        let Some(own) = *own_entity else {
+            continue;
+        };
+        if let Some(entry) = snap.entities.iter().find(|entry| entry.entity == own) {
+            *last_authoritative = Some(entry.translation);
+        }
+        let applied = apply_snapshot(client, buffers, &snap, own);
+        if applied {
+            *baseline = Some(snap);
+        }
+        update_rendered(client, buffers, current_tick);
+    }
+}
+
+/// Run one real-socket client against a [`UdpArenaServer`]: binds an
+/// ephemeral loopback socket, sends one scripted input per tick
+/// (the same [`scripted_axis`] sequence and kinematic prediction as
+/// the headless clients) at 60 Hz wall-clock pacing, applies
+/// incoming snapshots with the delta decode + reconciliation path,
+/// then drains for a short settle window. Bounded by `ticks` plus
+/// the settle window — the socket is non-blocking throughout, so
+/// this always terminates.
+///
+/// # Errors
+/// Returns `Err` on bind/send/codec-validation failures or an
+/// out-of-range `client_id`.
+pub fn run_real_client(
+    server_addr: SocketAddr,
+    client_id: usize,
+    ticks: u32,
+) -> Result<RealClientOutcome, String> {
+    if client_id >= CLIENT_COUNT {
+        return Err(format!(
+            "client_id {client_id} out of range (0..{CLIENT_COUNT})"
+        ));
+    }
+    if ticks == 0 {
+        return Err("real client ticks must be > 0".to_string());
+    }
+    let mut transport = UdpTransport::with_session("127.0.0.1:0", REAL_NET_SESSION)
+        .map_err(|e| format!("client bind: {e}"))?;
+    let spawn = spawn_position(client_id);
+    let predicted0 = [spawn[0], REST_Y, spawn[2]];
+    let mut client = ClientSim {
+        id: client_id,
+        predicted: predicted0,
+        rendered: predicted0,
+        snapshots_received: 0,
+        last_snapshot_tick: 0,
+    };
+    let mut buffers = InterpolationBuffers::new(predicted0);
+    let mut baseline: Option<Snapshot> = None;
+    let mut own_entity: Option<u64> = None;
+    let mut decode_errors: usize = 0;
+    let mut last_authoritative: Option<[f32; 3]> = None;
+
+    let mut deadline = Instant::now();
+    for tick in 0..ticks {
+        let (axis_x, axis_z, jump) = scripted_axis(client_id, tick);
+        let packet = InputPacket {
+            client_id: u8::try_from(client_id).unwrap_or(u8::MAX),
+            tick,
+            axis_x,
+            axis_z,
+            jump,
+        };
+        let bytes = encode_input_packet(&packet)?;
+        transport
+            .send(server_addr, PacketKind::Unreliable, &bytes)
+            .map_err(|e| format!("client {client_id} input send: {e}"))?;
+        client.predicted[0] += axis_x * SPEED * FIXED_DT;
+        client.predicted[2] += -axis_z * SPEED * FIXED_DT;
+        drain_real_client_snapshots(
+            &mut transport,
+            &mut client,
+            &mut buffers,
+            &mut baseline,
+            &mut own_entity,
+            &mut decode_errors,
+            &mut last_authoritative,
+            client_id,
+            tick,
+        );
+        pace_tick(&mut deadline);
+    }
+    // Settle drain: collect the server's final broadcasts.
+    let settle_end = Instant::now() + Duration::from_millis(REAL_CLIENT_SETTLE_MS);
+    while Instant::now() < settle_end {
+        drain_real_client_snapshots(
+            &mut transport,
+            &mut client,
+            &mut buffers,
+            &mut baseline,
+            &mut own_entity,
+            &mut decode_errors,
+            &mut last_authoritative,
+            client_id,
+            ticks,
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(RealClientOutcome {
+        client_id,
+        predicted: client.predicted,
+        rendered: client.rendered,
+        snapshots_applied: client.snapshots_received,
+        decode_errors,
+        last_snapshot_tick: client.last_snapshot_tick,
+        last_authoritative,
+        inputs_sent: ticks,
+    })
 }
 
 #[cfg(test)]

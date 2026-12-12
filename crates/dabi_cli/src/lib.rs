@@ -69,7 +69,7 @@ Dabi Engine command-line tools (spec section 11).
 Commands:
   doctor             Report environment prerequisites: rustc, cargo,
                      Blender, GPU adapters, git, Android SDK, Android
-                     target, Java, project
+                     target, Rust targets, Java, project
   inspect <path>     Import an asset (glb/gltf/fbx/obj/wav) and print
                      a summary: meshes, nodes, vertices, triangles,
                      materials, textures, animations, skins, audios
@@ -179,7 +179,8 @@ pub struct Check {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct DoctorReport {
     /// Checks in probe order: `rustc`, `cargo`, `blender`, `gpu`,
-    /// `git`, `android-sdk`, `android-target`, `java`, `project`.
+    /// `git`, `android-sdk`, `android-target`, `targets`, `java`,
+    /// `project`.
     pub checks: Vec<Check>,
 }
 
@@ -268,6 +269,7 @@ pub fn run_doctor(project: Option<&Path>) -> DoctorReport {
             tool_check("git", "git", "install git: https://git-scm.com/downloads"),
             check_android_sdk(),
             check_android_target(),
+            check_doctor_targets(),
             check_java(),
             project_check(project, &cwd),
         ],
@@ -671,6 +673,218 @@ fn probe_installed_rust_targets() -> Option<String> {
 /// Production android-target check.
 fn check_android_target() -> Check {
     android_target_check(probe_installed_rust_targets().as_deref())
+}
+
+/// Rust target triples reported by the `targets` doctor check, in
+/// report order: web (wasm), Apple mobile/desktop, Android. Apple
+/// targets are reported `NOT INSTALLED` (never omitted, never faked)
+/// on hosts without them; see ADR-0015.
+pub const DOCTOR_TARGETS: [&str; 6] = [
+    "wasm32-unknown-unknown",
+    "aarch64-apple-ios",
+    "aarch64-apple-ios-sim",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-linux-android",
+];
+
+/// Availability of one [`DOCTOR_TARGETS`] triple, serialized
+/// snake-case (`"installed"` / `"not_installed"` / `"unknown"`) in
+/// JSON; [`DoctorTargetAvailability::label`] gives the uppercase
+/// form used in the human detail.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorTargetAvailability {
+    /// Present in `rustup target list --installed` output.
+    Installed,
+    /// Absent from an otherwise successful probe.
+    NotInstalled,
+    /// Probe failed (rustup missing/non-zero exit); nothing is claimed.
+    Unknown,
+}
+
+impl DoctorTargetAvailability {
+    /// Uppercase human label (`"INSTALLED"` / `"NOT INSTALLED"` /
+    /// `"UNKNOWN"`).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Installed => "INSTALLED",
+            Self::NotInstalled => "NOT INSTALLED",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+}
+
+/// One per-target line of the `targets` doctor report.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct DoctorTargetReport {
+    /// Rust target triple (one of [`DOCTOR_TARGETS`]).
+    pub target: String,
+    /// Whether the triple is installed, absent, or unknowable.
+    pub availability: DoctorTargetAvailability,
+}
+
+/// Parses `rustup target list --installed` stdout into trimmed,
+/// non-empty target names, deduplicated in first-seen order. Pure:
+/// whitespace/CRLF/blank lines and duplicate lines are normalized
+/// away; unrecognized lines are kept (they simply match nothing).
+#[must_use]
+pub fn parse_installed_target_names(output: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for line in output.lines() {
+        let name = line.trim();
+        if !name.is_empty() && !names.iter().any(|existing| existing == name) {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
+/// Pure per-target report from an installed-targets list: exactly one
+/// entry per [`DOCTOR_TARGETS`] triple, in that order, `Installed`
+/// iff the (trimmed) triple appears in `installed` and `NotInstalled`
+/// otherwise. Duplicate/unknown entries in `installed` never change
+/// the shape, and absent Apple targets are reported, not omitted.
+#[must_use]
+pub fn doctor_target_reports(installed: &[String]) -> Vec<DoctorTargetReport> {
+    DOCTOR_TARGETS
+        .iter()
+        .map(|target| {
+            let present = installed.iter().any(|name| name.trim() == *target);
+            DoctorTargetReport {
+                target: (*target).to_owned(),
+                availability: if present {
+                    DoctorTargetAvailability::Installed
+                } else {
+                    DoctorTargetAvailability::NotInstalled
+                },
+            }
+        })
+        .collect()
+}
+
+/// Pure unknown report used when the rustup probe itself failed:
+/// every [`DOCTOR_TARGETS`] triple is `Unknown` (nothing faked).
+#[must_use]
+pub fn doctor_target_reports_unknown() -> Vec<DoctorTargetReport> {
+    DOCTOR_TARGETS
+        .iter()
+        .map(|target| DoctorTargetReport {
+            target: (*target).to_owned(),
+            availability: DoctorTargetAvailability::Unknown,
+        })
+        .collect()
+}
+
+/// Renders reports as `target=LABEL` pairs joined with `; ` (the
+/// one-line `targets` detail body).
+fn render_target_reports(reports: &[DoctorTargetReport]) -> String {
+    reports
+        .iter()
+        .map(|report| format!("{}={}", report.target, report.availability.label()))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// `targets` check from a `rustup target list --installed` probe:
+/// `Ok(installed)` for a successful probe (the parsed name list),
+/// `Err(error)` when rustup is missing or exited non-zero. Status
+/// mirrors `android-target` exactly: `Ok` only when every triple is
+/// installed, otherwise `Warn` (never `Fail`, so `--strict` is the
+/// only way missing optional targets fail the exit code); a failed
+/// probe reports every target `UNKNOWN` with the error, never a
+/// faked `INSTALLED`. Pure over `probe`.
+#[must_use]
+pub fn doctor_targets_check(probe: Result<&[String], &str>) -> Check {
+    match probe {
+        Ok(installed) => {
+            let reports = doctor_target_reports(installed);
+            let detail = render_target_reports(&reports);
+            let missing: Vec<&DoctorTargetReport> = reports
+                .iter()
+                .filter(|report| report.availability == DoctorTargetAvailability::NotInstalled)
+                .collect();
+            if missing.is_empty() {
+                Check {
+                    name: "targets".to_owned(),
+                    status: CheckStatus::Ok,
+                    detail,
+                    remediation: None,
+                }
+            } else {
+                let mut remediation = format!(
+                    "install missing targets: {}",
+                    missing
+                        .iter()
+                        .map(|report| format!("rustup target add {}", report.target))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                );
+                if missing
+                    .iter()
+                    .any(|report| report.target.contains("-apple-"))
+                {
+                    remediation.push_str(
+                        "; Apple targets additionally require a macOS host \
+                         with Xcode SDKs to build/link (see \
+                         docs/adr/0015-apple-platforms.md)",
+                    );
+                }
+                Check {
+                    name: "targets".to_owned(),
+                    status: CheckStatus::Warn,
+                    detail,
+                    remediation: Some(remediation),
+                }
+            }
+        }
+        Err(error) => Check {
+            name: "targets".to_owned(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "`rustup target list --installed` failed: {error}; {}",
+                render_target_reports(&doctor_target_reports_unknown())
+            ),
+            remediation: Some(
+                "install rustup: https://rustup.rs, then run \
+                 `rustup target list --installed`"
+                    .to_owned(),
+            ),
+        },
+    }
+}
+
+/// Runs `rustup target list --installed`, returning stdout on
+/// success; on failure an error string naming the spawn failure or
+/// the non-zero exit plus its first stderr line.
+fn probe_installed_rust_targets_detailed() -> Result<String, String> {
+    let output = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("failed to run `rustup target list --installed`: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first = first_non_empty_line(&stderr).unwrap_or_else(|| "no stderr output".to_owned());
+        return Err(format!(
+            "`rustup target list --installed` exited with {}: {first}",
+            output.status
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Production `targets` check wiring the real rustup probe into the
+/// pure [`doctor_targets_check`].
+fn check_doctor_targets() -> Check {
+    match probe_installed_rust_targets_detailed() {
+        Ok(output) => {
+            let names = parse_installed_target_names(&output);
+            doctor_targets_check(Ok(&names))
+        }
+        Err(error) => doctor_targets_check(Err(&error)),
+    }
 }
 
 /// Java check from a probed `java -version` first line: `ok` with
@@ -4099,6 +4313,7 @@ mod tests {
                 "git",
                 "android-sdk",
                 "android-target",
+                "targets",
                 "java",
                 "project",
             ]

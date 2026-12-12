@@ -5,8 +5,8 @@
 //! Types are registered manually with [`field`] helpers — there is no
 //! derive/proc-macro in this slice, no `serde` integration, and values
 //! are a closed set ([`ValueKind`]/[`RefValue`]): `f32`, `i32`, `bool`,
-//! `string`, `vec3`, `quat`. There are no nested-struct or enum values
-//! yet.
+//! `string`, `vec3`, `vec4`, `quat`. There are no nested-struct or enum
+//! values yet.
 //!
 //! Registration validates names (empty type/field names, duplicate
 //! fields within a type, duplicate type names) and leaves the registry
@@ -86,13 +86,16 @@ pub enum ValueKind {
     String,
     /// 3-component float vector (`[x, y, z]`), meters in 3D.
     Vec3,
+    /// 4-component float vector (`[x, y, z, w]`), e.g. an RGBA color
+    /// factor in the editor's material inspector.
+    Vec4,
     /// Quaternion (`[x, y, z, w]`).
     Quat,
 }
 
 impl ValueKind {
     /// Stable lowercase tag: `"f32"`, `"i32"`, `"bool"`, `"string"`,
-    /// `"vec3"`, `"quat"`.
+    /// `"vec3"`, `"vec4"`, `"quat"`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -101,6 +104,7 @@ impl ValueKind {
             Self::Bool => "bool",
             Self::String => "string",
             Self::Vec3 => "vec3",
+            Self::Vec4 => "vec4",
             Self::Quat => "quat",
         }
     }
@@ -125,6 +129,8 @@ pub enum RefValue {
     String(String),
     /// 3-component float vector (`[x, y, z]`).
     Vec3([f32; 3]),
+    /// 4-component float vector (`[x, y, z, w]`).
+    Vec4([f32; 4]),
     /// Quaternion (`[x, y, z, w]`).
     Quat([f32; 4]),
 }
@@ -139,6 +145,7 @@ impl RefValue {
             Self::Bool(_) => ValueKind::Bool,
             Self::String(_) => ValueKind::String,
             Self::Vec3(_) => ValueKind::Vec3,
+            Self::Vec4(_) => ValueKind::Vec4,
             Self::Quat(_) => ValueKind::Quat,
         }
     }

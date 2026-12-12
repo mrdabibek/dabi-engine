@@ -270,3 +270,40 @@ still needs user-desktop confirmation.
   the 1264-test gate above.
 - Next: editor reflect integration, gizmo scale handle, iOS/macOS probes,
   multiplayer server binary, AI retrieval, runtime terrain proof.
+
+## 2026-08 (joint gate) — reflect inspector, gizmo scale, real-socket arena, terrain runtime, AI retrieval, doctor targets
+- Status: VERIFIED (full gate below, lead-run). 6 parallel agents, each
+  scoped-verified by the lead before this gate.
+- VERIFIED FULL GATE (lead-run): cargo fmt --all -- --check OK; clippy
+  --workspace --all-targets --locked -D warnings clean; cargo test
+  --workspace --locked = 1310 passed, 0 failed (was 1264); cargo check
+  --workspace --locked OK; wasm32-unknown-unknown runtime check OK.
+- Editor inspector is now dabi_reflect-driven (NodeData/MaterialData
+  registered; hybrid: TRS/color keep existing journaled widgets, generic
+  reflected fields render via registry setters) — 7 new tests VERIFIED.
+- Gizmo Scale mode (Ctrl+drag axis = per-axis, centre handle = uniform,
+  clamp 0.01..=5.0, one undoable transaction per gesture, bit-identical
+  undo) — 12 new tests VERIFIED. Windowed pointer feel UNVERIFIED.
+- samples/arena_mp real UDP server/client modes over loopback (bounded,
+  idle-timeout exit): 2-client x 120-tick test, client-vs-server
+  divergence 0.061/0.113 m (< 0.5 m headless threshold, not loosened);
+  separate-process CLI smoke exit 0 (0.164 m). Server-vs-reference
+  0.32-0.36 m printed, not asserted (input-timing, honest limit).
+- Terrain runtime proof: build_terrain_demo_scene + PBR offscreen draw,
+  measured viewport_nonclear=16137/65536 (256x256, RTX 3070 headless).
+  Terrain persistence in .dabiscene/pak needs a scene-format field (later).
+- dabi_ai_protocol retrieval: std-only BM25-lite index over PROGRESS.md,
+  docs/adr, docs/research, crates/*/src symbol lines; deterministic;
+  RetrievalContext -> system chat message hook (runner auto-injection is
+  a follow-up). 9 new tests VERIFIED.
+- dabi doctor now reports 6 toolchain targets (wasm/android INSTALLED,
+  Apple NOT INSTALLED on this Linux host; probe failure = UNKNOWN, never
+  faked). docs/adr/0015-apple-platforms.md: Apple BLOCKED until macOS host.
+- Lead fix in this slice: clippy assert_is_empty x2 in
+  crates/dabi_editor/tests/reflect_inspector.rs.
+- Known pre-existing (not introduced here): cargo doc -D warnings fails
+  on unresolved links in runner.rs/lib.rs (feature-gated provider) —
+  fix separately; not part of the workspace gate.
+- Next: editor project hub + reflect-driven component add, terrain scene
+  format field, runner retrieval auto-injection, windowed visual sign-off
+  on user desktop, real ARM device test when hardware is available.

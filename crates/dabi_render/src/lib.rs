@@ -210,6 +210,26 @@ pub use terrain::{
     terrain_uv,
 };
 
+/// The array bundle returned by [`build_terrain_mesh`]:
+/// `(positions, normals, indices, uvs)`, each parallel to the
+/// others per-vertex (indices address positions/normals/uvs).
+pub type TerrainMeshArrays = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>, Vec<[f32; 2]>);
+
+/// Tuple-shaped terrain mesh builder for `spec`:
+/// `(positions, normals, indices, uvs)` ([`TerrainMeshArrays`]).
+///
+/// Deterministic thin wrapper over [`generate_terrain`] (same seed +
+/// spec yields bit-identical arrays; see the `terrain` module for the
+/// exact noise formula, grid, winding, normal, and UV conventions,
+/// plus its validation rules — invalid specs fail with the same
+/// [`RenderError::InvalidMesh`]). Prefer [`generate_terrain`] when a
+/// full [`MeshData`] (bounds, name, material) is needed; this form is
+/// for callers that assemble their own mesh record from the arrays.
+pub fn build_terrain_mesh(spec: &TerrainConfig) -> Result<TerrainMeshArrays, RenderError> {
+    let mesh = generate_terrain(spec)?;
+    Ok((mesh.positions, mesh.normals, mesh.indices, mesh.uvs))
+}
+
 /// Dark-blue clear color, matching the `dabi_platform` clear-window demo.
 ///
 /// The exact bytes this produces in an `Rgba8UnormSrgb` target are the

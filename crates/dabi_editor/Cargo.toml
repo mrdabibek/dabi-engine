@@ -32,6 +32,10 @@ dabi_anim = { path = "../dabi_anim" }
 # (`EditorState.journal` is a `dabi_commands::CommandJournal`).
 dabi_commands = { path = "../dabi_commands" }
 dabi_math = { path = "../dabi_math" }
+# Tier 6 -> Tier 1 (`dabi_reflect`): Inspector property rows are driven
+# by the reflection registry (`NodeData`/`MaterialData` types registered
+# at editor init; see the reflect-inspector section in `src/lib.rs`).
+dabi_reflect = { path = "../dabi_reflect" }
 # Tier 6 -> Tier 1 (`dabi_ecs`) + Tier 3 (`dabi_physics`): isolated PIE
 # physics play builds a cloned ECS+physics runtime world (see the PIE
 # section in `src/lib.rs`).

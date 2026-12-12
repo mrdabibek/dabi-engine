@@ -21,7 +21,10 @@
 //!   orientation assumption; a plain axis drag translates along
 //!   that world axis, while **Shift+drag** on an axis rotates the
 //!   mesh node about that world axis — see [`ViewportDragSession`] /
-//!   [`SessionKind::Rotate`] and [`rotation_delta_for_pointer`]), any
+//!   [`SessionKind::Rotate`] and [`rotation_delta_for_pointer`] —
+//!   and **Ctrl+drag** on an axis scales the mesh node along that
+//!   world axis (the centre handle scales uniformly; see
+//!   [`SessionKind::Scale`] / [`gizmo_scale_after_drag`])), any
 //!   model-load error, and — above the image — the animation
 //!   transport: clip selector, Play/Pause, time slider, and time
 //!   label, plus the isolated PIE-physics Play/Stop toggle — see
@@ -166,7 +169,9 @@
 //!   `"rotate node"`),
 //!   `editor.set_scale` (Inspector scale drags — one per drag
 //!   session via [`update_scale_edit_session`] /
-//!   [`finish_scale_edit`]; label `"edit scale"`),
+//!   [`finish_scale_edit`]; label `"edit scale"` — and viewport
+//!   gizmo Ctrl+drag scales, one per finished drag via
+//!   [`finish_viewport_drag`]; transaction label `"scale node"`),
 //!   `editor.set_material_color`
 //!   (Inspector material-color drags — one transaction per drag
 //!   session, captured by [`update_color_edit_session`] /
@@ -241,8 +246,12 @@
 //!   world axis (the pointer's angle around the node origin on
 //!   screen drives the rotation — see
 //!   [`rotation_delta_for_pointer`] for the documented sign
-//!   convention and its near-origin singularity); there are no
-//!   scale handles and no local-axis gizmo in v1. The fit centre is **persistent**
+//!   convention and its near-origin singularity); Ctrl+drag on a
+//!   gizmo axis instead **scales** the mesh node along that
+//!   world axis, and Ctrl+drag on the centre handle scales
+//!   uniformly (clamped to `0.01..=5.0` per edited component —
+//!   see [`gizmo_scale_after_drag`]); there is no local-axis
+//!   gizmo in v1. The fit centre is **persistent**
 //!   ([`EditorState::camera_target`]): while it is `None` the viewport
 //!   auto-fits the current world-bounds midpoint every frame (the old
 //!   behaviour, which also re-centred a pure mesh-node translation
@@ -314,9 +323,10 @@
 //!   ([`SCALE_EDIT_MIN`]..=[`SCALE_EDIT_MAX`]; edits clamp to that
 //!   range, while an imported out-of-range value — zero, negative
 //!   mirroring, or above 5 — is preserved until the user edits that
-//!   component, via egui `SliderClamping::Edits`). There are still
-//!   no viewport gizmo scale handles in v1 and no local-axis
-//!   handles (rotation is world-axis only). When the
+//!   component, via egui `SliderClamping::Edits`; viewport gizmo
+//!   Ctrl+drag scales clamp to the same range per edited
+//!   component). There are still no local-axis handles
+//!   (rotation and scale are world-axis only). When the
 //!   selected node's mesh carries a material, the Inspector also
 //!   shows the material name, editable `base_color_factor` RGBA
 //!   sliders (0.0..=1.0 per component, journaled like translation;
@@ -434,8 +444,8 @@ pub use dabi_ai_protocol::{
     default_catalog,
 };
 use dabi_asset_types::{
-    AnimClip, CanonicalScene, MeshData, NodeData, PrefabData, PrefabOverride, PrefabOverrideValue,
-    SkinData, TextureSource,
+    AnimClip, CanonicalScene, MaterialData, MeshData, NodeData, PrefabData, PrefabOverride,
+    PrefabOverrideValue, SkinData, TextureSource,
 };
 use dabi_commands::{
     CommandContext, CommandJournal, DynCommand, Permission, Transaction, TransactionReceipt,
@@ -443,6 +453,9 @@ use dabi_commands::{
 };
 use dabi_input::{Control, InputMap, InputState};
 use dabi_math::{EulerRot, Mat4, Quat, Transform3, Vec3, Vec4};
+use dabi_reflect::{
+    RefValue, ReflectError, TypeInfo, TypeRegistry, ValueKind, field as reflect_field,
+};
 use serde::{Deserialize, Serialize};
 
 // Animation sampling/pose/skin-matrix math lives in `dabi_anim`
@@ -684,6 +697,16 @@ pub struct EditorState {
     /// and evicts the oldest transaction past the limit. Saving
     /// does not clear it (documented v1 behavior).
     pub journal: CommandJournal,
+    /// Reflection registry driving the Inspector's property rows
+    /// (`dabi_reflect`, Tier 1): `NodeData`/`MaterialData` types are
+    /// registered at init by [`register_editor_reflect_types`] (see
+    /// [`EditorState::new`]), and the selected-node/material sections
+    /// iterate [`inspector_rows_for_type`] over it. Hosts/tests may
+    /// register additional types at runtime; they then appear as rows
+    /// from [`inspector_rows_for_type`] (the generic reflected-row
+    /// widget path in the draw code handles fields beyond the
+    /// journaled TRS/color sliders).
+    pub reflect_registry: TypeRegistry,
     /// In-progress Inspector translation-drag session: the node and
     /// its pre-drag translation captured when the drag began (see
     /// [`update_translation_edit_session`] for the capture rules).
@@ -734,16 +757,21 @@ pub struct EditorState {
     /// [`SessionKind`] — either the accumulated translation delta
     /// in **world units** (Alt+drag accumulates camera-plane
     /// deltas from [`drag_translation_delta`]; gizmo drags
-    /// accumulate deltas along one world axis) or, for a
+    /// accumulate deltas along one world axis), or, for a
     /// Shift+drag gizmo rotation, the pre-drag quaternion and the
-    /// accumulated angle about one world axis. `None` between
-    /// drags. Cleared (without recording) on scene replacement,
-    /// on undo/redo, and when PIE becomes active (PIE
+    /// accumulated angle about one world axis, or, for a
+    /// Ctrl+drag gizmo scale, the pre-drag scale and the
+    /// accumulated pointer delta along one world axis (or
+    /// uniformly from the centre handle). `None` between drags.
+    /// Cleared (without recording) on scene replacement, on
+    /// undo/redo, and when PIE becomes active (PIE
     /// alt-drag/gizmo are ignored — the `Option` is cleared
-    /// wholesale, rotate sessions included); a finished drag
-    /// with a net change executes one `editor.set_translation`
-    /// (translate sessions) or `editor.set_rotation` (rotate
-    /// sessions) transaction (see [`finish_viewport_drag`]).
+    /// wholesale, rotate/scale sessions included); a finished
+    /// drag with a net change executes one
+    /// `editor.set_translation` (translate sessions),
+    /// `editor.set_rotation` (rotate sessions), or
+    /// `editor.set_scale` (scale sessions) transaction (see
+    /// [`finish_viewport_drag`]).
     pub viewport_drag: Option<ViewportDragSession>,
     /// Captured `dabi.log` lines from script runs, oldest first,
     /// capped at [`SCRIPT_LOG_CAP`] (drop-oldest; see
@@ -1072,6 +1100,7 @@ impl EditorState {
             pie_wants_stop: false,
             pie_error: None,
             journal: CommandJournal::new(DEFAULT_JOURNAL_LIMIT),
+            reflect_registry: editor_reflect_registry(),
             translation_edit_session: None,
             color_edit_session: None,
             rotation_edit_session: None,
@@ -1344,11 +1373,13 @@ pub const GIZMO_AXIS_WORLD: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [
 
 /// What one in-progress viewport drag session does. The kind is
 /// latched at session creation — by the modifiers on the first
-/// gizmo-drag frame (Shift held ⇒ [`SessionKind::Rotate`],
-/// otherwise [`SessionKind::Translate`]): releasing Shift
-/// mid-rotate keeps rotating, and pressing Shift mid-translate
-/// keeps translating, until the drag finishes or the session is
-/// discarded (see [`EditorState::viewport_drag`]).
+/// gizmo-drag frame (Ctrl held ⇒ [`SessionKind::Scale`], else
+/// Shift held ⇒ [`SessionKind::Rotate`], otherwise
+/// [`SessionKind::Translate`]; see [`GizmoMode::for_modifiers`]):
+/// releasing Shift/Ctrl mid-rotate/scale keeps rotating/scaling,
+/// and pressing them mid-translate keeps translating, until the
+/// drag finishes or the session is discarded (see
+/// [`EditorState::viewport_drag`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SessionKind {
     /// Translate the mesh node (Alt+drag, or a gizmo-axis drag
@@ -1391,6 +1422,30 @@ pub enum SessionKind {
         /// Accumulated signed rotation (radians, right-hand
         /// about the world axis) since session start.
         acc_angle: f32,
+    },
+    /// Scale the mesh node (Ctrl+drag on a gizmo axis, or on the
+    /// centre handle for a uniform scale; see
+    /// [`gizmo_scale_after_drag`]). The node's scale is recomputed
+    /// from `before_scale` and the accumulated pointer delta along
+    /// the axis every frame (`before * exp(acc * sensitivity)`,
+    /// clamped per edited component to
+    /// [`SCALE_EDIT_MIN`]..=[`SCALE_EDIT_MAX`]) — no per-frame
+    /// compounding drift.
+    Scale {
+        /// Index into [`GIZMO_AXIS_WORLD`] (`0 = +X`, `1 = +Y`,
+        /// `2 = +Z`) of the dragged axis, or `None` for a uniform
+        /// scale (the centre handle, which scales every component
+        /// by the same factor).
+        axis: Option<usize>,
+        /// The node's `scale` at session start (the journal
+        /// entry's `before` when the session finishes with a net
+        /// change).
+        before_scale: [f32; 3],
+        /// Accumulated pointer delta along the dragged axis since
+        /// session start, in egui points (signed: along the axis's
+        /// screen direction for an axis drag, radially outward
+        /// for the centre handle).
+        acc_delta_px: f32,
     },
 }
 
@@ -1509,9 +1564,10 @@ fn apply_translation_delta_core(
     let mut session = match state.viewport_drag {
         Some(active) if mesh_node == Some(active.node) => match active.kind {
             SessionKind::Translate { .. } => active,
-            // Mode latched at creation: a rotate session owns
-            // this drag until it finishes/discards (see above).
-            SessionKind::Rotate { .. } => return false,
+            // Mode latched at creation: a rotate/scale session
+            // owns this drag until it finishes/discards (see
+            // above).
+            SessionKind::Rotate { .. } | SessionKind::Scale { .. } => return false,
         },
         _ => {
             let Some(node) = mesh_node else {
@@ -1793,6 +1849,234 @@ fn apply_rotation_delta_core(
     true
 }
 
+/// Sensitivity of a gizmo scale drag: one egui point of pointer
+/// delta along the dragged axis changes the scale factor by
+/// `exp(±GIZMO_SCALE_DRAG_SENSITIVITY)` (≈1% per point), so
+/// dragging grows/shrinks multiplicatively from the pre-drag
+/// scale (see [`gizmo_scale_after_drag`]).
+pub const GIZMO_SCALE_DRAG_SENSITIVITY: f32 = 0.01;
+
+/// Multiplicative scale factor for an accumulated gizmo drag
+/// delta of `acc_delta_px` egui points along the dragged axis:
+/// `exp(acc_delta_px * `[`GIZMO_SCALE_DRAG_SENSITIVITY`]`)`.
+/// Positive (outward/along-axis) deltas grow the node, negative
+/// deltas shrink it, and a zero delta yields exactly `1.0`. A
+/// non-finite delta yields `1.0` (no change) rather than a NaN
+/// scale. Pure; unit-tested via [`gizmo_scale_after_drag`].
+#[must_use]
+pub fn gizmo_scale_factor(acc_delta_px: f32) -> f32 {
+    if !acc_delta_px.is_finite() {
+        return 1.0;
+    }
+    (acc_delta_px * GIZMO_SCALE_DRAG_SENSITIVITY).exp()
+}
+
+/// Clamp one edited scale component to the Inspector's edit range
+/// ([`SCALE_EDIT_MIN`]..=[`SCALE_EDIT_MAX`]): a NaN component
+/// (only reachable from an already-degenerate imported scene)
+/// edits to the range minimum instead of propagating, and
+/// ±∞ clamps to the corresponding bound via `f32::clamp`.
+fn clamped_scale_component(component: f32) -> f32 {
+    if component.is_nan() {
+        SCALE_EDIT_MIN
+    } else {
+        component.clamp(SCALE_EDIT_MIN, SCALE_EDIT_MAX)
+    }
+}
+
+/// The mesh node's scale after a gizmo scale drag: `before`
+/// scaled by [`gizmo_scale_factor`]`(acc_delta_px)` on the dragged
+/// component (`axis = Some(i)`, index into [`GIZMO_AXIS_WORLD`])
+/// or on every component (`axis = None`, the centre-handle
+/// uniform drag), each edited component clamped to
+/// [`SCALE_EDIT_MIN`]..=[`SCALE_EDIT_MAX`] — the same range the
+/// Inspector scale sliders edit to, so a gizmo drag can never
+/// produce a degenerate (zero/negative) or runaway scale, and a
+/// negative imported component is pulled into range only when
+/// that component is the one being edited (un-dragged components
+/// are returned bit-identical, mirroring the Inspector's
+/// preserve-until-edited rule).
+///
+/// A zero (or non-finite) accumulated delta returns `before`
+/// bit-identical — including for an out-of-range imported
+/// `before`, which a net-zero drag must not silently "fix" — and
+/// an out-of-range `axis` likewise returns `before` unchanged.
+/// Pure; mirrors [`drag_translation_delta`] /
+/// [`rotation_delta_for_pointer`] as the gizmo math entry point.
+#[must_use]
+pub fn gizmo_scale_after_drag(
+    before: [f32; 3],
+    axis: Option<usize>,
+    acc_delta_px: f32,
+) -> [f32; 3] {
+    if !acc_delta_px.is_finite() || acc_delta_px == 0.0 {
+        return before;
+    }
+    let factor = gizmo_scale_factor(acc_delta_px);
+    match axis {
+        None => before.map(|component| clamped_scale_component(component * factor)),
+        Some(axis) if axis < 3 => {
+            let mut after = before;
+            after[axis] = clamped_scale_component(before[axis] * factor);
+            after
+        }
+        Some(_) => before,
+    }
+}
+
+/// Shared session-apply core for gizmo Ctrl+drag scaling (mirror
+/// of [`apply_rotation_delta_core`]): accumulate this frame's
+/// pointer delta along the dragged axis (`delta_px`, already
+/// projected onto the axis's screen direction by the caller, or
+/// radially outward for the centre handle) into the session's
+/// `acc_delta_px` (creating a [`SessionKind::Scale`] session from
+/// the mesh node's current scale on first call) and write
+/// [`gizmo_scale_after_drag`]`(before_scale, axis, acc)` into
+/// `scene.nodes[node].scale`. Translation and rotation are never
+/// written. The scale is recomputed from the session-start scale
+/// every frame, so there is no compounding drift.
+///
+/// Freeze/mismatch/PIE rules mirror the rotation core: creating
+/// a session freezes [`EditorState::camera_target`] (geometry
+/// moves when scaling) when still `None`; a session whose node
+/// no longer matches `mesh_node` is discarded and a fresh one
+/// starts; an existing **translate**/**rotate** session for the
+/// same node, or a scale session for a different axis (including
+/// axis-vs-centre), locks the mode and this core returns `false`
+/// leaving it untouched; `pie_active`, a missing mesh node, an
+/// axis out of range (`>= 3`), or an out-of-range session node
+/// return `false` (the last clears the session). A non-finite
+/// `delta_px` contributes nothing this frame (the session still
+/// advances and the write is a net-zero recompute).
+#[allow(clippy::too_many_arguments)]
+fn apply_scale_delta_core(
+    state: &mut EditorState,
+    scene: &mut CanonicalScene,
+    mesh_node: Option<usize>,
+    pre_drag_fit_centre: Option<[f32; 3]>,
+    pie_active: bool,
+    axis: Option<usize>,
+    delta_px: f32,
+) -> bool {
+    if pie_active {
+        return false;
+    }
+    if axis.is_some_and(|axis| axis >= 3) {
+        return false;
+    }
+    // (axis, before_scale, acc_delta_px, before, acc_delta, node)
+    // of the session being advanced.
+    let (before_scale, mut acc_delta_px, before, acc_delta, node) = match state.viewport_drag {
+        Some(active) if mesh_node == Some(active.node) => match active.kind {
+            SessionKind::Scale {
+                axis: active_axis,
+                before_scale,
+                acc_delta_px,
+            } if active_axis == axis => (
+                before_scale,
+                acc_delta_px,
+                active.before,
+                active.acc_delta,
+                active.node,
+            ),
+            // Mode/axis latched at creation (see above).
+            _ => return false,
+        },
+        _ => {
+            let Some(node) = mesh_node else {
+                state.viewport_drag = None;
+                return false;
+            };
+            let Some(current) = scene.nodes.get(node) else {
+                state.viewport_drag = None;
+                return false;
+            };
+            if state.camera_target.is_none()
+                && let Some(centre) = pre_drag_fit_centre
+            {
+                state.camera_target = Some(centre);
+            }
+            (
+                current.scale,
+                0.0,
+                current.translation,
+                [0.0, 0.0, 0.0],
+                node,
+            )
+        }
+    };
+    if delta_px.is_finite() {
+        acc_delta_px += delta_px;
+    }
+    let Some(node_data) = scene.nodes.get_mut(node) else {
+        state.viewport_drag = None;
+        return false;
+    };
+    node_data.scale = gizmo_scale_after_drag(before_scale, axis, acc_delta_px);
+    state.viewport_drag = Some(ViewportDragSession {
+        node,
+        before,
+        acc_delta,
+        kind: SessionKind::Scale {
+            axis,
+            before_scale,
+            acc_delta_px,
+        },
+    });
+    true
+}
+
+/// Advance a gizmo Ctrl+drag scale by one frame's pointer delta
+/// along its axis (`delta_px` egui points, signed along the
+/// axis's screen direction — or radially outward for the centre
+/// handle with `axis = None`): creates the
+/// [`ViewportDragSession`] from the mesh node's current scale on
+/// the first call, accumulates the delta, and sets the mesh
+/// node's scale to [`gizmo_scale_after_drag`] in `scene`.
+/// Returns `true` iff the drag was applied. Mirror of
+/// [`apply_viewport_drag`] (the public Alt+drag wrapper) for the
+/// gizmo scale path; the Viewport tab calls the shared core
+/// directly because it resolves the mesh node immutably first
+/// (see [`apply_viewport_drag`]'s borrow note). Finishing
+/// (journal recording) is [`finish_viewport_drag`]'s job; this fn
+/// never records.
+///
+/// `pie_active` is passed explicitly (callers pass
+/// `state.pie_active`): while PIE runs, gizmo scaling is ignored
+/// and this returns `false` with no session created and the scene
+/// untouched. Also returns `false` (no-op) when no node
+/// references `loaded.mesh_index`, when `axis` is `Some(>= 3)`,
+/// or when the session's node is out of range for `scene`.
+///
+/// Freeze: the first call creating a session freezes
+/// `state.camera_target` to the mesh node's current static
+/// world-bounds centre (see [`static_mesh_fit_centre`]) when it
+/// is still `None`, so the drag visibly scales the mesh (see the
+/// shared core's freeze rule). Finishing keeps the target.
+pub fn apply_gizmo_scale_drag(
+    state: &mut EditorState,
+    scene: &mut CanonicalScene,
+    loaded: &LoadedScene,
+    pie_active: bool,
+    axis: Option<usize>,
+    delta_px: f32,
+) -> bool {
+    if pie_active {
+        return false;
+    }
+    let mesh_node = find_mesh_node(scene, loaded.mesh_index);
+    let pre_drag_fit_centre = static_mesh_fit_centre(scene, loaded);
+    apply_scale_delta_core(
+        state,
+        scene,
+        mesh_node,
+        pre_drag_fit_centre,
+        pie_active,
+        axis,
+        delta_px,
+    )
+}
+
 /// Advance the viewport Alt+drag by one frame's drag delta
 /// (`dx`/`dy` in egui points, from `Response::drag_delta`):
 /// creates the [`ViewportDragSession`] from the mesh node's
@@ -1872,6 +2156,13 @@ pub fn apply_viewport_drag(
 ///   with the same [`SetNodeRotationCommand`] the Inspector
 ///   rotation sliders record through `execute_set_rotation`, so
 ///   undo/redo treats both rotation sources identically).
+/// - **Scale**: iff the node's current scale differs from the
+///   session's `before_scale` by exact bit pattern, executes one
+///   `editor.set_scale` transaction (label `"scale node"`, built
+///   via [`execute_editor_transaction`] with the same
+///   [`SetNodeScaleCommand`] the Inspector scale sliders record
+///   through `execute_set_scale`, so undo/redo treats both scale
+///   sources identically).
 ///
 /// Either way the drag already wrote `after` into the scene;
 /// the command's `apply` rewrites the same value against the
@@ -1889,11 +2180,17 @@ pub fn finish_viewport_drag(state: &mut EditorState, doc: &mut SceneDocument) ->
     let Some(session) = state.viewport_drag.take() else {
         return false;
     };
-    let Some((current_translation, current_rotation)) = doc
+    let Some((current_translation, current_rotation, current_scale)) = doc
         .loaded
         .as_ref()
         .and_then(|loaded| loaded.scene.nodes.get(session.node))
-        .map(|node_data| (node_data.translation, node_data.rotation_xyzw))
+        .map(|node_data| {
+            (
+                node_data.translation,
+                node_data.rotation_xyzw,
+                node_data.scale,
+            )
+        })
     else {
         return false;
     };
@@ -1918,6 +2215,30 @@ pub fn finish_viewport_drag(state: &mut EditorState, doc: &mut SceneDocument) ->
                 Ok(_) => true,
                 Err(error) => {
                     state.load_error = Some(format!("rotate node failed: {error}"));
+                    false
+                }
+            }
+        }
+        SessionKind::Scale { before_scale, .. } => {
+            // Exact-bit equality, mirroring the translate arm
+            // below (the net-zero rule is "the drag wrote back
+            // the precise value it started from").
+            if before_scale.map(f32::to_bits) == current_scale.map(f32::to_bits) {
+                return false;
+            }
+            match execute_editor_transaction(
+                &mut state.journal,
+                doc,
+                "scale node",
+                Box::new(SetNodeScaleCommand {
+                    node: session.node,
+                    before: before_scale,
+                    after: current_scale,
+                }),
+            ) {
+                Ok(_) => true,
+                Err(error) => {
+                    state.load_error = Some(format!("scale node failed: {error}"));
                     false
                 }
             }
@@ -2264,8 +2585,50 @@ pub fn axis_facing_sign(axis_world: [f32; 3], yaw: f32, pitch: f32) -> f32 {
     }
 }
 
+/// What a gizmo-axis drag does, selected by this frame's
+/// modifiers (see [`GizmoMode::for_modifiers`]) and latched for
+/// the whole drag by the resulting [`SessionKind`]: a plain drag
+/// on a gizmo axis translates along that world axis, Shift+drag
+/// rotates about it, and Ctrl+drag scales along it (the centre
+/// handle, in scale mode only, scales uniformly).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GizmoMode {
+    /// Dragging a gizmo axis translates the mesh node along that
+    /// world axis.
+    #[default]
+    Translate,
+    /// Dragging a gizmo axis rotates the mesh node about that
+    /// world axis.
+    Rotate,
+    /// Dragging a gizmo axis scales the mesh node along that
+    /// world axis; dragging the centre handle scales uniformly.
+    Scale,
+}
+
+impl GizmoMode {
+    /// The gizmo mode for one frame's modifiers: Ctrl held ⇒
+    /// [`GizmoMode::Scale`], else Shift held ⇒
+    /// [`GizmoMode::Rotate`], else [`GizmoMode::Translate`]
+    /// (Ctrl wins when both are held — the documented
+    /// precedence). This is the same modifier-at-drag-start
+    /// selection the translate/rotate split always used, with
+    /// Ctrl added for scale; the session latches the result (see
+    /// [`SessionKind`]), so releasing the modifier mid-drag keeps
+    /// the latched mode. Pure; unit-tested.
+    #[must_use]
+    pub fn for_modifiers(shift: bool, ctrl: bool) -> Self {
+        if ctrl {
+            GizmoMode::Scale
+        } else if shift {
+            GizmoMode::Rotate
+        } else {
+            GizmoMode::Translate
+        }
+    }
+}
+
 /// Which viewport drag owns this frame (pure precedence decision,
-/// see [`viewport_drag_mode`]).
+/// see [`viewport_drag_mode`] / [`viewport_drag_mode_with_ctrl`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewportDragMode {
     /// Plain drag orbits the camera.
@@ -2279,6 +2642,11 @@ pub enum ViewportDragMode {
     /// active latched rotate session) rotates about one world
     /// axis.
     Rotate,
+    /// A gizmo axis (or centre-handle) drag with Ctrl held at
+    /// drag start (or an active latched scale session) scales
+    /// along one world axis, or uniformly from the centre
+    /// handle.
+    Scale,
 }
 
 /// Viewport drag precedence: **gizmo > Alt+drag translate >
@@ -2302,10 +2670,33 @@ pub enum ViewportDragMode {
 /// existed). Pure; table-tested.
 #[must_use]
 pub fn viewport_drag_mode(alt: bool, shift: bool, gizmo_active: bool) -> ViewportDragMode {
-    if gizmo_active && shift {
-        ViewportDragMode::Rotate
-    } else if gizmo_active {
-        ViewportDragMode::Gizmo
+    viewport_drag_mode_with_ctrl(alt, shift, false, gizmo_active)
+}
+
+/// [`viewport_drag_mode`] with the Ctrl modifier the gizmo scale
+/// mode keys off (see [`GizmoMode::for_modifiers`]): when a gizmo
+/// axis/centre drag owns the frame (`gizmo_active`), the
+/// effective mode — Ctrl ⇒ [`ViewportDragMode::Scale`], else
+/// Shift ⇒ [`ViewportDragMode::Rotate`], else
+/// [`ViewportDragMode::Gizmo`] (translate) — wins over Alt+drag
+/// translation and orbit exactly as before. Callers pass the
+/// **effective** modifiers (frame modifiers for a new drag, the
+/// latched session's mode while one is active — see
+/// [`viewport_drag_mode`]'s latch paragraph). Pure; unit-tested.
+#[must_use]
+#[allow(clippy::fn_params_excessive_bools)] // the four modifier/active flags mirror the precedence table 1:1
+pub fn viewport_drag_mode_with_ctrl(
+    alt: bool,
+    shift: bool,
+    ctrl: bool,
+    gizmo_active: bool,
+) -> ViewportDragMode {
+    if gizmo_active {
+        match GizmoMode::for_modifiers(shift, ctrl) {
+            GizmoMode::Scale => ViewportDragMode::Scale,
+            GizmoMode::Rotate => ViewportDragMode::Rotate,
+            GizmoMode::Translate => ViewportDragMode::Gizmo,
+        }
     } else if alt {
         ViewportDragMode::Translate
     } else {
@@ -8251,6 +8642,286 @@ fn aggregate_inspector_signals(signals: &mut InspectorEditSignals, response: &eg
     signals.lost_focus |= response.lost_focus();
 }
 
+/// Registered reflect type name for scene nodes (see
+/// [`register_editor_reflect_types`]).
+pub const INSPECTOR_NODE_TYPE: &str = "NodeData";
+
+/// Registered reflect type name for scene materials (see
+/// [`register_editor_reflect_types`]).
+pub const INSPECTOR_MATERIAL_TYPE: &str = "MaterialData";
+
+/// The egui widget the Inspector uses for one reflected
+/// [`ValueKind`] (see [`inspector_widget_for_kind`]). The journaled
+/// TRS/material-color sections render their registered fields with
+/// the pre-existing range sliders bound like-for-like (see
+/// `draw_selected_node_inspector`); every other reflected field
+/// uses the generic widget named here (see
+/// `draw_reflected_generic_row`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InspectorWidgetKind {
+    /// One `egui::DragValue` over an `f32` ([`ValueKind::F32`]).
+    DragValue,
+    /// One `egui::DragValue` over an `i32` ([`ValueKind::I32`]).
+    IntDragValue,
+    /// One `egui::Checkbox` ([`ValueKind::Bool`]).
+    Checkbox,
+    /// One single-line `egui::TextEdit` ([`ValueKind::String`]).
+    TextEdit,
+    /// Three `egui::DragValue`s ([`ValueKind::Vec3`]).
+    Vec3DragValues,
+    /// Four `egui::DragValue`s ([`ValueKind::Vec4`], e.g. RGBA).
+    Vec4DragValues,
+    /// Four `egui::DragValue`s over quaternion components
+    /// ([`ValueKind::Quat`]; the node-rotation section renders its
+    /// quat as YXZ Euler degrees instead, as before).
+    QuatDragValues,
+}
+
+/// Map a reflected value kind to its Inspector widget. Pure and
+/// total over the closed [`ValueKind`] set.
+#[must_use]
+pub const fn inspector_widget_for_kind(kind: ValueKind) -> InspectorWidgetKind {
+    match kind {
+        ValueKind::F32 => InspectorWidgetKind::DragValue,
+        ValueKind::I32 => InspectorWidgetKind::IntDragValue,
+        ValueKind::Bool => InspectorWidgetKind::Checkbox,
+        ValueKind::String => InspectorWidgetKind::TextEdit,
+        ValueKind::Vec3 => InspectorWidgetKind::Vec3DragValues,
+        ValueKind::Vec4 => InspectorWidgetKind::Vec4DragValues,
+        ValueKind::Quat => InspectorWidgetKind::QuatDragValues,
+    }
+}
+
+/// One Inspector property row derived from registry metadata: the
+/// registered type/field identity, its display label (the field
+/// name verbatim in v1), its declared [`ValueKind`], and the
+/// widget [`inspector_widget_for_kind`] assigns to that kind.
+/// Returned by [`inspector_rows_for_type`] so the field-row logic
+/// is testable headlessly (no GPU/window); the draw code iterates
+/// the same rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReflectInspectorRow {
+    /// Registered type name the field belongs to.
+    pub type_name: String,
+    /// Registered field name.
+    pub field_name: String,
+    /// Display label for the row (field name verbatim in v1).
+    pub label: String,
+    /// Declared kind of the field's values.
+    pub kind: ValueKind,
+    /// Widget assigned to [`Self::kind`].
+    pub widget: InspectorWidgetKind,
+}
+
+/// Inspector rows for `type_name` in `registry`, in registration
+/// (declaration) order; empty when no such type is registered.
+/// Registering a type at runtime therefore adds its rows here —
+/// the draw code consumes exactly this list.
+#[must_use]
+pub fn inspector_rows_for_type(
+    registry: &TypeRegistry,
+    type_name: &str,
+) -> Vec<ReflectInspectorRow> {
+    registry.get(type_name).map_or_else(Vec::new, |info| {
+        info.fields
+            .iter()
+            .map(|f| ReflectInspectorRow {
+                type_name: type_name.to_string(),
+                field_name: f.name.clone(),
+                label: f.name.clone(),
+                kind: f.kind,
+                widget: inspector_widget_for_kind(f.kind),
+            })
+            .collect()
+    })
+}
+
+fn reflect_type_mismatch(field: &str, expected: ValueKind, actual: ValueKind) -> ReflectError {
+    ReflectError::TypeMismatch {
+        field: field.to_string(),
+        expected,
+        actual,
+    }
+}
+
+/// Register the editor's editable property types in `registry`:
+/// `NodeData` (`name`: string, `translation`: vec3,
+/// `rotation_xyzw`: quat, `scale`: vec3 — the fields the
+/// selected-node Inspector edits) and `MaterialData` (`name`:
+/// string, `base_color_factor`: vec4 — the material fields the
+/// Inspector shows/edits in v1; `metallic_factor`/
+/// `roughness_factor`/texture assignment have no Inspector UI or
+/// journal command and are deliberately not registered). Fails
+/// (leaving `registry` with any earlier registrations intact, per
+/// `dabi_reflect` semantics) if a type is already registered.
+#[allow(clippy::too_many_lines)]
+pub fn register_editor_reflect_types(registry: &mut TypeRegistry) -> Result<(), ReflectError> {
+    registry.register(
+        TypeInfo::new(INSPECTOR_NODE_TYPE)
+            .with_field(reflect_field(
+                "name",
+                ValueKind::String,
+                |node: &NodeData| RefValue::String(node.name.clone()),
+                |node: &mut NodeData, value: &RefValue| match value {
+                    RefValue::String(text) => {
+                        node.name.clone_from(text);
+                        Ok(())
+                    }
+                    other => Err(reflect_type_mismatch(
+                        "name",
+                        ValueKind::String,
+                        other.kind(),
+                    )),
+                },
+            ))
+            .with_field(reflect_field(
+                "translation",
+                ValueKind::Vec3,
+                |node: &NodeData| RefValue::Vec3(node.translation),
+                |node: &mut NodeData, value: &RefValue| match value {
+                    RefValue::Vec3(vec) => {
+                        node.translation = *vec;
+                        Ok(())
+                    }
+                    other => Err(reflect_type_mismatch(
+                        "translation",
+                        ValueKind::Vec3,
+                        other.kind(),
+                    )),
+                },
+            ))
+            .with_field(reflect_field(
+                "rotation_xyzw",
+                ValueKind::Quat,
+                |node: &NodeData| RefValue::Quat(node.rotation_xyzw),
+                |node: &mut NodeData, value: &RefValue| match value {
+                    RefValue::Quat(quat) => {
+                        node.rotation_xyzw = *quat;
+                        Ok(())
+                    }
+                    other => Err(reflect_type_mismatch(
+                        "rotation_xyzw",
+                        ValueKind::Quat,
+                        other.kind(),
+                    )),
+                },
+            ))
+            .with_field(reflect_field(
+                "scale",
+                ValueKind::Vec3,
+                |node: &NodeData| RefValue::Vec3(node.scale),
+                |node: &mut NodeData, value: &RefValue| match value {
+                    RefValue::Vec3(vec) => {
+                        node.scale = *vec;
+                        Ok(())
+                    }
+                    other => Err(reflect_type_mismatch(
+                        "scale",
+                        ValueKind::Vec3,
+                        other.kind(),
+                    )),
+                },
+            )),
+    )?;
+    registry.register(
+        TypeInfo::new(INSPECTOR_MATERIAL_TYPE)
+            .with_field(reflect_field(
+                "name",
+                ValueKind::String,
+                |material: &MaterialData| RefValue::String(material.name.clone()),
+                |material: &mut MaterialData, value: &RefValue| match value {
+                    RefValue::String(text) => {
+                        material.name.clone_from(text);
+                        Ok(())
+                    }
+                    other => Err(reflect_type_mismatch(
+                        "name",
+                        ValueKind::String,
+                        other.kind(),
+                    )),
+                },
+            ))
+            .with_field(reflect_field(
+                "base_color_factor",
+                ValueKind::Vec4,
+                |material: &MaterialData| RefValue::Vec4(material.base_color_factor),
+                |material: &mut MaterialData, value: &RefValue| match value {
+                    RefValue::Vec4(vec) => {
+                        material.base_color_factor = *vec;
+                        Ok(())
+                    }
+                    other => Err(reflect_type_mismatch(
+                        "base_color_factor",
+                        ValueKind::Vec4,
+                        other.kind(),
+                    )),
+                },
+            )),
+    )
+}
+
+/// A fresh registry with [`register_editor_reflect_types`] applied
+/// (the registrations are static and valid; `EditorState::new`
+/// uses this — a failed registration here would leave the registry
+/// incomplete and is caught by the reflect-inspector tests
+/// asserting its contents).
+#[must_use]
+pub fn editor_reflect_registry() -> TypeRegistry {
+    let mut registry = TypeRegistry::new();
+    let _registered = register_editor_reflect_types(&mut registry);
+    registry
+}
+
+/// Draw one generic reflected-value row (the
+/// [`inspector_widget_for_kind`] widget for its kind) and return
+/// whether it changed. Used for registered fields beyond the
+/// journaled TRS/material-color sections in v1: edits write back
+/// through the registry setter with no journal transaction
+/// (documented limitation — there is no editor command for such
+/// fields yet).
+fn draw_reflected_generic_row(ui: &mut egui::Ui, label: &str, value: &mut RefValue) -> bool {
+    match value {
+        RefValue::F32(component) => ui
+            .add(egui::DragValue::new(component).prefix(format!("{label} ")))
+            .changed(),
+        RefValue::I32(component) => ui
+            .add(egui::DragValue::new(component).prefix(format!("{label} ")))
+            .changed(),
+        RefValue::Bool(flag) => ui.checkbox(flag, label).changed(),
+        RefValue::String(text) => {
+            ui.label(label);
+            ui.add(egui::TextEdit::singleline(text)).changed()
+        }
+        RefValue::Vec3(vec) => {
+            let mut changed = false;
+            for (axis, component) in ["X", "Y", "Z"].into_iter().zip(vec.iter_mut()) {
+                changed |= ui
+                    .add(egui::DragValue::new(component).prefix(format!("{label} {axis} ")))
+                    .changed();
+            }
+            changed
+        }
+        RefValue::Vec4(vec) => {
+            let mut changed = false;
+            for (axis, component) in ["X", "Y", "Z", "W"].into_iter().zip(vec.iter_mut()) {
+                changed |= ui
+                    .add(egui::DragValue::new(component).prefix(format!("{label} {axis} ")))
+                    .changed();
+            }
+            changed
+        }
+        RefValue::Quat(quat) => {
+            let mut changed = false;
+            for (axis, component) in ["X", "Y", "Z", "W"].into_iter().zip(quat.iter_mut()) {
+                changed |= ui
+                    .add(egui::DragValue::new(component).prefix(format!("{label} {axis} ")))
+                    .changed();
+            }
+            changed
+        }
+    }
+}
+
 /// Draw the Inspector's selected-node section: name/mesh labels,
 /// translation sliders, YXZ Euler-degree rotation sliders, and
 /// scale sliders. Translation and scale bind **directly** to
@@ -8297,6 +8968,7 @@ fn aggregate_inspector_signals(signals: &mut InspectorEditSignals, response: &eg
 fn draw_material_inspector(
     ui: &mut egui::Ui,
     doc: &mut SceneDocument,
+    registry: &TypeRegistry,
     material_index: Option<usize>,
     material_name: Option<&str>,
     texture_label: Option<&str>,
@@ -8319,33 +8991,63 @@ fn draw_material_inspector(
     } else {
         ui.label(format!("Material: {name} (#{material})"));
     }
-    ui.label("base_color_factor (editable):");
-    // Re-borrow the material mutably for the sliders; the
-    // frame-start snapshot comes from the live value before any
-    // slider ran this frame (rail-click jump guard, like
-    // translation).
+    // Registry-driven rows (see `inspector_rows_for_type`): the
+    // `name` row is the header label above; `base_color_factor`
+    // keeps its journaled sliders (same widgets, same direct
+    // binding, same one-transaction-per-drag capture below); any
+    // other registered material field renders the generic
+    // reflected widget and writes back through the registry.
     let mut signals = ColorEditSignals::default();
     let mut frame_start_color: Option<[f32; 4]> = None;
     let mut current_color: Option<[f32; 4]> = None;
-    if let Some(mat) = doc
-        .loaded
-        .as_mut()
-        .and_then(|loaded| loaded.scene.materials.get_mut(material))
-    {
-        frame_start_color = Some(mat.base_color_factor);
-        for (label, component) in ["base R", "base G", "base B", "base A"]
-            .into_iter()
-            .zip(&mut mat.base_color_factor)
-        {
-            let response = ui.add(egui::Slider::new(component, 0.0..=1.0).text(label));
-            signals.drag_started |= response.drag_started();
-            signals.drag_stopped |= response.drag_stopped();
-            signals.changed |= response.changed();
-            signals.dragging |= response.dragged();
-            signals.has_focus |= response.has_focus();
-            signals.lost_focus |= response.lost_focus();
+    for row in inspector_rows_for_type(registry, INSPECTOR_MATERIAL_TYPE) {
+        match row.field_name.as_str() {
+            "name" => {}
+            "base_color_factor" => {
+                ui.label("base_color_factor (editable):");
+                // Re-borrow the material mutably for the sliders; the
+                // frame-start snapshot comes from the live value before any
+                // slider ran this frame (rail-click jump guard, like
+                // translation).
+                if let Some(mat) = doc
+                    .loaded
+                    .as_mut()
+                    .and_then(|loaded| loaded.scene.materials.get_mut(material))
+                {
+                    frame_start_color = Some(mat.base_color_factor);
+                    for (label, component) in ["base R", "base G", "base B", "base A"]
+                        .into_iter()
+                        .zip(&mut mat.base_color_factor)
+                    {
+                        let response = ui.add(egui::Slider::new(component, 0.0..=1.0).text(label));
+                        signals.drag_started |= response.drag_started();
+                        signals.drag_stopped |= response.drag_stopped();
+                        signals.changed |= response.changed();
+                        signals.dragging |= response.dragged();
+                        signals.has_focus |= response.has_focus();
+                        signals.lost_focus |= response.lost_focus();
+                    }
+                    current_color = Some(mat.base_color_factor);
+                }
+            }
+            other => {
+                if let Some(mat) = doc
+                    .loaded
+                    .as_mut()
+                    .and_then(|loaded| loaded.scene.materials.get_mut(material))
+                {
+                    let erased: &dyn std::any::Any = &*mat;
+                    if let Ok(mut value) =
+                        registry.get_field(INSPECTOR_MATERIAL_TYPE, erased, other)
+                        && draw_reflected_generic_row(ui, &row.label, &mut value)
+                    {
+                        let erased_mut: &mut dyn std::any::Any = &mut *mat;
+                        let _set =
+                            registry.set_field(INSPECTOR_MATERIAL_TYPE, erased_mut, other, &value);
+                    }
+                }
+            }
         }
-        current_color = Some(mat.base_color_factor);
     }
     if let Some(texture_label) = texture_label {
         ui.label(texture_label);
@@ -8569,6 +9271,7 @@ fn draw_prefab_overrides_inspector(
 fn draw_selected_node_inspector(
     ui: &mut egui::Ui,
     doc: &mut SceneDocument,
+    registry: &TypeRegistry,
     index: usize,
     pie_active: bool,
     journal: &mut CommandJournal,
@@ -8581,6 +9284,12 @@ fn draw_selected_node_inspector(
     fit_centre_before_edit: Option<[f32; 3]>,
     load_error: &mut Option<String>,
 ) {
+    // Registry-driven property rows for this section (see
+    // `inspector_rows_for_type`): computed from `registry` before
+    // any mutable borrow; the PIE branch guards its read-only
+    // sections by them and the editable branch iterates them.
+    let node_rows = inspector_rows_for_type(registry, INSPECTOR_NODE_TYPE);
+    let material_rows = inspector_rows_for_type(registry, INSPECTOR_MATERIAL_TYPE);
     // Material snapshot for this node (mesh -> material), read
     // immutably before the mutable node borrow below: the raw
     // material index (for the missing-material label), plus the
@@ -8640,24 +9349,33 @@ fn draw_selected_node_inspector(
         *rotation_session = None;
         *scale_session = None;
         *override_session = None;
-        ui.label("translation (PIE running, read-only):");
-        for (label, component) in ["translation X", "translation Y", "translation Z"]
-            .into_iter()
-            .zip(&mut node.translation)
-        {
-            let lo = (-10.0f32).min(*component);
-            let hi = 10.0f32.max(*component);
-            ui.add_enabled(false, egui::Slider::new(component, lo..=hi).text(label));
+        if node_rows.iter().any(|row| row.field_name == "translation") {
+            ui.label("translation (PIE running, read-only):");
+            for (label, component) in ["translation X", "translation Y", "translation Z"]
+                .into_iter()
+                .zip(&mut node.translation)
+            {
+                let lo = (-10.0f32).min(*component);
+                let hi = 10.0f32.max(*component);
+                ui.add_enabled(false, egui::Slider::new(component, lo..=hi).text(label));
+            }
         }
-        ui.label(format!(
-            "rotation (degrees, PIE running, read-only): {:?}",
-            quat_to_euler_degrees(node.rotation_xyzw)
-        ));
-        ui.label(format!(
-            "rotation (xyzw, PIE running, read-only): {:?}",
-            node.rotation_xyzw
-        ));
-        ui.label(format!("scale (PIE running, read-only): {:?}", node.scale));
+        if node_rows
+            .iter()
+            .any(|row| row.field_name == "rotation_xyzw")
+        {
+            ui.label(format!(
+                "rotation (degrees, PIE running, read-only): {:?}",
+                quat_to_euler_degrees(node.rotation_xyzw)
+            ));
+            ui.label(format!(
+                "rotation (xyzw, PIE running, read-only): {:?}",
+                node.rotation_xyzw
+            ));
+        }
+        if node_rows.iter().any(|row| row.field_name == "scale") {
+            ui.label(format!("scale (PIE running, read-only): {:?}", node.scale));
+        }
         if node.prefab_source.is_some() {
             ui.label("Prefab overrides (PIE running, read-only):");
             if node.prefab_overrides.is_empty() {
@@ -8684,7 +9402,12 @@ fn draw_selected_node_inspector(
                     material_index.unwrap_or(0)
                 ));
             }
-            ui.label(format!("base_color_factor (read-only): {color:?}"));
+            if material_rows
+                .iter()
+                .any(|row| row.field_name == "base_color_factor")
+            {
+                ui.label(format!("base_color_factor (read-only): {color:?}"));
+            }
             ui.label(texture.as_str());
         }
         ui.label(
@@ -8693,76 +9416,108 @@ fn draw_selected_node_inspector(
         );
         return;
     }
-    ui.label("translation (editable):");
-    // Pre-slider snapshot: a click on the rail jumps the value in
-    // the same frame the drag starts, so the session's `before`
-    // must come from before any slider ran this frame.
+    // Registry-driven TRS sections: iterate the registered
+    // `NodeData` fields in declaration order — `name` is the
+    // header label above; `translation`, `rotation_xyzw` and
+    // `scale` keep their existing slider widgets, direct scene
+    // bindings and per-drag journal capture verbatim (hybrid: the
+    // registry drives the field list/order, the widgets are
+    // unchanged); any other registered node field renders the
+    // generic reflected widget and writes back through the
+    // registry. Frame-start snapshots precede the loop: a click
+    // on a rail jumps the value in the same frame the drag
+    // starts, so each session's `before` must come from before
+    // any slider ran this frame.
     let frame_start = node.translation;
     let mut signals = TranslationEditSignals::default();
-    for (label, component) in ["translation X", "translation Y", "translation Z"]
-        .into_iter()
-        .zip(&mut node.translation)
-    {
-        // Base range -10..=10, extended to include the current value
-        // so merely viewing a node whose translation lies outside it
-        // (e.g. Fox bone offsets ~42) never clamps real data.
-        let lo = (-10.0f32).min(*component);
-        let hi = 10.0f32.max(*component);
-        let response = ui.add(egui::Slider::new(component, lo..=hi).text(label));
-        signals.drag_started |= response.drag_started();
-        signals.drag_stopped |= response.drag_stopped();
-        signals.changed |= response.changed();
-        signals.dragging |= response.dragged();
-        signals.has_focus |= response.has_focus();
-        signals.lost_focus |= response.lost_focus();
-    }
-    let current_translation = node.translation;
-    // Rotation sliders (YXZ Euler degrees): the local euler triple
-    // is extracted from the frame-start quaternion before any
-    // slider runs; sliders edit the triple and — only when a slider
-    // actually changed this frame, so merely viewing a node never
-    // rewrites its quaternion through an Euler roundtrip — the
-    // result is live-written back as a quaternion, like translation
-    // live-writes its components during the drag. The ±180° seam
-    // and 90° pitch jumps are the documented Euler v1 limitations.
+    let mut current_translation = node.translation;
     let frame_start_quat = node.rotation_xyzw;
-    let mut euler_degrees = quat_to_euler_degrees(frame_start_quat);
+    let mut current_quat = node.rotation_xyzw;
     let mut rotation_signals = InspectorEditSignals::default();
-    ui.label("rotation (degrees, editable):");
-    for (label, component) in ["rotation X", "rotation Y", "rotation Z"]
-        .into_iter()
-        .zip(&mut euler_degrees)
-    {
-        let response = ui.add(egui::Slider::new(component, -180.0..=180.0).text(label));
-        aggregate_inspector_signals(&mut rotation_signals, &response);
-    }
-    if rotation_signals.changed {
-        node.rotation_xyzw = euler_degrees_to_quat(euler_degrees);
-    }
-    let current_quat = node.rotation_xyzw;
-    // Scale sliders (0.01..=5.0 on edit): `SliderClamping::Edits`
-    // (egui 0.38, verified in the registry source) clamps only once
-    // the user edits, so viewing an imported zero/negative/large
-    // component never clamps real data — the same never-clamp-on-
-    // view rule the translation sliders enforce by extending their
-    // range. An edit therefore lands in the documented v1 range
-    // (avoiding a degenerate zero matrix) while stored data outside
-    // it survives untouched until edited.
     let frame_start_scale = node.scale;
+    let mut current_scale = node.scale;
     let mut scale_signals = InspectorEditSignals::default();
-    ui.label("scale (editable):");
-    for (label, component) in ["scale X", "scale Y", "scale Z"]
-        .into_iter()
-        .zip(&mut node.scale)
-    {
-        let response = ui.add(
-            egui::Slider::new(component, SCALE_EDIT_MIN..=SCALE_EDIT_MAX)
-                .clamping(egui::SliderClamping::Edits)
-                .text(label),
-        );
-        aggregate_inspector_signals(&mut scale_signals, &response);
+    for row in node_rows {
+        match row.field_name.as_str() {
+            "name" => {}
+            "translation" => {
+                ui.label("translation (editable):");
+                for (label, component) in ["translation X", "translation Y", "translation Z"]
+                    .into_iter()
+                    .zip(&mut node.translation)
+                {
+                    // Base range -10..=10, extended to include the current value
+                    // so merely viewing a node whose translation lies outside it
+                    // (e.g. Fox bone offsets ~42) never clamps real data.
+                    let lo = (-10.0f32).min(*component);
+                    let hi = 10.0f32.max(*component);
+                    let response = ui.add(egui::Slider::new(component, lo..=hi).text(label));
+                    signals.drag_started |= response.drag_started();
+                    signals.drag_stopped |= response.drag_stopped();
+                    signals.changed |= response.changed();
+                    signals.dragging |= response.dragged();
+                    signals.has_focus |= response.has_focus();
+                    signals.lost_focus |= response.lost_focus();
+                }
+                current_translation = node.translation;
+            }
+            "rotation_xyzw" => {
+                // Rotation sliders (YXZ Euler degrees): the local euler triple
+                // is extracted from the frame-start quaternion before any
+                // slider runs; sliders edit the triple and — only when a slider
+                // actually changed this frame, so merely viewing a node never
+                // rewrites its quaternion through an Euler roundtrip — the
+                // result is live-written back as a quaternion, like translation
+                // live-writes its components during the drag. The ±180° seam
+                // and 90° pitch jumps are the documented Euler v1 limitations.
+                let mut euler_degrees = quat_to_euler_degrees(frame_start_quat);
+                ui.label("rotation (degrees, editable):");
+                for (label, component) in ["rotation X", "rotation Y", "rotation Z"]
+                    .into_iter()
+                    .zip(&mut euler_degrees)
+                {
+                    let response = ui.add(egui::Slider::new(component, -180.0..=180.0).text(label));
+                    aggregate_inspector_signals(&mut rotation_signals, &response);
+                }
+                if rotation_signals.changed {
+                    node.rotation_xyzw = euler_degrees_to_quat(euler_degrees);
+                }
+                current_quat = node.rotation_xyzw;
+            }
+            "scale" => {
+                // Scale sliders (0.01..=5.0 on edit): `SliderClamping::Edits`
+                // (egui 0.38, verified in the registry source) clamps only once
+                // the user edits, so viewing an imported zero/negative/large
+                // component never clamps real data — the same never-clamp-on-
+                // view rule the translation sliders enforce by extending their
+                // range. An edit therefore lands in the documented v1 range
+                // (avoiding a degenerate zero matrix) while stored data outside
+                // it survives untouched until edited.
+                ui.label("scale (editable):");
+                for (label, component) in ["scale X", "scale Y", "scale Z"]
+                    .into_iter()
+                    .zip(&mut node.scale)
+                {
+                    let response = ui.add(
+                        egui::Slider::new(component, SCALE_EDIT_MIN..=SCALE_EDIT_MAX)
+                            .clamping(egui::SliderClamping::Edits)
+                            .text(label),
+                    );
+                    aggregate_inspector_signals(&mut scale_signals, &response);
+                }
+                current_scale = node.scale;
+            }
+            other => {
+                let erased: &dyn std::any::Any = &*node;
+                if let Ok(mut value) = registry.get_field(INSPECTOR_NODE_TYPE, erased, other)
+                    && draw_reflected_generic_row(ui, &row.label, &mut value)
+                {
+                    let erased_mut: &mut dyn std::any::Any = &mut *node;
+                    let _set = registry.set_field(INSPECTOR_NODE_TYPE, erased_mut, other, &value);
+                }
+            }
+        }
     }
-    let current_scale = node.scale;
     // One journal transaction per finished drag/commit per TRS axis
     // group (nothing while a drag is still in flight); see the pure
     // fns for the rules. `node` (borrowed from `doc`) is dead after
@@ -8808,6 +9563,7 @@ fn draw_selected_node_inspector(
     draw_material_inspector(
         ui,
         doc,
+        registry,
         material_index,
         material_name,
         material_texture,
@@ -8826,7 +9582,9 @@ fn draw_selected_node_inspector(
          viewport gizmo rotation is Shift+drag about a world \
          axis); scale edits clamp to \
          0.01..=5.0 (out-of-range imported values are preserved \
-         until edited); TRS edits apply in the viewport via the \
+         until edited; viewport gizmo scale is Ctrl+drag on an \
+         axis, or on the centre handle for uniform scale); \
+         TRS edits apply in the viewport via the \
          mesh node's world matrix (mesh-node animation applies; \
          skinned meshes use GPU skinning in the viewport)",
     );
@@ -8907,15 +9665,24 @@ fn finish_active_viewport_drag(state: &mut EditorState, doc: &mut SceneDocument)
 /// [`apply_translation_delta_core`] with `from_gizmo = true` —
 /// translation **only along that world axis** (the grab scale is
 /// the same documented approximation as Alt+drag) — **unless**
-/// the drag is a rotation: an active [`SessionKind::Rotate`]
-/// session, or no session yet with `shift` held this frame,
-/// latches rotate mode for the drag (releasing Shift mid-drag
-/// keeps rotating; pressing Shift mid-translate keeps
-/// translating), and each dragged axis feeds its interact
-/// pointer position (`Response::interact_pointer_pos`, egui
-/// 0.38) plus its screen direction to
-/// [`apply_rotation_delta_core`], which accumulates via
-/// [`rotation_delta_for_pointer`] about that **world** axis.
+/// the drag is a rotation or a scale: an active
+/// [`SessionKind::Rotate`] session, or no session yet with
+/// `shift` held this frame, latches rotate mode for the drag
+/// (releasing Shift mid-drag keeps rotating; pressing Shift
+/// mid-translate keeps translating), and each dragged axis feeds
+/// its interact pointer position
+/// (`Response::interact_pointer_pos`, egui 0.38) plus its screen
+/// direction to [`apply_rotation_delta_core`], which accumulates
+/// via [`rotation_delta_for_pointer`] about that **world** axis;
+/// likewise an active [`SessionKind::Scale`] session, or no
+/// session yet with `ctrl` held this frame, latches scale mode
+/// for the drag (see [`GizmoMode::for_modifiers`]), and each
+/// dragged axis's pointer delta projected onto its screen
+/// direction feeds [`apply_scale_delta_core`] to scale **only
+/// along that world axis** (clamped to the Inspector's scale
+/// range — see [`gizmo_scale_after_drag`]). In scale mode only, a
+/// small centre handle at the origin additionally drags for a
+/// **uniform** scale (delta projected radially outward).
 ///
 /// Returns `true` iff any axis reported `dragged()` this frame
 /// (egui keeps the drag source for the whole press, so it stays
@@ -8933,6 +9700,7 @@ fn draw_gizmo_and_apply_drag(
     gizmo: &GizmoContext,
     image_rect: egui::Rect,
     shift: bool,
+    ctrl: bool,
 ) -> bool {
     const AXIS_COLORS: [egui::Color32; 3] = [
         egui::Color32::from_rgb(255, 90, 90),
@@ -8966,17 +9734,23 @@ fn draw_gizmo_and_apply_drag(
         _ => None,
     };
 
-    // Rotate mode is latched by the session kind when one is
-    // active; with no session, this frame's Shift decides (and
-    // the session created below latches it for the whole drag).
-    let rotate_mode = match state.viewport_drag {
-        Some(session) => matches!(session.kind, SessionKind::Rotate { .. }),
-        None => shift,
+    // The gizmo mode is latched by the session kind when one is
+    // active; with no session, this frame's modifiers decide
+    // (and the session created below latches it for the whole
+    // drag).
+    let gizmo_mode = match state.viewport_drag {
+        Some(session) => match session.kind {
+            SessionKind::Translate { .. } => GizmoMode::Translate,
+            SessionKind::Rotate { .. } => GizmoMode::Rotate,
+            SessionKind::Scale { .. } => GizmoMode::Scale,
+        },
+        None => GizmoMode::for_modifiers(shift, ctrl),
     };
     let painter = ui.painter();
     let mut any_dragged = false;
     let mut pending_translate: Vec<(usize, f32)> = Vec::new();
     let mut pending_rotate: Vec<(usize, egui::Pos2, egui::Vec2)> = Vec::new();
+    let mut pending_scale: Vec<(Option<usize>, f32)> = Vec::new();
     for axis in 0..3 {
         let Some(tip) = tips[axis] else {
             continue;
@@ -9001,23 +9775,65 @@ fn draw_gizmo_and_apply_drag(
         );
         if axis_response.dragged() {
             any_dragged = true;
-            if rotate_mode {
-                // `interact_pointer_pos` (egui 0.38): the pointer
-                // position while this widget is being dragged
-                // (`None` off-interaction — a non-source axis
-                // never reports `dragged()`, so this is the
-                // drag-source axis's live pointer).
-                if let Some(curr) = axis_response.interact_pointer_pos() {
-                    let dir = axis_screen_dir(origin, tip).unwrap_or(egui::Vec2::ZERO);
-                    pending_rotate.push((axis, curr, dir));
+            match gizmo_mode {
+                GizmoMode::Rotate => {
+                    // `interact_pointer_pos` (egui 0.38): the pointer
+                    // position while this widget is being dragged
+                    // (`None` off-interaction — a non-source axis
+                    // never reports `dragged()`, so this is the
+                    // drag-source axis's live pointer).
+                    if let Some(curr) = axis_response.interact_pointer_pos() {
+                        let dir = axis_screen_dir(origin, tip).unwrap_or(egui::Vec2::ZERO);
+                        pending_rotate.push((axis, curr, dir));
+                    }
                 }
-            } else if let Some(dir) = axis_screen_dir(origin, tip) {
-                let mag_px = axis_response.drag_delta().dot(dir);
-                pending_translate.push((axis, mag_px));
+                GizmoMode::Scale => {
+                    if let Some(dir) = axis_screen_dir(origin, tip) {
+                        let mag_px = axis_response.drag_delta().dot(dir);
+                        pending_scale.push((Some(axis), mag_px));
+                    }
+                }
+                GizmoMode::Translate => {
+                    if let Some(dir) = axis_screen_dir(origin, tip) {
+                        let mag_px = axis_response.drag_delta().dot(dir);
+                        pending_translate.push((axis, mag_px));
+                    }
+                }
             }
         }
     }
-    if !pending_translate.is_empty() || !pending_rotate.is_empty() {
+    // Centre handle (scale mode only): a small disc at the origin
+    // whose drag scales uniformly. Registered after the axes so
+    // it wins hit-testing near the origin; its delta projects
+    // radially outward from the origin (falling back to
+    // right/up-grows when the pointer sits on the origin).
+    if gizmo_mode == GizmoMode::Scale {
+        painter.circle_filled(origin, 5.0, egui::Color32::WHITE);
+        let center_rect = egui::Rect::from_center_size(
+            origin,
+            egui::vec2(2.0 * GIZMO_HIT_TOLERANCE, 2.0 * GIZMO_HIT_TOLERANCE),
+        );
+        let center_response = ui.interact(
+            center_rect,
+            egui::Id::unique("gizmo_scale_center"),
+            egui::Sense::drag(),
+        );
+        if center_response.dragged() {
+            any_dragged = true;
+            let delta = center_response.drag_delta();
+            let mag_px = match center_response
+                .interact_pointer_pos()
+                .map(|pos| pos - origin)
+            {
+                Some(outward) if outward.length() > 0.0 && outward.length().is_finite() => {
+                    delta.dot(outward.normalized())
+                }
+                _ => delta.x - delta.y,
+            };
+            pending_scale.push((None, mag_px));
+        }
+    }
+    if !pending_translate.is_empty() || !pending_rotate.is_empty() || !pending_scale.is_empty() {
         // Resolved immutably before the mutable borrow (same
         // pattern as the Alt+drag path; see `draw_viewport_image`).
         let drag_inputs = document.loaded.as_ref().map(|loaded_scene| {
@@ -9064,6 +9880,19 @@ fn draw_gizmo_and_apply_drag(
                     pitch,
                 );
             }
+            for (axis, mag_px) in pending_scale {
+                // PIE excluded by the caller, hence `false` here
+                // (the core's own PIE guard mirrors translate's).
+                let _applied = apply_scale_delta_core(
+                    state,
+                    &mut loaded_scene.scene,
+                    mesh_node,
+                    pre_drag_fit_centre,
+                    false,
+                    axis,
+                    mag_px,
+                );
+            }
         }
     }
     any_dragged
@@ -9071,13 +9900,15 @@ fn draw_gizmo_and_apply_drag(
 
 /// Draw the viewport image (or the unavailable label) and handle
 /// its drag: gizmo-axis drags first (translate, or rotate when
-/// Shift latched rotate mode at drag start — see
+/// Shift latched rotate mode at drag start, or scale when Ctrl
+/// latched scale mode at drag start — see
 /// [`draw_gizmo_and_apply_drag`]), then Alt+drag translates the
 /// mesh node in the camera plane (see [`apply_viewport_drag`]),
 /// a plain drag orbits (see [`apply_orbit_drag`]) — the pure
-/// precedence is [`viewport_drag_mode`]. Extracted from
-/// `EditorViewer::draw_viewport_tab` (which captures `alt` /
-/// `shift` / `pie_active` at tab start) to keep that fn readable.
+/// precedence is [`viewport_drag_mode_with_ctrl`]. Extracted
+/// from `EditorViewer::draw_viewport_tab` (which captures `alt` /
+/// `shift` / `ctrl` / `pie_active` at tab start) to keep that fn
+/// readable.
 ///
 /// Rules per frame, with the image `Response`:
 /// - Gizmo (`gizmo.is_some() && !pie_active`): world-axis arrows
@@ -9104,9 +9935,10 @@ fn draw_gizmo_and_apply_drag(
 ///   inert there), exactly as before.
 /// - `!dragged && !gizmo_axis_dragged` with an active session
 ///   finishes it (pointer released): one journal entry iff the
-///   mesh node moved (translation) or rotated. With no texture
-///   at all, any stale session finishes the same way.
+///   mesh node moved (translation), rotated, or scaled. With no
+///   texture at all, any stale session finishes the same way.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::fn_params_excessive_bools)] // alt/shift/ctrl/pie_active snapshot egui's Modifiers fields 1:1
 fn draw_viewport_image(
     ui: &mut egui::Ui,
     state: &mut EditorState,
@@ -9114,6 +9946,7 @@ fn draw_viewport_image(
     viewport_texture: Option<egui::TextureId>,
     alt: bool,
     shift: bool,
+    ctrl: bool,
     pie_active: bool,
     gizmo: Option<&GizmoContext>,
 ) {
@@ -9125,33 +9958,44 @@ fn draw_viewport_image(
         // Gizmo first: drawn/interacted only outside PIE (the PIE
         // tab start already discarded any gizmo session).
         let gizmo_axis_dragged = match gizmo {
-            Some(gizmo_ctx) if !pie_active => {
-                draw_gizmo_and_apply_drag(ui, state, document, gizmo_ctx, response.rect, shift)
-            }
+            Some(gizmo_ctx) if !pie_active => draw_gizmo_and_apply_drag(
+                ui,
+                state,
+                document,
+                gizmo_ctx,
+                response.rect,
+                shift,
+                ctrl,
+            ),
             _ => false,
         };
-        // Effective Shift for the precedence fn: latched by the
-        // session kind while a drag is active (rotate stays
-        // rotate after Shift is released; translate stays
-        // translate if Shift is then pressed), else this
-        // frame's Shift.
-        let (session_is_rotate, session_is_gizmo) = match state.viewport_drag {
+        // Effective gizmo mode for the precedence fn: latched by
+        // the session kind while a drag is active (rotate stays
+        // rotate after Shift is released; scale stays scale
+        // after Ctrl is released; translate stays translate if
+        // Shift/Ctrl are then pressed), else this frame's
+        // modifiers via [`GizmoMode::for_modifiers`].
+        let (gizmo_mode, session_is_gizmo) = match state.viewport_drag {
             Some(session) => match session.kind {
-                SessionKind::Rotate { .. } => (true, true),
-                SessionKind::Translate { from_gizmo } => (false, from_gizmo),
+                SessionKind::Rotate { .. } => (GizmoMode::Rotate, true),
+                SessionKind::Scale { .. } => (GizmoMode::Scale, true),
+                SessionKind::Translate { from_gizmo } => (GizmoMode::Translate, from_gizmo),
             },
-            None => (false, false),
+            None => (GizmoMode::for_modifiers(shift, ctrl), false),
         };
-        let shift_effective = if session_is_rotate {
-            true
-        } else if state.viewport_drag.is_some() {
-            false
-        } else {
-            shift
+        let (shift_effective, ctrl_effective) = match gizmo_mode {
+            GizmoMode::Rotate => (true, false),
+            GizmoMode::Scale => (false, true),
+            GizmoMode::Translate => (false, false),
         };
         let gizmo_active = gizmo_axis_dragged || session_is_gizmo;
-        match viewport_drag_mode(alt && !pie_active, shift_effective, gizmo_active) {
-            ViewportDragMode::Gizmo | ViewportDragMode::Rotate => {
+        match viewport_drag_mode_with_ctrl(
+            alt && !pie_active,
+            shift_effective,
+            ctrl_effective,
+            gizmo_active,
+        ) {
+            ViewportDragMode::Gizmo | ViewportDragMode::Rotate | ViewportDragMode::Scale => {
                 // Already applied above; consumes the drag.
             }
             ViewportDragMode::Translate => {
@@ -9240,16 +10084,18 @@ impl EditorViewer<'_> {
             gizmo,
             ..
         } = self;
-        // Alt/Shift snapshots for this frame, captured before the
-        // image draws (egui 0.38 `InputState::modifiers`,
-        // `Modifiers::alt` / `Modifiers::shift` — the same
+        // Alt/Shift/Ctrl snapshots for this frame, captured
+        // before the image draws (egui 0.38
+        // `InputState::modifiers`, `Modifiers::alt` /
+        // `Modifiers::shift` / `Modifiers::ctrl` — the same
         // `ctx.input(|i| i.modifiers.…)` pattern the undo
         // shortcuts use in `draw_editor_ui`): the whole pointer
-        // drag below keys off these one-frame values (Shift is
-        // latched by the session kind once a gizmo drag starts —
-        // see `draw_gizmo_and_apply_drag`).
+        // drag below keys off these one-frame values (the gizmo
+        // mode is latched by the session kind once a gizmo drag
+        // starts — see `draw_gizmo_and_apply_drag`).
         let alt = ui.ctx().input(|i| i.modifiers.alt);
         let shift = ui.ctx().input(|i| i.modifiers.shift);
+        let ctrl = ui.ctx().input(|i| i.modifiers.ctrl);
         let pie_active = state.pie_active;
         if pie_active {
             // PIE runs an isolated clone (see `build_pie`): any
@@ -9325,6 +10171,7 @@ impl EditorViewer<'_> {
             *viewport_texture,
             alt,
             shift,
+            ctrl,
             pie_active,
             gizmo.as_ref(),
         );
@@ -9438,6 +10285,7 @@ impl EditorViewer<'_> {
                 draw_selected_node_inspector(
                     ui,
                     document,
+                    &state.reflect_registry,
                     index,
                     pie_active,
                     &mut state.journal,
@@ -15287,6 +16135,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // scripted multi-frame sequence; the Scale panic arm tipped it over 100
     fn gizmo_rotate_core_apply_and_finish_records_once_roundtrip() {
         // Shift+drag core at yaw/pitch 0 on the +X axis: press
         // east of the origin (session creation, zero delta),
@@ -15335,7 +16184,9 @@ mod tests {
                 assert_eq!(before_quat, [0.0, 0.0, 0.0, 1.0]);
                 assert_eq!(acc_angle, 0.0, "creation frame must not rotate");
             }
-            SessionKind::Translate { .. } => panic!("expected a rotate session"),
+            SessionKind::Translate { .. } | SessionKind::Scale { .. } => {
+                panic!("expected a rotate session")
+            }
         }
         assert_eq!(scene.nodes[0].rotation_xyzw, [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(state.journal.undo_depth(), 0, "nothing mid-drag");
@@ -15374,7 +16225,9 @@ mod tests {
                     "accumulated angle π expected, got {acc_angle}"
                 );
             }
-            SessionKind::Translate { .. } => panic!("expected a rotate session"),
+            SessionKind::Translate { .. } | SessionKind::Scale { .. } => {
+                panic!("expected a rotate session")
+            }
         }
 
         // Finish records exactly one entry; undo restores the
@@ -16198,8 +17051,8 @@ mod tests {
                 assert_eq!(axis, 0, "X axis press must rotate about +X");
                 assert_eq!(acc_angle, 0.0, "creation frame must not rotate");
             }
-            SessionKind::Translate { .. } => {
-                panic!("Shift+press on a gizmo axis must latch Rotate, not Translate")
+            SessionKind::Translate { .. } | SessionKind::Scale { .. } => {
+                panic!("Shift+press on a gizmo axis must latch Rotate, not Translate/Scale")
             }
         }
         assert_eq!(

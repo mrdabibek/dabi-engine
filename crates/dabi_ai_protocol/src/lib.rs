@@ -32,6 +32,17 @@
 //! - No editor UI, no streaming transport: [`AiEvent`] is the event
 //!   vocabulary a future transport would carry; this slice defines
 //!   the types only.
+//! - Local keyword retrieval (the `retrieval` module): a std-only
+//!   `BM25`-lite index over `PROGRESS.md`, `docs/adr/*.md`,
+//!   `docs/research/*.md`, and symbol-ish lines of
+//!   `crates/*/src/**/*.rs`, returning ranked snippets as
+//!   [`RetrievalContext`]. **No embeddings** and no semantic
+//!   search — exact lowercase tokens only. A host includes the
+//!   context in a run by pushing
+//!   [`RetrievalContext::to_chat_message`] onto
+//!   [`AiRunRequest::messages`]; the runner/provider network
+//!   path is unchanged in this slice (the runner does not yet
+//!   insert retrieved context itself).
 //! - Catalog input/output schemas are hand-authored and minimal
 //!   (object with `properties` + `required` per spec §10.4). They are
 //!   real JSON Schemas a host can display and validate against later;
@@ -1353,6 +1364,21 @@ pub use runner::{
     AiRunner, ApprovalDecision, PolicyApprover, ProposalApprover, RunnerLimits, RunnerOutcome,
     ToolExecutor,
 };
+
+/// Local keyword retrieval over the repository for AI context
+/// (std-only `BM25`-lite, no embeddings): [`Retriever`] indexes
+/// `PROGRESS.md`, `docs/adr/*.md`, `docs/research/*.md`, and
+/// symbol-ish lines of `crates/*/src/**/*.rs` at build time;
+/// [`Retriever::retrieve`] returns ranked [`Hit`] snippets and
+/// [`Retriever::context_for`] packages them as a
+/// [`RetrievalContext`] a host can insert into a run (see the
+/// module docs for the consumption path and honest limits).
+pub mod retrieval;
+
+/// [`retrieval::Retriever`], [`retrieval::Hit`],
+/// [`retrieval::RetrievalContext`], and
+/// [`retrieval::RetrieveError`], re-exported at the crate root.
+pub use retrieval::{Hit, RetrievalContext, RetrieveError, Retriever};
 
 /// Provider contract (spec §10.1). The shipped implementation is
 /// [`OpenAiCompatibleProvider`] behind the `provider-ureq` feature.

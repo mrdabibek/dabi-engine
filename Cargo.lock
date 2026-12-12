@@ -1020,6 +1020,7 @@ dependencies = [
  "dabi_math",
  "dabi_physics",
  "dabi_platform",
+ "dabi_reflect",
  "dabi_render",
  "dabi_scene",
  "dabi_script",

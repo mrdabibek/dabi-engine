@@ -3,7 +3,10 @@
 Deterministic Phase-8 replication slice: an authoritative server
 (ECS + physics) and 8 in-process clients exchange per-tick inputs and
 10 Hz transform snapshots through the full `dabi_net` transport seam
-on virtual time — no real sockets, no GUI, no sleeps.
+on virtual time — no GUI, no sleeps. The binary also has a
+real-socket mode (below): the same world, scripted inputs, delta
+policy and reconciliation over loopback UDP (`UdpTransport`), paced
+at wall-clock 60 Hz.
 
 ## Run
 
@@ -24,6 +27,53 @@ Exit code is 1 with the reason on stderr if the run fails any hard
 check (not grounded, divergence > 0.5 m, < 50 applied snapshots
 for any client, or snapshot bytes never beating the full
 baseline).
+
+## Real-socket mode (loopback UDP)
+
+```sh
+# Terminal 1: authoritative server (bounded: --ticks steps, or exits
+# after --idle-timeout-ms without any client input — never hangs).
+cargo run -q -p arena_mp -- server --port 7777 --ticks 600
+# Terminal 2..: clients (same scripted inputs as the headless sim).
+cargo run -q -p arena_mp -- client --server 127.0.0.1:7777 --id 1 --ticks 600
+```
+
+The server binds one `UdpTransport` socket (session `REAL_NET_SESSION`),
+does not step physics until the first input arrives, drains input
+envelopes each tick (newest tick per client wins, keyed by the
+packet's client id), steps the same ECS+physics world, and broadcasts
+the same full/delta snapshots (10 Hz, forced full every 10 broadcasts,
+plus one final snapshot on exit) to every client that has sent input.
+A client binds an ephemeral socket, sends one scripted input per tick
+with the same kinematic prediction as the headless clients, decodes
+snapshots against its last applied baseline (learning its packed
+entity id from the first snapshot's player-order entities), reconciles,
+and drains a 500 ms settle window at the end. On exit it prints its
+predicted final, the divergence against its last authoritative
+snapshot, and the divergence against the in-process immediate-input
+reference (`reference_server_final`) for the same tick count; exit 1
+if either exceeds the headless threshold (0.5 m). Real-socket finals
+are *not* bit-identical to the virtual run: which server tick consumes
+a packet varies by 0–2 ticks of loopback/scheduling lag, so the
+divergence is measured, not zero.
+
+Measured (`tests/real_socket.rs`: threaded server on an ephemeral
+port + clients 0 and 1, 120 ticks; repeated runs vary slightly):
+
+```text
+real_socket: ticks_run=120 inputs_received=[120, 120, 0, 0, 0, 0, 0, 0] snapshots_sent=[21, 21, 0, 0, 0, 0, 0, 0] dropped_inputs=0
+real_socket client 0: snapshots_applied=21 decode_errors=0 divergence_client_vs_server=0.061084 divergence_client_vs_reference=0.061084 divergence_server_vs_reference=0.000000
+real_socket client 1: snapshots_applied=21 decode_errors=0 divergence_client_vs_server=0.112674 divergence_client_vs_reference=0.225460 divergence_server_vs_reference=0.331161
+```
+
+All asserted divergences are below the headless sim's 0.5 m
+threshold (`REAL_MAX_DIVERGENCE_M`); server-vs-reference (printed,
+not asserted) additionally contains the input-consumption timing
+difference. A separate-process smoke run (`server --port 17877
+--ticks 120` + `client --id 1 --ticks 120`) measured
+`divergence_vs_reference=0.163897`, `snapshots_applied=21`, and the
+server exited cleanly on its tick bound; a server started with no
+clients exits after `--idle-timeout-ms` with `ticks_run=0`.
 
 ## Architecture
 
@@ -110,7 +160,10 @@ also why the ratio is 0.864 rather than lower.)
 Transform-only snapshots with one-baseline delta compression
 (no bitmask/packing/quantization, no ack feedback channel —
 loss recovery is bounded by the 10-broadcast forced-full
-interval, not by a resync request); in-process clients on a
-fake transport (not separate processes or real UDP); prediction
-does not model contacts/gravity/jumps; no interest management.
+interval, not by a resync request); the headless run's clients are
+in-process on a fake transport over virtual time (the real-socket
+mode above is wall-clock loopback with no simulated delay/loss,
+and its server ticks only clients that connect — the other players
+stay undriven); prediction does not model contacts/gravity/jumps;
+no interest management.
 See the `lib.rs` module docs for the full list.
