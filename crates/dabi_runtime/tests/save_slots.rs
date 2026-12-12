@@ -22,6 +22,7 @@ fn sample_data() -> RuntimeSaveData {
         },
         3,
         12.5,
+        true,
     )
 }
 
@@ -308,6 +309,7 @@ fn state_converters_roundtrip_bit_exact() {
     );
     assert_eq!(data.clip_index, 3);
     assert_eq!(data.playhead_secs, 12.5);
+    assert_eq!(data.playing, playback.playing);
 
     let mut restored_orbit = OrbitState::default();
     let mut restored_playback = PlaybackState::default();
@@ -316,9 +318,9 @@ fn state_converters_roundtrip_bit_exact() {
     assert_eq!(restored_orbit, orbit);
     assert_eq!(restored_playback.clip_index, playback.clip_index);
     assert_eq!(restored_playback.time, playback.time);
-    // v1 does not persist the paused flag: the fresh state's
-    // `playing` (true) is untouched by apply.
-    assert!(restored_playback.playing);
+    // `playing` is persisted (additive v1): the saved `false`
+    // restores as paused, overriding the fresh state's `true`.
+    assert!(!restored_playback.playing);
 }
 
 #[test]
@@ -359,4 +361,105 @@ fn apply_invalid_data_leaves_state_unchanged() {
     assert!(apply_save_data(&data, &mut orbit, &mut playback).is_err());
     assert_eq!(orbit, orbit_before);
     assert_eq!(playback, playback_before);
+}
+
+#[test]
+fn playing_true_roundtrips_exact_and_is_emitted() {
+    let dir = TempDir::new("playing-true");
+    let path = save_path_for(dir.path(), "slot").expect("valid slot");
+    let mut data = sample_data();
+    data.playing = true;
+
+    write_save(&path, &data).expect("write save");
+
+    // The writer always emits the flag (not merely a reader
+    // default), and the synced publish leaves no temp file.
+    let text = std::fs::read_to_string(&path).expect("read written JSON");
+    assert!(text.contains("\"playing\": true"), "written JSON: {text}");
+    assert_eq!(read_save(&path).expect("read save"), data);
+    assert_eq!(entry_names(dir.path()), ["slot.json"]);
+}
+
+#[test]
+fn legacy_v1_without_playing_key_loads_as_paused() {
+    // A v1 file written before `playing` existed: no key at all.
+    let dir = TempDir::new("legacy");
+    let path = dir.path().join("legacy.json");
+    write_text(
+        &path,
+        r#"{"format_version": 1, "scene_source": "x.glb", "orbit": {"yaw": 0.7, "pitch": 0.5}, "clip_index": 2, "playhead_secs": 3.25}"#,
+    );
+
+    let loaded = read_save(&path).expect("legacy v1 without playing must load");
+    assert!(!loaded.playing, "missing playing key defaults to paused");
+    assert_eq!(
+        loaded,
+        RuntimeSaveData::new(
+            "x.glb".to_owned(),
+            RuntimeSaveOrbit {
+                yaw: 0.7,
+                pitch: 0.5,
+            },
+            2,
+            3.25,
+            false,
+        )
+    );
+}
+
+#[test]
+fn read_rejects_wrong_typed_playing() {
+    let dir = TempDir::new("bad-playing");
+    let path = dir.path().join("bad-playing.json");
+    write_text(
+        &path,
+        r#"{"format_version": 1, "scene_source": "x.glb", "orbit": {"yaw": 0.7, "pitch": 0.5}, "clip_index": 0, "playhead_secs": 0.0, "playing": "yes"}"#,
+    );
+
+    let error = read_save(&path).expect_err("non-boolean playing must Err");
+    assert!(error.contains("playing"), "error was: {error}");
+}
+
+#[test]
+fn save_data_from_state_copies_playing_flag() {
+    let orbit = OrbitState::default();
+    for playing in [true, false] {
+        let playback = PlaybackState {
+            playing,
+            time: 1.5,
+            clip_index: 1,
+        };
+        let data = save_data_from_state(Path::new("scenes/demo.glb"), &orbit, &playback);
+        assert_eq!(data.playing, playing);
+    }
+}
+
+#[test]
+fn apply_restores_playing_in_both_directions() {
+    // Saved playing=true resumes a paused state; the other playback
+    // fields are still applied.
+    let mut data = sample_data();
+    data.playing = true;
+    let mut orbit = OrbitState::default();
+    let mut playback = PlaybackState {
+        playing: false,
+        time: 0.0,
+        clip_index: 0,
+    };
+    apply_save_data(&data, &mut orbit, &mut playback).expect("apply playing=true");
+    assert!(playback.playing);
+    assert_eq!(playback.clip_index, data.clip_index);
+    assert_eq!(playback.time, data.playhead_secs);
+
+    // Saved playing=false pauses a playing state.
+    data.playing = false;
+    let mut playback = PlaybackState {
+        playing: true,
+        time: 0.0,
+        clip_index: 0,
+    };
+    apply_save_data(&data, &mut orbit, &mut playback).expect("apply playing=false");
+    assert!(!playback.playing);
+    assert_eq!(playback.clip_index, data.clip_index);
+    assert_eq!(playback.time, data.playhead_secs);
 }

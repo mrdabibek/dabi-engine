@@ -18,6 +18,7 @@
 //! | `glb_fox` | `fixtures/glb/Fox.glb` (Khronos, skinned) | 162,852 | 1 mesh, 1,728 verts (`real_skin_fixture.rs`) |
 //! | `glb_box_animated` | `fixtures/glb/BoxAnimated.glb` (Khronos) | 11,944 | 2 meshes, 1 animation (`real_anim_fixture.rs`) |
 //! | `fbx_cube` | `fixtures/fbx/cube.fbx` (Blender-generated, in-tree) | 15,164 | 1 mesh, 24 verts, 12 tris (`fbx_import.rs`) |
+//! | `fbx_textured_cube` | `fixtures/fbx/textured_cube.fbx` (Blender-generated) | 19,180 | 1 mesh, 1 texture (630-byte embedded PNG), 12 tris (`fbx_import.rs`) |
 //! | `fbx_skinned_cube` | `fixtures/fbx/skinned_cube.fbx` (Blender-generated) | 21,932 | 1 mesh, 1 skin (`fbx_import.rs`) |
 //! | `obj_triangle` | `fixtures/obj/triangle.obj` (hand-written) | 214 | 1 mesh, 3 verts, 1 tri (`obj_import.rs`) |
 //! | `usda_cube_inline` | inline `CUBE_USDA` string, copied verbatim from `tests/usda.rs` | 1,181 | 1 mesh, 8 verts, 12 tris (`usda.rs`) |
@@ -32,6 +33,8 @@
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 #[cfg(not(target_family = "wasm"))]
+use dabi_asset_types::TextureSource;
+#[cfg(not(target_family = "wasm"))]
 use dabi_import::import_fbx;
 use dabi_import::{import_glb, import_obj, import_usda};
 
@@ -44,6 +47,9 @@ const BOX_ANIMATED_GLB: &[u8] = include_bytes!("../../../fixtures/glb/BoxAnimate
 /// Blender-generated FBX cube fixture (see `fixtures/fbx/MANIFEST.md`).
 #[cfg(not(target_family = "wasm"))]
 const CUBE_FBX: &[u8] = include_bytes!("../../../fixtures/fbx/cube.fbx");
+/// Blender-generated FBX cube fixture with an embedded PNG texture.
+#[cfg(not(target_family = "wasm"))]
+const TEXTURED_CUBE_FBX: &[u8] = include_bytes!("../../../fixtures/fbx/textured_cube.fbx");
 /// Blender-generated skinned FBX cube fixture.
 #[cfg(not(target_family = "wasm"))]
 const SKINNED_CUBE_FBX: &[u8] = include_bytes!("../../../fixtures/fbx/skinned_cube.fbx");
@@ -149,6 +155,36 @@ fn bench_fbx(criterion: &mut Criterion) {
     assert_eq!(cube_outcome.report.vertex_count, 24);
     assert_eq!(cube_outcome.report.triangle_count, 12);
 
+    // Mirrors `textured_cube_fixture_imports_embedded_texture` in
+    // `tests/fbx_import.rs`: 1 mesh / 2 nodes / 12 tris, one `ProbeMat`
+    // material bound to the single embedded 630-byte PNG texture.
+    let textured_outcome =
+        import_fbx(TEXTURED_CUBE_FBX).expect("textured_cube.fbx fixture must import");
+    assert_eq!(textured_outcome.report.mesh_count, 1);
+    assert_eq!(textured_outcome.report.node_count, 2);
+    assert_eq!(textured_outcome.report.triangle_count, 12);
+    assert_eq!(textured_outcome.scene.meshes[0].material, Some(0));
+    assert_eq!(textured_outcome.scene.textures.len(), 1);
+    assert_eq!(textured_outcome.scene.materials.len(), 1);
+    assert_eq!(textured_outcome.scene.materials[0].name, "ProbeMat");
+    assert_eq!(
+        textured_outcome.scene.materials[0].base_color_texture,
+        Some(0)
+    );
+    match &textured_outcome.scene.textures[0].source {
+        TextureSource::Embedded { bytes, mime } => {
+            assert_eq!(bytes.len(), 630, "embedded PNG content length");
+            assert!(
+                bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+                "embedded texture must start with the PNG magic prefix"
+            );
+            assert_eq!(mime.as_deref(), Some("image/png"));
+        }
+        TextureSource::External { relative_path } => {
+            panic!("textured fixture texture must be embedded, got external path {relative_path:?}")
+        }
+    }
+
     let skinned_outcome =
         import_fbx(SKINNED_CUBE_FBX).expect("skinned_cube.fbx fixture must import");
     assert_eq!(skinned_outcome.report.mesh_count, 1);
@@ -158,6 +194,13 @@ fn bench_fbx(criterion: &mut Criterion) {
     group.throughput(throughput_bytes(CUBE_FBX.len()));
     group.bench_function("import_fbx", |bencher| {
         bencher.iter(|| std::hint::black_box(import_fbx(std::hint::black_box(CUBE_FBX))));
+    });
+    group.finish();
+
+    let mut group = criterion.benchmark_group("import_parse/fbx_textured_cube");
+    group.throughput(throughput_bytes(TEXTURED_CUBE_FBX.len()));
+    group.bench_function("import_fbx", |bencher| {
+        bencher.iter(|| std::hint::black_box(import_fbx(std::hint::black_box(TEXTURED_CUBE_FBX))));
     });
     group.finish();
 

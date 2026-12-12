@@ -43,7 +43,7 @@
 //!   by the transport layer's gate; this channel ignores them if an inner
 //!   transport surfaces one.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 
 use crate::codec::{MAX_PAYLOAD, NO_ACK_SENTINEL, NetError, PacketHeader, PacketKind, seq_newer};
@@ -100,6 +100,12 @@ pub struct ReliableChannel<T: Transport> {
     tx_reliable_seq: u32,
     tx_unreliable_seq: u32,
     unacked: BTreeMap<u32, Unacked>,
+    /// Secondary due index mirroring `unacked`: exactly one
+    /// `(last_sent_ms, seq)` key per `unacked` entry. `tick` visits only
+    /// the due prefix of this ordered set instead of scanning the whole
+    /// backlog. Every `unacked` mutation keeps it in sync: insert on
+    /// send, re-key on successful retransmit, remove on ack-removal.
+    due_index: BTreeSet<(u64, u32)>,
     peers: HashMap<SocketAddr, PeerState>,
     delivered: VecDeque<(SocketAddr, PacketKind, Vec<u8>)>,
     stats: ReliableStats,
@@ -113,6 +119,7 @@ impl<T: Transport> ReliableChannel<T> {
             tx_reliable_seq: 0,
             tx_unreliable_seq: 0,
             unacked: BTreeMap::new(),
+            due_index: BTreeSet::new(),
             peers: HashMap::new(),
             delivered: VecDeque::new(),
             stats: ReliableStats::default(),
@@ -226,14 +233,19 @@ impl<T: Transport> ReliableChannel<T> {
         self.inner
             .send_with_seq(dest, PacketKind::Reliable, seq, ack, ack_bits, payload)?;
         self.tx_reliable_seq = self.tx_reliable_seq.wrapping_add(1);
-        self.unacked.insert(
+        if let Some(old) = self.unacked.insert(
             seq,
             Unacked {
                 dest,
                 payload: payload.to_vec(),
                 last_sent_ms: now_ms,
             },
-        );
+        ) {
+            // Seq reuse (full `u32` wrap with the old entry still
+            // unacked) overwrote the entry: drop its stale due key.
+            self.due_index.remove(&(old.last_sent_ms, seq));
+        }
+        self.due_index.insert((now_ms, seq));
         Ok(())
     }
 
@@ -241,12 +253,29 @@ impl<T: Transport> ReliableChannel<T> {
     /// [`RTO_MS`] ago (same seq). Attempts all due payloads; returns the
     /// first error encountered, if any.
     pub fn tick(&mut self, now_ms: u64) -> Result<(), NetError> {
-        let due: Vec<u32> = self
-            .unacked
-            .iter()
-            .filter(|(_, u)| now_ms.saturating_sub(u.last_sent_ms) >= RTO_MS)
-            .map(|(seq, _)| *seq)
-            .collect();
+        // Due iff `now_ms.saturating_sub(last_sent_ms) >= RTO_MS`. For
+        // `now_ms < RTO_MS` that can never hold (the largest possible
+        // difference is `now_ms`, at `last_sent_ms == 0`, and the
+        // saturating difference is 0 when `last_sent_ms > now_ms`), so
+        // nothing is due. Otherwise it is exactly
+        // `last_sent_ms <= now_ms - RTO_MS`: the due prefix of the
+        // time-keyed index, at most the due entries plus one seek,
+        // instead of a scan of the whole unacked backlog.
+        let mut due: Vec<u32> = Vec::new();
+        if now_ms >= RTO_MS {
+            let cutoff = now_ms - RTO_MS;
+            due = self
+                .due_index
+                .range(..=(cutoff, u32::MAX))
+                .map(|&(_, seq)| seq)
+                .collect();
+            // The index walks in `(last_sent_ms, seq)` order, but the
+            // serial scan this replaces emitted retransmits in plain
+            // seq order (the `BTreeMap` order of `unacked`). Sorting the
+            // due set by seq preserves that wire order exactly; the due
+            // set is typically far smaller than the backlog.
+            due.sort_unstable();
+        }
         let mut first_err: Option<NetError> = None;
         for seq in due {
             let Some(entry) = self.unacked.get(&seq) else {
@@ -254,6 +283,7 @@ impl<T: Transport> ReliableChannel<T> {
             };
             let dest = entry.dest;
             let payload = entry.payload.clone();
+            let prev_last_sent_ms = entry.last_sent_ms;
             let (ack, ack_bits) = self.ack_fields_for(dest);
             match self
                 .inner
@@ -261,6 +291,11 @@ impl<T: Transport> ReliableChannel<T> {
             {
                 Ok(()) => {
                     self.stats.retransmits += 1;
+                    // Re-arm the timer and re-key the due index from the
+                    // send time captured above to `now_ms`. On the error
+                    // path neither changes, so the entry stays due.
+                    self.due_index.remove(&(prev_last_sent_ms, seq));
+                    self.due_index.insert((now_ms, seq));
                     if let Some(e) = self.unacked.get_mut(&seq) {
                         e.last_sent_ms = now_ms;
                     }
@@ -372,7 +407,12 @@ impl<T: Transport> ReliableChannel<T> {
             remaining_bits &= remaining_bits - 1;
         }
         for seq in acked {
-            self.unacked.remove(&seq);
+            // Mirror every ack-removal (cumulative range and bitfield
+            // candidates both funnel into `acked`) in the due index,
+            // keyed by the removed entry's send time.
+            if let Some(removed) = self.unacked.remove(&seq) {
+                self.due_index.remove(&(removed.last_sent_ms, seq));
+            }
         }
     }
 
@@ -634,6 +674,112 @@ mod tests {
         );
         assert_eq!(ch.inner().sent.len(), 3);
         assert_eq!(ch.pending_unacked(), 1);
+    }
+
+    /// Behaviour-level equivalence pin for the time-keyed due index in
+    /// `tick`: staggered `last_sent_ms` values, an acked subset (cumulative,
+    /// bitfield, and other-dest) removed before any tick, then ticks at
+    /// several `now` values. Hand-computed from the serial definition
+    /// (`now - last_sent >= RTO_MS` due, emitted in plain seq order,
+    /// `last_sent` re-armed only on a successful retransmit): the exact
+    /// retransmitted `(seq, payload)` sequence and the cumulative
+    /// retransmit count must match at every tick, and acked seqs must
+    /// never retransmit. The `now = 280` tick is the order pin: its due
+    /// set in `(last_sent_ms, seq)` order would be `[1, 8, 3, 2, 5]`, so
+    /// seq-order emission `[1, 2, 3, 5, 8]` proves the index preserves
+    /// the serial scan's wire order.
+    #[test]
+    fn staggered_ticks_retransmit_exact_due_sets_in_seq_order() {
+        let mut ch = ReliableChannel::new(FakeTransport::new(addr(9000)));
+        let peer = peer_src();
+        let other = addr(9099);
+        // seq: dest, last_sent_ms
+        //   0: peer, 0    1: peer, 0    2: peer, 50   3: peer, 120
+        //   4: peer, 0    5: peer, 180  6: other, 0  7: peer, 250
+        //   8: peer, 0
+        for (dest, payload, now_ms) in [
+            (peer, b"m0".as_slice(), 0),
+            (peer, b"m1", 0),
+            (peer, b"m2", 50),
+            (peer, b"m3", 120),
+            (peer, b"m4", 0),
+            (peer, b"m5", 180),
+            (other, b"m6", 0),
+            (peer, b"m7", 250),
+            (peer, b"m8", 0),
+        ] {
+            ch.send_reliable(dest, payload, now_ms).expect("send");
+        }
+        assert_eq!(ch.pending_unacked(), 9);
+
+        // Ack subset before any tick: peer ack=0 clears seq 0 cumulatively
+        // and seq 4 via bit 2; bit 4 names seq 6 but it belongs to `other`,
+        // so it stays. The `other` cumulative ack through 6 then clears
+        // seq 6 only. Survivors: {1, 2, 3, 5, 7, 8}.
+        push_ack(&mut ch, peer, 0, 0b10100);
+        assert_eq!(ch.pending_unacked(), 7);
+        push_ack(&mut ch, other, 6, 0);
+        assert_eq!(ch.pending_unacked(), 6);
+        assert_eq!(ch.pending_unacked_for(peer), 6);
+        assert_eq!(ch.pending_unacked_for(other), 0);
+
+        let tick_expect = |ch: &mut ReliableChannel<FakeTransport>,
+                           now_ms: u64,
+                           expected: &[(u32, &str)],
+                           cum_retransmits: u64| {
+            let before = ch.inner().sent.len();
+            ch.tick(now_ms).expect("tick");
+            let got: Vec<(u32, Vec<u8>)> = ch.inner().sent[before..]
+                .iter()
+                .map(|(_, _, h, p)| (h.seq, p.clone()))
+                .collect();
+            let want: Vec<(u32, Vec<u8>)> = expected
+                .iter()
+                .map(|(seq, payload)| (*seq, payload.as_bytes().to_vec()))
+                .collect();
+            assert_eq!(got, want, "retransmits at now={now_ms}");
+            assert_eq!(ch.stats().retransmits, cum_retransmits, "now={now_ms}");
+            assert_eq!(ch.pending_unacked(), 6, "now={now_ms}");
+        };
+
+        // now < RTO_MS: nothing can be due, even the t=0 entries.
+        tick_expect(&mut ch, RTO_MS - 1, &[], 0);
+        // t=0 survivors only (seqs 1, 8); both re-arm to 100.
+        tick_expect(&mut ch, RTO_MS, &[(1, "m1"), (8, "m8")], 2);
+        // 149: seq 2 (t=50) is 99 ms old — just short of the RTO.
+        tick_expect(&mut ch, 149, &[], 2);
+        // 150: seq 2 alone is due; re-arms to 150.
+        tick_expect(&mut ch, 150, &[(2, "m2")], 3);
+        // 280: due last_sents are 1:100, 8:100, 3:120, 2:150, 5:180.
+        // Seq order (serial scan), not time order [1, 8, 3, 2, 5].
+        tick_expect(
+            &mut ch,
+            280,
+            &[(1, "m1"), (2, "m2"), (3, "m3"), (5, "m5"), (8, "m8")],
+            8,
+        );
+        // 349: seq 7 (t=250) is 99 ms old; the rest re-armed to 280.
+        tick_expect(&mut ch, 349, &[], 8);
+        // 350: seq 7 alone; re-arms to 350.
+        tick_expect(&mut ch, 350, &[(7, "m7")], 9);
+        // 380: the t=280 group is due again; seq 7 (t=350) is not.
+        tick_expect(
+            &mut ch,
+            380,
+            &[(1, "m1"), (2, "m2"), (3, "m3"), (5, "m5"), (8, "m8")],
+            14,
+        );
+
+        // Acked seqs 0, 4, 6 never retransmitted; 9 sends + 14 retries.
+        let resent_seqs: Vec<u32> = ch
+            .inner()
+            .sent
+            .iter()
+            .skip(9)
+            .map(|(_, _, h, _)| h.seq)
+            .collect();
+        assert!(resent_seqs.iter().all(|s| ![0, 4, 6].contains(s)));
+        assert_eq!(ch.inner().sent.len(), 9 + 14);
     }
 
     #[test]

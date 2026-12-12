@@ -522,3 +522,437 @@ fn real_import_worker_subprocess_drives_open_model_path() {
 fn real_import_worker_subprocess_drives_open_model_path() {
     eprintln!("skipping real-worker subprocess E2E: wrapper proof is unix-only");
 }
+
+// ---------------------------------------------------------------------------
+// Long-lived worker session (additive tests): the pure `WorkerQueue`
+// lockstep state machine plus real-subprocess proofs that one worker
+// process is reused across sequential opens and respawned after death.
+// ---------------------------------------------------------------------------
+
+fn box_animated_glb_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/glb/BoxAnimated.glb")
+}
+
+#[test]
+fn worker_queue_idle_enqueue_is_ready_to_send() {
+    let mut queue = dabi_editor::WorkerQueue::new();
+    assert!(!queue.is_busy(), "fresh queue is idle");
+    assert_eq!(queue.pending_generation(), None);
+
+    let outcome = queue.enqueue(1, Path::new("/a/Box.glb"));
+    assert_eq!(outcome, dabi_editor::WorkerQueueEnqueue::ReadyToSend);
+    assert!(queue.is_busy(), "job outstanding after idle enqueue");
+    assert_eq!(queue.pending_generation(), Some(1));
+    assert_eq!(queue.pending_path(), Some(Path::new("/a/Box.glb")));
+    assert_eq!(queue.queued_generation(), None);
+
+    // The matching response drains the queue (nothing queued).
+    assert_eq!(queue.response_arrived(), None);
+    assert!(!queue.is_busy(), "idle again after the response");
+    assert_eq!(queue.pending_generation(), None);
+}
+
+#[test]
+fn worker_queue_busy_supersede_promotes_latest_fifo() {
+    let mut queue = dabi_editor::WorkerQueue::new();
+    assert_eq!(
+        queue.enqueue(1, Path::new("/a.glb")),
+        dabi_editor::WorkerQueueEnqueue::ReadyToSend
+    );
+
+    // Busy (lockstep): opens queue up instead of sending; the
+    // latest superseding open replaces any earlier queued one.
+    assert_eq!(
+        queue.enqueue(2, Path::new("/b.glb")),
+        dabi_editor::WorkerQueueEnqueue::Queued
+    );
+    assert_eq!(queue.pending_generation(), Some(1), "A still outstanding");
+    assert_eq!(queue.queued_generation(), Some(2));
+    assert_eq!(
+        queue.enqueue(3, Path::new("/c.glb")),
+        dabi_editor::WorkerQueueEnqueue::Queued
+    );
+    assert_eq!(
+        queue.queued_generation(),
+        Some(3),
+        "B replaced by C (latest wanted file wins)"
+    );
+    assert_eq!(
+        queue.pending_generation(),
+        Some(1),
+        "A untouched until answered"
+    );
+
+    // A's response arrives (FIFO pairing): C is promoted to
+    // outstanding for the caller to send next; B never sends.
+    assert_eq!(
+        queue.response_arrived(),
+        Some((3, PathBuf::from("/c.glb"))),
+        "the response to A promotes C, not B"
+    );
+    assert_eq!(queue.pending_generation(), Some(3));
+    assert_eq!(queue.pending_path(), Some(Path::new("/c.glb")));
+    assert_eq!(queue.queued_generation(), None);
+
+    // C's response drains the queue.
+    assert_eq!(queue.response_arrived(), None);
+    assert!(!queue.is_busy());
+}
+
+#[test]
+fn worker_queue_fallback_target_prefers_queued_then_pending() {
+    // Death/timeout with both outstanding and queued: fall back for
+    // the latest wanted file (queued), clearing the queue.
+    let mut queue = dabi_editor::WorkerQueue::new();
+    queue.enqueue(1, Path::new("/a.glb"));
+    queue.enqueue(2, Path::new("/b.glb"));
+    assert_eq!(
+        queue.fallback_target(),
+        Some((2, PathBuf::from("/b.glb"))),
+        "queued superseding open is the fallback target"
+    );
+    assert!(!queue.is_busy(), "teardown clears the queue");
+    assert_eq!(
+        queue.fallback_target(),
+        None,
+        "cleared target stays cleared"
+    );
+
+    // Outstanding only: that job is the fallback target.
+    let mut queue = dabi_editor::WorkerQueue::new();
+    queue.enqueue(5, Path::new("/a.glb"));
+    assert_eq!(queue.fallback_target(), Some((5, PathBuf::from("/a.glb"))));
+
+    // Idle: nothing to fall back for.
+    let mut queue = dabi_editor::WorkerQueue::new();
+    assert_eq!(queue.fallback_target(), None);
+}
+
+#[test]
+fn worker_queue_pending_expiry() {
+    let mut queue = dabi_editor::WorkerQueue::new();
+    let now = Instant::now();
+    assert!(
+        !queue.pending_expired(now),
+        "idle queue never reports expiry"
+    );
+    queue.enqueue(1, Path::new("/a.glb"));
+    assert!(
+        !queue.pending_expired(now),
+        "freshly enqueued job is within its deadline"
+    );
+    assert!(
+        queue.pending_expired(now + dabi_editor::WORKER_IMPORT_TIMEOUT + Duration::from_secs(1)),
+        "past the WORKER_IMPORT_TIMEOUT deadline the job has expired"
+    );
+}
+
+/// Env key selecting a long-lived-session E2E child phase; set by
+/// the parent tests on the child `Command` only (never mutated
+/// in-process, same rationale as `E2E_PHASE_ENV` above).
+#[cfg(unix)]
+const E2E_REUSE_PHASE_ENV: &str = "DABI_WORKER_E2E_REUSE_PHASE";
+/// Exact test name the reuse E2E parent re-executes in its child.
+#[cfg(unix)]
+const E2E_REUSE_TEST_NAME: &str = "real_import_worker_reused_across_two_opens";
+/// Exact test name the death/respawn E2E parent re-executes.
+#[cfg(unix)]
+const E2E_DEATH_TEST_NAME: &str = "real_import_worker_death_recovers_and_respawns";
+
+/// Spawn this test binary as a one-test child for a long-lived
+/// session E2E phase (`test_name` + phase env set on the child via
+/// `Command::env`): same bounds as `run_e2e_phase_child` (12 s kill
+/// bound; each phase polls with its own 10 s deadline inside).
+#[cfg(unix)]
+fn run_e2e_child_named(
+    test_name: &str,
+    phase_env_key: &str,
+    phase: &str,
+    worker_bin: &Path,
+    marker: &Path,
+    dir: &Path,
+) {
+    let exe = std::env::current_exe().expect("current test exe resolves");
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg(test_name)
+        .arg("--exact")
+        .arg("--nocapture")
+        .env("DABI_IMPORT_WORKER_BIN", worker_bin)
+        .env(phase_env_key, phase)
+        .env(E2E_MARKER_ENV, marker)
+        .env(E2E_DIR_ENV, dir);
+    let mut child = command.spawn().expect("spawn e2e child test process");
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let status = loop {
+        match child.try_wait().expect("poll e2e child process") {
+            Some(status) => break status,
+            None if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("e2e child phase {phase} exceeded its 12s bound and was killed");
+            }
+        }
+    };
+    assert!(status.success(), "e2e child phase {phase} failed: {status}");
+}
+
+/// Write an executable shell wrapper for the death/respawn E2E:
+/// every spawn appends one line to `marker` (spawn count), the
+/// FIRST spawn then exits 0 without answering (simulating a worker
+/// dying mid-job), and every later spawn `exec`s the real worker
+/// (same pipes/argv). The `died_flag` file records that the fatal
+/// first spawn already happened.
+#[cfg(unix)]
+fn write_die_once_wrapper(
+    dir: &Path,
+    real_worker: &Path,
+    marker: &Path,
+    died_flag: &Path,
+) -> PathBuf {
+    let wrapper = dir.join("worker-die-once-wrapper.sh");
+    let script = format!(
+        "#!/bin/sh\necho spawned >> {}\nif [ -f {} ]; then\n  exec {} \"$@\"\nfi\necho died >> {}\nexit 0\n",
+        shell_single_quoted(marker),
+        shell_single_quoted(died_flag),
+        shell_single_quoted(real_worker),
+        shell_single_quoted(died_flag),
+    );
+    std::fs::write(&wrapper, script).expect("write die-once worker wrapper script");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .expect("make die-once worker wrapper executable");
+    wrapper
+}
+
+/// One reuse-E2E phase inside a child test process (parent set
+/// `DABI_IMPORT_WORKER_BIN` to the counting wrapper): open Box via
+/// the worker, let it settle (in-flight slot empties, process
+/// parks), then open `BoxAnimated` — the second open must reuse the
+/// same worker process: the wrapper marker stays at 1 spawn while
+/// the second scene still lands through the worker route.
+#[cfg(unix)]
+fn run_reuse_phase() {
+    let marker = PathBuf::from(
+        std::env::var_os(E2E_MARKER_ENV).expect("parent sets the marker env for reuse phase"),
+    );
+    let dir = PathBuf::from(
+        std::env::var_os(E2E_DIR_ENV).expect("parent sets the temp-dir env for reuse phase"),
+    );
+    let mut state = EditorState::new_with_settings_path(dir.join("settings").join("settings.toml"));
+    let mut doc = SceneDocument::default();
+
+    let route1 = open_model_path(&mut state, &mut doc, &box_glb_path());
+    assert_eq!(
+        route1,
+        WorkerImportRoute::QueuedToWorker,
+        "first open queues to the wrapped worker"
+    );
+    drive_until_settled(&mut state, &mut doc, route1);
+    let loaded = doc.loaded.as_ref().expect("Box scene must land");
+    assert_eq!(loaded.scene.meshes.len(), 1, "Box has 1 mesh");
+    assert_eq!(loaded.scene.nodes.len(), 2, "Box has 2 nodes");
+    assert_eq!(loaded.source_path, box_glb_path());
+    assert_eq!(state.load_error, None, "no error on success");
+    assert!(state.worker_import.is_none(), "in-flight job settled");
+    assert!(
+        state.worker_process.is_some(),
+        "worker process parked idle after settle (reused by next open)"
+    );
+    assert_eq!(
+        marker_line_count(&marker),
+        1,
+        "first open spawned the worker exactly once"
+    );
+
+    let route2 = open_model_path(&mut state, &mut doc, &box_animated_glb_path());
+    assert_eq!(
+        route2,
+        WorkerImportRoute::QueuedToWorker,
+        "second open still routes to the worker (parked process reused)"
+    );
+    drive_until_settled(&mut state, &mut doc, route2);
+    let loaded = doc.loaded.as_ref().expect("BoxAnimated scene must land");
+    assert_eq!(loaded.scene.meshes.len(), 2, "BoxAnimated has 2 meshes");
+    assert_eq!(loaded.scene.nodes.len(), 4, "BoxAnimated has 4 nodes");
+    assert_eq!(loaded.scene.animations.len(), 1, "BoxAnimated has 1 clip");
+    assert_eq!(loaded.source_path, box_animated_glb_path());
+    assert_eq!(state.load_error, None, "no error on success");
+    assert!(state.worker_import.is_none(), "in-flight job settled");
+    assert!(
+        state.worker_process.is_some(),
+        "worker process parked idle again after second settle"
+    );
+    assert_eq!(
+        marker_line_count(&marker),
+        1,
+        "second open reused the long-lived worker: still exactly one spawn"
+    );
+}
+
+/// One death/respawn-E2E phase inside a child test process (parent
+/// set `DABI_IMPORT_WORKER_BIN` to the die-once wrapper): the first
+/// open's worker dies mid-job and Box still lands (in-process
+/// fallback via the disconnect path, or synchronously if the job
+/// write itself was refused); the second open respawns — the
+/// wrapper now execs the real worker — and `BoxAnimated` lands
+/// through the worker route.
+#[cfg(unix)]
+fn run_death_phase() {
+    let marker = PathBuf::from(
+        std::env::var_os(E2E_MARKER_ENV).expect("parent sets the marker env for death phase"),
+    );
+    let dir = PathBuf::from(
+        std::env::var_os(E2E_DIR_ENV).expect("parent sets the temp-dir env for death phase"),
+    );
+    let mut state = EditorState::new_with_settings_path(dir.join("settings").join("settings.toml"));
+    let mut doc = SceneDocument::default();
+
+    // Route is timing-dependent (Queued-then-disconnect-fallback
+    // vs FellBack-on-write); the observable contract is the same:
+    // Box lands with no error, nothing left in flight or parked.
+    let route1 = open_model_path(&mut state, &mut doc, &box_glb_path());
+    drive_until_settled(&mut state, &mut doc, route1);
+    let loaded = doc
+        .loaded
+        .as_ref()
+        .expect("Box must land despite worker death");
+    assert_eq!(loaded.scene.meshes.len(), 1, "Box has 1 mesh");
+    assert_eq!(loaded.scene.nodes.len(), 2, "Box has 2 nodes");
+    assert_eq!(loaded.source_path, box_glb_path());
+    assert_eq!(state.load_error, None, "fallback success shows no error");
+    assert!(state.worker_import.is_none(), "dead session settled");
+    assert!(
+        state.worker_process.is_none(),
+        "dead worker torn down, not parked for reuse"
+    );
+    assert_eq!(marker_line_count(&marker), 1, "first (fatal) spawn counted");
+
+    let route2 = open_model_path(&mut state, &mut doc, &box_animated_glb_path());
+    assert_eq!(
+        route2,
+        WorkerImportRoute::QueuedToWorker,
+        "second open respawns the worker and queues to it"
+    );
+    drive_until_settled(&mut state, &mut doc, route2);
+    let loaded = doc
+        .loaded
+        .as_ref()
+        .expect("BoxAnimated must land via the respawned worker");
+    assert_eq!(loaded.scene.meshes.len(), 2, "BoxAnimated has 2 meshes");
+    assert_eq!(loaded.source_path, box_animated_glb_path());
+    assert_eq!(state.load_error, None, "no error on success");
+    assert!(state.worker_import.is_none(), "in-flight job settled");
+    assert!(
+        state.worker_process.is_some(),
+        "respawned worker parked idle after settle"
+    );
+    assert_eq!(
+        marker_line_count(&marker),
+        2,
+        "second open spawned again (respawn); wrapper exec'd the real worker"
+    );
+}
+
+/// Real-subprocess E2E for long-lived reuse: two sequential opens
+/// (Box, then `BoxAnimated`) within one `EditorState` session must
+/// spawn the worker **once** (wrapper marker stays 1) while both
+/// scenes land via the worker route — the per-import spawn this
+/// replaces spawned once per open. Same harness/skipping rules as
+/// [`real_import_worker_subprocess_drives_open_model_path`]: needs
+/// `cargo build -p dabi_import_worker` once, skips honestly when
+/// the binary is absent, unix-only (POSIX shell wrapper).
+#[test]
+#[cfg(unix)]
+fn real_import_worker_reused_across_two_opens() {
+    if std::env::var_os(E2E_REUSE_PHASE_ENV).is_some() {
+        run_reuse_phase();
+        return;
+    }
+
+    let real_worker = real_worker_binary_path();
+    if !real_worker.is_file() {
+        eprintln!(
+            "skipping real-worker reuse E2E: worker binary not built at {}; \
+             build it with `cargo build -p dabi_import_worker` from the workspace root",
+            real_worker.display()
+        );
+        return;
+    }
+
+    let dir = TempDir::new("e2e_reuse_worker");
+    let marker = dir.path.join("worker-spawned.marker");
+    let wrapper = write_worker_wrapper(&dir.path, &real_worker, &marker);
+    run_e2e_child_named(
+        E2E_REUSE_TEST_NAME,
+        E2E_REUSE_PHASE_ENV,
+        "reuse",
+        &wrapper,
+        &marker,
+        &dir.path,
+    );
+    assert_eq!(
+        marker_line_count(&marker),
+        1,
+        "parent-side marker proof: two opens, one worker spawn (long-lived reuse)"
+    );
+}
+
+/// Non-unix stand-in for the reuse E2E (wrapper proof is unix-only).
+#[test]
+#[cfg(not(unix))]
+fn real_import_worker_reused_across_two_opens() {
+    eprintln!("skipping real-worker reuse E2E: wrapper proof is unix-only");
+}
+
+/// Real-subprocess E2E for death recovery: a wrapper that dies
+/// mid-job on its first spawn must settle the first open through
+/// the in-process fallback (scene lands, dead process not parked),
+/// and the next open must lazily respawn (spawn count 2, real
+/// worker exec'd by the wrapper) and land through the worker
+/// route. Same build/skip rules as the other real-worker E2Es.
+#[test]
+#[cfg(unix)]
+fn real_import_worker_death_recovers_and_respawns() {
+    if std::env::var_os(E2E_REUSE_PHASE_ENV).is_some() {
+        run_death_phase();
+        return;
+    }
+
+    let real_worker = real_worker_binary_path();
+    if !real_worker.is_file() {
+        eprintln!(
+            "skipping real-worker death E2E: worker binary not built at {}; \
+             build it with `cargo build -p dabi_import_worker` from the workspace root",
+            real_worker.display()
+        );
+        return;
+    }
+
+    let dir = TempDir::new("e2e_death_worker");
+    let marker = dir.path.join("worker-spawn-count.marker");
+    let died_flag = dir.path.join("worker-died.flag");
+    let wrapper = write_die_once_wrapper(&dir.path, &real_worker, &marker, &died_flag);
+    run_e2e_child_named(
+        E2E_DEATH_TEST_NAME,
+        E2E_REUSE_PHASE_ENV,
+        "die_respawn",
+        &wrapper,
+        &marker,
+        &dir.path,
+    );
+    assert_eq!(
+        marker_line_count(&marker),
+        2,
+        "parent-side marker proof: fatal first spawn + respawn on the next open"
+    );
+}
+
+/// Non-unix stand-in for the death E2E (wrapper proof is unix-only).
+#[test]
+#[cfg(not(unix))]
+fn real_import_worker_death_recovers_and_respawns() {
+    eprintln!("skipping real-worker death E2E: wrapper proof is unix-only");
+}

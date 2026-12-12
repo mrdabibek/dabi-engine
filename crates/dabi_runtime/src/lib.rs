@@ -3842,11 +3842,11 @@ pub struct RuntimeSaveOrbit {
 
 /// Versioned runtime save payload (v1): the window-independent
 /// progress scalars that are worth restoring across runs — the scene
-/// source path plus the orbit and playback state. Everything else
-/// (GPU/device handles, the paused flag, scene contents) is
-/// deliberately excluded: the paused flag is not persisted in v1
-/// ([`apply_save_data`] leaves [`PlaybackState::playing`] alone),
-/// and the scene itself is reloaded from `scene_source`.
+/// source path plus the orbit and playback state, including the
+/// play/pause flag ([`apply_save_data`] restores
+/// [`PlaybackState::playing`] from it). Everything else
+/// (GPU/device handles, scene contents) is deliberately excluded;
+/// the scene itself is reloaded from `scene_source`.
 ///
 /// JSON shape (written by [`write_save`], read strictly by
 /// [`read_save`]):
@@ -3857,19 +3857,35 @@ pub struct RuntimeSaveOrbit {
 ///   "scene_source": "scenes/demo.glb",
 ///   "orbit": {"yaw": 0.7, "pitch": 0.5},
 ///   "clip_index": 0,
-///   "playhead_secs": 0.0
+///   "playhead_secs": 0.0,
+///   "playing": false
 /// }
 /// ```
 ///
-/// Strictness: every field above is required and typed — a missing
-/// or mistyped field, a corrupt/truncated file, a non-finite float,
-/// or a negative `playhead_secs` is an `Err`, never a panic and
-/// never a silent default (there are no `#[serde(default)]`-style
-/// fallbacks in v1; the parser is hand-written over `serde_json`
-/// like [`parse_export_manifest`], because `dabi_runtime` depends
-/// on `serde_json` but not on `serde` with derive). Unknown extra
-/// fields are ignored, so a future additive v1 writer stays
-/// readable by this reader.
+/// Strictness: every field above except `playing` is required and
+/// typed — a missing or mistyped field, a corrupt/truncated file,
+/// a non-finite float, or a negative `playhead_secs` is an `Err`,
+/// never a panic and never a silent default (the parser is
+/// hand-written over `serde_json` like [`parse_export_manifest`],
+/// because `dabi_runtime` depends on `serde_json` but not on
+/// `serde` with derive). `playing` is the one additive-v1 field
+/// with a reader default: the writer always emits it, but a legacy
+/// v1 file written before it existed (no `playing` key) loads
+/// with `playing == false`; a present-but-non-boolean `playing`
+/// is an `Err`.
+///
+/// Format compatibility within v1 (`format_version` stays 1, the
+/// same additive pattern `SceneFile` uses for new fields):
+///
+/// - New reader, old file: a file without `playing` reads as
+///   paused (`playing == false`), every other field exact.
+/// - Old reader, new file: a pre-`playing` binary looks up only
+///   the fields it knows and ignores unknown extra fields (the
+///   hand-written parser reads named fields only), so it loads the
+///   new file and restores everything except `playing`, which that
+///   binary by definition does not restore. Unknown extra fields
+///   are likewise ignored here, so a future additive v1 writer
+///   stays readable by this reader.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuntimeSaveData {
     /// Save format version; [`RuntimeSaveData::new`] stamps
@@ -3887,6 +3903,11 @@ pub struct RuntimeSaveData {
     /// Playhead within the active clip in seconds, copied from
     /// [`PlaybackState::time`]; must be finite and `>= 0.0`.
     pub playhead_secs: f32,
+    /// Play/pause flag copied from [`PlaybackState::playing`] and
+    /// restored by [`apply_save_data`]. The writer always emits
+    /// it; the reader defaults a missing key (legacy v1 files) to
+    /// `false` — see the type docs for the compatibility rules.
+    pub playing: bool,
 }
 
 impl RuntimeSaveData {
@@ -3899,6 +3920,7 @@ impl RuntimeSaveData {
         orbit: RuntimeSaveOrbit,
         clip_index: usize,
         playhead_secs: f32,
+        playing: bool,
     ) -> Self {
         Self {
             format_version: RUNTIME_SAVE_FORMAT_VERSION,
@@ -3906,6 +3928,7 @@ impl RuntimeSaveData {
             orbit,
             clip_index,
             playhead_secs,
+            playing,
         }
     }
 }
@@ -3987,20 +4010,56 @@ fn save_temp_sibling_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Write `data` to `path` atomically (rename-only publish):
-/// parent directories are created, the pretty JSON is written to a
-/// temporary sibling file (`<name>.<pid>.tmp`, mirroring the editor
-/// settings save), then renamed over `path` — an atomic replace on
-/// POSIX, and atomic across the rename because the temp file is in
-/// the same directory as the target. The target is never written
-/// partially: readers see either the old file or the new one. On
-/// any failure the temp file is removed (best effort) and an error
-/// returned.
+/// Best-effort `fsync` of `path`'s parent directory after a
+/// successful rename, so the rename itself is forced to stable
+/// storage where the platform/filesystem supports opening and
+/// syncing a directory (unix). Every failure — open or sync — is
+/// ignored: the save is already published at that point, and some
+/// filesystems refuse directory syncs outright. On non-unix
+/// targets this is a no-op (the file itself is still synced
+/// before the rename — see [`write_save`]).
+fn sync_save_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        let dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(dir_file) = std::fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Write `data` to `path` atomically and durably (rename publish
+/// plus `fsync`): parent directories are created, the pretty JSON
+/// is written to a temporary sibling file (`<name>.<pid>.tmp`,
+/// mirroring the editor settings save) and synced to storage
+/// (`File::sync_all`), then renamed over `path` — an atomic
+/// replace on POSIX, and atomic across the rename because the
+/// temp file is in the same directory as the target. After a
+/// successful rename the parent directory is synced best-effort
+/// where supported (unix; see `sync_save_parent_dir`). The target
+/// is never written partially: readers see either the old file
+/// or the new one. On any failure before the rename — including
+/// a temp-file write or sync failure — the temp file is removed
+/// (best effort), an error is returned, and the target is left
+/// untouched.
 ///
-/// Honest scope: this guarantees no torn/partial target file, but
-/// *not* crash durability — there is no `fsync` of the file or its
-/// directory, so a power loss after the rename may still lose the
-/// newest save (the previous save is likewise not retained).
+/// Durability is unconditional (no opt-in flag): saves are
+/// infrequent, so the per-save sync cost is accepted — there is
+/// no non-durable fast path. Honest scope: the guarantee is
+/// exactly rename-atomicity plus the `fsync` semantics above —
+/// the temp file's contents are synced before the rename and the
+/// directory entry after it, where the platform/filesystem
+/// supports it. No broader claim is made (e.g. about hardware
+/// that does not honour `fsync`, or filesystems where directory
+/// sync is unavailable) beyond those semantics. The previous
+/// save is likewise not retained.
 ///
 /// `data` is validated first (see `validate_runtime_save_data`):
 /// a wrong `format_version`, a non-finite float, or a negative
@@ -4009,8 +4068,8 @@ fn save_temp_sibling_path(path: &Path) -> PathBuf {
 /// # Errors
 ///
 /// Strings: the validation errors; `serialize save <path>: …`;
-/// `create save dir <dir>: …`; `write save <path>: …`;
-/// `rename save <temp> -> <path>: …`.
+/// `create save dir <dir>: …`; `write save <path>: …` (temp-file
+/// create/write/sync failures); `rename save <temp> -> <path>: …`.
 pub fn write_save(path: &Path, data: &RuntimeSaveData) -> Result<(), String> {
     validate_runtime_save_data(data)?;
     let payload = serde_json::json!({
@@ -4019,6 +4078,7 @@ pub fn write_save(path: &Path, data: &RuntimeSaveData) -> Result<(), String> {
         "orbit": {"yaw": data.orbit.yaw, "pitch": data.orbit.pitch},
         "clip_index": data.clip_index,
         "playhead_secs": data.playhead_secs,
+        "playing": data.playing,
     });
     let text = serde_json::to_string_pretty(&payload)
         .map_err(|error| format!("serialize save {}: {error}", path.display()))?;
@@ -4030,12 +4090,30 @@ pub fn write_save(path: &Path, data: &RuntimeSaveData) -> Result<(), String> {
             .map_err(|error| format!("create save dir {}: {error}", parent.display()))?;
     }
     let temp_path = save_temp_sibling_path(path);
-    if let Err(error) = std::fs::write(&temp_path, text) {
+    // Write + sync the temp file before publishing: a write or
+    // sync failure is an `Err` here, with the target untouched
+    // and the temp file removed (same failure posture as the
+    // rename below).
+    let temp_result: std::io::Result<()> = (|| {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temp_path)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = temp_result {
         let _ = std::fs::remove_file(&temp_path);
         return Err(format!("write save {}: {error}", temp_path.display()));
     }
     match std::fs::rename(&temp_path, path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            sync_save_parent_dir(path);
+            Ok(())
+        }
         Err(error) => {
             let _ = std::fs::remove_file(&temp_path);
             Err(format!(
@@ -4113,8 +4191,10 @@ fn save_f32_field(
 /// other I/O failures; `invalid save JSON in <path>: …` for
 /// unparseable content; `save must be a JSON object`;
 /// `unsupported save format_version <n> (expected 1)` naming the
-/// actual version; `save missing field <field>`; `save field
-/// <label> must be …` for mistyped/non-finite/negative values.
+/// actual version; `save missing field <field>` (every field
+/// except `playing`, which defaults to `false` when absent);
+/// `save field <label> must be …` for mistyped/non-finite/negative
+/// values (including a present non-boolean `playing`).
 pub fn read_save(path: &Path) -> Result<RuntimeSaveData, String> {
     let bytes = std::fs::read(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -4145,12 +4225,22 @@ pub fn read_save(path: &Path) -> Result<RuntimeSaveData, String> {
     let pitch = save_f32_field(orbit_object, "pitch", "orbit.pitch")?;
     let clip_index = save_usize_field(object, "clip_index")?;
     let playhead_secs = save_f32_field(object, "playhead_secs", "playhead_secs")?;
+    // `playing` is the one additive-v1 optional field: legacy v1
+    // files without the key load as paused, but a present
+    // wrong-typed value is still a strict error.
+    let playing = match object.get("playing") {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "save field playing must be a boolean".to_owned())?,
+        None => false,
+    };
     let data = RuntimeSaveData {
         format_version: RUNTIME_SAVE_FORMAT_VERSION,
         scene_source,
         orbit: RuntimeSaveOrbit { yaw, pitch },
         clip_index,
         playhead_secs,
+        playing,
     };
     validate_runtime_save_data(&data)?;
     Ok(data)
@@ -4188,9 +4278,10 @@ pub fn list_saves(dir: &Path) -> Vec<String> {
 }
 
 /// Snapshot live player state as a v1 [`RuntimeSaveData`]: `orbit`
-/// fields copied from `orbit`, `clip_index` / `playhead_secs` from
-/// `playback`, and `scene_source` from `scene_source` via lossy
-/// UTF-8 (a non-UTF-8 path would not round-trip byte-exact — scene
+/// fields copied from `orbit`, `clip_index` / `playhead_secs` /
+/// `playing` from `playback`, and `scene_source` from
+/// `scene_source` via lossy UTF-8 (a non-UTF-8 path would not
+/// round-trip byte-exact — scene
 /// sources in practice are UTF-8). Values are copied verbatim; a
 /// non-finite or negative value in the live state is rejected later
 /// by [`write_save`], not here.
@@ -4208,15 +4299,18 @@ pub fn save_data_from_state(
         },
         playback.clip_index,
         playback.time,
+        playback.playing,
     )
 }
 
 /// Restore `orbit` and `playback` from a v1 save payload: yaw is
 /// wrapped into `[-π, π)` and pitch clamped to
 /// `[-PITCH_LIMIT, PITCH_LIMIT]` — the same ranges [`apply_drag`]
-/// maintains — `clip_index` and `playhead_secs` are copied, and
-/// [`PlaybackState::playing`] is left untouched (the paused flag is
-/// not persisted in v1). The scene named by
+/// maintains — `clip_index`, `playhead_secs`, and `playing` are
+/// copied onto `playback` (so a saved pause stays paused and a
+/// saved playing state resumes; legacy v1 saves without the key
+/// arrive here as `playing == false` — see [`RuntimeSaveData`]).
+/// The scene named by
 /// [`RuntimeSaveData::scene_source`] is *not* loaded here; the
 /// caller decides whether/how to reload it.
 ///
@@ -4242,6 +4336,7 @@ pub fn apply_save_data(
     orbit.pitch = data.orbit.pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
     playback.clip_index = data.clip_index;
     playback.time = data.playhead_secs;
+    playback.playing = data.playing;
     Ok(())
 }
 

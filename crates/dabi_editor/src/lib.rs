@@ -149,16 +149,23 @@
 //!   an `unsupported scene file extension` error.
 //! - Worker-offloaded model import: Assets-tab `.glb` opens go
 //!   through [`open_model_path`], which (when a `dabi_import_worker`
-//!   binary sits next to the editor exe or on `PATH`) spawns a
-//!   per-import worker process with `"include_scene": true`, feeds
-//!   the job from a writer thread, reads the one-line response on a
-//!   reader thread into an `mpsc` channel, and applies it on the
-//!   main thread via [`poll_worker_import`] + [`try_replace_model`]
-//!   — the parse never blocks the draw loop. Any worker failure
-//!   (absent binary, spawn/job error, timeout) falls back to the
-//!   in-process [`load_scene_file`] path for that file. `.dabiscene`
-//!   opens stay in-process (they are canonical load-backs, not
-//!   imports).
+//!   binary sits next to the editor exe or on `PATH`) sends the job
+//!   (with `"include_scene": true`) to a **long-lived** worker
+//!   session reused across imports — one outstanding job at a time
+//!   (the NDJSON protocol is lockstep line-in/line-out with no job
+//!   id, so a superseding open queues behind the in-flight response
+//!   and is sent only when it arrives; see [`WorkerQueue`]) — and
+//!   reads each one-line response on a reader thread into an `mpsc`
+//!   channel, applying it on the main thread via
+//!   [`poll_worker_import`] + [`try_replace_model`] — the parse
+//!   never blocks the draw loop. Job lines are written from the
+//!   main thread (one small line into the pipe buffer; no writer
+//!   thread). The worker is respawned lazily on the next open after
+//!   a death/timeout killed the previous one. Any worker failure
+//!   (absent binary, spawn/job error, timeout, death) falls back to
+//!   the in-process [`load_scene_file`] path for that file.
+//!   `.dabiscene` opens stay in-process (they are canonical
+//!   load-backs, not imports).
 //! - [`load_project_manifest`] / [`resolve_start_scene`]: project
 //!   open used by the binary's `--project <dir>` startup — finds the
 //!   single `*.dabiproject` manifest in the project directory
@@ -473,7 +480,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -742,14 +749,31 @@ pub struct EditorState {
     /// ones that fall back in-process.
     pub import_generation: u64,
     /// The one in-flight worker-import session, if any (see
-    /// [`WorkerImportSession`]): a per-import `dabi_import_worker`
-    /// child plus its writer/reader threads, polled non-blockingly
-    /// by [`poll_worker_import`] from `draw_editor_ui`. `None`
-    /// between imports (and always in headless contexts that never
-    /// open a model through [`open_model_path`]). Dropping the
-    /// session (state drop, superseding attempt, timeout) kills and
-    /// reaps the child — see the session's `Drop` impl.
+    /// [`WorkerImportSession`]): the outstanding job (plus at most
+    /// one queued superseding open — the worker protocol is
+    /// lockstep, one job at a time) and the long-lived
+    /// `dabi_import_worker` process serving it, polled
+    /// non-blockingly by [`poll_worker_import`] from
+    /// `draw_editor_ui`. `Some` only while a job is outstanding;
+    /// when a job settles the process moves back to the parked
+    /// idle slot ([`Self::worker_process`]) for reuse by the next
+    /// open, so repeated Assets browsing spawns the worker once.
+    /// Death/timeout drops the session (killing/reaping the child)
+    /// instead of parking it; the next open then re-locates and
+    /// respawns lazily. Always `None` in headless contexts that
+    /// never open a model through [`open_model_path`].
     pub worker_import: Option<WorkerImportSession>,
+    /// The parked idle import-worker process ([`WorkerProcess`]):
+    /// the long-lived `dabi_import_worker --serve` child plus its
+    /// reader thread, held between imports after [`poll_worker_import`]
+    /// settles a job. `Some` exactly when no job is outstanding
+    /// ([`Self::worker_import`] is `None`) and a previously spawned
+    /// worker is still believed alive; the next worker-routed open
+    /// moves it into that job's session instead of spawning a new
+    /// process. Dropped (killed/reaped) with the state, or on
+    /// death/timeout/write-error teardown — see
+    /// [`WorkerProcess`] lifecycle docs.
+    pub worker_process: Option<WorkerProcess>,
     /// Dock layout (tabs/splits/windows), mutated by `egui_dock` while
     /// [`draw_editor_ui`] runs. Starts as [`initial_dock_state`]; a
     /// tab the user closes is removed here and cannot be reopened in
@@ -1317,6 +1341,7 @@ impl EditorState {
             model_generation: 0,
             import_generation: 0,
             worker_import: None,
+            worker_process: None,
             dock_state: initial_dock_state(),
             playback: PlaybackState::default(),
             input: InputState::new(default_editor_map()),
@@ -6909,89 +6934,413 @@ pub const WORKER_BINARY_NAME: &str = "dabi_import_worker";
 /// sibling next to the editor exe and the bare-name `PATH` lookup.
 pub const WORKER_BINARY_ENV_VAR: &str = "DABI_IMPORT_WORKER_BIN";
 
-/// How long a queued worker import may run before
-/// [`poll_worker_import`] kills the child and falls back to the
-/// in-process load for that file. Generous on purpose: the worker is
+/// How long one outstanding worker job may run before
+/// [`poll_worker_import`] kills the long-lived worker session and
+/// falls back to the in-process load for the latest wanted file
+/// (the queued superseding open when one exists, else the
+/// outstanding job's file). Generous on purpose: the worker is
 /// parsing on another core while the editor stays responsive, so
-/// the deadline only guards a wedged/crashed worker.
+/// the deadline only guards a wedged/crashed worker. The deadline
+/// starts when the job line is actually written to the worker
+/// (a queued superseding job gets a fresh deadline on send).
 pub const WORKER_IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Outcome of one [`open_model_path`] attempt: whether the import
-/// was queued to a worker process (parse completes off-thread; the
-/// scene lands later via [`poll_worker_import`]) or executed
-/// in-process right away (worker unavailable, or the file is not a
+/// was queued/sent to the long-lived worker session (parse
+/// completes off-thread; the scene lands later via
+/// [`poll_worker_import`]) or executed in-process right away
+/// (worker unavailable, spawn/write failure, or the file is not a
 /// `.glb` import at all).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerImportRoute {
-    /// Spawned a `dabi_import_worker --serve` child; see
-    /// [`EditorState::worker_import`].
+    /// Sent to the long-lived `dabi_import_worker --serve`
+    /// session, or queued behind its one outstanding job when the
+    /// worker is busy (lockstep protocol — see [`WorkerQueue`]);
+    /// see [`EditorState::worker_import`] /
+    /// [`EditorState::worker_process`].
     QueuedToWorker,
     /// Loaded in-process synchronously via [`load_scene_file`].
     FellBackInProcess,
 }
 
-/// One in-flight per-import worker session: the child process, the
-/// writer thread feeding its stdin, the reader thread forwarding
-/// its single response line over `receiver`, and the deadline after
-/// which [`poll_worker_import`] gives up.
+/// One long-lived `dabi_import_worker --serve` process serving
+/// sequential import jobs: the child, its stdin (written directly
+/// from the main/UI thread — one small job line fits the pipe
+/// buffer, so the old per-import writer thread is gone), and the
+/// reader thread forwarding every response line over `receiver`
+/// for the whole session lifetime (the worker answers exactly one
+/// line per job, in FIFO order).
 ///
-/// Lifecycle/kill guarantee: the session owns the `Child` handle on
-/// the main thread. The session's `shutdown` (called explicitly by the
-/// poll/apply paths and from `Drop`) kills and waits the child
-/// first — which unblocks both threads (writer gets `EPIPE`, reader
-/// sees EOF) — then joins them. Replacing or dropping the session
-/// (a superseding open attempt, editor-state drop, timeout) runs
-/// the same path, so no worker process or thread outlives its
-/// session. Fields are private: hosts observe routing only through
+/// Lifecycle: created lazily by the first worker-routed open that
+/// finds no parked process ([`EditorState::worker_process`]),
+/// parked idle by [`poll_worker_import`] when a job settles with
+/// nothing queued, and moved into the in-flight
+/// [`WorkerImportSession`] while a job is outstanding. It is
+/// **not** re-located/re-spawned per import any more (the v1
+/// per-import spawn this replaces cost a process creation per
+/// Assets open); a fresh binary location + spawn happens only
+/// when no live process is parked (first use, or after a
+/// death/timeout/write-error teardown dropped the previous one),
+/// so env/sibling changes are picked up on respawn. `shutdown`
+/// (explicit, and from `Drop`) drops stdin (EOF ends an idle
+/// worker's read loop), kills and reaps the child, then joins the
+/// reader thread (unblocked by stdout EOF). Idempotent: every
+/// handle is `take()`n, so a second call is a no-op. Fields are
+/// private: hosts observe routing only through
 /// [`WorkerImportRoute`] and the applied scene.
-pub struct WorkerImportSession {
-    /// [`EditorState::import_generation`] value at queue time; a
-    /// response is applied only while it still matches
-    /// ([`should_apply_response`]).
-    id: u64,
-    /// File being imported; also the `source_path` the applied
-    /// [`LoadedScene`] carries (via `loaded_from_canonical`).
-    path: PathBuf,
-    /// Response lines from the reader thread (exactly one per job).
-    receiver: mpsc::Receiver<String>,
+pub struct WorkerProcess {
     /// Worker child (`None` once shut down).
     child: Option<Child>,
-    /// Writer thread: sends the one job line, then drops stdin
-    /// (EOF ends the worker's read loop after it answers).
-    writer: Option<thread::JoinHandle<()>>,
-    /// Reader thread: forwards the first response line, then exits.
+    /// Job-line writer end (`None` once shut down). Held across
+    /// jobs for the session lifetime (unlike the per-import writer
+    /// thread, stdin is no longer dropped after one job — EOF
+    /// would end the long-lived serve loop).
+    stdin: Option<ChildStdin>,
+    /// Response lines from the reader thread (one per job, FIFO).
+    receiver: mpsc::Receiver<String>,
+    /// Reader thread: loops `read_line` → channel until EOF/error
+    /// or the channel closes.
     reader: Option<thread::JoinHandle<()>>,
-    /// [`WORKER_IMPORT_TIMEOUT`] after queueing.
-    deadline: Instant,
 }
 
-impl WorkerImportSession {
-    /// Kill (if still present), reap, and join both threads.
-    /// Idempotent; safe to call from `Drop`.
-    fn shutdown(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            // Kill first so blocked pipe I/O in the threads ends.
+impl WorkerProcess {
+    /// Spawn `binary --serve` with piped stdin/stdout (stderr to
+    /// null, so worker diagnostics can never fill an unread pipe
+    /// and wedge it) and start its reader thread. Errors are
+    /// strings for the fallback chain in [`open_model_path`].
+    fn spawn(binary: &Path) -> Result<Self, String> {
+        let mut child = Command::new(binary)
+            .arg("--serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("spawn {}: {error}", binary.display()))?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
-        }
-        if let Some(handle) = self.writer.take() {
-            let _ = handle.join();
+            return Err(format!(
+                "worker {} did not expose stdin/stdout pipes",
+                binary.display()
+            ));
+        };
+        let (sender, receiver) = mpsc::channel::<String>();
+        let reader = thread::Builder::new()
+            .name("dabi-import-worker-reader".to_owned())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if sender.send(line).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                // EOF/error/channel-close: drop the sender; a poll
+                // of an outstanding job then sees `Disconnected`
+                // and falls back in-process.
+            })
+            .map_err(|error| {
+                let _ = child.kill();
+                let _ = child.wait();
+                format!("spawn reader thread: {error}")
+            })?;
+        Ok(Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            receiver,
+            reader: Some(reader),
+        })
+    }
+
+    /// Write one job line (plus newline) to the worker's stdin on
+    /// the calling (main/UI) thread and flush. The line is a short
+    /// JSON object (a path), far below the pipe buffer, so this
+    /// does not block in practice. A write/flush error (typically
+    /// `EPIPE` from a dead worker) is returned for the caller's
+    /// fallback chain — the caller tears the process down (kills
+    /// it) rather than parking it.
+    fn send_job(&mut self, path: &Path) -> Result<(), String> {
+        let job_line = build_worker_job_line(path, None, true);
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "worker stdin unavailable".to_owned())?;
+        stdin
+            .write_all(job_line.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())
+            .map_err(|error| format!("write job to worker: {error}"))
+    }
+
+    /// Whether the reader channel is disconnected (reader thread
+    /// exited: worker stdout EOF/error). Probed only on a parked
+    /// idle process at open time, where the lockstep invariant
+    /// guarantees no response line can be outstanding, so the
+    /// probe consumes nothing (`Empty`/`Disconnected` only). A
+    /// `true` result means the parked worker died while idle and
+    /// must be discarded + respawned instead of reused.
+    fn is_disconnected(&self) -> bool {
+        matches!(
+            self.receiver.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        )
+    }
+
+    /// Drop stdin (EOF), kill (if still present), reap, and join
+    /// the reader thread. Idempotent; safe to call from `Drop`.
+    fn shutdown(&mut self) {
+        // Dropping stdin first lets an idle worker exit its read
+        // loop cleanly; killing covers a worker mid-job.
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
         if let Some(handle) = self.reader.take() {
             let _ = handle.join();
         }
     }
+}
 
-    /// Generation id this session was queued under.
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Pure lockstep queue for the worker protocol: at most **one
+/// outstanding job** plus at most **one queued superseding open**.
+///
+/// The NDJSON protocol is line-in/line-out with no job id, so
+/// responses pair with jobs strictly FIFO and job N+1 must not be
+/// written until response N has arrived (writing ahead would
+/// desync the pairing). A new open while a job is outstanding
+/// therefore does not touch the worker: it replaces the queued
+/// slot (latest wanted file wins; any earlier queued open is
+/// dropped sight-unseen — its generation is already stale). When
+/// the outstanding response arrives, [`Self::response_arrived`]
+/// promotes the queued job (fresh [`WORKER_IMPORT_TIMEOUT`]
+/// deadline at promotion/send time) for the caller to write next.
+///
+/// No I/O lives here (no process/channel access) so the whole
+/// state machine is headless-unit-testable; [`poll_worker_import`]
+/// drives it against the real [`WorkerProcess`]. Invariants: a
+/// queued job exists only while a job is pending; pending is set
+/// by [`Self::enqueue`] (idle → ready-to-send) or by promotion in
+/// [`Self::response_arrived`].
+#[derive(Debug, Clone)]
+pub struct WorkerQueue {
+    outstanding: Option<PendingJob>,
+    queued: Option<QueuedJob>,
+}
+
+/// The one job written to (or about to be written to) the worker
+/// and not yet answered, with the [`WORKER_IMPORT_TIMEOUT`]
+/// deadline starting at enqueue/promotion (the caller writes the
+/// line immediately after, so enqueue/send differ by microseconds;
+/// a queued job's deadline starts at promotion, i.e. at send).
+#[derive(Debug, Clone)]
+struct PendingJob {
+    /// [`EditorState::import_generation`] value at open time.
+    generation: u64,
+    /// File being imported (the applied scene's `source_path`).
+    path: PathBuf,
+    /// Deadline after which [`poll_worker_import`] gives up.
+    deadline: Instant,
+}
+
+/// A superseding open waiting for the outstanding job's response.
+#[derive(Debug, Clone)]
+struct QueuedJob {
+    /// [`EditorState::import_generation`] value at open time.
+    generation: u64,
+    /// File the user most recently asked for.
+    path: PathBuf,
+}
+
+/// Outcome of [`WorkerQueue::enqueue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerQueueEnqueue {
+    /// Queue was idle: the job is now the outstanding one and the
+    /// caller must write its line to the worker immediately.
+    ReadyToSend,
+    /// A job is already outstanding (lockstep): the open is
+    /// recorded as the queued superseding job (replacing any
+    /// earlier queued open) and must not be written yet.
+    Queued,
+}
+
+impl WorkerQueue {
+    /// Empty queue (no outstanding job, nothing queued).
     #[must_use]
-    pub fn id(&self) -> u64 {
-        self.id
+    pub fn new() -> Self {
+        Self {
+            outstanding: None,
+            queued: None,
+        }
     }
 
-    /// File this session is importing.
+    /// Record an open attempt for `path` under `generation`
+    /// ([`EditorState::import_generation`]).
+    ///
+    /// Idle → the job becomes outstanding (deadline
+    /// `now + `[`WORKER_IMPORT_TIMEOUT`]) and
+    /// [`WorkerQueueEnqueue::ReadyToSend`] tells the caller to
+    /// write it now. Busy → the job becomes the queued superseding
+    /// open (replacing any earlier queued open, which is dropped)
+    /// and [`WorkerQueueEnqueue::Queued`] tells the caller to
+    /// write nothing yet.
+    pub fn enqueue(&mut self, generation: u64, path: &Path) -> WorkerQueueEnqueue {
+        if self.outstanding.is_none() {
+            self.queued = None;
+            self.outstanding = Some(PendingJob {
+                generation,
+                path: path.to_path_buf(),
+                deadline: Instant::now() + WORKER_IMPORT_TIMEOUT,
+            });
+            WorkerQueueEnqueue::ReadyToSend
+        } else {
+            self.queued = Some(QueuedJob {
+                generation,
+                path: path.to_path_buf(),
+            });
+            WorkerQueueEnqueue::Queued
+        }
+    }
+
+    /// Record that the outstanding job's response arrived: pop it
+    /// and promote the queued superseding job (if any) to
+    /// outstanding with a fresh deadline, returning it (generation,
+    /// path) for the caller to write next. `None` = queue idle
+    /// after this response (caller parks the process). FIFO
+    /// pairing is the caller's contract: call this exactly once
+    /// per received response line, in arrival order.
+    pub fn response_arrived(&mut self) -> Option<(u64, PathBuf)> {
+        let next = self.queued.take();
+        self.outstanding = next.as_ref().map(|queued| PendingJob {
+            generation: queued.generation,
+            path: queued.path.clone(),
+            deadline: Instant::now() + WORKER_IMPORT_TIMEOUT,
+        });
+        next.map(|queued| (queued.generation, queued.path))
+    }
+
+    /// The `(generation, path)` to fall back in-process for after
+    /// a teardown (death/timeout): the queued superseding open
+    /// when one exists (it is what the user most recently asked
+    /// for; the outstanding job is already stale or being given
+    /// up on), else the outstanding job. Clears the queue. `None`
+    /// when idle.
+    pub fn fallback_target(&mut self) -> Option<(u64, PathBuf)> {
+        let queued = self.queued.take();
+        let outstanding = self.outstanding.take();
+        queued
+            .map(|job| (job.generation, job.path))
+            .or_else(|| outstanding.map(|job| (job.generation, job.path)))
+    }
+
+    /// Generation of the outstanding job, if any.
+    #[must_use]
+    pub fn pending_generation(&self) -> Option<u64> {
+        self.outstanding.as_ref().map(|job| job.generation)
+    }
+
+    /// Path of the outstanding job, if any.
+    #[must_use]
+    pub fn pending_path(&self) -> Option<&Path> {
+        self.outstanding.as_ref().map(|job| job.path.as_path())
+    }
+
+    /// Generation of the queued superseding job, if any.
+    #[must_use]
+    pub fn queued_generation(&self) -> Option<u64> {
+        self.queued.as_ref().map(|job| job.generation)
+    }
+
+    /// Whether a job is outstanding (worker busy / lockstep held).
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.outstanding.is_some()
+    }
+
+    /// Whether the outstanding job's deadline has passed at `now`
+    /// (`false` when idle). Pure: the caller supplies the clock so
+    /// tests can probe past/future instants deterministically.
+    #[must_use]
+    pub fn pending_expired(&self, now: Instant) -> bool {
+        self.outstanding
+            .as_ref()
+            .is_some_and(|job| now >= job.deadline)
+    }
+}
+
+impl Default for WorkerQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One in-flight worker-import session: the [`WorkerQueue`] of
+/// outstanding/queued jobs plus the long-lived [`WorkerProcess`]
+/// serving them (moved in from the parked idle slot
+/// [`EditorState::worker_process`] at open, moved back there when
+/// the queue drains). Exists only while a job is outstanding —
+/// [`EditorState::worker_import`] is `None` between jobs.
+///
+/// Lifecycle/kill guarantee: dropping the session (editor-state
+/// drop, death/timeout/write-error teardown in
+/// [`poll_worker_import`]/[`open_model_path`]) runs the process
+/// `shutdown`/`Drop` path (stdin EOF, kill, reap, reader join), so
+/// no worker process or thread outlives its session. A
+/// superseding open does **not** drop the session (the worker is
+/// mid-job): the in-flight response is discarded as stale on
+/// arrival by [`poll_worker_import`] (via
+/// [`should_apply_response`]) and the queued job is sent next.
+/// Fields are private: hosts observe
+/// routing only through [`WorkerImportRoute`] and applied scenes.
+pub struct WorkerImportSession {
+    /// Outstanding job + queued superseding open (see [`WorkerQueue`]).
+    queue: WorkerQueue,
+    /// Long-lived worker serving the queue (`None` only after an
+    /// explicit park/teardown took it, moments before this session
+    /// itself is dropped).
+    process: Option<WorkerProcess>,
+}
+
+impl WorkerImportSession {
+    /// Kill (if still present), reap, and join the reader thread
+    /// via the owned process. Idempotent; safe to call from `Drop`.
+    fn shutdown(&mut self) {
+        if let Some(process) = self.process.as_mut() {
+            process.shutdown();
+        }
+    }
+
+    /// Generation id of the outstanding job (0 when none — the
+    /// session only exists while a job is outstanding, so this is
+    /// defensive). A superseding queued open has a higher id; see
+    /// [`WorkerQueue::queued_generation`] via the session only
+    /// indirectly (hosts observe routing outcomes, not the queue).
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.queue.pending_generation().unwrap_or(0)
+    }
+
+    /// File of the outstanding job (empty path when none).
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        self.queue.pending_path().unwrap_or_else(|| Path::new(""))
+    }
+
+    /// Whether a job is currently outstanding to the worker.
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        self.queue.is_busy()
     }
 }
 
@@ -7173,81 +7522,34 @@ fn fallback_in_process(
     }
 }
 
-/// Spawn one `dabi_import_worker --serve` child for `path`, queue
-/// the job on a writer thread, and forward its single response
-/// line from a reader thread. Per-import spawn (v1): crash
-/// isolation and no lifecycle bookkeeping beyond the returned
-/// [`WorkerImportSession`], at a few-ms process-start cost; the
-/// *parse* — the expensive part — runs in the worker while the
-/// editor thread only ever polls the channel. Errors are strings
-/// for the fallback chain in [`open_model_path`].
-fn spawn_worker_session(
-    binary: &Path,
-    path: &Path,
-    id: u64,
-) -> Result<WorkerImportSession, String> {
-    let mut child = Command::new(binary)
-        .arg("--serve")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        // Never let worker stderr fill an unread pipe and wedge it.
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("spawn {}: {error}", binary.display()))?;
-    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!(
-            "worker {} did not expose stdin/stdout pipes",
-            binary.display()
-        ));
-    };
-    let job_line = build_worker_job_line(path, None, true);
-    let writer = thread::Builder::new()
-        .name("dabi-import-worker-writer".to_owned())
-        .spawn(move || {
-            let mut stdin = stdin;
-            let _ = stdin.write_all(job_line.as_bytes());
-            let _ = stdin.write_all(b"\n");
-            let _ = stdin.flush();
-            // stdin drops here: EOF ends the worker after it replies.
-        })
-        .map_err(|error| {
-            let _ = child.kill();
-            let _ = child.wait();
-            format!("spawn writer thread: {error}")
-        })?;
-    let (sender, receiver) = mpsc::channel::<String>();
-    let reader = thread::Builder::new()
-        .name("dabi-import-worker-reader".to_owned())
-        .spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            if matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
-                let _ = sender.send(line);
-            }
-            // EOF/error/no line: drop the sender; the poll side sees
-            // `Disconnected` and falls back in-process.
-        })
-        .map_err(|error| format!("spawn reader thread: {error}"));
-    let reader = match reader {
-        Ok(handle) => handle,
-        Err(message) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = writer.join();
-            return Err(message);
-        }
-    };
-    Ok(WorkerImportSession {
-        id,
-        path: path.to_path_buf(),
-        receiver,
-        child: Some(child),
-        writer: Some(writer),
-        reader: Some(reader),
-        deadline: Instant::now() + WORKER_IMPORT_TIMEOUT,
-    })
+/// Take the parked idle worker process out of
+/// [`EditorState::worker_process`] for reuse by a new job, or —
+/// when none is parked (first use, or a previous
+/// death/timeout/write-error teardown dropped it) — locate and
+/// spawn a fresh `dabi_import_worker --serve` process. A parked
+/// process found disconnected (the worker died while idle) is
+/// dropped (reaped by its `Drop`) and replaced the same way.
+///
+/// The binary is re-located on every spawn (env override →
+/// sibling → bare `PATH` name, see [`locate_worker_binary`]), so
+/// a respawn picks up env/sibling changes; a parked process is
+/// reused as-is without re-locating. Errors are strings for the
+/// fallback chain in [`open_model_path`]; the *parse* — the
+/// expensive part — runs in the worker while the editor thread
+/// only ever polls the channel.
+fn take_or_spawn_worker_process(state: &mut EditorState) -> Result<WorkerProcess, String> {
+    // A parked process found disconnected died while idle: the
+    // `filter` drops it (kill/reap/join via its `Drop`) and a
+    // fresh process is spawned below.
+    if let Some(parked) = state
+        .worker_process
+        .take()
+        .filter(|parked| !parked.is_disconnected())
+    {
+        return Ok(parked);
+    }
+    let binary = locate_worker_binary().unwrap_or_else(|| PathBuf::from(WORKER_BINARY_NAME));
+    WorkerProcess::spawn(&binary)
 }
 
 /// Open the model at `path` for the Assets tab: the worker-first
@@ -7256,52 +7558,200 @@ fn spawn_worker_session(
 ///
 /// Every attempt bumps [`EditorState::import_generation`] first, so
 /// any earlier in-flight worker response becomes stale on the spot
-/// ([`should_apply_response`]). For `.glb` files the worker is
-/// tried: the binary is located by [`locate_worker_binary`] (the
-/// `DABI_IMPORT_WORKER_BIN` env override first, then a sibling next
-/// to the editor exe — see [`locate_worker_binary_from`]) or,
-/// failing that, by bare name via `PATH`. A bogus override is not a
-/// mandate: its spawn failure falls back in-process like any other
-/// worker failure. On success the import is queued ([`WorkerImportRoute::QueuedToWorker`])
-/// and lands later through [`poll_worker_import`]; on any failure —
-/// binary absent, spawn error, thread-spawn error — the file loads
-/// in-process now ([`WorkerImportRoute::FellBackInProcess`], see
-/// `fallback_in_process` for the error-chaining rule). Non-`.glb`
-/// opens (`.dabiscene` load-backs) never try the worker and behave
-/// exactly as before.
+/// ([`should_apply_response`]; a non-`.glb` open still loads
+/// in-process synchronously over it, exactly as before). For
+/// `.glb` files the long-lived worker session is tried:
+///
+/// - **Worker idle** (no outstanding job): reuse the parked
+///   process ([`EditorState::worker_process`]) or spawn one
+///   (binary located by [`locate_worker_binary`] — the
+///   `DABI_IMPORT_WORKER_BIN` env override first, then a sibling
+///   next to the editor exe, else the bare name via `PATH`; a
+///   bogus override is not a mandate, its spawn failure falls back
+///   in-process like any other worker failure), record the job in
+///   a fresh [`WorkerQueue`], and write its line now.
+/// - **Worker busy** (one job outstanding): the protocol is
+///   lockstep (see [`WorkerQueue`]), so nothing is written and
+///   the (possibly just-spawned) worker is not killed — the open
+///   is recorded as the queued superseding job, replacing any
+///   earlier queued open. [`poll_worker_import`] sends it when
+///   the in-flight response arrives (that response is then stale
+///   and discarded). The route is still
+///   [`WorkerImportRoute::QueuedToWorker`] (queued-or-sent).
+///
+/// On any failure — binary absent, spawn error, reader-thread
+/// error, stdin write error — the process (if any) is torn down
+/// and the file loads in-process now
+/// ([`WorkerImportRoute::FellBackInProcess`], see
+/// `fallback_in_process` for the error-chaining rule); the next
+/// `.glb` open re-locates and respawns lazily. Non-`.glb` opens
+/// (`.dabiscene` load-backs) never try the worker and behave
+/// exactly as before (a parked/in-flight worker is untouched).
 pub fn open_model_path(
     state: &mut EditorState,
     doc: &mut SceneDocument,
     path: &Path,
 ) -> WorkerImportRoute {
     state.import_generation = state.import_generation.wrapping_add(1);
+    let generation = state.import_generation;
     let is_glb = path
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"));
-    let worker_error: Option<String> = if is_glb {
-        let binary = locate_worker_binary().unwrap_or_else(|| PathBuf::from(WORKER_BINARY_NAME));
-        match spawn_worker_session(&binary, path, state.import_generation) {
-            Ok(session) => {
-                // Replacing the slot drops (kills/reaps) any
-                // superseded session.
-                state.worker_import = Some(session);
-                return WorkerImportRoute::QueuedToWorker;
+    if !is_glb {
+        fallback_in_process(state, doc, path, None);
+        return WorkerImportRoute::FellBackInProcess;
+    }
+    // Worker busy: lockstep — queue the superseding open behind
+    // the outstanding job without touching the worker process.
+    if state.worker_import.is_some() {
+        let mut queued = false;
+        let mut write_error: Option<String> = None;
+        if let Some(session) = state.worker_import.as_mut() {
+            match session.queue.enqueue(generation, path) {
+                WorkerQueueEnqueue::Queued => queued = true,
+                // Defensive: a session exists only while busy, so
+                // enqueue reports Queued above; ReadyToSend here
+                // would mean the invariant broke — send now rather
+                // than strand the job.
+                WorkerQueueEnqueue::ReadyToSend => match session
+                    .process
+                    .as_mut()
+                    .map(|process| process.send_job(path))
+                {
+                    Some(Ok(())) => queued = true,
+                    Some(Err(error)) => write_error = Some(error),
+                    None => write_error = Some("worker process unavailable".to_owned()),
+                },
             }
-            Err(error) => Some(error),
         }
-    } else {
-        None
+        if queued {
+            return WorkerImportRoute::QueuedToWorker;
+        }
+        // Write failed: tear the session down (dropping it kills
+        // and reaps the worker) and fall back for this file.
+        state.worker_import = None;
+        fallback_in_process(state, doc, path, write_error);
+        return WorkerImportRoute::FellBackInProcess;
+    }
+    // Worker idle: reuse the parked process or spawn a fresh one,
+    // then write this job's line from the main thread.
+    let mut process = match take_or_spawn_worker_process(state) {
+        Ok(process) => process,
+        Err(error) => {
+            fallback_in_process(state, doc, path, Some(error));
+            return WorkerImportRoute::FellBackInProcess;
+        }
     };
-    fallback_in_process(state, doc, path, worker_error);
-    WorkerImportRoute::FellBackInProcess
+    let mut queue = WorkerQueue::new();
+    // Fresh queue is idle, so this records the outstanding job
+    // (ReadyToSend) for the write below.
+    let _ready = queue.enqueue(generation, path);
+    match process.send_job(path) {
+        Ok(()) => {
+            state.worker_import = Some(WorkerImportSession {
+                queue,
+                process: Some(process),
+            });
+            WorkerImportRoute::QueuedToWorker
+        }
+        Err(error) => {
+            // `process` drops here (killed/reaped by its `Drop`);
+            // nothing is parked, so the next open respawns lazily.
+            drop(process);
+            fallback_in_process(state, doc, path, Some(error));
+            WorkerImportRoute::FellBackInProcess
+        }
+    }
+}
+
+/// Settle the session after one response line was consumed (the
+/// answered job is already popped from its [`WorkerQueue`]):
+/// park the process for reuse when nothing is queued, send the
+/// queued superseding job when one exists and is still the latest
+/// attempt, or tear the session down + fall back in-process when
+/// writing that next job fails. A queued job made stale by a
+/// synchronous (non-worker) open meanwhile is dropped unsent —
+/// its intent was already superseded — and the process parks.
+/// Always returns `true` (a job finished this call).
+fn advance_after_response(
+    state: &mut EditorState,
+    doc: &mut SceneDocument,
+    mut session: WorkerImportSession,
+    next: Option<(u64, PathBuf)>,
+) -> bool {
+    let Some((next_generation, next_path)) = next else {
+        // Queue drained: park the long-lived process for the next
+        // open (session drops empty; nothing is killed).
+        state.worker_process = session.process.take();
+        return true;
+    };
+    if !should_apply_response(next_generation, state.import_generation) {
+        // Superseded by a synchronous open after it queued: never
+        // send it (its response could only be discarded anyway).
+        state.worker_process = session.process.take();
+        return true;
+    }
+    match session
+        .process
+        .as_mut()
+        .map(|process| process.send_job(&next_path))
+    {
+        Some(Ok(())) => {
+            state.worker_import = Some(session);
+        }
+        Some(Err(error)) => {
+            // Dead worker on write: tear down (dropping the
+            // session kills/reaps it; nothing parks) and fall
+            // back for the latest wanted file.
+            drop(session);
+            fallback_in_process(state, doc, &next_path, Some(error));
+        }
+        None => {
+            drop(session);
+            fallback_in_process(
+                state,
+                doc,
+                &next_path,
+                Some("worker process unavailable".to_owned()),
+            );
+        }
+    }
+    true
+}
+
+/// Tear the session down after a death/timeout and fall back
+/// in-process for the queue's latest wanted file (queued superseding
+/// open when present, else the outstanding job — see
+/// [`WorkerQueue::fallback_target`]), unless that file is already
+/// stale against [`EditorState::import_generation`] (a synchronous
+/// open superseded it meanwhile — then discard silently, the
+/// synchronous load is the user's latest intent). Dropping the
+/// session kills/reaps the worker; nothing is parked, so the next
+/// `.glb` open re-locates and respawns lazily. Always `true` (the
+/// session finished this call).
+fn teardown_and_fallback(
+    state: &mut EditorState,
+    doc: &mut SceneDocument,
+    mut session: WorkerImportSession,
+    worker_error: String,
+) -> bool {
+    let target = session.queue.fallback_target();
+    drop(session);
+    if let Some((_, path)) =
+        target.filter(|(generation, _)| should_apply_response(*generation, state.import_generation))
+    {
+        fallback_in_process(state, doc, &path, Some(worker_error));
+    }
+    true
 }
 
 /// Poll the in-flight worker import (called once per frame from
 /// `draw_editor_ui`, on the main/UI thread): non-blocking
-/// `try_recv` on the reader thread's channel. Returns `true` when
-/// a session finished this call (applied, discarded as stale, or
-/// timed out into the in-process fallback).
+/// `try_recv` on the long-lived reader thread's channel. Returns
+/// `true` when a job finished this call (applied, discarded as
+/// stale — with the queued superseding job sent next when one is
+/// waiting — or settled into the in-process fallback).
 ///
 /// Outcomes, in order:
 ///
@@ -7312,66 +7762,70 @@ pub fn open_model_path(
 /// - response ready but stale (a newer open attempt superseded it):
 ///   silently discarded — no scene change, no error (the newer
 ///   attempt is what the user asked for);
+/// - after any consumed response: the queued superseding job, if
+///   any and still latest, is written next (see
+///   `advance_after_response`); otherwise the process parks idle
+///   in [`EditorState::worker_process`] for reuse;
 /// - response ready but unparsable / worker `ok: false`: falls back
 ///   to the in-process load for the same file
-///   (`fallback_in_process`);
+///   (`fallback_in_process`) — by the generation rule this implies
+///   nothing is queued behind it;
 /// - no response yet and the [`WORKER_IMPORT_TIMEOUT`] deadline has
-///   passed: kill the child, fall back in-process;
-/// - reader channel disconnected (worker died silently): fall
-///   back in-process.
+///   passed: kill the worker session, fall back in-process for
+///   the latest wanted file;
+/// - reader channel disconnected (worker died silently): same
+///   teardown + fallback. The next `.glb` open respawns lazily.
 pub fn poll_worker_import(state: &mut EditorState, doc: &mut SceneDocument) -> bool {
     let Some(mut session) = state.worker_import.take() else {
         return false;
     };
-    match session.receiver.try_recv() {
+    let Some(process) = session.process.as_ref() else {
+        // Defensive: a session always owns its process while a job
+        // is outstanding. Settle instead of stranding it.
+        let next = session.queue.response_arrived();
+        return advance_after_response(state, doc, session, next);
+    };
+    match process.receiver.try_recv() {
         Ok(line) => {
-            let path = session.path.clone();
-            let id = session.id;
-            session.shutdown();
-            if !should_apply_response(id, state.import_generation) {
-                // Stale: the user opened another file after this job
-                // was queued. Discard silently (documented above).
-                return true;
-            }
-            match parse_worker_response(&line) {
-                Ok(scene) => {
-                    let result = loaded_from_canonical(scene, path);
-                    try_replace_model(state, doc, result);
+            let answered_generation = session.queue.pending_generation().unwrap_or(0);
+            let answered_path = session
+                .queue
+                .pending_path()
+                .map_or_default(Path::to_path_buf);
+            let next = session.queue.response_arrived();
+            if should_apply_response(answered_generation, state.import_generation) {
+                match parse_worker_response(&line) {
+                    Ok(scene) => {
+                        let result = loaded_from_canonical(scene, answered_path);
+                        try_replace_model(state, doc, result);
+                    }
+                    Err(error) => fallback_in_process(state, doc, &answered_path, Some(error)),
                 }
-                Err(error) => fallback_in_process(state, doc, &path, Some(error)),
             }
-            true
+            // Stale answered job (or applied/fell-back above):
+            // send the queued superseding job if one is waiting
+            // and still latest, else park the process for reuse.
+            advance_after_response(state, doc, session, next)
         }
         Err(mpsc::TryRecvError::Empty) => {
-            if Instant::now() >= session.deadline {
-                let path = session.path.clone();
-                session.shutdown();
-                fallback_in_process(
+            if session.queue.pending_expired(Instant::now()) {
+                teardown_and_fallback(
                     state,
                     doc,
-                    &path,
-                    Some(format!(
-                        "timeout after {}s",
-                        WORKER_IMPORT_TIMEOUT.as_secs()
-                    )),
-                );
-                true
+                    session,
+                    format!("timeout after {}s", WORKER_IMPORT_TIMEOUT.as_secs()),
+                )
             } else {
                 state.worker_import = Some(session);
                 false
             }
         }
-        Err(mpsc::TryRecvError::Disconnected) => {
-            let path = session.path.clone();
-            session.shutdown();
-            fallback_in_process(
-                state,
-                doc,
-                &path,
-                Some("worker exited without a response".to_owned()),
-            );
-            true
-        }
+        Err(mpsc::TryRecvError::Disconnected) => teardown_and_fallback(
+            state,
+            doc,
+            session,
+            "worker exited without a response".to_owned(),
+        ),
     }
 }
 

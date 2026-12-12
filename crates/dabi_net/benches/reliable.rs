@@ -13,6 +13,9 @@
 //! * `chunked25_lossy10` — chunked pacing behind a minimal seeded-loss
 //!   transport decorator (10% of all packets dropped, data and ack-only
 //!   alike); retransmission via the RTO timer recovers every message.
+//! * `tick_20000_unacked_1000_empty_ticks` — a large unacked backlog with
+//!   1,000 `tick` calls at which nothing is due: isolates the cost of the
+//!   RTO due-scan when `tick` is called frequently with no retransmits.
 //!
 //! Setup (`iter_batched`, untimed) builds a fresh channel pair; the
 //! timed routine pumps to completion and asserts every message was
@@ -33,6 +36,9 @@ const MAX_POLLS: u64 = 200_000;
 const PATTERN_LEN: u32 = 20;
 const SENDER_PORT: u16 = 22_100;
 const RECEIVER_PORT: u16 = 22_101;
+const TICK_STORM_BACKLOG: usize = 20_000;
+const TICK_STORM_TICKS: u64 = 1_000;
+const TICK_STORM_NOW_MS: u64 = 1_000;
 /// Loss rate for the lossy variant, in basis points (10%).
 const LOSS_BP: u64 = 1000;
 
@@ -248,6 +254,37 @@ fn bench_reliable_channel(criterion: &mut Criterion) {
                 assert_eq!(delivered, MSG_COUNT, "bench: delivered count");
                 assert_eq!(sender.pending_unacked(), 0, "bench: sender fully acked");
                 std::hint::black_box(delivered)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+
+    // Tick storm: 20,000 unacked payloads (all last sent at
+    // `TICK_STORM_NOW_MS`, so nothing is due) and 1,000 empty ticks.
+    // A linear due-scan costs O(backlog) per tick; a time-keyed due
+    // index costs ~O(log n) per tick when nothing is due.
+    group.bench_function("tick_20000_unacked_1000_empty_ticks", |bencher| {
+        bencher.iter_batched(
+            || {
+                let mut sender = ReliableChannel::new(FakeTransport::new(addr(SENDER_PORT)));
+                let dest = addr(RECEIVER_PORT);
+                for _ in 0..TICK_STORM_BACKLOG {
+                    sender
+                        .send_reliable(dest, b"tick-storm", TICK_STORM_NOW_MS)
+                        .expect("bench tick-storm send");
+                }
+                assert_eq!(sender.pending_unacked(), TICK_STORM_BACKLOG);
+                sender
+            },
+            |mut sender| {
+                for _ in 0..TICK_STORM_TICKS {
+                    sender
+                        .tick(TICK_STORM_NOW_MS)
+                        .expect("bench tick-storm tick");
+                }
+                assert_eq!(sender.stats().retransmits, 0, "bench: nothing due");
+                assert_eq!(sender.pending_unacked(), TICK_STORM_BACKLOG);
+                std::hint::black_box(sender.pending_unacked())
             },
             BatchSize::PerIteration,
         );

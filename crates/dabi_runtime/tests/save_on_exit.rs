@@ -25,6 +25,7 @@ fn sample_data() -> RuntimeSaveData {
         },
         3,
         12.5,
+        true,
     )
 }
 

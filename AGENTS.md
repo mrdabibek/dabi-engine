@@ -19,6 +19,10 @@ Master specification: `/home/xz/Downloads/Dabi_Engine_MASTER_PROMPT_V2.md` (sour
 A crate may depend only on earlier tiers. See `ARCHITECTURE.md` and `docs/adr/0001-tech-stack.md`.
 Tier 0: `dabi_core`, `dabi_math` (no internal deps).
 Tier 1: `dabi_ecs`, `dabi_jobs`, `dabi_reflect`, `dabi_platform`, `dabi_vfs`, `dabi_input`.
+Ordered subtiers sanctioned by ADR count as earlier ordering (same-subtier
+edges remain forbidden): Tier 2 `2a` = `dabi_asset_types`, `dabi_render_graph`,
+`dabi_commands`; `2b` = `dabi_scene_types`, `dabi_ai_protocol` (ADR-0018).
+Tier 3 `3b` = `dabi_ui` may depend on `3a` (ADR-0012).
 Later tiers are created only when a vertical slice justifies them — no empty crates.
 
 ## Commands (workspace root)

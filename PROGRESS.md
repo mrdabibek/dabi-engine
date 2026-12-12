@@ -730,3 +730,44 @@ still needs user-desktop confirmation.
 - Next: tick RTO index (optional), AGENTS.md subtier line (lead),
   windowed sign-off (user desktop), physical ARM run (user hw),
   ADR-0016/0017 acceptance decision (user/lead).
+
+## 2026-08 (joint gate) — tick index, save v1.1, long-lived worker, gate.sh, FBX bench case
+- Status: VERIFIED (gate below, lead-run via the new tools/gate.sh).
+- VERIFIED FULL GATE (lead-run): ./tools/gate.sh exit 0 — fmt PASS,
+  clippy PASS, test PASS (84s), check PASS, wasm-check PASS, doc
+  PASS; 1627 tests listed in workspace (1615 + 12 new), 0 failed.
+- ReliableChannel tick due-index: BTreeSet<(last_sent,seq)> mirrors
+  unacked across send/retransmit/ack removals; due prefix seek +
+  seq-order sort preserves exact retransmit order (zero observable
+  delta, pinned by staggered-tick equivalence test). Tick-storm
+  bench (20k backlog x 1000 empty ticks): ~55ms -> ~1.1-2.7ms
+  (35-50x). Pump benches unchanged within load noise (honest A/B).
+- Save v1.1: `playing` persisted additively within format v1
+  (missing -> false; wrong type -> Err; both-direction compat
+  pinned by tests); apply_save_data now restores playing (the one
+  deliberate assertion change, documented). write_save fsyncs tmp
+  before rename + best-effort parent-dir sync (cfg unix) — always
+  on, no flag; wasm check still passes. 20 save-slot tests.
+- Editor worker long-lived: per-import spawn replaced by parked
+  WorkerProcess reused across opens (session only while busy —
+  two-slot design preserving existing test semantics); pure
+  WorkerQueue state machine (one outstanding, latest-wins queued,
+  fresh deadline on promotion); death -> teardown+fallback+lazy
+  respawn. Spawn-count proof: wrapper marker stays 1 across two
+  opens; die-once wrapper e2e proves fallback+respawn (count 2).
+  Windowed responsiveness still IMPLEMENTED-UNVERIFIED.
+- tools/gate.sh: one-command gate (fmt/clippy/test/check/wasm/doc,
+  continue-on-failure + summary + aggregate exit; sprite-only
+  retry w/ strict log classifier, --self-test 4/4 fixtures,
+  ONLY/SKIP knobs). Live sprite-retry trigger still unexercised
+  (no flake in gate runs). This round's gate ran THROUGH gate.sh.
+- Import bench: fbx_textured_cube case added (179us/102MiB/s
+  quick; prior 7 cases within +1..9% load noise, criterion reports
+  no change).
+- AGENTS.md: subtier clause added (ADR-0018/0012 pointers).
+- Remaining work is user-blocked or decision-blocked: windowed
+  visual sign-off (editor/runtime/PIE vehicle/save-on-exit/worker
+  responsiveness on the real desktop), physical ARM run, macOS
+  host for Apple targets, ADR-0016/0017 acceptance, Chromium
+  swapchain fix for WebGPU rendering. Engineering backlog from
+  slice residues is otherwise exhausted at this gate.
