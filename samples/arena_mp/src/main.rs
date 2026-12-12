@@ -4,15 +4,21 @@
 //! * (no args | `sim`) — deterministic headless 8-client simulation
 //!   ([`arena_mp::run_simulation`]), virtual time, no sockets.
 //! * `server [--addr 127.0.0.1:7777] [--port N] [--ticks N]
-//!   [--idle-timeout-ms N]` — authoritative server on a real loopback
-//!   UDP socket, wall-clock 60 Hz, bounded by `--ticks` and the idle
-//!   timeout (exits cleanly, never hangs waiting for clients).
-//! * `client [--server 127.0.0.1:7777] [--id N] [--ticks N]` — one
-//!   real-socket client sending the same scripted inputs as the
-//!   headless sim; prints its final predicted position, the
-//!   divergence against its last authoritative snapshot, and the
-//!   divergence against the in-process reference sim
-//!   ([`arena_mp::reference_server_final`]) for the same tick count.
+//!   [--idle-timeout-ms N] [--token SECRET]` — authoritative server on
+//!   a real loopback UDP socket, wall-clock 60 Hz, bounded by
+//!   `--ticks` and the idle timeout (exits cleanly, never hangs
+//!   waiting for clients). `--token` gates admission to endpoints
+//!   that hello with that shared secret (plaintext gate only — see
+//!   the README security note); omitted = open gate.
+//! * `client [--server 127.0.0.1:7777] [--id N] [--ticks N]
+//!   [--token SECRET]` — one real-socket client sending the same
+//!   scripted inputs as the headless sim; prints its final predicted
+//!   position, the divergence against its last authoritative
+//!   snapshot, and the divergence against the in-process reference
+//!   sim ([`arena_mp::reference_server_final`]) for the same tick
+//!   count. `--token` presents that secret in the admission hello
+//!   sent before the first input; omitted = no hello (open servers
+//!   only).
 //!
 //! Exit code 0 on success; 1 with the reason on stderr on failure
 //! (including a measured divergence above the headless sim's 0.5 m
@@ -25,10 +31,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use dabi_net::SessionToken;
+
 const USAGE: &str = "usage:\n\
   arena_mp [sim]\n\
-  arena_mp server [--addr 127.0.0.1:7777] [--port N] [--ticks N] [--idle-timeout-ms N]\n\
-  arena_mp client [--server 127.0.0.1:7777] [--id N] [--ticks N]";
+  arena_mp server [--addr 127.0.0.1:7777] [--port N] [--ticks N] [--idle-timeout-ms N] [--token SECRET]\n\
+  arena_mp client [--server 127.0.0.1:7777] [--id N] [--ticks N] [--token SECRET]";
 
 enum Mode {
     Sim,
@@ -37,11 +45,13 @@ enum Mode {
         addr: String,
         ticks: u32,
         idle_timeout_ms: u64,
+        token: Option<SessionToken>,
     },
     Client {
         server: String,
         id: usize,
         ticks: u32,
+        token: Option<SessionToken>,
     },
 }
 
@@ -49,6 +59,17 @@ fn parse_u32(flag: &str, value: &str) -> Result<u32, String> {
     value
         .parse::<u32>()
         .map_err(|_| format!("{flag} expects a u32, got {value:?}"))
+}
+
+/// Parse a `--token` value. Empty secrets are a usage error (exit 2):
+/// `dabi_net` rejects empty tokens at transport construction anyway,
+/// and a tokenless hello must never match a gate. The secret itself
+/// is never printed.
+fn parse_token(value: &str) -> Result<SessionToken, String> {
+    if value.is_empty() {
+        return Err("--token expects a non-empty secret".to_string());
+    }
+    Ok(SessionToken::new(value.as_bytes().to_vec()))
 }
 
 fn parse_args(args: &[String]) -> Result<Mode, String> {
@@ -71,6 +92,7 @@ fn parse_args(args: &[String]) -> Result<Mode, String> {
             let mut port: Option<u16> = None;
             let mut ticks: u32 = arena_mp::TOTAL_STEPS;
             let mut idle_timeout_ms: u64 = 5_000;
+            let mut token: Option<SessionToken> = None;
             let mut i = 1;
             while i < args.len() {
                 let flag = args[i].as_str();
@@ -92,6 +114,7 @@ fn parse_args(args: &[String]) -> Result<Mode, String> {
                             format!("--idle-timeout-ms expects a u64, got {value:?}")
                         })?;
                     }
+                    "--token" => token = Some(parse_token(value)?),
                     other => return Err(format!("unknown server flag {other:?}")),
                 }
                 i += 2;
@@ -105,12 +128,14 @@ fn parse_args(args: &[String]) -> Result<Mode, String> {
                 addr,
                 ticks,
                 idle_timeout_ms,
+                token,
             })
         }
         "client" => {
             let mut server = "127.0.0.1:7777".to_string();
             let mut id: usize = 0;
             let mut ticks: u32 = arena_mp::TOTAL_STEPS;
+            let mut token: Option<SessionToken> = None;
             let mut i = 1;
             while i < args.len() {
                 let flag = args[i].as_str();
@@ -125,11 +150,17 @@ fn parse_args(args: &[String]) -> Result<Mode, String> {
                             .map_err(|_| format!("--id expects a usize, got {value:?}"))?;
                     }
                     "--ticks" => ticks = parse_u32(flag, value)?,
+                    "--token" => token = Some(parse_token(value)?),
                     other => return Err(format!("unknown client flag {other:?}")),
                 }
                 i += 2;
             }
-            Ok(Mode::Client { server, id, ticks })
+            Ok(Mode::Client {
+                server,
+                id,
+                ticks,
+                token,
+            })
         }
         other => Err(format!("unknown subcommand {other:?}")),
     }
@@ -165,16 +196,26 @@ fn run_sim_mode() -> Result<(), String> {
     Ok(())
 }
 
-fn run_server_mode(addr: String, ticks: u32, idle_timeout_ms: u64) -> Result<(), String> {
+fn run_server_mode(
+    addr: String,
+    ticks: u32,
+    idle_timeout_ms: u64,
+    token: Option<SessionToken>,
+) -> Result<(), String> {
+    let token_gate = token.is_some();
     let config = arena_mp::RealServerConfig {
         bind_addr: addr,
         ticks,
         idle_timeout: Duration::from_millis(idle_timeout_ms),
         expected_clients: 0,
+        expected_token: token,
     };
     let server = arena_mp::UdpArenaServer::bind(config)?;
     let local = server.local_addr()?;
-    println!("SERVER_LISTEN addr={local} ticks={ticks}");
+    println!(
+        "SERVER_LISTEN addr={local} ticks={ticks} token_gate={}",
+        if token_gate { "on" } else { "off" }
+    );
     let _ = std::io::stdout().flush();
     let shutdown = Arc::new(AtomicBool::new(false));
     let outcome = server.run(&shutdown)?;
@@ -190,22 +231,32 @@ fn run_server_mode(addr: String, ticks: u32, idle_timeout_ms: u64) -> Result<(),
         .checked_div(outcome.full_bytes_baseline)
         .unwrap_or(0);
     println!(
-        "SERVER_OK ticks_run={} clients_seen={} snapshot_bytes_sent={} full_bytes_baseline={} ratio_permille={} dropped_inputs={}",
+        "SERVER_OK ticks_run={} clients_seen={} snapshot_bytes_sent={} full_bytes_baseline={} ratio_permille={} dropped_inputs={} hellos_accepted={} hellos_rejected={} dropped_not_admitted={} admitted_peers={}",
         outcome.ticks_run,
         outcome.clients_seen.len(),
         outcome.snapshot_bytes_sent,
         outcome.full_bytes_baseline,
         ratio_permille,
-        outcome.dropped_inputs
+        outcome.dropped_inputs,
+        outcome.hellos_accepted,
+        outcome.hellos_rejected,
+        outcome.dropped_not_admitted,
+        outcome.admitted_peer_count
     );
     Ok(())
 }
 
-fn run_client_mode(server: &str, id: usize, ticks: u32) -> Result<(), String> {
+fn run_client_mode(
+    server: &str,
+    id: usize,
+    ticks: u32,
+    token: Option<SessionToken>,
+) -> Result<(), String> {
     let server_addr: SocketAddr = server
         .parse()
         .map_err(|e| format!("--server {server:?} is not a socket address: {e}"))?;
-    let outcome = arena_mp::run_real_client(server_addr, id, ticks)?;
+    let token_gate = token.is_some();
+    let outcome = arena_mp::run_real_client(server_addr, id, ticks, token)?;
     let reference = arena_mp::reference_server_final(ticks)?;
     let reference_pos = reference
         .get(id)
@@ -220,7 +271,7 @@ fn run_client_mode(server: &str, id: usize, ticks: u32) -> Result<(), String> {
         None => (f32::INFINITY, "none".to_string()),
     };
     println!(
-        "CLIENT_OK id={} final=({:.4}, {:.4}, {:.4}) inputs_sent={} snapshots_applied={} last_snapshot_tick={} decode_errors={} divergence_vs_last_snapshot={} divergence_vs_reference={:.6} reference_final=({:.4}, {:.4}, {:.4})",
+        "CLIENT_OK id={} final=({:.4}, {:.4}, {:.4}) inputs_sent={} snapshots_applied={} last_snapshot_tick={} decode_errors={} divergence_vs_last_snapshot={} divergence_vs_reference={:.6} reference_final=({:.4}, {:.4}, {:.4}) token_gate={}",
         outcome.client_id,
         outcome.predicted[0],
         outcome.predicted[1],
@@ -233,7 +284,8 @@ fn run_client_mode(server: &str, id: usize, ticks: u32) -> Result<(), String> {
         divergence_vs_reference,
         reference_pos[0],
         reference_pos[1],
-        reference_pos[2]
+        reference_pos[2],
+        if token_gate { "on" } else { "off" }
     );
     if divergence_vs_reference > arena_mp::REAL_MAX_DIVERGENCE_M
         || divergence_vs_snapshot > arena_mp::REAL_MAX_DIVERGENCE_M
@@ -266,8 +318,14 @@ fn main() -> ExitCode {
             addr,
             ticks,
             idle_timeout_ms,
-        } => run_server_mode(addr, ticks, idle_timeout_ms),
-        Mode::Client { server, id, ticks } => run_client_mode(&server, id, ticks),
+            token,
+        } => run_server_mode(addr, ticks, idle_timeout_ms, token),
+        Mode::Client {
+            server,
+            id,
+            ticks,
+            token,
+        } => run_client_mode(&server, id, ticks, token),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

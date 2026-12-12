@@ -445,3 +445,51 @@ still needs user-desktop confirmation.
 - Next round: parent_map hoist fix, editor settings-hub test migration
   (drop hermetic heuristic), script persistence in scene?, USD texture
   inputs, graded occlusion, arena token wiring (opt-in CLI flag).
+
+## 2026-08 (joint gate) — O(n2) fix, settings hermeticity, script persistence, USD textures, graded occlusion, arena tokens
+- Status: VERIFIED (full gate below, lead-run, incl. cargo doc).
+- VERIFIED FULL GATE (lead-run): fmt OK; clippy --workspace
+  --all-targets --locked -D warnings clean; cargo test --workspace
+  --locked = 1488 passed, 0 failed (was 1452); check --locked OK;
+  wasm32 check OK; workspace cargo doc -D warnings exit 0.
+- Perf fix (bench-proven): dabi_anim::world_transforms resolves all
+  node worlds in one iterative O(n) pass (bit-exact vs old per-node
+  world_from_locals incl. cycles/self-loops/missing parents/truncated
+  locals); runtime_mesh_draws_with_pose + editor compute_mesh_draws +
+  skin_matrices switched to it. Bench --quick 10000 nodes:
+  123.7 ms -> 1.247 ms (~125 ns/node flat); 10000-deep chain 1.704 ms.
+  Residues: skin_matrices still O(entries x n); editor
+  static_union_bounds still per-node (fit-freeze only); huge cycles
+  keep deliberate O(k^2) matmuls for bit-exactness.
+- Editor settings: hermetic test-harness heuristic DELETED;
+  editor_hub tests migrated to new_with_settings_path (0 new() left);
+  double-run + XDG pollution checks pass, real config untouched.
+  Residue: lib/terrain/gizmo/reflect tests still call new() (read-only
+  seeding, inert — migrate in a later round for full hermeticity).
+- Script persistence: SceneFile.scripts (additive v1, skip-if-empty,
+  byte-identical legacy) of ScriptRef{node_name, script_path};
+  Inspector save writes refs (index->name), envelope open restores by
+  first-match name through attach_script validation (envelope-is-
+  truth replacement; unresolved/missing counted into
+  script_attach_error). Editor gained direct dabi_scene_types dep.
+- USD textures: diffuseColorTexture asset -> External TextureData
+  (OBJ-identical construction; dedupe by path; document-order indices;
+  ../verbatim preserved — OBJ's path-safety rejection NOT mirrored,
+  flagged: apply map_kd_path_is_safe policy to USD paths next round).
+  `dabi inspect` probe textures=1.
+- Graded occlusion: 3-ray fan (listener +/- right-perpendicular*0.35m
+  converging on emitter), multiplier 1-f*(1-0.25); fully-blocked stays
+  exactly 0.25 (v1 compatible), half-block measured exactly 0.75.
+  Parallel/degenerate right -> centre-ray fallback (old tests pin it).
+- Arena tokens: arena_mp server/client --token flags (empty=usage 2,
+  secret never printed), hello before inputs, stats surfaced in
+  SERVER_OK/CLIENT_OK; wrong-token CLI client exits 1 with
+  snapshots_applied=0; headless sim output byte-identical
+  (max_divergence=0.023163). real_socket.rs gained compile-only
+  None adaptations (no logic change).
+- Lead note: one agent saw a transient SIGSEGV in runtime sprite_anim
+  GPU tests under parallel load; isolated + combined reruns passed
+  5/5 — treated as flaky Mesa/EGL, watch at future gates.
+- Next: static_union_bounds O(n) follow-up, USD texture path safety,
+  remaining new() hermeticity migration, windowed visual sign-off
+  (user desktop), real ARM device test when available.

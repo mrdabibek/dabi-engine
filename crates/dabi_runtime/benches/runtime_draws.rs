@@ -14,6 +14,8 @@
 //! - small: 100 flat root nodes / 10 meshes / 10 materials
 //! - medium: 1000 flat root nodes / 100 meshes / 100 materials
 //! - large: 10000 flat root nodes / 1000 meshes / 1000 materials
+//! - chain: 10000 nodes in one deep chain (each node the parent of
+//!   the next, `T(0.25, 0, 0)` per node) / 1000 meshes / 1000 materials
 //!
 //! Every node carries a mesh (`node_index % mesh_count`, round-robin)
 //! with a distinct grid translation, identity rotation/scale, no
@@ -88,9 +90,12 @@ fn mesh_template() -> MeshData {
     }
 }
 
-/// The fixture `LoadedRuntimeScene`: `node_count` flat mesh nodes
-/// round-robin over `mesh_count` cloned meshes, one material per mesh.
-fn loaded_scene(node_count: usize, mesh_count: usize) -> LoadedRuntimeScene {
+/// The fixture `LoadedRuntimeScene`: `node_count` mesh nodes
+/// round-robin over `mesh_count` cloned meshes, one material per
+/// mesh. With `chain`, each node is the parent of the next (a deep
+/// hierarchy, `T(0.25, 0, 0)` per node); otherwise flat roots with the
+/// grid translation.
+fn loaded_scene(node_count: usize, mesh_count: usize, chain: bool) -> LoadedRuntimeScene {
     assert!(mesh_count > 0, "fixture needs at least one mesh");
     let template = mesh_template();
     let materials: Vec<MaterialData> = (0..mesh_count)
@@ -114,8 +119,17 @@ fn loaded_scene(node_count: usize, mesh_count: usize) -> LoadedRuntimeScene {
     let nodes: Vec<NodeData> = (0..node_count)
         .map(|node_index| NodeData {
             name: format!("node-{node_index}"),
-            translation: translation_for(node_index),
+            translation: if chain {
+                [0.25, 0.0, 0.0]
+            } else {
+                translation_for(node_index)
+            },
             mesh: Some(node_index % mesh_count),
+            children: if chain && node_index + 1 < node_count {
+                vec![node_index + 1]
+            } else {
+                Vec::new()
+            },
             ..NodeData::default()
         })
         .collect();
@@ -143,8 +157,9 @@ fn bench_scene_to_draws(
     name: &'static str,
     node_count: usize,
     mesh_count: usize,
+    chain: bool,
 ) {
-    let loaded = loaded_scene(node_count, mesh_count);
+    let loaded = loaded_scene(node_count, mesh_count, chain);
     let playback = PlaybackState::default();
     let orbit = OrbitState::default();
 
@@ -188,18 +203,33 @@ fn bench_scene_to_draws(
 
 fn bench_runtime_draws(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("runtime_draws");
-    bench_scene_to_draws(&mut group, "scene_to_draws_100", SMALL_NODES, SMALL_MESHES);
+    bench_scene_to_draws(
+        &mut group,
+        "scene_to_draws_100",
+        SMALL_NODES,
+        SMALL_MESHES,
+        false,
+    );
     bench_scene_to_draws(
         &mut group,
         "scene_to_draws_1000",
         MEDIUM_NODES,
         MEDIUM_MESHES,
+        false,
     );
     bench_scene_to_draws(
         &mut group,
         "scene_to_draws_10000",
         LARGE_NODES,
         LARGE_MESHES,
+        false,
+    );
+    bench_scene_to_draws(
+        &mut group,
+        "scene_to_draws_chain_10000",
+        LARGE_NODES,
+        LARGE_MESHES,
+        true,
     );
     group.finish();
 }

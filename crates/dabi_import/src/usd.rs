@@ -7,7 +7,10 @@
 //! networks beyond one `UsdPreviewSurface` per material,
 //! references/variants/payloads, skinning, animation).
 
-use dabi_asset_types::{CanonicalScene, MaterialData, MeshData, NodeData, compute_bounds};
+use dabi_asset_types::{
+    CanonicalScene, ColorSpace, MaterialData, MeshData, NodeData, TextureData, TextureSource,
+    compute_bounds,
+};
 
 use crate::{ImportError, ImportOutcome, ImportReport};
 
@@ -73,11 +76,27 @@ pub const USD_SCENE_NAME: &str = "usd_import";
 ///   `metallic_factor` (default `0.0`), `inputs:roughness` ->
 ///   `roughness_factor` (default `1.0`) — the `UsdPreviewSurface`
 ///   defaults, which coincide with the canonical `MaterialData`
-///   defaults; `base_color_texture` stays `None`. Every other shader
-///   input (`inputs:diffuseColorTexture`, emissive/normal maps, the
-///   numerous `inputs:*` of real USD files, `*.connect` lines, output
-///   declarations) is parsed and ignored in v1 — no texture is
-///   imported. A `Material` with **no** `UsdPreviewSurface` shader
+///   defaults. An inline asset `inputs:diffuseColorTexture =
+///   @path@` maps to `base_color_texture`, creating (on first
+///   reference, in material document order) one [`TextureData`] entry
+///   mirroring the OBJ `map_Kd` construction: `name` and
+///   `TextureSource::External`'s `relative_path` are the asset text
+///   verbatim (including any `./`/`../`/subdirectories), `width`/
+///   `height` are `None`, and `color_space` is `Unknown`. Entries are
+///   deduplicated by that exact path string, so materials sharing a
+///   texture share one index; unbound materials still create their
+///   texture entry, like every other `MaterialData` (above). Other
+///   texture inputs (`inputs:metallicRoughnessTexture`, normal and
+///   emissive maps, ...) and every other shader input (the numerous
+///   `inputs:*` of real USD files, `*.connect` lines — including a
+///   connected `inputs:diffuseColorTexture.connect` to another
+///   shader, which stays unimported in v1 — output declarations) are
+///   parsed and silently ignored. External textures are recorded,
+///   never loaded or validated here: this importer performs no
+///   filesystem access (the `import_usda`/`import_usd` entry points
+///   take no base path), so the referenced file may not exist;
+///   resolving/loading `External` textures is a downstream concern.
+///   A `Material` with **no** `UsdPreviewSurface` shader
 ///   creates no entry, is counted in the skipped-prims diagnostic,
 ///   and bindings to it resolve to `None` (see below). `outputs:*.connect`
 ///   attribute lines on the `Material` prim itself are likewise ignored.
@@ -112,20 +131,21 @@ pub const USD_SCENE_NAME: &str = "usd_import";
 ///
 /// Binary USD (`.usd`/`.usdc` crates — see [`import_usd`] for the honest
 /// typed error), shading networks beyond a single `UsdPreviewSurface`
-/// shader per material (texture inputs, graph connections,
-/// non-preview shader types), references, payloads, variants,
-/// inherits/specializes, `over`/`class` prim specifiers, animation,
-/// skinning, and subdivision surfaces. Unknown constructs inside an
-/// `Xform`/`Scope`/`Mesh` prim (unknown attributes, relationships
-/// other than `material:binding`/`material:binding:<purpose>`, the
-/// construct keywords `references`/`payload`/`variantSets`/…, nested
-/// prims inside a `Mesh` other than `GeomSubset`) are hard
+/// shader per material (connected/network textures, graph
+/// connections, non-preview shader types), references, payloads,
+/// variants, inherits/specializes, `over`/`class` prim specifiers,
+/// animation, skinning, and subdivision surfaces. Unknown constructs
+/// inside an `Xform`/`Scope`/`Mesh` prim (unknown attributes,
+/// relationships other than `material:binding`/`material:binding:<purpose>`,
+/// the construct keywords `references`/`payload`/`variantSets`/…,
+/// nested prims inside a `Mesh` other than `GeomSubset`) are hard
 /// [`ImportError::InvalidUsd`] errors carrying the 1-based line
 /// number — they are never silently dropped. Inside a `Shader` prim
 /// the policy is deliberately the opposite for `inputs:*`: unknown
 /// shader inputs are parsed and ignored (real USD carries dozens),
 /// while known consumed inputs (`diffuseColor`/`metallic`/
-/// `roughness`/`opacity`/`info:id`) with malformed values are hard
+/// `roughness`/`opacity`/`diffuseColorTexture`/`info:id`) with
+/// malformed values (including an empty `@@` asset path) are hard
 /// errors.
 /// Numbers may be int/float, negative, or exponent forms; arrays and
 /// tuples may span multiple lines.
@@ -158,7 +178,7 @@ pub fn import_usda(text: &str) -> Result<ImportOutcome, ImportError> {
         nodes: parser.nodes,
         meshes: parser.meshes,
         materials: parser.materials,
-        textures: Vec::new(),
+        textures: parser.textures,
         animations: Vec::new(),
         skins: Vec::new(),
         audios: Vec::new(),
@@ -1225,6 +1245,7 @@ struct MaterialRecord {
 struct ShaderParts {
     info_id: Option<String>,
     diffuse: Option<[f32; 3]>,
+    diffuse_texture: Option<String>,
     metallic: Option<f32>,
     roughness: Option<f32>,
     opacity: Option<f32>,
@@ -1309,6 +1330,64 @@ fn note_binding_rel(parts: &mut BindingParts, rel: &ParsedRel) -> Result<(), Imp
     Ok(())
 }
 
+/// Routes one inline `inputs:diffuseColorTexture` attribute: the
+/// value must be a non-empty `@...@` asset (a connected
+/// `inputs:diffuseColorTexture.connect` is a different attribute
+/// name and stays ignored in the caller).
+fn note_diffuse_texture_input(
+    shader: &mut ShaderParts,
+    attr: &Attribute,
+) -> Result<(), ImportError> {
+    if shader.diffuse_texture.is_some() {
+        return Err(err(
+            attr.line,
+            "duplicate 'inputs:diffuseColorTexture' attribute",
+        ));
+    }
+    shader.diffuse_texture = Some(match attr.require_value()? {
+        Value::Asset(path) if !path.is_empty() => path.clone(),
+        Value::Asset(_) => {
+            return Err(err(
+                attr.line,
+                "inputs:diffuseColorTexture: empty asset path '@@'",
+            ));
+        }
+        _ => {
+            return Err(err(
+                attr.line,
+                "inputs:diffuseColorTexture: expected an asset path '@...@'",
+            ));
+        }
+    });
+    Ok(())
+}
+
+/// Returns the index of the external texture for `path`, appending a
+/// new [`TextureData`] on first reference. Mirrors the OBJ `map_Kd`
+/// construction (verbatim path as both `name` and
+/// `relative_path`, unknown color space, no dimensions); USD
+/// textures are additionally deduplicated by exact path string.
+fn texture_index_for(textures: &mut Vec<TextureData>, path: &str) -> usize {
+    for (index, texture) in textures.iter().enumerate() {
+        if let TextureSource::External { relative_path } = &texture.source
+            && relative_path == path
+        {
+            return index;
+        }
+    }
+    let index = textures.len();
+    textures.push(TextureData {
+        name: path.to_owned(),
+        source: TextureSource::External {
+            relative_path: path.to_owned(),
+        },
+        width: None,
+        height: None,
+        color_space: ColorSpace::Unknown,
+    });
+    index
+}
+
 // ---------------------------------------------------------------------------
 // Recursive-descent parser
 // ---------------------------------------------------------------------------
@@ -1348,6 +1427,10 @@ struct Parser {
     meshes: Vec<MeshData>,
     /// Imported `UsdPreviewSurface` materials, in document order.
     materials: Vec<MaterialData>,
+    /// External diffuse textures referenced by those materials, in
+    /// first-reference (material document) order, deduplicated by
+    /// path string.
+    textures: Vec<TextureData>,
     /// Every `def Material` seen (preview or not), in document order.
     material_records: Vec<MaterialRecord>,
     /// Effective `material:binding` opinion per node index, parallel
@@ -1368,6 +1451,7 @@ impl Parser {
             nodes: Vec::new(),
             meshes: Vec::new(),
             materials: Vec::new(),
+            textures: Vec::new(),
             material_records: Vec::new(),
             node_bindings: Vec::new(),
             diagnostics: Vec::new(),
@@ -1692,11 +1776,15 @@ impl Parser {
         }
         if let Some(shader) = preview {
             let rgb = shader.diffuse.unwrap_or([1.0, 1.0, 1.0]);
+            let base_color_texture = shader
+                .diffuse_texture
+                .as_deref()
+                .map(|path| texture_index_for(&mut self.textures, path));
             let index = self.materials.len();
             self.materials.push(MaterialData {
                 name: name.to_owned(),
                 base_color_factor: [rgb[0], rgb[1], rgb[2], shader.opacity.unwrap_or(1.0)],
-                base_color_texture: None,
+                base_color_texture,
                 metallic_factor: shader.metallic.unwrap_or(0.0),
                 roughness_factor: shader.roughness.unwrap_or(1.0),
             });
@@ -1777,6 +1865,9 @@ impl Parser {
                         "inputs:diffuseColor",
                     )?);
                 }
+                "inputs:diffuseColorTexture" => {
+                    note_diffuse_texture_input(&mut shader, &attr)?;
+                }
                 "inputs:metallic" => {
                     if shader.metallic.is_some() {
                         return Err(err(attr.line, "duplicate 'inputs:metallic' attribute"));
@@ -1807,8 +1898,9 @@ impl Parser {
                         "inputs:opacity",
                     )?);
                 }
-                // Every other `inputs:*` (textures, emissive, normal
-                // maps, ...), `*.connect` lines, and output
+                // Every other `inputs:*` (non-diffuse textures,
+                // emissive, normal maps, ...), `*.connect` lines
+                // (including a connected diffuse texture), and output
                 // declarations: parsed and ignored in v1.
                 _ => {}
             }

@@ -181,13 +181,14 @@ fn inspector_save_writes_terrain_envelope_and_open_restores_it() {
     );
 
     // The open pair reads the spec back and installs it in state.
-    let (opened, spec) = open_scene_envelope(&target).expect("open saved envelope");
+    let (opened, spec, scripts) = open_scene_envelope(&target).expect("open saved envelope");
     assert_eq!(spec, Some(sample_spec()));
+    assert_eq!(scripts, Vec::new(), "no script attachments were saved");
     assert_eq!(opened.scene.name, scene_name);
 
     let mut fresh = EditorState::new();
     let mut doc = SceneDocument::default();
-    apply_open_scene_envelope(&mut fresh, &mut doc, Ok((opened, spec)));
+    apply_open_scene_envelope(&mut fresh, &mut doc, Ok((opened, spec, scripts)));
     assert_eq!(
         fresh.terrain_spec,
         Some(sample_spec()),
@@ -260,7 +261,9 @@ fn legacy_scene_load_paths_leave_terrain_spec_untouched_documented_v1_limit() {
 
 #[test]
 fn open_envelope_glb_returns_none_spec() {
-    let (loaded, spec) = open_scene_envelope(&box_glb_path()).expect("Box.glb opens as envelope");
+    let (loaded, spec, scripts) =
+        open_scene_envelope(&box_glb_path()).expect("Box.glb opens as envelope");
     assert_eq!(spec, None, "GLB carries no envelope terrain spec");
+    assert_eq!(scripts, Vec::new(), "GLB carries no envelope scripts");
     assert_eq!(loaded.scene.meshes.len(), 1);
 }

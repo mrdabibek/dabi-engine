@@ -24,8 +24,10 @@
 //! `$HOME/.config/dabi-studio/settings.json` when `HOME` is set and
 //! non-empty, else `std::env::temp_dir()/dabi-studio/settings.json`
 //! (see [`settings_path_from`]). [`default_settings_path`] wires the
-//! real environment into that pure resolution, with one hermeticity
-//! exception documented there.
+//! real environment into that pure resolution, with no exceptions;
+//! tests that must not touch the developer's real config pass an
+//! explicit temp path instead (see
+//! [`crate::EditorState::new_with_settings_path`]).
 //!
 //! # Failure model
 //!
@@ -45,7 +47,6 @@
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Settings subdirectory name under the config root.
 pub const SETTINGS_DIR_NAME: &str = "dabi-studio";
@@ -91,71 +92,16 @@ pub fn settings_path_from(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>)
 }
 
 /// The settings path for this process: [`settings_path_from`] over
-/// the real `XDG_CONFIG_HOME`/`HOME` environment, with one
-/// hermeticity exception — when `XDG_CONFIG_HOME` is unset and the
-/// process is a cargo test binary (see
-/// `running_under_test_harness`), a per-construction path under the temp dir
-/// is returned instead of the real `~/.config/...` location. Headless
-/// tests construct `EditorState` through `new()` (including the
-/// pre-existing hub tests this persistence slice must keep green and
-/// hermetic); without the exception they would read — and, on a
-/// successful hub open, write — the developer's real config, and a
-/// second test run would then observe the first run's recents. An
-/// explicitly set `XDG_CONFIG_HOME` is always honored (production
-/// and tests alike), so pointing it at a temp dir remains the
-/// supported way to redirect settings wholesale.
+/// the real `XDG_CONFIG_HOME`/`HOME` environment, with no
+/// exceptions. Tests that must not touch the developer's real
+/// config pass an explicit temp path to
+/// [`crate::EditorState::new_with_settings_path`] instead of
+/// relying on this resolution.
 #[must_use]
 pub fn default_settings_path() -> PathBuf {
     let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
     let home = std::env::var_os("HOME");
-    let xdg_set = xdg_config_home
-        .as_deref()
-        .is_some_and(|value| !value.is_empty());
-    if !xdg_set && running_under_test_harness() {
-        return test_hermetic_settings_path();
-    }
     settings_path_from(xdg_config_home.as_deref(), home.as_deref())
-}
-
-/// Whether this process is a cargo test binary, unlike the editor
-/// binary (`dabi_editor`, no hash suffix, run from
-/// `target/<profile>/` or an installed location). Cargo test
-/// executables are named `<name>-<metadata-hash>` (unit tests:
-/// `dabi_editor-<hash>`; integration tests: `<test>-<hash>`) and
-/// usually sit under a `deps/` directory — though some workspace
-/// layouts place them under `build/<crate>/<hash>/out/` instead,
-/// hence checking the file name as well as the path.
-fn running_under_test_harness() -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    if exe
-        .components()
-        .any(|component| component.as_os_str() == "deps")
-    {
-        return true;
-    }
-    let Some(stem) = exe.file_stem().and_then(OsStr::to_str) else {
-        return false;
-    };
-    let Some((_prefix, hash)) = stem.rsplit_once('-') else {
-        return false;
-    };
-    hash.len() >= 8 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-/// Unique-per-construction settings path under the temp dir for
-/// test-harness processes (see [`default_settings_path`]): each
-/// `EditorState::new()` gets a fresh, empty settings slot, so tests
-/// can neither observe nor pollute each other's (or the developer's)
-/// persisted recents. No directory is created here — loading a
-/// missing file yields empty settings, and a save creates parents.
-fn test_hermetic_settings_path() -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let ordinal = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir()
-        .join(format!("dabi-studio-test-{}-{ordinal}", std::process::id()))
-        .join(SETTINGS_FILE_NAME)
 }
 
 /// Normalize a recents list for storage/loading: drop empty paths,

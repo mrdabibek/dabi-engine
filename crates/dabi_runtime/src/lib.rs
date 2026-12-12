@@ -63,10 +63,10 @@
 //!   pan (applied through the mixer, which honours it only for a
 //!   mono voice in a stereo mixer) plus a distance gain staged by
 //!   scaling the rendered chunk at this runtime layer; when the
-//!   scene also has physics bodies, that gain is binary-occluded
-//!   (×[`OCCLUDED_GAIN`]) when a collider blocks the listener →
-//!   source ray ([`update_spatial_occluded`] — pan unaffected in
-//!   v1). Running the
+//!   scene also has physics bodies, that gain is graded-occluded
+//!   by a 3-ray penumbra fan (×[`occlusion_gain_graded`], from
+//!   `1.0` down to ×[`OCCLUDED_GAIN`] when every ray is blocked;
+//!   [`update_spatial_occluded`] — pan unaffected). Running the
 //!   windowed player on a scene with audio therefore starts real
 //!   audible playback — that is the intended product behaviour. The
 //!   headless smoke never opens a sink: it renders 0.5 s offline
@@ -151,9 +151,11 @@ use std::time::Instant;
 #[cfg(target_family = "wasm")]
 use web_time::Instant;
 
+#[cfg(test)]
+use dabi_anim::world_from_locals;
 use dabi_anim::{
     clip_duration, node_local_matrix, node_world_matrix, posed_local_matrices, skin_matrices,
-    world_from_locals,
+    world_transforms,
 };
 use dabi_asset_types::{
     AnimClip, AudioSource, BodyKindData, CanonicalScene, MeshData, ShapeData, TextureSource,
@@ -1026,9 +1028,12 @@ pub fn update_spatial(
 
 /// Gain factor applied when a physics raycast finds the listener →
 /// source path blocked (see [`occlusion_gain`]): `0.25` ≈ −12 dB —
-/// clearly muffled, still audible behind the blocker. Binary
-/// occlusion is deliberate v1 (a blocker either blocks or it does
-/// not); graded occlusion by blocker/openness is a follow-up.
+/// clearly muffled, still audible behind the blocker. Since the
+/// graded-penumbra slice this is the *fully-blocked* multiplier:
+/// [`occlusion_gain_graded`] interpolates linearly from `1.0`
+/// (no ray blocked) down to this value (every penumbra ray
+/// blocked), so a fully blocked source keeps the exact v1
+/// behaviour.
 pub const OCCLUDED_GAIN: f32 = 0.25;
 
 /// Emitter-end margin of [`occlusion_gain`], in meters: a hit less
@@ -1047,8 +1052,25 @@ pub const OCCLUSION_EMITTER_EPSILON: f32 = 0.5;
 /// by a test in `tests/audio_occlusion.rs`).
 pub const OCCLUSION_MIN_HIT_DISTANCE: f32 = 0.05;
 
-/// Pure binary-occlusion factor for one listener → source ray:
-/// `OCCLUDED_GAIN` when the ray is blocked, `1.0` otherwise.
+/// Lateral offset, in meters, of the two penumbra ray origins in
+/// [`spatial_pan_gain_occluded`]: the offset origins sit
+/// `±OCCLUSION_PENUMBRA_OFFSET` along the listener's lateral axis
+/// from the listener position, and all three rays fan into the
+/// emitter point. `0.35` m is roughly head-width scale — wide
+/// enough that a doorframe/wall edge between listener and emitter
+/// separates the rays, narrow enough that ordinary occluders
+/// still block all three. Horizontal (listener-right) offsets
+/// only: walls and doorframes occlude horizontally, and a
+/// vertical pair would double the cast cost for marginal gain.
+pub const OCCLUSION_PENUMBRA_OFFSET: f32 = 0.35;
+
+/// Pure per-ray occlusion predicate factor for one listener →
+/// source ray: `OCCLUDED_GAIN` when the ray is blocked, `1.0`
+/// otherwise. [`spatial_pan_gain_occluded`] combines the three
+/// penumbra rays' per-ray verdicts with [`occlusion_gain_graded`];
+/// this single-ray predicate is unchanged from the binary v1
+/// (it is also the whole test when the penumbra degenerates to
+/// the centre ray only).
 ///
 /// - `hit_distance` is the distance to the closest collider hit
 ///   along the ray ([`None`] = clear path → `1.0`).
@@ -1080,23 +1102,65 @@ pub fn occlusion_gain(hit_distance: Option<f32>, source_distance: f32) -> f32 {
     }
 }
 
-/// [`spatial_pan_gain`] plus binary physics occlusion: when
-/// `world` is `Some`, a ray from the listener to the source is cast
-/// through `dabi_physics` and the distance gain is multiplied by
-/// [`occlusion_gain`] for the closest hit. The pan is returned
-/// unchanged — occlusion affects loudness only in v1 (no pan
-/// shift, no low-pass muffling; graded occlusion is a follow-up).
+/// Pure graded-occlusion multiplier for `blocked_rays` of
+/// `total_rays` penumbra rays blocked: linear interpolation
+/// between `1.0` (none blocked) and [`OCCLUDED_GAIN`] (all
+/// blocked), `1.0 - f * (1.0 - OCCLUDED_GAIN)` with
+/// `f = blocked_rays / total_rays`. For the 3-ray penumbra the
+/// possible multipliers are exactly `1.0`, `0.75`, `0.5`, `0.25`.
+///
+/// Edge cases (no panics, never below [`OCCLUDED_GAIN`]):
+/// `total_rays == 0` → `1.0` (no rays, no occlusion decision);
+/// `blocked_rays > total_rays` clamps `f` to `1.0`, i.e.
+/// [`OCCLUDED_GAIN`].
+#[must_use]
+#[allow(clippy::cast_precision_loss)] // ray counts are ≤ 3 by construction; exact in f32
+pub fn occlusion_gain_graded(blocked_rays: u32, total_rays: u32) -> f32 {
+    if total_rays == 0 {
+        return 1.0;
+    }
+    let fraction = blocked_rays.min(total_rays) as f32 / total_rays as f32;
+    1.0 - fraction * (1.0 - OCCLUDED_GAIN)
+}
+
+/// [`spatial_pan_gain`] plus graded physics occlusion: when
+/// `world` is `Some`, up to three fan rays are cast through
+/// `dabi_physics` — the centre ray listener → source, plus two
+/// penumbra rays whose origins are offset `±`
+/// [`OCCLUSION_PENUMBRA_OFFSET`] along the listener's lateral
+/// axis, all three converging on the source point (fan rays
+/// model a point source behind an edge and keep the per-ray
+/// emitter-epsilon semantics identical to the v1 centre ray).
+/// Each ray is judged by the unchanged [`occlusion_gain`]
+/// predicate against *its own* length, and the distance gain is
+/// multiplied by [`occlusion_gain_graded`] of the blocked count:
+/// fully blocked (3/3) is exactly the v1 `×OCCLUDED_GAIN`, an
+/// edge blocker covering one or two rays gives the intermediate
+/// `0.75` / `0.5` steps. The pan is returned unchanged —
+/// occlusion affects loudness only (no pan shift, no low-pass
+/// muffling).
+///
+/// Lateral axis: the component of `listener_right` perpendicular
+/// to the listener → source direction, renormalized — only that
+/// component actually spreads the fan (a listener-right aimed
+/// straight at the source carries no lateral information). When
+/// it is degenerate (zero/non-finite `listener_right`, or right
+/// parallel to the source direction) the penumbra falls back to
+/// the single centre ray, i.e. exactly the v1 result. Cost: at
+/// most 3 raycasts per emitter per frame (1 on the fallback),
+/// bounded and deterministic.
 ///
 /// Degraded paths never break audio: `world == None` (no physics
 /// world / pure-audio callers), a coincident or non-finite source
-/// (already handled by [`spatial_pan_gain`]), a raycast miss, and a
-/// raycast error all return the plain [`spatial_pan_gain`] result
-/// bit-for-bit.
+/// (already handled by [`spatial_pan_gain`]), a raycast miss,
+/// and a raycast error all degrade to the unoccluded gain — a
+/// failed ray counts as *not blocked* (conservative, matching
+/// the v1 miss semantics), never as silence.
 ///
 /// Emitters have no physics body in the runtime audio model (the
 /// source is a transform point — see `spatial_source_pos`), so no
 /// emitter self-exclusion is needed; the listener is the orbit
-/// camera and likewise owns no body. The ray is cast with no
+/// camera and likewise owns no body. The rays are cast with no
 /// excluded body. A ray starting inside a collider can report a
 /// ~`0` hit, which [`occlusion_gain`]'s minimum-distance guard
 /// ignores.
@@ -1118,19 +1182,68 @@ pub fn spatial_pan_gain_occluded(
     {
         return (pan, gain);
     }
-    let to_source = Vec3::from(source_pos) - Vec3::from(listener_pos);
+    let listener = Vec3::from(listener_pos);
+    let source = Vec3::from(source_pos);
+    let to_source = source - listener;
     let dist = to_source.length();
     if !dist.is_finite() || dist < 1e-6 {
         return (pan, gain);
     }
-    let dir = (to_source / dist).to_array();
-    match world.raycast(listener_pos, dir, dist, None) {
-        Ok(Some(hit)) => (pan, gain * occlusion_gain(Some(hit.distance), dist)),
-        // Miss or query failure: occlusion is an enhancement on
-        // top of the distance gain, never a reason to silence or
-        // corrupt the mix — degrade to the unoccluded gain.
-        Ok(None) | Err(_) => (pan, gain),
+    let dir = to_source / dist;
+    // Penumbra origins: centre first, then the ± lateral pair
+    // when a usable lateral axis exists (see the doc comment).
+    // `total` stays 1 on the degenerate-right fallback, which is
+    // exactly the v1 single-ray behaviour.
+    let mut origins = [listener_pos; 3];
+    let mut total_rays: u32 = 1;
+    if let Some(lateral) = penumbra_lateral(listener_right, dir) {
+        let offset = lateral * OCCLUSION_PENUMBRA_OFFSET;
+        origins[1] = (listener + offset).to_array();
+        origins[2] = (listener - offset).to_array();
+        total_rays = 3;
     }
+    let mut blocked_rays: u32 = 0;
+    for &origin in &origins[..usize::try_from(total_rays).unwrap_or(0)] {
+        let to_emitter = source - Vec3::from(origin);
+        let ray_len = to_emitter.length();
+        if !ray_len.is_finite() || ray_len < 1e-6 {
+            continue;
+        }
+        let ray_dir = (to_emitter / ray_len).to_array();
+        // Miss or query failure: that ray counts as not blocked
+        // (conservative degrade to the unoccluded gain for this
+        // ray — occlusion is an enhancement, never a reason to
+        // silence or corrupt the mix).
+        let hit_distance = match world.raycast(origin, ray_dir, ray_len, None) {
+            Ok(Some(hit)) => Some(hit.distance),
+            Ok(None) | Err(_) => None,
+        };
+        if occlusion_gain(hit_distance, ray_len) == OCCLUDED_GAIN {
+            blocked_rays += 1;
+        }
+    }
+    (pan, gain * occlusion_gain_graded(blocked_rays, total_rays))
+}
+
+/// Unit lateral axis for the penumbra fan: the component of
+/// `listener_right` perpendicular to the unit listener → source
+/// direction `dir`, renormalized. `None` when that component is
+/// unusable — non-finite/zero `listener_right`, or a right vector
+/// (anti-)parallel to `dir` (component length below `1e-6`; the
+/// right vector is expected unit-length, so an absolute threshold
+/// is the right scale) — in which case the caller casts the
+/// centre ray only (the v1 behaviour).
+fn penumbra_lateral(listener_right: [f32; 3], dir: Vec3) -> Option<Vec3> {
+    if !listener_right.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let right = Vec3::from(listener_right);
+    let lateral = right - dir * right.dot(dir);
+    let len = lateral.length();
+    if !len.is_finite() || len < 1e-6 {
+        return None;
+    }
+    Some(lateral / len)
 }
 
 /// [`update_spatial`] with physics occlusion: compute
@@ -1791,8 +1904,9 @@ fn player_callbacks(
             // world this frame), then push the chunk (the post-mix
             // gain staging happens inside `render_audio_chunk`).
             // When the scene has physics bodies, the distance gain
-            // is additionally binary-occluded (×[`OCCLUDED_GAIN`])
-            // when a collider blocks the listener → source ray
+            // is additionally graded-occluded (3-ray penumbra,
+            // ×[`occlusion_gain_graded`] down to [`OCCLUDED_GAIN`])
+            // when colliders block the listener → source rays
             // (physics stepped above this frame, so the query
             // broad-phase is current); body-less scenes pass `None`
             // and keep the plain [`update_spatial`] behaviour.
@@ -2726,7 +2840,8 @@ pub fn with_pbr_mesh_draws<R>(
 /// - pose locals: [`posed_local_matrices`] for `clip` at `time`,
 ///   else the static per-node locals ([`node_local_matrix`]);
 /// - one draw per node carrying a mesh, in node order, its world
-///   from [`world_from_locals`] over those locals — plus the legacy
+///   from [`world_transforms`] over those locals (resolved once for
+///   the whole scene) — plus the legacy
 ///   orphan-primary entry at identity when `loaded.mesh_index` has
 ///   no node (so a node-less primary mesh still draws as the old
 ///   single-mesh path drew it);
@@ -2768,6 +2883,9 @@ fn runtime_mesh_draws_with_pose(
         Some(clip) => posed_local_matrices(scene, clip, time),
         None => scene.nodes.iter().map(node_local_matrix).collect(),
     };
+    // All posed worlds resolved once (linear); indexing per mesh
+    // node avoids rebuilding the parent map per node.
+    let worlds = world_transforms(scene, &locals);
     // (node, mesh, effective_world, posed_world): effective is the
     // physics override when the node has a body, else posed.
     let mut entries: Vec<(Option<usize>, usize, Mat4, Mat4)> = Vec::new();
@@ -2778,7 +2896,7 @@ fn runtime_mesh_draws_with_pose(
         if scene.meshes.get(mesh_index).is_none() {
             continue;
         }
-        let posed_world = world_from_locals(scene, &locals, node_index);
+        let posed_world = worlds[node_index];
         let effective_world = physics_worlds
             .and_then(|worlds| worlds.get(&node_index).copied())
             .unwrap_or(posed_world);

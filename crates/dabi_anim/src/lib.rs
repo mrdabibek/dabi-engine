@@ -127,6 +127,149 @@ pub fn parent_map(scene: &CanonicalScene) -> Vec<Option<usize>> {
     parent_of
 }
 
+/// Resolution state for the shared iterative world-matrix walk
+/// behind [`world_transforms`] and [`world_from_locals`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResolveState {
+    Unvisited,
+    InStack,
+    Done,
+}
+
+/// Resolve the world matrices for the component reachable by walking
+/// parents from `start`, marking every resolved node `Done` in
+/// `worlds`. `stack` is scratch space (node-first order, cleared on
+/// entry and exit). The walk is iterative (a heap stack, never
+/// recursion), so arbitrarily deep chains cannot overflow the call
+/// stack.
+///
+/// Semantics are exactly the former per-node ancestor walk: the
+/// root-first fold starts from identity at the topmost ancestor and
+/// multiplies each present local in chain order (a missing `locals`
+/// entry contributes no multiplication). For a cycle, each cycle
+/// member's world folds the whole cycle in its own chain order
+/// (starting from its predecessor in the cycle): reusing a neighbour
+/// member's already-folded world would regroup the floating-point
+/// products and duplicate/drop a local, so cycle members are folded
+/// individually. Tree nodes feeding a cycle (or a `Done` node, or a
+/// root) then fold onto their parent's resolved world, which is the
+/// same left-to-right product the per-node walk computed.
+fn resolve_from(
+    start: usize,
+    parent_of: &[Option<usize>],
+    locals: &[Mat4],
+    states: &mut [ResolveState],
+    worlds: &mut [Mat4],
+    stack: &mut Vec<usize>,
+) {
+    stack.clear();
+    let mut current = start;
+    loop {
+        states[current] = ResolveState::InStack;
+        stack.push(current);
+        let Some(parent) = parent_of[current] else {
+            // Root reached: fold from identity at the topmost node.
+            let mut parent_world = Mat4::IDENTITY;
+            for &idx in stack.iter().rev() {
+                let mut world = parent_world;
+                if let Some(local) = locals.get(idx) {
+                    world *= *local;
+                }
+                worlds[idx] = world;
+                states[idx] = ResolveState::Done;
+                parent_world = world;
+            }
+            break;
+        };
+        match states[parent] {
+            ResolveState::Done => {
+                let mut parent_world = worlds[parent];
+                for &idx in stack.iter().rev() {
+                    let mut world = parent_world;
+                    if let Some(local) = locals.get(idx) {
+                        world *= *local;
+                    }
+                    worlds[idx] = world;
+                    states[idx] = ResolveState::Done;
+                    parent_world = world;
+                }
+                break;
+            }
+            ResolveState::InStack => {
+                // `parent` is on the current stack (only nodes of
+                // this walk are ever `InStack`); `stack[pos..]` is
+                // the cycle in parent-following order.
+                let pos = stack.iter().position(|&idx| idx == parent).unwrap_or(0);
+                let cycle_len = stack.len() - pos;
+                for offset in 0..cycle_len {
+                    let node = stack[pos + offset];
+                    let mut world = Mat4::IDENTITY;
+                    for step in 0..cycle_len {
+                        let idx = stack[pos + (offset + cycle_len - 1 - step) % cycle_len];
+                        if let Some(local) = locals.get(idx) {
+                            world *= *local;
+                        }
+                    }
+                    worlds[node] = world;
+                    states[node] = ResolveState::Done;
+                }
+                let mut parent_world = worlds[stack[pos]];
+                for &idx in stack[..pos].iter().rev() {
+                    let mut world = parent_world;
+                    if let Some(local) = locals.get(idx) {
+                        world *= *local;
+                    }
+                    worlds[idx] = world;
+                    states[idx] = ResolveState::Done;
+                    parent_world = world;
+                }
+                break;
+            }
+            ResolveState::Unvisited => {
+                current = parent;
+            }
+        }
+    }
+    stack.clear();
+}
+
+/// World matrix of every node from per-node local matrices
+/// (`locals` parallel to `scene.nodes`; a missing entry contributes
+/// identity), returned parallel to `scene.nodes` (empty for an empty
+/// scene): each entry is the same root-first composition
+/// [`world_from_locals`] computes for that node — first parent in
+/// node order wins, out-of-range child indices are ignored, and a
+/// cycle stops just before revisiting a node so each distinct
+/// ancestor's local applies exactly once. The parent map is built
+/// once and the resolution is iterative (no recursion, so deep
+/// chains are depth-safe): acyclic hierarchies cost one local
+/// application per node in total, which is the linear-time path for
+/// hot loops (scene-to-draw conversion, skinning) instead of
+/// calling [`world_from_locals`] per node.
+#[must_use]
+pub fn world_transforms(scene: &CanonicalScene, locals: &[Mat4]) -> Vec<Mat4> {
+    let parent_of = parent_map(scene);
+    let mut worlds = vec![Mat4::IDENTITY; parent_of.len()];
+    if worlds.is_empty() {
+        return worlds;
+    }
+    let mut states = vec![ResolveState::Unvisited; parent_of.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for start in 0..parent_of.len() {
+        if states[start] == ResolveState::Unvisited {
+            resolve_from(
+                start,
+                &parent_of,
+                locals,
+                &mut states,
+                &mut worlds,
+                &mut stack,
+            );
+        }
+    }
+    worlds
+}
+
 /// World matrix of `node` from per-node local matrices (`locals`
 /// parallel to `scene.nodes`; a missing entry contributes identity):
 /// the root-first composition along the ancestor chain, with the
@@ -134,30 +277,30 @@ pub fn parent_map(scene: &CanonicalScene) -> Vec<Option<usize>> {
 /// before revisiting a node, so each distinct ancestor's local
 /// applies exactly once) and the same out-of-range `node` identity
 /// fallback. Shared by the static and posed paths.
+///
+/// This single-node API builds the parent map once per call and
+/// resolves only `node`'s ancestor component (through the shared
+/// [`world_transforms`] resolution). Hot loops over many nodes must
+/// use [`world_transforms`] once and index the result instead of
+/// calling this per node.
 #[must_use]
 pub fn world_from_locals(scene: &CanonicalScene, locals: &[Mat4], node: usize) -> Mat4 {
     if scene.nodes.get(node).is_none() {
         return Mat4::IDENTITY;
     }
     let parent_of = parent_map(scene);
-    // Ancestor chain, node-first. `idx` stays in range: the start was
-    // checked above and parents are only assigned in-range indices.
-    let mut chain: Vec<usize> = Vec::new();
-    let mut current = Some(node);
-    while let Some(idx) = current {
-        if chain.contains(&idx) {
-            break;
-        }
-        chain.push(idx);
-        current = parent_of[idx];
-    }
-    let mut world = Mat4::IDENTITY;
-    for &idx in chain.iter().rev() {
-        if let Some(local) = locals.get(idx) {
-            world *= *local;
-        }
-    }
-    world
+    let mut worlds = vec![Mat4::IDENTITY; parent_of.len()];
+    let mut states = vec![ResolveState::Unvisited; parent_of.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    resolve_from(
+        node,
+        &parent_of,
+        locals,
+        &mut states,
+        &mut worlds,
+        &mut stack,
+    );
+    worlds[node]
 }
 
 /// Locate the keyframe segment containing `t`: returns
@@ -491,12 +634,13 @@ pub fn posed_local_matrices(scene: &CanonicalScene, clip: &AnimClip, time: f32) 
 /// by [`posed_local_matrices`] or the static [`node_local_matrix`]
 /// chain), in the standard glTF mesh-node space:
 ///
-/// `skin_matrix[j] = mesh_node_world⁻¹ · world_from_locals(joint_j) · IBM[j]`
+/// `skin_matrix[j] = mesh_node_world⁻¹ · joint_world[j] · IBM[j]`
 ///
 /// where `IBM[j]` is `skin.inverse_bind_matrices[j]` interpreted
 /// column-major via [`Mat4::from_cols_array`] (the importer stores
-/// glTF MAT4 accessors verbatim column-major), and `world_from_locals`
-/// composes the root-first ancestor chain. At the bind pose
+/// glTF MAT4 accessors verbatim column-major), `joint_world` is
+/// [`world_transforms`] over `pose_locals` (resolved once for all
+/// joints, composing the root-first ancestor chain). At the bind pose
 /// (`pose_locals` = static locals and `mesh_node_world` = the mesh
 /// node's bind world) every factor cancels to the identity for a
 /// well-formed skin, so skinned-at-rest reproduces the unskinned
@@ -505,7 +649,7 @@ pub fn posed_local_matrices(scene: &CanonicalScene, clip: &AnimClip, time: f32) 
 /// Defensive rules (malformed input never panics): a missing/short
 /// `inverse_bind_matrices` entry contributes the identity IBM; an
 /// out-of-range joint node contributes the identity world matrix
-/// (the `world_from_locals` fallback); a singular
+/// (the [`world_from_locals`] fallback); a singular
 /// `mesh_node_world` (no inverse) falls back to the identity inverse
 /// — callers pass `Mat4::IDENTITY` as `mesh_node_world` when no mesh
 /// node is found, which likewise yields the identity inverse.
@@ -517,6 +661,7 @@ pub fn skin_matrices(
     mesh_node_world: Mat4,
 ) -> Vec<Mat4> {
     let mesh_inverse = mesh_node_world.try_inverse().unwrap_or(Mat4::IDENTITY);
+    let worlds = world_transforms(scene, pose_locals);
     skin.joints
         .iter()
         .enumerate()
@@ -525,7 +670,7 @@ pub fn skin_matrices(
                 .inverse_bind_matrices
                 .get(joint_index)
                 .map_or(Mat4::IDENTITY, Mat4::from_cols_array);
-            let joint_world = world_from_locals(scene, pose_locals, joint_node);
+            let joint_world = worlds.get(joint_node).copied().unwrap_or(Mat4::IDENTITY);
             mesh_inverse * joint_world * inverse_bind
         })
         .collect()

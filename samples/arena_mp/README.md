@@ -36,6 +36,12 @@ baseline).
 cargo run -q -p arena_mp -- server --port 7777 --ticks 600
 # Terminal 2..: clients (same scripted inputs as the headless sim).
 cargo run -q -p arena_mp -- client --server 127.0.0.1:7777 --id 1 --ticks 600
+
+# Optional shared-secret admission gate (both ends must present the
+# same secret; see the security note below). The secret is never
+# printed; an empty --token value is a usage error (exit 2).
+cargo run -q -p arena_mp -- server --port 7777 --ticks 600 --token arena-secret
+cargo run -q -p arena_mp -- client --server 127.0.0.1:7777 --id 1 --ticks 600 --token arena-secret
 ```
 
 The server binds one `UdpTransport` socket (session `REAL_NET_SESSION`),
@@ -57,6 +63,42 @@ are *not* bit-identical to the virtual run: which server tick consumes
 a packet varies by 0–2 ticks of loopback/scheduling lag, so the
 divergence is measured, not zero.
 
+### Optional token gate (`--token`)
+
+With `--token SECRET` on the server, admission uses the `dabi_net`
+shared-secret gate (`UdpTransport::with_session_and_tokens` expected
+side): an endpoint's packets are delivered only after it presents a
+hello carrying the secret. A client given `--token SECRET` creates
+its transport with that client token and sends exactly one hello
+(`send_hello`) immediately after binding, *before* its first input —
+the hello must precede inputs because the gate drops non-hello
+packets from unadmitted endpoints. Hellos are consumed inside
+`UdpTransport::poll_recv` (decode → session → hello → admission →
+deliver) and never surface as data packets, so arena input parsing
+is unaffected. With no token on either side no hello is sent and the
+gate is open — behaviour identical to the pre-token mode (the
+unmodified `tests/real_socket.rs` is the regression proof). A
+tokenless client against a gated server is simply never admitted; a
+token client against an open server is admitted (any hello is
+accepted on an open gate). The server prints `token_gate=on|off` at
+listen time and in its `SERVER_OK` summary appends the gate counters
+`hellos_accepted`, `hellos_rejected`, `dropped_not_admitted` and
+`admitted_peers`; the client prints its own `token_gate=on|off` in
+`CLIENT_OK`. The secret itself is never printed on either side.
+
+Security note (honest limits, mirroring the `dabi_net`
+`SessionToken` docs): this is a **plaintext admission gate, not
+authentication and not encryption**. The secret travels in plaintext
+inside the hello datagram — anyone who can observe the traffic
+learns it, and anyone who learns it can present it and be admitted.
+Admission is per endpoint address and checked once, at hello time;
+it is not re-checked per packet, so a third party able to spoof or
+source-bind an admitted UDP address can hijack the flow at this
+layer. Treat the token as a cross-talk filter (like the u32 link
+session id, but opt-in and by endpoint) on trusted networks only;
+real authentication needs a cryptographic handshake (e.g. the
+recorded QUIC seam behind the `Transport` trait).
+
 Measured (`tests/real_socket.rs`: threaded server on an ephemeral
 port + clients 0 and 1, 120 ticks; repeated runs vary slightly):
 
@@ -74,6 +116,34 @@ difference. A separate-process smoke run (`server --port 17877
 `divergence_vs_reference=0.163897`, `snapshots_applied=21`, and the
 server exited cleanly on its tick bound; a server started with no
 clients exits after `--idle-timeout-ms` with `ticks_run=0`.
+
+Measured token-gate behaviour (`tests/token_socket.rs`: threaded
+server on an ephemeral port, 120 ticks unless noted; repeated runs
+vary slightly):
+
+```text
+matching:  hellos_accepted=2 hellos_rejected=0 dropped_not_admitted=0 admitted_peers=2 inputs_received=[120, 120, ...] (2 clients, 21 snapshots each, decode_errors=0, divergences 0.000–0.403 m)
+wrong:     hellos_accepted=0 hellos_rejected=1 dropped_not_admitted=60 inputs_received=[0, ...] client snapshots_applied=0 (60 ticks, idle-bounded server ticks_run=0)
+tokenless vs gated: hellos_accepted=0 hellos_rejected=0 dropped_not_admitted=60 inputs_received=[0, ...] client snapshots_applied=0 (no hello sent)
+token vs open: hellos_accepted=1 hellos_rejected=0 dropped_not_admitted=0 inputs_received=[120, ...] (flows, divergence_client_vs_server=0.000000 in the measured run)
+isolation: hellos_accepted=1 hellos_rejected=1 dropped_not_admitted=120 inputs_received=[120, 0, ...] good snapshots_applied=21, bad snapshots_applied=0
+```
+
+Measured separate-process CLI smoke (server `--port 17977 --ticks 120
+--idle-timeout-ms 5000 --token arena-secret`; a wrong-token client ran
+first against the same gated server, then the good client):
+
+```text
+client --id 1 --ticks 60 --token wrong:        snapshots_applied=0 divergence_vs_last_snapshot=none -> exit 1 ("real client divergence too large: vs_last_snapshot=inf")
+client --id 0 --ticks 120 --token arena-secret: snapshots_applied=21 divergence_vs_last_snapshot=0.169025 divergence_vs_reference=0.166099 -> exit 0
+SERVER_OK ticks_run=120 clients_seen=1 ... dropped_inputs=0 hellos_accepted=1 hellos_rejected=1 dropped_not_admitted=60 admitted_peers=1
+--token "" on server and client: usage error, exit 2 (both)
+```
+
+Note the wrong-token client's kinematic prediction coincidentally
+still tracks the reference (`divergence_vs_reference=0.026113` in the
+measured run) — what fails it is having no authoritative snapshot at
+all (`divergence_vs_last_snapshot=none` → `inf` → exit 1).
 
 ## Architecture
 
@@ -165,5 +235,7 @@ in-process on a fake transport over virtual time (the real-socket
 mode above is wall-clock loopback with no simulated delay/loss,
 and its server ticks only clients that connect — the other players
 stay undriven); prediction does not model contacts/gravity/jumps;
-no interest management.
+no interest management; the optional `--token` gate is a plaintext
+admission filter keyed by endpoint address, not authentication or
+encryption (see the token-gate security note above).
 See the `lib.rs` module docs for the full list.

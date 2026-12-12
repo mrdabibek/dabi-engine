@@ -6,6 +6,7 @@
 //! extension dispatcher inside `dabi_import` itself — per-format
 //! functions are the public entry points, as for GLB/FBX/OBJ).
 
+use dabi_asset_types::{ColorSpace, TextureData, TextureSource};
 use dabi_import::{ImportError, USD_SCENE_NAME, import_usd, import_usda};
 
 fn has_diagnostic(diagnostics: &[String], needle: &str) -> bool {
@@ -683,8 +684,9 @@ fn triangle_mesh(name: &str, extra: &str) -> String {
 #[test]
 fn bound_preview_surface_material_maps_diffuse_opacity_metallic_roughness() {
     // The mesh binds forward to a material defined after it; the
-    // `outputs:surface.connect` line, a diffuse texture input, and an
-    // emissive input are all parsed and ignored in v1.
+    // `outputs:surface.connect` line and an emissive input are parsed
+    // and ignored in v1, while the inline diffuse texture asset is
+    // imported as an external texture (texture slice below).
     let usda = r#"#usda 1.0
 def Mesh "Tri"
 {
@@ -716,7 +718,8 @@ def Material "Mat"
     assert_eq!(material.base_color_factor, [0.25, 0.5, 0.75, 0.8]);
     assert_eq!(material.metallic_factor, 0.25);
     assert_eq!(material.roughness_factor, 0.5);
-    assert_eq!(material.base_color_texture, None);
+    assert_eq!(material.base_color_texture, Some(0));
+    assert_eq!(scene.textures.len(), 1);
     assert_eq!(scene.meshes[0].material, Some(0));
     assert!(!has_diagnostic(
         &outcome.report.diagnostics,
@@ -961,4 +964,187 @@ fn malformed_binding_targets_are_typed_errors() {
         ),
         Some("duplicate 'material:binding'"),
     );
+}
+
+// ---------------------------------------------------------------------------
+// Texture slice: inline `inputs:diffuseColorTexture` asset -> External
+// ---------------------------------------------------------------------------
+
+/// Asserts `texture` is the OBJ-`map_Kd`-style external entry for
+/// `expected`: verbatim path as both name and relative path, no
+/// dimensions, unknown color space.
+fn assert_external_texture(texture: &TextureData, expected: &str) {
+    assert_eq!(texture.name, expected);
+    match &texture.source {
+        TextureSource::External { relative_path } => {
+            assert_eq!(relative_path, expected);
+        }
+        TextureSource::Embedded { .. } => {
+            panic!("expected an external texture, got embedded bytes")
+        }
+    }
+    assert_eq!(texture.width, None);
+    assert_eq!(texture.height, None);
+    assert_eq!(texture.color_space, ColorSpace::Unknown);
+}
+
+#[test]
+fn bound_diffuse_texture_becomes_external_texture_and_links_material() {
+    let usda = format!(
+        "{}{}",
+        preview_material(
+            "Mat",
+            "float3 inputs:diffuseColor = (0.25, 0.5, 0.75) \
+             asset inputs:diffuseColorTexture = @textures/hero.png@"
+        ),
+        triangle_mesh("Tri", "rel material:binding = </Mat> ")
+    );
+    let outcome = import_usda(&usda).expect("bound diffuse texture must import");
+    let scene = &outcome.scene;
+    assert_eq!(scene.textures.len(), 1);
+    assert_external_texture(&scene.textures[0], "textures/hero.png");
+    assert_eq!(scene.materials.len(), 1);
+    assert_eq!(scene.materials[0].base_color_texture, Some(0));
+    // The diffuse color factor is still mapped alongside the texture.
+    assert_eq!(scene.materials[0].base_color_factor, [0.25, 0.5, 0.75, 1.0]);
+    assert_eq!(scene.meshes[0].material, Some(0));
+}
+
+#[test]
+fn diffuse_textures_dedupe_by_path_and_order_by_first_material() {
+    let textured = |name: &str, path: &str| {
+        preview_material(
+            name,
+            &format!("asset inputs:diffuseColorTexture = @{path}@"),
+        )
+    };
+    let usda = format!(
+        "{}{}{}{}",
+        textured("MatA", "textures/shared.png"),
+        textured("MatB", "textures/shared.png"),
+        textured("MatC", "textures/other.png"),
+        triangle_mesh("Tri", "")
+    );
+    let outcome = import_usda(&usda).expect("shared diffuse textures must import");
+    let scene = &outcome.scene;
+    // First-reference order (material document order), deduplicated.
+    assert_eq!(scene.textures.len(), 2);
+    assert_external_texture(&scene.textures[0], "textures/shared.png");
+    assert_external_texture(&scene.textures[1], "textures/other.png");
+    assert_eq!(scene.materials.len(), 3);
+    assert_eq!(scene.materials[0].base_color_texture, Some(0));
+    assert_eq!(scene.materials[1].base_color_texture, Some(0));
+    assert_eq!(scene.materials[2].base_color_texture, Some(1));
+}
+
+#[test]
+fn diffuse_texture_path_with_dotdot_and_dot_is_preserved_verbatim() {
+    let usda = format!(
+        "{}{}",
+        preview_material(
+            "Mat",
+            "asset inputs:diffuseColorTexture = @../shared/./textures/../hero.png@"
+        ),
+        triangle_mesh("Tri", "rel material:binding = </Mat> ")
+    );
+    let outcome = import_usda(&usda).expect("dotdot texture path must import");
+    let scene = &outcome.scene;
+    assert_eq!(scene.textures.len(), 1);
+    assert_external_texture(&scene.textures[0], "../shared/./textures/../hero.png");
+    assert_eq!(scene.materials[0].base_color_texture, Some(0));
+}
+
+#[test]
+fn unbound_material_diffuse_texture_still_creates_entry() {
+    // Mirrors the unbound-material policy: every imported material
+    // brings its texture entry, bound or not.
+    let usda = format!(
+        "{}{}",
+        preview_material(
+            "Unused",
+            "asset inputs:diffuseColorTexture = @textures/unused.png@"
+        ),
+        triangle_mesh("Tri", "")
+    );
+    let outcome = import_usda(&usda).expect("unbound textured material must import");
+    let scene = &outcome.scene;
+    assert_eq!(scene.materials.len(), 1);
+    assert_eq!(scene.materials[0].base_color_texture, Some(0));
+    assert_eq!(scene.textures.len(), 1);
+    assert_external_texture(&scene.textures[0], "textures/unused.png");
+    assert_eq!(scene.meshes[0].material, None);
+}
+
+#[test]
+fn non_diffuse_texture_inputs_are_ignored_without_error() {
+    let usda = format!(
+        "{}{}",
+        preview_material(
+            "Mat",
+            "asset inputs:metallicRoughnessTexture = @textures/mr.png@ \
+             asset inputs:normalTexture = @textures/normal.png@ \
+             asset inputs:emissiveColorTexture = @textures/emissive.png@"
+        ),
+        triangle_mesh("Tri", "rel material:binding = </Mat> ")
+    );
+    let outcome = import_usda(&usda).expect("non-diffuse textures must not fail");
+    let scene = &outcome.scene;
+    assert_eq!(scene.textures.len(), 0);
+    assert_eq!(scene.materials.len(), 1);
+    assert_eq!(scene.materials[0].base_color_texture, None);
+    // No diffuseColor either: white default, PBR factor defaults.
+    assert_eq!(scene.materials[0].base_color_factor, [1.0, 1.0, 1.0, 1.0]);
+    assert_eq!(scene.materials[0].metallic_factor, 0.0);
+    assert_eq!(scene.materials[0].roughness_factor, 1.0);
+}
+
+#[test]
+fn connected_diffuse_texture_is_ignored_in_v1() {
+    // A `.connect` opinion names another shader's output; following
+    // shading networks is out of scope, so the material keeps no
+    // texture and no entry is created (documented v1 limit).
+    let usda = format!(
+        "{}{}",
+        preview_material(
+            "Mat",
+            "float3 inputs:diffuseColor = (1, 0, 0) \
+             asset inputs:diffuseColorTexture.connect = </Mat/Tex.outputs:rgb>"
+        ),
+        triangle_mesh("Tri", "rel material:binding = </Mat> ")
+    );
+    let outcome = import_usda(&usda).expect("connected diffuse texture must not fail");
+    let scene = &outcome.scene;
+    assert_eq!(scene.textures.len(), 0);
+    assert_eq!(scene.materials[0].base_color_texture, None);
+    assert_eq!(scene.materials[0].base_color_factor, [1.0, 0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn empty_or_wrong_typed_diffuse_texture_is_a_typed_error() {
+    // Empty asset path: hard error, like other malformed known inputs.
+    assert_invalid_usd(
+        &preview_material("Mat", "asset inputs:diffuseColorTexture = @@"),
+        Some("empty asset path '@@'"),
+    );
+    // Wrong-typed values for the known consumed input are hard errors.
+    assert_invalid_usd(
+        &preview_material(
+            "Mat",
+            "asset inputs:diffuseColorTexture = \"textures/hero.png\"",
+        ),
+        Some("expected an asset path"),
+    );
+    assert_invalid_usd(
+        &preview_material("Mat", "asset inputs:diffuseColorTexture = 12345"),
+        Some("expected an asset path"),
+    );
+}
+
+#[test]
+fn unterminated_diffuse_texture_asset_is_a_typed_error() {
+    let usda = preview_material(
+        "Mat",
+        "asset inputs:diffuseColorTexture = @textures/hero.png",
+    );
+    assert_invalid_usd(&usda, Some("unterminated asset path"));
 }

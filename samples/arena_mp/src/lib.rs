@@ -50,7 +50,18 @@
 //! The only nondeterminism vs the virtual run is which server tick
 //! consumes an input (0–2 ticks of loopback/scheduling lag), so
 //! real-socket finals are close to, not bit-identical with, the
-//! headless finals.
+//! headless finals. The real-socket mode also supports the opt-in
+//! `dabi_net` shared-secret admission gate
+//! ([`RealServerConfig::expected_token`] / the `client_token` argument
+//! of [`run_real_client`]): a token-carrying client sends one hello
+//! right after binding, before any input, and the gate inside
+//! `UdpTransport::poll_recv` (decode → session → hello → admission →
+//! deliver) consumes hellos and drops non-hello packets from
+//! unadmitted endpoints, so arena input parsing never sees a hello.
+//! With no token on either side no hello is sent and the gate is open
+//! — behaviour identical to the pre-token real-socket mode. The token
+//! is a plaintext admission gate only, not authentication or
+//! encryption (see the `dabi_net::SessionToken` docs).
 //!
 //! # Server
 //!
@@ -166,8 +177,8 @@ use std::time::{Duration, Instant};
 use dabi_ecs::{Entity, World};
 use dabi_math::{Transform3, Vec3};
 use dabi_net::{
-    EntitySnapshot, FakeTransport, NO_ACK_SENTINEL, PacketKind, PacketSim, SimConfig, Snapshot,
-    Transport, UdpTransport, decode_snapshot_any, encode_snapshot_any,
+    EntitySnapshot, FakeTransport, NO_ACK_SENTINEL, PacketKind, PacketSim, SessionToken, SimConfig,
+    Snapshot, Transport, UdpTransport, decode_snapshot_any, encode_snapshot_any,
 };
 use dabi_physics::{
     BodyDesc, BodyId, BodyKind, ColliderShape, FIXED_DT, PhysicsBody, PhysicsWorld,
@@ -1198,6 +1209,14 @@ pub struct RealServerConfig {
     /// remove client-thread startup skew from the measurement; the
     /// idle timeout still bounds the wait if a client never arrives.
     pub expected_clients: usize,
+    /// Expected shared-secret admission token: `Some(..)` gates the
+    /// server (`UdpTransport::with_session_and_tokens` expected side) so
+    /// only endpoints that hello with this token may deliver inputs;
+    /// `None` (the default) leaves the gate open exactly as before this
+    /// field existed. Plaintext admission gate only — not
+    /// authentication or encryption (see `dabi_net::SessionToken`).
+    /// Empty tokens are rejected at bind.
+    pub expected_token: Option<SessionToken>,
 }
 
 impl Default for RealServerConfig {
@@ -1207,6 +1226,7 @@ impl Default for RealServerConfig {
             ticks: TOTAL_STEPS,
             idle_timeout: Duration::from_secs(5),
             expected_clients: 0,
+            expected_token: None,
         }
     }
 }
@@ -1234,6 +1254,22 @@ pub struct RealServerOutcome {
     /// Datagrams dropped at decode (wrong kind / malformed input /
     /// out-of-range client id). Counted, never fatal.
     pub dropped_inputs: u64,
+    /// Admission hellos accepted by the transport gate (correct token,
+    /// or any hello on an open transport). Mirrors
+    /// `dabi_net::TransportStats::hellos_accepted` at end of run.
+    pub hellos_accepted: u64,
+    /// Admission hellos rejected by the transport gate (wrong/empty
+    /// token against a gated server). Mirrors
+    /// `dabi_net::TransportStats::hellos_rejected` at end of run.
+    pub hellos_rejected: u64,
+    /// Non-hello datagrams dropped because the sender endpoint was not
+    /// admitted (gated transport only). Mirrors
+    /// `dabi_net::TransportStats::dropped_not_admitted` at end of run.
+    pub dropped_not_admitted: u64,
+    /// Distinct endpoints admitted by hello so far
+    /// (`UdpTransport::admitted_peer_count` at end of run; on an open
+    /// transport counts only endpoints that actually helloed).
+    pub admitted_peer_count: usize,
 }
 
 /// Authoritative arena server on a real UDP socket: drains client
@@ -1268,8 +1304,13 @@ impl UdpArenaServer {
                 config.expected_clients
             ));
         }
-        let transport = UdpTransport::with_session(&config.bind_addr, REAL_NET_SESSION)
-            .map_err(|e| format!("bind {}: {e}", config.bind_addr))?;
+        let transport = UdpTransport::with_session_and_tokens(
+            &config.bind_addr,
+            REAL_NET_SESSION,
+            config.expected_token.clone(),
+            None,
+        )
+        .map_err(|e| format!("bind {}: {e}", config.bind_addr))?;
         Ok(Self { transport, config })
     }
 
@@ -1411,6 +1452,7 @@ impl UdpArenaServer {
                 clients_seen.push(u8::try_from(index).unwrap_or(u8::MAX));
             }
         }
+        let stats = self.transport.stats();
         Ok(RealServerOutcome {
             server_final,
             ticks_run,
@@ -1421,6 +1463,10 @@ impl UdpArenaServer {
             snapshot_bytes_sent: counters.sent,
             full_bytes_baseline: counters.full_baseline,
             dropped_inputs,
+            hellos_accepted: stats.hellos_accepted,
+            hellos_rejected: stats.hellos_rejected,
+            dropped_not_admitted: stats.dropped_not_admitted,
+            admitted_peer_count: self.transport.admitted_peer_count(),
         })
     }
 
@@ -1542,13 +1588,24 @@ fn drain_real_client_snapshots(
 /// the settle window — the socket is non-blocking throughout, so
 /// this always terminates.
 ///
+/// When `client_token` is `Some(..)`, exactly one admission hello is
+/// sent to the server immediately after the transport is created and
+/// *before* the first input packet (the gate drops non-hello packets
+/// from unadmitted endpoints, so the hello must precede inputs; on
+/// loopback the datagrams stay in order, so the server admits this
+/// endpoint before it ever sees an input). When `client_token` is
+/// `None` no hello is sent and behaviour is identical to the
+/// pre-token client (an open server admits it; a gated server drops
+/// its inputs). Empty tokens are rejected at transport construction.
+///
 /// # Errors
-/// Returns `Err` on bind/send/codec-validation failures or an
-/// out-of-range `client_id`.
+/// Returns `Err` on bind/hello-send/input-send/codec-validation
+/// failures or an out-of-range `client_id`.
 pub fn run_real_client(
     server_addr: SocketAddr,
     client_id: usize,
     ticks: u32,
+    client_token: Option<SessionToken>,
 ) -> Result<RealClientOutcome, String> {
     if client_id >= CLIENT_COUNT {
         return Err(format!(
@@ -1558,8 +1615,15 @@ pub fn run_real_client(
     if ticks == 0 {
         return Err("real client ticks must be > 0".to_string());
     }
-    let mut transport = UdpTransport::with_session("127.0.0.1:0", REAL_NET_SESSION)
-        .map_err(|e| format!("client bind: {e}"))?;
+    let send_hello = client_token.is_some();
+    let mut transport =
+        UdpTransport::with_session_and_tokens("127.0.0.1:0", REAL_NET_SESSION, None, client_token)
+            .map_err(|e| format!("client bind: {e}"))?;
+    if send_hello {
+        transport
+            .send_hello(server_addr)
+            .map_err(|e| format!("client {client_id} hello send: {e}"))?;
+    }
     let spawn = spawn_position(client_id);
     let predicted0 = [spawn[0], REST_Y, spawn[2]];
     let mut client = ClientSim {

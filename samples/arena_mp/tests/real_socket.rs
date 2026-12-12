@@ -21,12 +21,14 @@ use arena_mp::{
 const TICKS: u32 = 120;
 
 #[test]
+#[allow(clippy::too_many_lines)] // one bounded threaded-socket scenario
 fn real_udp_two_clients_120_ticks_converge() {
     let config = RealServerConfig {
         bind_addr: "127.0.0.1:0".to_string(),
         ticks: TICKS,
         idle_timeout: Duration::from_secs(5),
         expected_clients: 2,
+        expected_token: None,
     };
     let server = UdpArenaServer::bind(config).expect("bind real server");
     let server_addr = server.local_addr().expect("server local addr");
@@ -38,7 +40,7 @@ fn real_udp_two_clients_120_ticks_converge() {
     let mut client_handles = Vec::new();
     for client_id in [0usize, 1usize] {
         client_handles.push(thread::spawn(move || {
-            run_real_client(server_addr, client_id, TICKS)
+            run_real_client(server_addr, client_id, TICKS, None)
                 .unwrap_or_else(|e| panic!("client {client_id} run failed: {e}"))
         }));
     }

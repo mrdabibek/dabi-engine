@@ -5,10 +5,15 @@
 //! the real [`resolve_start_scene`] load) — plus one egui frame
 //! with hub state live, mirroring the in-crate headless draw
 //! tests. No GPU/window is involved except egui's own headless
-//! `Context::run_pass`.
+//! `Context::run_pass`. Every state here is built on an
+//! explicit temp settings path
+//! ([`EditorState::new_with_settings_path`]) — never the
+//! developer's real config — so hub opens cannot read or
+//! pollute persisted recents outside the test's temp dir.
 
 use std::path::{Path, PathBuf};
 
+use dabi_editor::settings::SETTINGS_FILE_NAME;
 use dabi_editor::{
     EditorState, HUB_CREATE_PROJECT_HINT, RECENT_PROJECTS_CAP, SceneDocument, draw_editor_ui,
     hub_has_project, hub_should_show, push_recent, recent_project_is_missing, recent_project_label,
@@ -29,6 +34,13 @@ impl TempDir {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
+    }
+
+    /// Settings path inside this temp dir (mirrors the
+    /// `editor_settings.rs` helper; parent intentionally not
+    /// pre-created deeper than the temp root).
+    fn settings_path(&self) -> PathBuf {
+        self.path.join("dabi-studio").join(SETTINGS_FILE_NAME)
     }
 }
 
@@ -88,7 +100,8 @@ fn push_recent_dedupes_moves_to_front_and_caps_at_eight() {
 
 #[test]
 fn fresh_state_recents_empty_and_hub_visible() {
-    let state = EditorState::new();
+    let dir = TempDir::new("fresh_state");
+    let state = EditorState::new_with_settings_path(dir.settings_path());
     let document = SceneDocument::default();
     assert_eq!(state.recent_projects, Vec::<PathBuf>::new());
     assert_eq!(state.current_project_dir, None);
@@ -132,7 +145,7 @@ fn opening_a_project_hides_hub_and_records_recent() {
     std::fs::create_dir(&project).expect("create project dir");
     write_loadable_project(&project);
 
-    let mut state = EditorState::new();
+    let mut state = EditorState::new_with_settings_path(dir.settings_path());
     let mut document = SceneDocument::default();
     assert!(hub_should_show(hub_has_project(&state, &document)));
 
@@ -153,7 +166,7 @@ fn opening_a_missing_project_surfaces_error_and_keeps_hub() {
     let dir = TempDir::new("open_missing");
     let absent = dir.path.join("no_such_project");
 
-    let mut state = EditorState::new();
+    let mut state = EditorState::new_with_settings_path(dir.settings_path());
     let mut document = SceneDocument::default();
     try_open_project(&mut state, &mut document, &absent);
 
@@ -179,7 +192,7 @@ fn loaded_scene_alone_hides_hub_even_without_hub_open() {
     std::fs::create_dir(&project).expect("create project dir");
     write_loadable_project(&project);
 
-    let state = EditorState::new();
+    let state = EditorState::new_with_settings_path(dir.settings_path());
     // Simulate the host seed: a loaded scene, no hub state.
     let document = SceneDocument {
         loaded: dabi_editor::resolve_start_scene(&project).ok(),
@@ -201,7 +214,7 @@ fn recent_entry_reopen_moves_to_front_through_open_path() {
         write_loadable_project(project);
     }
 
-    let mut state = EditorState::new();
+    let mut state = EditorState::new_with_settings_path(dir.settings_path());
     let mut document = SceneDocument::default();
     try_open_project(&mut state, &mut document, &first);
     try_open_project(&mut state, &mut document, &second);
@@ -228,8 +241,9 @@ fn draw_with_hub_state_runs_headless_without_panic() {
     // loaded so the Viewport tab draws the hub panel (recents
     // list + open field + disabled create), plus a load error
     // present so the hub's error label executes too.
+    let dir = TempDir::new("draw_hub_state");
     let ctx = egui::Context::default();
-    let mut state = EditorState::new();
+    let mut state = EditorState::new_with_settings_path(dir.settings_path());
     push_recent(
         &mut state.recent_projects,
         PathBuf::from("/no/such/project"),

@@ -1024,6 +1024,7 @@ dependencies = [
  "dabi_reflect",
  "dabi_render",
  "dabi_scene",
+ "dabi_scene_types",
  "dabi_script",
  "egui",
  "egui-wgpu",

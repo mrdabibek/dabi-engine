@@ -479,6 +479,11 @@ use dabi_reflect::{
 /// field), re-exported from `dabi_scene` so hosts/tests name the one
 /// type [`EditorState::terrain_spec`] holds without a second path.
 pub use dabi_scene::TerrainSpec;
+/// One persisted script attachment (the `.dabiscene` envelope's
+/// `scripts` records), re-exported from `dabi_scene_types` so
+/// hosts/tests name the type the envelope open pair returns without
+/// a second path (mirrors the [`TerrainSpec`] re-export above).
+pub use dabi_scene_types::ScriptRef;
 use serde::{Deserialize, Serialize};
 
 /// Editor settings persistence (hub recents): file format, path
@@ -500,7 +505,7 @@ pub use dabi_anim::{
     clip_duration, find_mesh_node, node_local_matrix, node_world_matrix, posed_local_matrices,
     sample_rotation, sample_scale, sample_translation, sample_weights, skin_matrices, trs_matrix,
 };
-use dabi_anim::{parent_map, world_from_locals};
+use dabi_anim::{parent_map, world_from_locals, world_transforms};
 
 /// Default viewport orbit yaw (radians), matching the sample fit
 /// rotation's Y angle (`samples/asset_gallery` `fit_mvp`).
@@ -850,15 +855,32 @@ pub struct EditorState {
     /// `(node, path)` by [`attach_script`]. Scripts run **only
     /// during PIE** (see [`PieScriptSession`]).
     ///
-    /// **Session-only v1 (loud v1 limit):** attachments are editor
-    /// session state and are deliberately **not persisted** into
-    /// the `.dabiscene` envelope (persistence is a follow-up);
-    /// they also carry no journal entries (undo/redo never touches
-    /// them). Node indices belong to the currently loaded scene,
-    /// so after a model replacement stale entries are not
-    /// remapped — PIE start skips out-of-range entries with a
-    /// script error recorded (documented v1 hazard, mirroring the
-    /// [`Self::terrain_spec`] split).
+    /// **Persistence (envelope paths only, mirroring
+    /// [`Self::terrain_spec`]):** attachments persist into the
+    /// `.dabiscene` envelope as name-keyed [`ScriptRef`] records.
+    /// The Inspector "Save scene" action ([`apply_save_action`])
+    /// converts each attachment's node index to that node's name in
+    /// the scene being saved (an out-of-range index or a non-UTF-8
+    /// path is silently skipped on save — see
+    /// `script_refs_from_attachments`), and the envelope open pair
+    /// ([`open_scene_envelope`] + [`apply_open_scene_envelope`])
+    /// restores them into this list by first-match name resolution
+    /// against the newly opened scene, **replacing** any previous
+    /// attachments (the envelope is the truth on that path, exactly
+    /// like `terrain_spec`; opening a legacy/script-less envelope
+    /// therefore clears the list). Script paths are stored verbatim
+    /// (relative paths resolve against the working directory at
+    /// restore; absolute paths are preserved but not portable — see
+    /// [`ScriptRef`]). **Other load paths leave this list
+    /// untouched** — Assets-tab clicks, host `--model` loads, and
+    /// hub opens go through [`load_scene_file`] +
+    /// [`try_replace_model`], which know only the canonical scene;
+    /// after such a load stale entries still describe the previous
+    /// scene until an envelope save/open replaces them (documented
+    /// v1 hazard, mirroring the [`Self::terrain_spec`] split). PIE
+    /// start skips out-of-range entries with a script error
+    /// recorded. Attachments carry no journal entries (undo/redo
+    /// never touches them).
     pub script_attachments: Vec<ScriptAttachment>,
     /// Inspector Scripts-section path text field (mirrors
     /// [`Self::asset_dir_text`]'s text-field pattern); the Attach
@@ -869,7 +891,12 @@ pub struct EditorState {
     /// in the Inspector Scripts section (mirrors
     /// [`Self::save_error`]). An invalid attach leaves
     /// [`Self::script_attachments`] unchanged. Cleared on the next
-    /// successful attach (including a deduped re-attach).
+    /// successful attach (including a deduped re-attach). The
+    /// envelope open pair also writes here: when restoring a saved
+    /// scene's attachments skips any record (node name gone, or
+    /// script file missing at restore), it becomes
+    /// `"<n> script attachment(s) could not be restored"` for the
+    /// skipped count `n` (see [`apply_open_scene_envelope`]).
     pub script_attach_error: Option<String>,
     /// AI tab panel state (Phase 7 ASK mode): prompt draft, status,
     /// capped output lines, running flag, cancellation token, and
@@ -3196,6 +3223,11 @@ fn compute_mesh_draws(
     pitch: f32,
     aspect: f32,
 ) -> Vec<MeshDraw> {
+    // All posed worlds resolved once (linear); indexing per mesh
+    // node avoids rebuilding the parent map per node. The PIE path's
+    // static worlds are likewise resolved once, only when supplied.
+    let posed_worlds = world_transforms(scene, pose_locals);
+    let static_worlds = static_locals.map(|locals| world_transforms(scene, locals));
     // (node_index, mesh_index, world) per draw, in node order.
     let mut entries: Vec<(Option<usize>, usize, Mat4)> = Vec::new();
     for (node_index, node) in scene.nodes.iter().enumerate() {
@@ -3207,7 +3239,7 @@ fn compute_mesh_draws(
         }
         let world = match pie_override {
             Some((pie_node, pie_world)) if pie_node == node_index => pie_world,
-            _ => world_from_locals(scene, pose_locals, node_index),
+            _ => posed_worlds[node_index],
         };
         entries.push((Some(node_index), mesh_index, world));
     }
@@ -3251,11 +3283,14 @@ fn compute_mesh_draws(
                 skin_data.map(|skin_data| {
                     let is_pie_entry =
                         matches!(pie_override, Some((pie_node, _)) if Some(pie_node) == node_index);
-                    if is_pie_entry && let Some(static_locals) = static_locals {
+                    if is_pie_entry && static_worlds.is_some() {
                         // PIE: normalize by the STATIC world of this
                         // node (E12 composition), pose from the clip.
                         let static_world = node_index.map_or(Mat4::IDENTITY, |index| {
-                            world_from_locals(scene, static_locals, index)
+                            static_worlds
+                                .as_ref()
+                                .and_then(|worlds| worlds.get(index).copied())
+                                .unwrap_or(Mat4::IDENTITY)
                         });
                         skin_matrices(scene, skin_data, pose_locals, static_world)
                     } else {
@@ -6746,47 +6781,91 @@ pub fn scene_save_path_for(model_path: &Path) -> PathBuf {
 }
 
 /// Save `loaded`'s canonical scene to `path` as a `.dabiscene` file,
-/// with **no** terrain spec in the envelope.
+/// with **no** terrain spec and **no** script attachments in the
+/// envelope.
 ///
-/// Delegates to [`save_loaded_scene_with_terrain`] with `None`
-/// (equivalently `dabi_scene::save_scene_file` over a terrain-less
-/// envelope; byte-identical to the historical `dabi_scene::save_scene`
-/// output): the save is atomic — the scene is fully serialized
-/// first, written and synced to a sibling `<path>.tmp`, then renamed
-/// over `path`, so an existing destination is replaced wholesale
-/// and left untouched on any error (POSIX rename; see `dabi_scene`
-/// crate docs for the Windows caveat). The scene's additive serde
-/// fields (skins, textures, animations) round-trip through the
-/// envelope, so a Fox save/load preserves its 1 skin and clips
-/// (pinned by the tests below).
+/// Delegates to [`save_loaded_scene_with_terrain`] with `None` and
+/// an empty scripts list (equivalently `dabi_scene::save_scene_file`
+/// over a bare envelope; byte-identical to the historical
+/// `dabi_scene::save_scene` output): the save is atomic — the scene
+/// is fully serialized first, written and synced to a sibling
+/// `<path>.tmp`, then renamed over `path`, so an existing
+/// destination is replaced wholesale and left untouched on any
+/// error (POSIX rename; see `dabi_scene` crate docs for the Windows
+/// caveat). The scene's additive serde fields (skins, textures,
+/// animations) round-trip through the envelope, so a Fox save/load
+/// preserves its 1 skin and clips (pinned by the tests below).
 ///
 /// Only the scene is written: `loaded.mesh_index`/`base_color` are
 /// viewport derivations the loader recomputes on load. Errors are the
 /// `dabi_scene` error's `Display` text. Callers holding a terrain
-/// spec must use [`save_loaded_scene_with_terrain`] (the Inspector
-/// save action does), or the spec is silently dropped.
+/// spec or script attachments must use
+/// [`save_loaded_scene_with_terrain`] (the Inspector save action
+/// does), or both are silently dropped.
 pub fn save_loaded_scene(loaded: &LoadedScene, path: &Path) -> Result<(), String> {
-    save_loaded_scene_with_terrain(loaded, path, None)
+    save_loaded_scene_with_terrain(loaded, path, None, Vec::new())
 }
 
 /// Save `loaded`'s canonical scene plus the envelope `terrain` spec
-/// to `path` as a `.dabiscene` file: the terrain-aware counterpart
-/// of [`save_loaded_scene`], delegating to
-/// `dabi_scene::save_scene_file` (same atomic contract).
+/// and `scripts` attachment records to `path` as a `.dabiscene`
+/// file: the envelope-aware counterpart of [`save_loaded_scene`],
+/// delegating to `dabi_scene::save_scene_file` (same atomic
+/// contract).
 ///
 /// The spec is run through [`clamped_terrain_spec`] before writing,
 /// so the envelope on disk always satisfies the terrain generation
 /// ranges (a cap/repair, never a silent field drop: `Some` stays
-/// `Some`, `None` writes no `terrain` key). Errors are the
+/// `Some`, `None` writes no `terrain` key). `scripts` is written
+/// verbatim in the given order (an empty vec writes no `scripts`
+/// key, byte-identical to pre-persistence files). Errors are the
 /// `dabi_scene` error's `Display` text.
 pub fn save_loaded_scene_with_terrain(
     loaded: &LoadedScene,
     path: &Path,
     terrain: Option<TerrainSpec>,
+    scripts: Vec<ScriptRef>,
 ) -> Result<(), String> {
     let mut file = dabi_scene::SceneFile::new(loaded.scene.clone());
     file.terrain = terrain.map(clamped_terrain_spec);
+    file.scripts = scripts;
     dabi_scene::save_scene_file(path, &file).map_err(|error| error.to_string())
+}
+
+/// Convert session attachments to their persisted [`ScriptRef`]
+/// records for a save of `scene`: each attachment's node index is
+/// resolved to that node's name in `scene` (the stable-across-edits
+/// key; see [`ScriptRef`]), and its path is stored as the attached
+/// string verbatim (relative preserved; absolute preserved — see
+/// the portability caveat on [`ScriptRef`]). Attach order is
+/// preserved.
+///
+/// Silent skips (documented v1, mirroring [`clamped_terrain_spec`]'s
+/// repair-don't-fail stance — a save must not fail over one stale
+/// attachment, and no count is surfaced): an attachment whose
+/// `node_index` is out of range for `scene`, and an attachment
+/// whose path is not valid UTF-8 (`Path::to_str` is `None`).
+fn script_refs_from_attachments(
+    attachments: &[ScriptAttachment],
+    scene: &CanonicalScene,
+) -> Vec<ScriptRef> {
+    let mut refs = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        // Out-of-range index (scene replaced/shrunk since attach):
+        // skip silently — there is no name to key the record by.
+        let Some(node) = scene.nodes.get(attachment.node_index) else {
+            continue;
+        };
+        // Non-UTF-8 paths cannot be stored in the JSON envelope:
+        // skip silently rather than lossy-mangling the path.
+        let Some(script_path) = attachment.path.to_str() else {
+            continue;
+        };
+        refs.push(ScriptRef {
+            node_name: node.name.clone(),
+            script_path: script_path.to_owned(),
+        });
+    }
+    refs
 }
 
 /// Perform one Inspector "Save scene" action against `loaded`:
@@ -6796,8 +6875,12 @@ pub fn save_loaded_scene_with_terrain(
 /// `state.terrain_spec` into the envelope (so a terrain authored in
 /// the Inspector Terrain section, or restored by
 /// [`apply_open_scene_envelope`], survives the save; a `None` spec
-/// writes the historical terrain-less envelope), and record the
-/// outcome in `state`. When `loaded.source_path` is itself a
+/// writes the historical terrain-less envelope) and
+/// `state.script_attachments` converted to name-keyed [`ScriptRef`]
+/// records against `loaded`'s scene (see
+/// `script_refs_from_attachments`; an empty attachment list writes
+/// no `scripts` key), and record the outcome in `state`. When
+/// `loaded.source_path` is itself a
 /// `.dabiscene` (loaded via [`load_scene_file`]), the derived
 /// target is that same path, so the save atomically overwrites the
 /// scene's own file in place; a GLB source saves to its new sibling
@@ -6819,7 +6902,8 @@ pub fn save_loaded_scene_with_terrain(
 /// itself is egui behavior).
 pub fn apply_save_action(state: &mut EditorState, loaded: &LoadedScene) -> Result<PathBuf, String> {
     let target = scene_save_path_for(&loaded.source_path);
-    match save_loaded_scene_with_terrain(loaded, &target, state.terrain_spec) {
+    let scripts = script_refs_from_attachments(&state.script_attachments, &loaded.scene);
+    match save_loaded_scene_with_terrain(loaded, &target, state.terrain_spec, scripts) {
         Ok(()) => {
             state.last_saved_path = Some(target.clone());
             state.save_error = None;
@@ -6925,33 +7009,43 @@ pub fn set_terrain_spec(state: &mut EditorState, spec: TerrainSpec) {
     state.terrain_spec = Some(clamped_terrain_spec(spec));
 }
 
-/// Load a scene file *with its envelope terrain spec*: the
-/// envelope-aware counterpart of [`load_scene_file`] for callers
-/// (hosts / a future load button) that want the spec restored into
-/// [`EditorState::terrain_spec`] via [`apply_open_scene_envelope`].
+/// Load a scene file *with its envelope terrain spec and script
+/// attachments*: the envelope-aware counterpart of
+/// [`load_scene_file`] for callers (hosts / a future load button)
+/// that want the spec restored into
+/// [`EditorState::terrain_spec`] and the attachments into
+/// [`EditorState::script_attachments`] via
+/// [`apply_open_scene_envelope`].
 ///
 /// Dispatch mirrors [`load_scene_file`] (case-insensitive):
 /// - `dabiscene` → `dabi_scene::load_scene_file_envelope`, errors as
 ///   `load <path>: …`; the returned spec is the envelope's `terrain`
-///   (`None` for legacy terrain-less files).
-/// - `glb` → [`load_scene`] with spec `None` (GLB has no envelope).
+///   (`None` for legacy terrain-less files) and the returned scripts
+///   are the envelope's `scripts` records (empty for legacy
+///   script-less files).
+/// - `glb` → [`load_scene`] with spec `None` and no scripts (GLB
+///   has no envelope).
 /// - anything else → the same `Err("unsupported scene file
 ///   extension: …")` as [`load_scene_file`], before filesystem access.
 ///
 /// Both paths funnel through the same `loaded_from_canonical` rule
 /// (mesh-less scenes error `"no meshes"`, exactly as
 /// [`load_scene_file`]).
-pub fn open_scene_envelope(path: &Path) -> Result<(LoadedScene, Option<TerrainSpec>), String> {
+pub fn open_scene_envelope(
+    path: &Path,
+) -> Result<(LoadedScene, Option<TerrainSpec>, Vec<ScriptRef>), String> {
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
     if extension.eq_ignore_ascii_case("glb") {
-        Ok((load_scene(path)?, None))
+        Ok((load_scene(path)?, None, Vec::new()))
     } else if extension.eq_ignore_ascii_case("dabiscene") {
         let file = dabi_scene::load_scene_file_envelope(path)
             .map_err(|error| format!("load {}: {error}", path.display()))?;
         let terrain = file.terrain;
+        let scripts = file.scripts;
         Ok((
             loaded_from_canonical(file.scene, path.to_path_buf())?,
             terrain,
+            scripts,
         ))
     } else {
         let shown = if extension.is_empty() {
@@ -6973,30 +7067,90 @@ pub fn open_scene_envelope(path: &Path) -> Result<(LoadedScene, Option<TerrainSp
 /// only when that replacement actually applied (detected by the
 /// documented `model_generation` bump) — `state.terrain_spec`
 /// becomes the envelope's spec (`Some` or `None`, so opening a
-/// terrain-less envelope clears any previous spec). On any error
-/// only `load_error` is set (via [`try_replace_model`]'s error
-/// branch) and `terrain_spec` is left untouched, mirroring the old
-/// scene being retained.
+/// terrain-less envelope clears any previous spec) and
+/// `state.script_attachments` is **replaced** by the envelope's
+/// restored attachments (see `restore_script_attachments`);
+/// opening a script-less envelope therefore clears the list, the
+/// same envelope-is-truth rule as the terrain spec — stale
+/// index-keyed attachments from the previous scene must not leak
+/// onto the new scene's nodes). On any error only `load_error` is
+/// set (via [`try_replace_model`]'s error branch) and both
+/// `terrain_spec` and `script_attachments` are left untouched,
+/// mirroring the old scene being retained.
 ///
 /// Note the v1 scope: the Inspector has no load button today, so
 /// this pair is the wiring hosts/future buttons use; the existing
 /// Assets-tab and initial/project loads keep going through
-/// [`load_scene_file`] + [`try_replace_model`] and leave
-/// `terrain_spec` untouched (see the field docs).
+/// [`load_scene_file`] + [`try_replace_model`] and leave both
+/// `terrain_spec` and `script_attachments` untouched (see the
+/// field docs).
 pub fn apply_open_scene_envelope(
     state: &mut EditorState,
     doc: &mut SceneDocument,
-    result: Result<(LoadedScene, Option<TerrainSpec>), String>,
+    result: Result<(LoadedScene, Option<TerrainSpec>, Vec<ScriptRef>), String>,
 ) {
     match result {
-        Ok((loaded, terrain)) => {
+        Ok((loaded, terrain, scripts)) => {
             let generation_before = state.model_generation;
             try_replace_model(state, doc, Ok(loaded));
             if state.model_generation != generation_before {
                 state.terrain_spec = terrain;
+                restore_script_attachments(state, doc, &scripts);
             }
         }
         Err(error) => try_replace_model(state, doc, Err(error)),
+    }
+}
+
+/// Restore envelope [`ScriptRef`] records into
+/// `state.script_attachments` after `doc` was replaced by
+/// [`apply_open_scene_envelope`]: the list is first cleared (the
+/// envelope is the truth — see that fn's docs), then each record is
+/// resolved against the **new** document by node name (the
+/// **first** node with a matching name wins; `CanonicalScene` does
+/// not guarantee unique names, and an empty `node_name` matches the
+/// first unnamed node) and applied through [`attach_script`], so
+/// the manual-attach rules hold verbatim: the script file must
+/// exist at restore time (the stored path as-is — relative paths
+/// resolve against the working directory, absolute paths as
+/// written), and duplicate `(node, path)` records dedupe to one
+/// attachment.
+///
+/// Records that do not resolve (no node with that name) or whose
+/// script file is missing are skipped and counted; when the count
+/// is non-zero, [`EditorState::script_attach_error`] becomes
+/// `"<n> script attachment(s) could not be restored"` (overriding
+/// the per-record attach error `attach_script` wrote). When nothing
+/// was skipped the attach error is cleared. If the document holds
+/// no scene (unreachable after a successful replacement, kept as a
+/// fail-closed guard), every record counts as skipped.
+fn restore_script_attachments(state: &mut EditorState, doc: &SceneDocument, scripts: &[ScriptRef]) {
+    state.script_attachments.clear();
+    let mut skipped = 0_usize;
+    match &doc.loaded {
+        Some(loaded) => {
+            for record in scripts {
+                let resolved = loaded
+                    .scene
+                    .nodes
+                    .iter()
+                    .position(|node| node.name == record.node_name)
+                    .is_some_and(|node_index| {
+                        attach_script(state, node_index, Path::new(&record.script_path))
+                    });
+                if !resolved {
+                    skipped += 1;
+                }
+            }
+        }
+        None => skipped = scripts.len(),
+    }
+    if skipped > 0 {
+        state.script_attach_error = Some(format!(
+            "{skipped} script attachment(s) could not be restored"
+        ));
+    } else {
+        state.script_attach_error = None;
     }
 }
 
@@ -7588,8 +7742,10 @@ pub fn handle_script_run_request(
 /// One per-node Luau script attachment (see
 /// [`EditorState::script_attachments`]): the scene node index the
 /// script drives during PIE plus the `.luau` file to load at PIE
-/// start. Session-only v1 state — never persisted (see the field
-/// docs on [`EditorState::script_attachments`]).
+/// start. Persisted into the `.dabiscene` envelope as a name-keyed
+/// [`ScriptRef`] on the Inspector save path and restored on the
+/// envelope open path (see the field docs on
+/// [`EditorState::script_attachments`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptAttachment {
     /// Index into the loaded scene's `nodes` (a plain index; the

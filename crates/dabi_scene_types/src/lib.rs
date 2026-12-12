@@ -16,9 +16,10 @@
 //!
 //! Additive fields within v1 follow the established `CanonicalScene`
 //! pattern (ADR-0005 and later slices: `#[serde(default)]`, no version
-//! bump): the envelope's optional [`TerrainSpec`] lives on [`SceneFile`]
-//! (not on `CanonicalScene`) and is absent/`None` in files written before
-//! terrain persistence existed.
+//! bump): the envelope's optional [`TerrainSpec`] and its
+//! [`ScriptRef`] list live on [`SceneFile`] (not on `CanonicalScene`)
+//! and are absent in files written before those persistence slices
+//! existed.
 //!
 //! This crate is also the canonical home of the `.dabiproject`
 //! project-manifest contract ([`ProjectManifest`]): the manifest
@@ -144,13 +145,45 @@ impl Default for TerrainSpec {
     }
 }
 
+/// One persisted per-node Luau script attachment: the script that
+/// drives the scene node named `node_name` at runtime/PIE start.
+///
+/// Attachments are keyed by node **name**, not by node index: indices
+/// are unstable across scene edits (nodes are inserted, removed, and
+/// reordered), while names usually survive them. `CanonicalScene`
+/// does **not** guarantee unique node names (`NodeData::name` may be
+/// empty or duplicated), so consumers resolving a `ScriptRef` back to
+/// a node must pick a deterministic rule — the editor resolves to the
+/// **first** node with a matching name and documents that limit.
+///
+/// `script_path` is stored as the path string exactly as attached,
+/// verbatim: a relative path stays relative (and resolves against the
+/// consumer's working directory at restore time), and an absolute
+/// path stays absolute. Absolute paths are preserved faithfully but
+/// are not portable — they break when the project/scene moves to
+/// another machine or directory; relative paths are the portable
+/// form. No existence or extension validation happens at this layer
+/// (mirroring [`TerrainSpec`], which also validates nothing here):
+/// consumers validate when they restore attachments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptRef {
+    /// Name of the scene node the script attaches to (see the type
+    /// docs for the duplicate/empty-name resolution rule).
+    pub node_name: String,
+    /// Script file path as attached, stored verbatim (relative
+    /// preserved, absolute preserved with the portability caveat in
+    /// the type docs).
+    pub script_path: String,
+}
+
 /// A versioned scene file: the `.dabiscene` envelope (spec §5).
 ///
 /// Serializes as JSON with `format_version` first, then `scene`, then
-/// `terrain` (only when present; see the field docs). The field order
-/// is fixed by the struct definition, which is one half of the
-/// determinism argument (the other half is that the schema contains no
-/// hash maps, so no iteration order can leak into the output).
+/// `terrain` (only when present), then `scripts` (only when
+/// non-empty; see the field docs). The field order is fixed by the
+/// struct definition, which is one half of the determinism argument
+/// (the other half is that the schema contains no hash maps, so no
+/// iteration order can leak into the output).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneFile {
     /// Schema version of the envelope; see [`SCENE_FORMAT_VERSION`].
@@ -169,16 +202,30 @@ pub struct SceneFile {
     /// No format-version bump accompanies this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terrain: Option<TerrainSpec>,
+    /// Persisted per-node Luau script attachments (empty in every
+    /// file written before script persistence existed).
+    ///
+    /// Additive within format v1, following the established
+    /// `CanonicalScene` pattern (ADR-0005: additive `#[serde(default)]`
+    /// fields, old binaries silently drop the field): legacy files
+    /// without the key load as an empty vec, and an empty vec is
+    /// skipped on write so script-less scenes serialize
+    /// byte-identically to before. No format-version bump accompanies
+    /// this field. Order is attach order, as recorded by the writer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<ScriptRef>,
 }
 
 impl SceneFile {
     /// Wraps `scene` in an envelope stamped with
-    /// [`SCENE_FORMAT_VERSION`] and no terrain specification.
+    /// [`SCENE_FORMAT_VERSION`], no terrain specification, and no
+    /// script attachments.
     pub fn new(scene: CanonicalScene) -> Self {
         Self {
             format_version: SCENE_FORMAT_VERSION,
             scene,
             terrain: None,
+            scripts: Vec::new(),
         }
     }
 
@@ -250,6 +297,8 @@ mod tests {
         assert_eq!(file.format_version, SCENE_FORMAT_VERSION);
         assert_eq!(file.format_version, 1);
         assert_eq!(file.scene, CanonicalScene::default());
+        assert_eq!(file.terrain, None);
+        assert_eq!(file.scripts, Vec::<ScriptRef>::new());
         assert_eq!(file.validate(), Ok(()));
     }
 
@@ -260,6 +309,7 @@ mod tests {
                 format_version: actual,
                 scene: CanonicalScene::default(),
                 terrain: None,
+                scripts: Vec::new(),
             };
             let err = file
                 .validate()
@@ -287,6 +337,7 @@ mod tests {
                 ..CanonicalScene::default()
             },
             terrain: None,
+            scripts: Vec::new(),
         };
         assert_eq!(file.validate(), Ok(()));
     }
@@ -400,6 +451,87 @@ mod tests {
         let back: SceneFile = serde_json::from_str(&text).expect("scene file parses back");
         assert_eq!(back, file);
         assert_eq!(back.terrain, Some(spec));
+    }
+
+    fn sample_script_refs() -> Vec<ScriptRef> {
+        vec![
+            ScriptRef {
+                node_name: "mover".to_owned(),
+                script_path: "scripts/mover.luau".to_owned(),
+            },
+            ScriptRef {
+                node_name: "enemy".to_owned(),
+                script_path: "/absolute/path/enemy.luau".to_owned(),
+            },
+        ]
+    }
+
+    #[test]
+    fn scene_file_without_scripts_omits_key_and_roundtrips() {
+        let file = SceneFile::new(CanonicalScene {
+            name: "scriptless".to_string(),
+            ..CanonicalScene::default()
+        });
+        assert_eq!(file.scripts, Vec::<ScriptRef>::new());
+        let text = serde_json::to_string_pretty(&file).expect("scene file serializes");
+        assert!(
+            !text.contains("\"scripts\""),
+            "script-less files must not serialize the key: {text}"
+        );
+        let back: SceneFile = serde_json::from_str(&text).expect("scene file parses back");
+        assert_eq!(back, file);
+        assert_eq!(back.scripts, Vec::<ScriptRef>::new());
+    }
+
+    #[test]
+    fn scene_file_with_scripts_roundtrips_through_json() {
+        let scripts = sample_script_refs();
+        let mut file = SceneFile::new(CanonicalScene {
+            name: "with_scripts".to_string(),
+            ..CanonicalScene::default()
+        });
+        file.terrain = Some(sample_terrain_spec());
+        file.scripts = scripts.clone();
+        assert_eq!(file.validate(), Ok(()));
+        let text = serde_json::to_string_pretty(&file).expect("scene file serializes");
+        assert!(text.contains("\"scripts\""), "scripts key present: {text}");
+        // Field order: format_version, scene, terrain, scripts
+        // (declaration order); relative and absolute paths are both
+        // stored verbatim.
+        assert!(
+            text.find("\"terrain\"").expect("terrain field")
+                < text.find("\"scripts\"").expect("scripts field"),
+            "terrain must precede scripts: {text}"
+        );
+        assert!(
+            text.contains("\"scripts/mover.luau\""),
+            "relative path stored verbatim: {text}"
+        );
+        assert!(
+            text.contains("\"/absolute/path/enemy.luau\""),
+            "absolute path stored verbatim: {text}"
+        );
+        let back: SceneFile = serde_json::from_str(&text).expect("scene file parses back");
+        assert_eq!(back, file);
+        assert_eq!(back.scripts, scripts);
+    }
+
+    #[test]
+    fn legacy_scene_file_json_without_scripts_loads_empty() {
+        // Hand-written pre-scripts v1 envelope (also pre-terrain):
+        // must load within the same format version with an empty
+        // scripts vec, and re-serialize without either additive key.
+        let legacy = r#"{"format_version":1,"scene":{"name":"legacy","nodes":[],"meshes":[],"materials":[]}}"#;
+        let file: SceneFile = serde_json::from_str(legacy).expect("legacy scene file must load");
+        assert_eq!(file.format_version, SCENE_FORMAT_VERSION);
+        assert_eq!(file.validate(), Ok(()));
+        assert_eq!(file.terrain, None);
+        assert_eq!(file.scripts, Vec::<ScriptRef>::new());
+        let text = serde_json::to_string(&file).expect("legacy scene re-serializes");
+        assert!(
+            !text.contains("\"scripts\"") && !text.contains("\"terrain\""),
+            "re-serialized legacy file must omit both additive keys: {text}"
+        );
     }
 
     #[test]

@@ -19,6 +19,10 @@ dabi_import = { path = "../dabi_import" }
 # Tier 6 -> Tier 4 (`dabi_scene`): Inspector "Save scene" persists the
 # edited canonical scene as an atomic `.dabiscene` file.
 dabi_scene = { path = "../dabi_scene" }
+# Tier 6 -> Tier 2 (`dabi_scene_types`): script-attachment persistence
+# names the envelope's `ScriptRef` records directly (save conversion
+# from node-index attachments and envelope-open restore).
+dabi_scene_types = { path = "../dabi_scene_types" }
 dabi_render = { path = "../dabi_render" }
 # Tier 6 -> Tier 4 (`dabi_cook`): PBR viewport texture upload reuses
 # the cook path's shared RGBA8 decode (`decode_rgba8`) for embedded
