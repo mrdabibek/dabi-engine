@@ -643,3 +643,44 @@ still needs user-desktop confirmation.
 - Next: sprite_anim EGL flake hardening, editor --serve consumption,
   windowed sign-off (user), physical ARM (user hardware), ADR
   adoption decisions (0016/0017 PROPOSED — user/lead call).
+
+## 2026-08 (joint gate) — sprite flake mitigation, editor worker import, ARCH refresh, net property tests, pak inspect, import benches
+- Status: VERIFIED (full gate below, lead-run, incl. cargo doc).
+- VERIFIED FULL GATE (lead-run): fmt OK; clippy --workspace
+  --all-targets --locked -D warnings clean; cargo test --workspace
+  --locked = 1601 passed, 0 failed (was 1577); check --locked OK
+  (16s cold-ish); wasm32 check OK; workspace cargo doc 0 errors.
+- Sprite GPU flake: 3 GPU fns merged into ONE sequential test
+  (stages w/ prefixed asserts, coverage verbatim); render file has
+  1 GPU fn (untouched). Repro 9/9 clean pre-mitigation; stress 5x +
+  9/9 concurrent clean post. Hypothesis PLAUSIBLE not confirmed
+  (docs/research/sprite-gpu-test-flake.md). nextest not installed.
+- Editor consumes import worker: serve protocol +include_scene
+  (absent => byte-identical legacy responses; wrong-type => per-job
+  error). Editor: per-import spawn, writer/reader threads + mpsc,
+  generation-guarded apply via loaded_from_canonical +
+  try_replace_model, 30s timeout kill, in-process fallback (worker
+  error chained ONLY if fallback also fails), .dabiscene never
+  queued. Windowed responsiveness IMPLEMENTED-UNVERIFIED.
+- ARCHITECTURE.md + README.md refreshed to tree truth (27 crates,
+  statuses mirror PROGRESS.md honesty). Two Tier-2 same-tier DAG
+  violations recorded (scene_types->asset_types,
+  ai_protocol->commands) — subtier ADR or restructure is a
+  follow-up decision, recorded in ARCHITECTURE.md.
+- Net property tests (tests-only): custom seeded FaultInjector over
+  FakeTransport (PacketSim lacks dup + ack-split). 46 runs x 2000
+  msgs = 92k: P1 loss10/dup5/reorder (20 seeds), P2 loss30/dup10
+  (10 seeds), P3 zero-loss, P4 ack-loss 90% + 100% blackout> RTO,
+  P5 burst, determinism — ALL PASS, faults verified injected.
+  Finding: ReliableChannel ack scans are O(n^2) in backlog
+  (process_ack_from + ack_fields_for) — optimization candidate.
+- dabi inspect .dabipak: entries/manifest/scene_key/project/target
+  + per-entry kind classification by content (manifest/scene/
+  texture-KTX2/audio-RIFF/unknown), iterate+parse manifest discovery
+  (target-agnostic), human cap 20 entries, JSON full detail.
+  Smoke on real exported pak verified end-to-end (130 CLI tests).
+- Import benches (--quick): Fox GLB 311us/~524MB/s, BoxAnimated
+  37us/~323MB/s, FBX cube 43us/~353MB/s, OBJ 1.27us, USDA inline
+  17.25us/~68MB/s. Fixtures in-tree only; WAV skipped (no fixture).
+- Next: Tier-2 DAG subtier decision implementation, ReliableChannel
+  ack-scan optimization, windowed sign-off (user), physical ARM.

@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use dabi_asset_types::{ColorSpace, TextureData, TextureSource};
 use dabi_cli::{
-    CliCommand, InspectSummary, NewOptions, UsageError, parse_args, render_inspect_human,
-    render_new_human, run_inspect, run_new, run_new_opts, starter_scene,
+    CliCommand, ExportTarget, InspectSummary, NewOptions, UsageError, parse_args,
+    render_inspect_human, render_new_human, run_export, run_inspect, run_new, run_new_opts,
+    starter_scene,
 };
 
 fn strings(parts: &[&str]) -> Vec<String> {
@@ -254,6 +256,193 @@ fn inspect_summary_legacy_json_loads_with_audio_defaults() {
     assert_eq!(summary.audio_sample_rate, None);
     assert_eq!(summary.audio_channels, None);
     assert_eq!(summary.audio_duration_secs, None);
+    // Pack fields added later likewise default for legacy JSON.
+    assert_eq!(summary.pack_entries, 0);
+    assert_eq!(summary.pack_total_bytes, 0);
+    assert_eq!(summary.pack_scene_key, None);
+    assert_eq!(summary.pack_project, None);
+    assert_eq!(summary.pack_target, None);
+    assert!(!summary.pack_manifest_present);
+    assert_eq!(summary.pack_entries_detail.len(), 0);
+}
+
+/// Hand-built minimal 2x2 solid-red PNG (same fixture bytes as
+/// `tests/export.rs`): `dabi_cook` decodes it during the mobile
+/// export below, proving the packed texture is real KTX2.
+const TINY_PNG_2X2_RED: [u8; 73] = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0,
+    0, 0, 253, 212, 154, 115, 0, 0, 0, 16, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 68, 12,
+    16, 10, 0, 31, 238, 3, 253, 139, 95, 20, 212, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+#[test]
+fn inspect_exported_desktop_pak_lists_scene_and_manifest() {
+    let base = temp_dir("inspect_pak_desktop");
+    let project = base.join("gamepack");
+    run_new(&project).expect("run_new scaffolds");
+    run_export(&project, ExportTarget::Desktop, None, false, None).expect("desktop export");
+    let pak_path = project.join("dist/assets.dabipak");
+
+    // The plaintext sibling mirrors the manifest entry bytes.
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(project.join("dist/export.json")).expect("export.json reads"),
+    )
+    .expect("export.json parses");
+    let scene_key_hex = manifest["scene_key"].as_str().expect("scene_key string");
+
+    let summary = run_inspect(&pak_path).expect("exported pak inspects");
+    assert_eq!(summary.format, "dabipak");
+    // Honest zeros: inspect lists the pack, it does not decode it.
+    assert_eq!(summary.meshes, 0);
+    assert_eq!(summary.nodes, 0);
+    assert_eq!(summary.audios, 0);
+    assert_eq!(summary.pack_entries, 2);
+    assert_eq!(
+        summary.pack_total_bytes,
+        std::fs::metadata(&pak_path).expect("pak metadata").len()
+    );
+    assert!(summary.pack_manifest_present);
+    assert_eq!(summary.pack_project.as_deref(), Some("gamepack"));
+    assert_eq!(summary.pack_target.as_deref(), Some("desktop"));
+    assert_eq!(summary.pack_scene_key.as_deref(), Some(scene_key_hex));
+    assert_eq!(summary.pack_entries_detail.len(), 2);
+    let scene_entry = summary
+        .pack_entries_detail
+        .iter()
+        .find(|entry| entry.key == scene_key_hex)
+        .expect("scene entry listed");
+    assert_eq!(scene_entry.kind, "scene");
+    let manifest_entry = summary
+        .pack_entries_detail
+        .iter()
+        .find(|entry| entry.key != scene_key_hex)
+        .expect("manifest entry listed");
+    assert_eq!(manifest_entry.kind, "manifest");
+    assert!(scene_entry.bytes > 0 && manifest_entry.bytes > 0);
+
+    let human = render_inspect_human(&summary);
+    assert!(human.contains("format: dabipak"), "{human}");
+    assert!(human.contains("pack_entries: 2"), "{human}");
+    assert!(human.contains("pack_manifest_present: true"), "{human}");
+    assert!(human.contains("pack_project: gamepack"), "{human}");
+    assert!(human.contains("pack_target: desktop"), "{human}");
+    assert!(human.contains(scene_key_hex), "{human}");
+    assert!(human.contains("scene"), "{human}");
+    assert!(human.contains("manifest"), "{human}");
+
+    let json = summary.to_json_pretty();
+    let value: serde_json::Value = serde_json::from_str(&json).expect("pack JSON parses");
+    assert_eq!(value["format"], "dabipak");
+    assert_eq!(value["pack_entries"], 2);
+    assert_eq!(value["pack_scene_key"], scene_key_hex);
+    assert_eq!(
+        value["pack_entries_detail"]
+            .as_array()
+            .expect("detail array")
+            .len(),
+        2
+    );
+    let back: InspectSummary = serde_json::from_str(&json).expect("pack JSON parses back");
+    assert_eq!(back, summary);
+
+    // Non-pack summaries keep their exact legacy line set (no pack lines).
+    let box_summary = run_inspect(&fixture("glb/Box.glb")).expect("Box.glb");
+    let box_human = render_inspect_human(&box_summary);
+    assert!(!box_human.contains("pack_"), "{box_human}");
+    assert_eq!(box_summary.pack_entries, 0);
+    assert!(!box_summary.pack_manifest_present);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn inspect_exported_mobile_pak_classifies_texture_entry() {
+    let base = temp_dir("inspect_pak_mobile");
+    let project = base.join("gamepack2");
+    run_new(&project).expect("run_new scaffolds");
+
+    let mut scene = starter_scene();
+    scene.textures.push(TextureData {
+        name: "red".to_owned(),
+        source: TextureSource::Embedded {
+            bytes: TINY_PNG_2X2_RED.to_vec(),
+            mime: Some("image/png".to_owned()),
+        },
+        width: Some(2),
+        height: Some(2),
+        color_space: ColorSpace::SRgb,
+    });
+    dabi_scene::save_scene(&project.join("scenes/main.dabiscene"), &scene)
+        .expect("scene with texture saves");
+
+    let out_dir = base.join("bundle");
+    run_export(&project, ExportTarget::Mobile, Some(&out_dir), false, None).expect("mobile export");
+    let summary = run_inspect(&out_dir.join("assets.dabipak")).expect("mobile pak inspects");
+    assert_eq!(summary.pack_target.as_deref(), Some("mobile"));
+    assert_eq!(summary.pack_entries, 3);
+    let kinds: Vec<&str> = summary
+        .pack_entries_detail
+        .iter()
+        .map(|entry| entry.kind.as_str())
+        .collect();
+    assert!(kinds.contains(&"scene"), "{kinds:?}");
+    assert!(kinds.contains(&"manifest"), "{kinds:?}");
+    assert!(kinds.contains(&"texture"), "{kinds:?}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn inspect_corrupt_pak_err_prefix() {
+    let dir = temp_dir("inspect_pak_junk");
+    let path = dir.join("junk.dabipak");
+    std::fs::write(&path, b"garbage bytes, not a pack").expect("junk writes");
+    let error = run_inspect(&path).expect_err("garbage pack must err");
+    assert!(
+        error.contains(&format!("failed to open pack {}", path.display())),
+        "{error}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn binary_inspect_pak_exit0_and_corrupt_exit1() {
+    let base = temp_dir("inspect_pak_bin");
+    let project = base.join("binpack");
+    run_new(&project).expect("run_new scaffolds");
+    run_export(&project, ExportTarget::Desktop, None, false, None).expect("desktop export");
+    let pak_arg = project
+        .join("dist/assets.dabipak")
+        .to_string_lossy()
+        .into_owned();
+
+    let human = run_bin(&["inspect", &pak_arg]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    assert!(
+        stdout(&human).contains("pack_entries: 2"),
+        "{}",
+        stdout(&human)
+    );
+
+    let json_out = run_bin(&["inspect", &pak_arg, "--json"]);
+    assert_eq!(json_out.status.code(), Some(0), "{}", stderr(&json_out));
+    let parsed: InspectSummary =
+        serde_json::from_str(&stdout(&json_out)).expect("binary pak JSON parses");
+    assert_eq!(parsed.format, "dabipak");
+    assert_eq!(parsed.pack_entries, 2);
+    assert!(parsed.pack_manifest_present);
+
+    let junk = base.join("junk.dabipak");
+    std::fs::write(&junk, b"not a pack").expect("junk writes");
+    let junk_arg = junk.to_string_lossy().into_owned();
+    let failed = run_bin(&["inspect", &junk_arg]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(
+        stderr(&failed).contains("failed to open pack"),
+        "{}",
+        stderr(&failed)
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]

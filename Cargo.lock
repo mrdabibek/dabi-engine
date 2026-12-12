@@ -1042,6 +1042,7 @@ dependencies = [
 name = "dabi_import"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "dabi_asset_types",
  "serde",
  "serde_json",

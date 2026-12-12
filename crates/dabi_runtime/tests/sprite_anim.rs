@@ -6,6 +6,15 @@
 //! deterministic, and a Loop period wraps pixel-equal to `t = 0`.
 //! Headless only; GPU assertions follow the Ok-or-no-adapter
 //! pattern of `terrain.rs` (only a missing adapter/device skips).
+//!
+//! The three GPU scenarios run sequentially inside ONE `#[test]`
+//! (`sprite_anim_gpu_scenarios_sequential`) rather than as three
+//! parallel test fns: as separate fns they created wgpu
+//! adapters/devices concurrently on harness threads (the public
+//! smoke API creates a fresh device per call; see the research
+//! note `docs/research/sprite-gpu-test-flake.md`). Sequential
+//! stages keep every assertion and still exercise that API; a
+//! missing adapter at any stage skips the rest, as before.
 
 #![forbid(unsafe_code)]
 
@@ -94,16 +103,36 @@ fn centre(frame: &SpriteAnimHeadlessFrame) -> [u8; 4] {
     frame.image.pixel(32, 32).expect("centre pixel")
 }
 
+/// All GPU scenarios, sequentially in one thread (see the module
+/// doc). Each stage below is one former `#[test]` fn, ported with
+/// its assertions verbatim and prefixed so failures name the stage.
+/// Adapter absence is a per-host fact, so `smoke_or_skip` returning
+/// `None` at any stage skips the remaining stages (previously each
+/// separate test fn returned the same way).
 #[test]
-fn frame0_vs_frame1_readbacks_differ_at_quad_centre() {
+fn sprite_anim_gpu_scenarios_sequential() {
     let clip = sprite_anim_demo_clip();
+
+    // -- Stage 1: frame 0 vs frame 1 differ at the quad centre.
+    eprintln!("sprite-anim GPU scenario 1/3: frame0_vs_frame1_readbacks_differ_at_quad_centre");
     let (Some(at0), Some(at1)) = (smoke_or_skip(&clip, 0.0), smoke_or_skip(&clip, 0.5)) else {
         return;
     };
-    assert_eq!(at0.frame_index, 0);
-    assert_eq!(at0.uv_rect, [0.0, 0.0, 0.5, 1.0]);
-    assert_eq!(at1.frame_index, 1);
-    assert_eq!(at1.uv_rect, [0.5, 0.0, 0.5, 1.0]);
+    assert_eq!(at0.frame_index, 0, "[frame0_vs_frame1] frame_index at t=0");
+    assert_eq!(
+        at0.uv_rect,
+        [0.0, 0.0, 0.5, 1.0],
+        "[frame0_vs_frame1] uv_rect at t=0"
+    );
+    assert_eq!(
+        at1.frame_index, 1,
+        "[frame0_vs_frame1] frame_index at t=0.5"
+    );
+    assert_eq!(
+        at1.uv_rect,
+        [0.5, 0.0, 0.5, 1.0],
+        "[frame0_vs_frame1] uv_rect at t=0.5"
+    );
     let (c0, c1) = (centre(&at0), centre(&at1));
     let clear = at0.image.pixel(0, 0).expect("corner pixel");
     eprintln!(
@@ -114,40 +143,61 @@ fn frame0_vs_frame1_readbacks_differ_at_quad_centre() {
     );
     assert!(
         c0[0] > 200 && c0[1] < 40 && c0[2] < 40,
-        "frame 0 centre must be red-ish, got {c0:?}"
+        "[frame0_vs_frame1] frame 0 centre must be red-ish, got {c0:?}"
     );
     assert!(
         c1[1] > 200 && c1[0] < 40 && c1[2] < 40,
-        "frame 1 centre must be green-ish, got {c1:?}"
+        "[frame0_vs_frame1] frame 1 centre must be green-ish, got {c1:?}"
     );
-    assert_ne!(c0, c1, "changing t must change the rendered frame");
-    assert!(at0.image.non_clear_pixel_count(clear) > 0);
-    assert!(at1.image.non_clear_pixel_count(clear) > 0);
-}
+    assert_ne!(
+        c0, c1,
+        "[frame0_vs_frame1] changing t must change the rendered frame"
+    );
+    assert!(
+        at0.image.non_clear_pixel_count(clear) > 0,
+        "[frame0_vs_frame1] t=0 must draw over clear"
+    );
+    assert!(
+        at1.image.non_clear_pixel_count(clear) > 0,
+        "[frame0_vs_frame1] t=0.5 must draw over clear"
+    );
 
-#[test]
-fn same_t_twice_is_identical_readback() {
-    let clip = sprite_anim_demo_clip();
+    // -- Stage 2: the same t twice is an identical readback.
+    eprintln!("sprite-anim GPU scenario 2/3: same_t_twice_is_identical_readback");
     let (Some(first), Some(second)) = (smoke_or_skip(&clip, 0.5), smoke_or_skip(&clip, 0.5)) else {
         return;
     };
-    assert_eq!(first.frame_index, second.frame_index);
-    assert_eq!(first, second, "same t must render bit-identical readback");
-}
+    assert_eq!(
+        first.frame_index, second.frame_index,
+        "[same_t_twice] frame_index must repeat"
+    );
+    assert_eq!(
+        first, second,
+        "[same_t_twice] same t must render bit-identical readback"
+    );
 
-#[test]
-fn loop_mode_at_period_equals_t_zero_pixels() {
-    let clip = sprite_anim_demo_clip();
+    // -- Stage 3: Loop period wraps pixel-equal to t = 0.
+    eprintln!("sprite-anim GPU scenario 3/3: loop_mode_at_period_equals_t_zero_pixels");
     // 2 frames at 2 fps looping: period = len / fps = 1.0 s.
     let (Some(at0), Some(at_period)) = (smoke_or_skip(&clip, 0.0), smoke_or_skip(&clip, 1.0))
     else {
         return;
     };
-    assert_eq!(at_period.frame_index, 0);
-    assert_eq!(at_period.uv_rect, at0.uv_rect);
+    assert_eq!(
+        at_period.frame_index, 0,
+        "[loop_period] frame_index at t=period"
+    );
+    assert_eq!(
+        at_period.uv_rect, at0.uv_rect,
+        "[loop_period] uv_rect at t=period must equal t=0"
+    );
     assert_eq!(
         at_period.image.rgba, at0.image.rgba,
-        "t = loop period must render pixel-equal to t = 0"
+        "[loop_period] t = loop period must render pixel-equal to t = 0"
     );
-    assert_eq!(centre(&at_period), centre(&at0));
+    assert_eq!(
+        centre(&at_period),
+        centre(&at0),
+        "[loop_period] centre at t=period must equal t=0"
+    );
 }

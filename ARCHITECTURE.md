@@ -1,9 +1,9 @@
 # Dabi Engine — Architecture
 
-Status: Phase 0 (in progress, 2026-12-11). Source of truth for scope/gates:
+Status: living document, refreshed against the tree 2026-12-12 (per-slice
+verification ledger: `PROGRESS.md`). Source of truth for scope/gates:
 spec §4 (`Dabi_Engine_MASTER_PROMPT_V2.md` lines 119–185). Policy: `AGENTS.md`.
-This document records only decisions made for Phase 0; future items are marked
-PLANNED, not decided here.
+Items not yet created are marked PLANNED, not decided here.
 
 ## Dependency DAG
 
@@ -15,42 +15,52 @@ sits at the top. External dependencies do not exempt internal layering.
 **No empty crates:** later tiers and later crates are created only when a
 vertical slice justifies them — no empty/`todo!()` shipping crates.
 
-This is the intended graph from spec §4, not a creation list:
+This table is maintained against the tree (workspace members in root
+`Cargo.toml`, tier + purpose per each crate's `Cargo.toml` description);
+spec §4 is the intended graph it is measured against:
 
-| Tier | Crates / responsibility | Phase-0 state |
+| Tier | Crates / responsibility | State (tree-verified 2026-12-12; statuses mirror `PROGRESS.md`) |
 |---|---|---|
-| 0 | `dabi_core`, `dabi_math` (current per `AGENTS.md`); spec §4 also lists `dabi_reflect_derive` here when reflection macros are justified | `dabi_core`, `dabi_math` in progress (see below); `dabi_reflect_derive` PLANNED — not created |
-| 1 | `dabi_jobs`, `dabi_reflect`, `dabi_ecs`, `dabi_platform`, `dabi_vfs`, `dabi_input`: scheduling, reflection, world storage, platform abstractions, paths, input | `dabi_ecs` in progress; the rest PLANNED — not created |
-| 2 | `dabi_asset_types`, `dabi_render_graph`, `dabi_scene_types`, `dabi_commands`, `dabi_ai_protocol`: stable data/transaction/provider contracts | PLANNED (contracts design docs are a Phase-0 plan item; no crates created) |
-| 3 | `dabi_assets`, `dabi_import`, `dabi_render`, `dabi_physics`, `dabi_audio`, `dabi_anim`, `dabi_game_ai`, `dabi_ui`, `dabi_net`, `dabi_script`: independent subsystem implementations | PLANNED |
-| 4 | `dabi_scene`, `dabi_cook`, `dabi_engine`: integration, resource lifecycle, runtime scheduling (split into ordered subtiers, e.g. scene/cook before engine) | PLANNED |
-| 5 | `dabi_copilot`, `dabi_skill_host`, `dabi_export`: tool services consuming earlier interfaces | PLANNED |
-| 6 | `dabi_editor`, `dabi_runtime`, `dabi_cli`, `dabi_import_worker`: applications and isolation executables; runtime links only required gameplay tiers | PLANNED |
+| 0 | `dabi_core`, `dabi_math` (per `AGENTS.md`); spec §4 also lists `dabi_reflect_derive` here when reflection macros are justified | `dabi_core` VERIFIED (generational handles); `dabi_math` VERIFIED (glam-backed types/transforms); `dabi_reflect_derive` PLANNED — not created |
+| 1 | `dabi_ecs`, `dabi_jobs`, `dabi_reflect`, `dabi_platform`, `dabi_vfs`, `dabi_input`: world storage, scheduling, reflection, platform abstractions, paths, input | `dabi_ecs` VERIFIED (archetype slice); `dabi_jobs` VERIFIED (scoped pool v1); `dabi_reflect` VERIFIED (runtime registry; editor Inspector integrated); `dabi_platform` VERIFIED headless / windowed IMPLEMENTED-UNVERIFIED; `dabi_input` VERIFIED (scoped action maps); `dabi_vfs` PLANNED — not created |
+| 2 | `dabi_asset_types`, `dabi_render_graph`, `dabi_scene_types`, `dabi_commands`, `dabi_ai_protocol`: stable data/transaction/provider contracts | `dabi_asset_types` VERIFIED (canonical types); `dabi_render_graph` VERIFIED (seed: CPU topo-order + hazard validation, no GPU execution); `dabi_scene_types` VERIFIED † (`.dabiscene` v1 envelope); `dabi_commands` VERIFIED (scoped registry + journal); `dabi_ai_protocol` VERIFIED † (scoped contracts/state machine; provider loopback-stub) |
+| 3 | `dabi_assets`, `dabi_import`, `dabi_render`, `dabi_physics`, `dabi_audio`, `dabi_anim`, `dabi_game_ai`, `dabi_ui`, `dabi_net`, `dabi_script`: independent subsystem implementations | `dabi_assets` VERIFIED (scoped cache + `.dabipak` pack); `dabi_import` VERIFIED (scoped GLB/glTF/OBJ/FBX/USD); `dabi_render` VERIFIED (offscreen/PBR/sprite slices); `dabi_physics` VERIFIED (scoped Rapier facade); `dabi_audio` VERIFIED (scoped decode/mixer/ring; cpal sink runtime UNVERIFIED); `dabi_anim` VERIFIED (sampling/pose/skin); `dabi_net` VERIFIED (scoped UDP transport/PacketSim/reliable lane); `dabi_script` VERIFIED (scoped sandboxed Luau host); `dabi_ui` is Tier 3b (ADR-0012 subtier after `dabi_render` 3a): VERIFIED headless / windowed IMPLEMENTED-UNVERIFIED; `dabi_game_ai` PLANNED — not created |
+| 4 | `dabi_scene`, `dabi_cook`, `dabi_engine`: integration, resource lifecycle, runtime scheduling (split into ordered subtiers, e.g. scene/cook before engine) | `dabi_scene` VERIFIED (atomic save/load); `dabi_cook` VERIFIED (scoped KTX2 uncompressed/BC7/ASTC cook; ASTC GPU upload UNVERIFIED — no ASTC device); `dabi_engine` PLANNED — not created |
+| 5 | `dabi_copilot`, `dabi_skill_host`, `dabi_export`: tool services consuming earlier interfaces | All PLANNED — no crates created (note: the `dabi export` command lives in `dabi_cli`, VERIFIED) |
+| 6 | `dabi_editor`, `dabi_runtime`, `dabi_cli`, `dabi_import_worker`: applications and isolation executables; runtime links only required gameplay tiers | `dabi_editor` VERIFIED (headless) / windowed IMPLEMENTED-UNVERIFIED (egui shell); `dabi_runtime` VERIFIED (headless) / windowed IMPLEMENTED-UNVERIFIED (standalone player, no `dabi_editor` dependency); `dabi_cli` VERIFIED (`doctor`/`inspect`/`new`/`export`/`run`); `dabi_import_worker` VERIFIED (Blender converter binary + `--serve` NDJSON inspect loop; editor consumption follow-up per `PROGRESS.md`) |
+
+† Known DAG deviations (tree-verified 2026-12-12; recorded, not fixed here):
+two Tier-2 same-tier edges with no ADR subtier found —
+`dabi_scene_types` → `dabi_asset_types` (`crates/dabi_scene_types/Cargo.toml`)
+and `dabi_ai_protocol` → `dabi_commands` (`crates/dabi_ai_protocol/Cargo.toml`).
+By contrast `dabi_ui` (3b) → `dabi_render` (3a) is the ADR-0012-sanctioned
+ordered subtier. Tier-6 spot-check (`cargo tree`): `dabi_editor`,
+`dabi_runtime`, `dabi_cli`, and `dabi_import_worker` depend only on
+Tiers 0–4 — no Tier-6→Tier-6 edges.
+
+Samples are workspace members outside this table's crates-only scope:
+`asset_gallery`, `action_3d`, `platformer_2d`, `arena_mp`, `vehicle_drive`
+(each declared Tier 6 in its `Cargo.toml`; statuses in `PROGRESS.md`).
+PLANNED crates have no crate directory: `dabi_reflect_derive`, `dabi_vfs`,
+`dabi_game_ai`, `dabi_engine`, `dabi_copilot`, `dabi_skill_host`,
+`dabi_export`.
 
 Intended check (later phase, PLANNED): dependency direction verified by
 `cargo metadata` plus an `xtask check-architecture` (spec §4). Not present yet.
 
-## Current Phase-0 reality
+## Current reality
 
-Verified locally 2026-12-11 (lead audit; cheaply re-checked by this agent):
-workspace `Cargo.toml` (resolver 3, edition 2024), `Cargo.lock`, and
-`rust-toolchain.toml` (channel `stable`) exist; `git init` on branch `main`
-with no commits yet. Crate stubs built (`cargo check` passed with only
-unused-dependency warnings on stubs, per lead audit).
-
-Three crates are being implemented now by other agents — **in progress,
-implementation separately verified (not verified by this document)**:
-
-| Crate | Tier | Phase-0 slice |
-|---|---|---|
-| `dabi_core` | 0 | Generational handles |
-| `dabi_math` | 0 | glam-backed own types |
-| `dabi_ecs` | 1 | Archetype slice (World, generational Entity, component columns, transform+velocity query, change ticks, deferred commands) + 100k-entity Criterion bench (`ecs_transform_velocity`, declared in `crates/dabi_ecs/Cargo.toml`) |
-
-Workspace-pinned dependencies (root `Cargo.toml`, `Cargo.lock`):
-`glam 0.34.3`, `serde 1.0.230`, `thiserror 2.0.21`, `criterion 0.8.2`.
+Tree-verified 2026-12-12: workspace `Cargo.toml` (resolver 3, edition 2024),
+`Cargo.lock`, and `rust-toolchain.toml` (channel `stable`) exist; `git` on
+branch `main` with commit history. The tier table above is the crate
+inventory: 27 crates plus 5 samples are workspace members (root `Cargo.toml`
+`members`). Per-slice verification status lives in `PROGRESS.md` (latest
+joint gate recorded there: 1577 tests pass, fmt/clippy `-D warnings`/doc
+clean — see its 2026-08 joint-gate sections); windowed/GUI paths remain
+IMPLEMENTED-UNVERIFIED pending user-desktop runs, as recorded there.
+Workspace-pinned dependencies live in root `Cargo.toml`
+`[workspace.dependencies]` (exact pins documented per ADR-0006–0012).
 See `docs/adr/0001-tech-stack.md` and `docs/research/toolchain-and-crates.md`.
-Nothing beyond these three crates exists yet.
 
 ## Coordinate conventions
 
@@ -69,8 +79,9 @@ TBD — do not invent here; owner phase in parentheses:
 ## Threading
 
 Phase-0 decision only: Rust ownership first; no threading model is decided yet.
-`dabi_jobs` (Tier 1 basic job scheduling) is a Phase-0 plan item and is
-PLANNED/not created. Parallel ECS scheduling, deterministic lockstep
+`dabi_jobs` (Tier 1) exists as a scoped thread-pool v1 (VERIFIED scoped,
+`PROGRESS.md`); work-stealing/DAG scheduling per spec §5 is not yet
+implemented. Parallel ECS scheduling, deterministic lockstep
 configuration, and real-time audio threading are PLANNED for their phases
 (spec §4) — no guarantees are claimed now.
 
@@ -79,7 +90,7 @@ configuration, and real-time audio threading are PLANNED for their phases
 Phase-0 decisions:
 
 - Generational handles are the Tier-0 lifetime mechanism (`dabi_core`,
-  in progress): stale-handle rejection is a Phase-0 gate (spec §13).
+  VERIFIED): stale-handle rejection is a Phase-0 gate (spec §13).
 - Resource lifetime beyond handles: PLANNED (Tier-4 integration, Phase 1+).
 
 ## Safety and unsafe
@@ -94,7 +105,9 @@ Phase-0 decisions:
 Decided (Phase 0):
 
 - Libraries: typed errors via `thiserror` (workspace dep `2.0.21`).
-- Executables/orchestration only: `anyhow` (PLANNED — no binary exists yet).
+- Executables/orchestration only: `anyhow` by policy (not yet used — no
+  manifest depends on it as of 2026-12-12; the binaries `dabi_cli`,
+  `dabi_editor`, `dabi_runtime`, and `dabi_import_worker` all exist).
 - No `unwrap`/`expect` on untrusted data, frame loops, or recoverable paths.
 
 ## Event ordering

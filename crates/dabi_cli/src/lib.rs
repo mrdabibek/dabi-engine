@@ -17,7 +17,10 @@
 //! and the child inherits stdout/stderr and is waited on. `inspect`
 //! imports an asset through `dabi_import` and summarizes the
 //! canonical result ([`run_inspect`], [`InspectSummary`], rendered by
-//! [`render_inspect_human`] or as JSON). `new` scaffolds a minimal
+//! [`render_inspect_human`] or as JSON); a `.dabipak` bundle is
+//! instead listed (not imported/decoded) through
+//! `dabi_assets::PackReader`, with content-detected per-entry kinds
+//! and the export manifest fields when present. `new` scaffolds a minimal
 //! project directory ([`run_new`], or [`run_new_opts`] with
 //! `--terrain`): a `<name>.dabiproject` manifest
 //! (v1 shape documented there) plus `scenes/main.dabiscene` holding a
@@ -74,10 +77,12 @@ Commands:
   doctor             Report environment prerequisites: rustc, cargo,
                      Blender, GPU adapters, git, Android SDK, Android
                      target, Rust targets, Java, project
-  inspect <path>     Import an asset (glb/gltf/fbx/obj/wav) and print
-                     a summary: meshes, nodes, vertices, triangles,
-                     materials, textures, animations, skins, audios
-                     (wav header fields), diagnostics
+  inspect <path>     Import an asset (glb/gltf/fbx/obj/usda/wav) and
+                     print a summary: meshes, nodes, vertices,
+                     triangles, materials, textures, animations,
+                     skins, audios (wav header fields), diagnostics;
+                     a .dabipak bundle is listed instead (pack
+                     entries, kinds, export manifest fields)
   new <dir>          Create a new Dabi project in <dir> (must not exist
                      or be an empty directory): <name>.dabiproject plus
                      scenes/main.dabiscene (starter cube; --terrain
@@ -1011,18 +1016,38 @@ fn project_check(project: Option<&Path>, cwd: &Path) -> Check {
     }
 }
 
+/// One `.dabipak` pack entry as listed by [`run_inspect`]: its
+/// 64-character lowercase hex key, payload length in bytes, and a
+/// detected kind (`"manifest"`, `"scene"`, `"texture"`, `"audio"`,
+/// or `"unknown"`; detection is by manifest/content, never by
+/// filename — packs carry no filenames). See `classify_pack_entry`
+/// in this module for the exact rules.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackEntryInfo {
+    /// Entry key (64 lowercase hex characters).
+    pub key: String,
+    /// Payload length in bytes.
+    pub bytes: usize,
+    /// Detected entry kind (see the type docs).
+    pub kind: String,
+}
+
 /// Summary of one inspected asset: canonical counts from
 /// `dabi_import` plus its diagnostics. For `wav` inputs the mesh
 /// counts are `0` and the `audio_*` fields carry the single clip's
 /// header values; the `audio_*` fields are `#[serde(default)]` so
-/// JSON written before the audio slice still loads. (No `Eq` derive:
-/// `audio_duration_secs` is an `f32`.)
+/// JSON written before the audio slice still loads. For `dabipak`
+/// inputs no import is performed (mesh/audio counts stay `0`) and
+/// the `pack_*` fields list the bundle contents instead; they are
+/// likewise `#[serde(default)]` so older JSON still loads, and they
+/// default (`0` / `false` / `None` / empty) for every non-pack
+/// format. (No `Eq` derive: `audio_duration_secs` is an `f32`.)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InspectSummary {
     /// Inspected path, as displayed (lossy).
     pub path: String,
     /// Lowercased format/extension (`"glb"`, `"gltf"`, `"fbx"`,
-    /// `"obj"`, `"usda"`, `"wav"`).
+    /// `"obj"`, `"usda"`, `"wav"`, `"dabipak"`).
     pub format: String,
     /// Number of canonical meshes.
     pub meshes: usize,
@@ -1052,6 +1077,36 @@ pub struct InspectSummary {
     /// Duration (seconds) of the inspected audio clip, if derivable.
     #[serde(default)]
     pub audio_duration_secs: Option<f32>,
+    /// Number of entries in an inspected `.dabipak` pack (`0` for
+    /// every non-pack format).
+    #[serde(default)]
+    pub pack_entries: usize,
+    /// Total `.dabipak` file size in bytes (`0` for non-pack formats).
+    #[serde(default)]
+    pub pack_total_bytes: u64,
+    /// `scene_key` from the pack's export manifest, when a manifest
+    /// entry is present and parseable.
+    #[serde(default)]
+    pub pack_scene_key: Option<String>,
+    /// `project` from the pack's export manifest, when present and
+    /// parseable.
+    #[serde(default)]
+    pub pack_project: Option<String>,
+    /// `target` (`"desktop"` / `"mobile"`) from the pack's export
+    /// manifest, when present and parseable.
+    #[serde(default)]
+    pub pack_target: Option<String>,
+    /// Whether the pack contains an export manifest entry: a payload
+    /// that parses as an export manifest (the target-agnostic scan),
+    /// or an entry under a known manifest key even when its payload
+    /// does not parse (present but unreadable).
+    #[serde(default)]
+    pub pack_manifest_present: bool,
+    /// Per-entry listing of an inspected `.dabipak` pack, in index
+    /// (ascending-key) order; empty for non-pack formats. The JSON
+    /// form always carries the full list.
+    #[serde(default)]
+    pub pack_entries_detail: Vec<PackEntryInfo>,
     /// Importer diagnostics (lossy/unsupported-feature notes).
     pub diagnostics: Vec<String>,
 }
@@ -1067,12 +1122,22 @@ impl InspectSummary {
     }
 }
 
+/// Maximum number of `pack_entry:` lines in the human rendering
+/// (the JSON form always carries the full list; a
+/// `pack_entries_more: +N more` line reports the remainder).
+const PACK_ENTRY_HUMAN_CAP: usize = 20;
+
 /// Human-readable rendering of an [`InspectSummary`]: one
 /// `key: value` line per count, then one `diagnostic: ...` line per
 /// importer diagnostic. Audio lines (`audios`, `audio_sample_rate`,
 /// `audio_channels`, `audio_duration_secs`) are emitted only when
 /// `audios > 0`, so mesh-format summaries keep their exact legacy
-/// line set.
+/// line set. Pack lines (`pack_entries`, `pack_total_bytes`,
+/// `pack_manifest_present`, `pack_project`, `pack_target`,
+/// `pack_scene_key`, then per-entry lines capped at
+/// `PACK_ENTRY_HUMAN_CAP` with a `pack_entries_more: +N more`
+/// remainder line) are emitted only for `format == "dabipak"`, so
+/// non-pack summaries keep their exact legacy line set too.
 #[must_use]
 pub fn render_inspect_human(summary: &InspectSummary) -> String {
     let mut lines = vec![
@@ -1108,10 +1173,295 @@ pub fn render_inspect_human(summary: &InspectSummary) -> String {
                 .map_or_else(|| "unknown".to_owned(), |duration| duration.to_string())
         ));
     }
+    if summary.format == "dabipak" {
+        lines.push(format!("pack_entries: {}", summary.pack_entries));
+        lines.push(format!("pack_total_bytes: {}", summary.pack_total_bytes));
+        lines.push(format!(
+            "pack_manifest_present: {}",
+            summary.pack_manifest_present
+        ));
+        lines.push(format!(
+            "pack_project: {}",
+            summary
+                .pack_project
+                .as_deref()
+                .map_or("unknown", |project| project)
+        ));
+        lines.push(format!(
+            "pack_target: {}",
+            summary
+                .pack_target
+                .as_deref()
+                .map_or("unknown", |target| target)
+        ));
+        lines.push(format!(
+            "pack_scene_key: {}",
+            summary
+                .pack_scene_key
+                .as_deref()
+                .map_or("unknown", |scene_key| scene_key)
+        ));
+        for entry in summary
+            .pack_entries_detail
+            .iter()
+            .take(PACK_ENTRY_HUMAN_CAP)
+        {
+            lines.push(format!(
+                "pack_entry: {} ({} bytes, {})",
+                entry.key, entry.bytes, entry.kind
+            ));
+        }
+        if summary.pack_entries_detail.len() > PACK_ENTRY_HUMAN_CAP {
+            lines.push(format!(
+                "pack_entries_more: +{} more",
+                summary.pack_entries_detail.len() - PACK_ENTRY_HUMAN_CAP
+            ));
+        }
+    }
     for diagnostic in &summary.diagnostics {
         lines.push(format!("diagnostic: {diagnostic}"));
     }
     lines.join("\n")
+}
+
+/// `KTX2` file identifier (`«KTX 20»` + `\xBB\r\n\x1A\n` framing):
+/// every cooked texture entry in a pack starts with these bytes.
+const PACK_KTX2_MAGIC: [u8; 12] = [
+    0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
+];
+
+/// Parsed `export.json` manifest entry (the shape written by
+/// `run_export_core`): `project` / `target` / `scene_key` /
+/// `textures[].key` / `audios[].key` / `format_version`.
+struct PackManifestInfo {
+    project: Option<String>,
+    target: Option<String>,
+    scene_key: String,
+    texture_keys: Vec<String>,
+    audio_keys: Vec<String>,
+}
+
+/// Parses `payload` as an export manifest, when it is one: a JSON
+/// object with a string `scene_key` and a `format_version` field
+/// (the two fields every manifest written by `run_export` carries).
+/// This content scan is the primary manifest-discovery strategy for
+/// inspect — it is target-agnostic, unlike the
+/// `export_manifest_key(target)` lookup, whose key depends on the
+/// (a priori unknown) export target string.
+fn parse_pack_manifest(payload: &[u8]) -> Option<PackManifestInfo> {
+    let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    let object = value.as_object()?;
+    let scene_key = object.get("scene_key")?.as_str()?.to_owned();
+    if !object.contains_key("format_version") {
+        return None;
+    }
+    let record_keys = |field: &str| -> Vec<String> {
+        object
+            .get(field)
+            .and_then(serde_json::Value::as_array)
+            .map_or_default(|records| {
+                records
+                    .iter()
+                    .filter_map(|record| {
+                        record
+                            .get("key")
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned)
+                    })
+                    .collect()
+            })
+    };
+    Some(PackManifestInfo {
+        project: object
+            .get("project")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
+        target: object
+            .get("target")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
+        scene_key,
+        texture_keys: record_keys("textures"),
+        audio_keys: record_keys("audios"),
+    })
+}
+
+/// Whether `payload` starts with a WAV `RIFF`/`WAVE` header (audio
+/// passthrough entries store the source WAV bytes verbatim).
+fn is_wav_payload(payload: &[u8]) -> bool {
+    payload.len() >= 12
+        && payload.get(..4) == Some(b"RIFF".as_slice())
+        && payload.get(8..12) == Some(b"WAVE".as_slice())
+}
+
+/// Whether `payload` parses as a packed scene envelope: a JSON
+/// object with an object-valued `scene` field and a
+/// `format_version` field (the `SceneFile` shape export writes).
+fn is_scene_payload(payload: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return false;
+    };
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object.contains_key("format_version")
+        && object
+            .get("scene")
+            .is_some_and(serde_json::Value::is_object)
+}
+
+/// Detects the kind of one pack entry by manifest/content, never by
+/// filename (packs carry no filenames). Rules, in order:
+///
+/// 1. the key is a known manifest key
+///    (`export_manifest_key` for [`ExportTarget::Desktop`] /
+///    [`ExportTarget::Mobile`]) → `"manifest"`, even when the
+///    payload does not parse;
+/// 2. the payload parses as an export manifest
+///    ([`parse_pack_manifest`]) → `"manifest"` (the target-agnostic
+///    scan; covers future targets whose keys are not known here);
+/// 3. the manifest names this key as its `scene_key` → `"scene"`,
+///    or lists it under `textures[]` / `audios[]` → `"texture"` /
+///    `"audio"`;
+/// 4. the payload starts with the KTX2 identifier → `"texture"`,
+///    or with a WAV `RIFF`/`WAVE` header → `"audio"` (audio
+///    passthrough stores WAV bytes verbatim), or parses as a scene
+///    envelope ([`is_scene_payload`]) → `"scene"`;
+/// 5. otherwise → `"unknown"`.
+///
+/// `payload` is `None` when the entry could not be read through
+/// `PackReader::get` (checksum mismatch); key-based rules (1 and 3)
+/// still apply in that case. `manifest` is the pack's parsed
+/// manifest, when one was found by the scan.
+fn classify_pack_entry(
+    key: &str,
+    payload: Option<&[u8]>,
+    manifest: Option<&PackManifestInfo>,
+    known_manifest_keys: &[String],
+) -> String {
+    if known_manifest_keys.iter().any(|known| known == key) {
+        return "manifest".to_owned();
+    }
+    if let Some(payload) = payload
+        && parse_pack_manifest(payload).is_some()
+    {
+        return "manifest".to_owned();
+    }
+    if let Some(manifest) = manifest {
+        if manifest.scene_key == key {
+            return "scene".to_owned();
+        }
+        if manifest.texture_keys.iter().any(|known| known == key) {
+            return "texture".to_owned();
+        }
+        if manifest.audio_keys.iter().any(|known| known == key) {
+            return "audio".to_owned();
+        }
+    }
+    if let Some(payload) = payload {
+        if payload.starts_with(&PACK_KTX2_MAGIC) {
+            return "texture".to_owned();
+        }
+        if is_wav_payload(payload) {
+            return "audio".to_owned();
+        }
+        if is_scene_payload(payload) {
+            return "scene".to_owned();
+        }
+    }
+    "unknown".to_owned()
+}
+
+/// Summarizes the `.dabipak` pack in `bytes` (already read from
+/// `path`) without importing/decoding any entry: counts stay `0`
+/// (honest — inspect does not decode the scene); the `pack_*`
+/// fields carry the listing.
+///
+/// Manifest discovery is the target-agnostic scan first: every
+/// entry payload is tried against [`parse_pack_manifest`], so a
+/// manifest from any (including future) target is found without
+/// knowing its key up front. The known-key lookup
+/// (`export_manifest_key` for desktop/mobile) is only a fallback
+/// presence signal: an entry under a known manifest key whose
+/// payload does not parse still sets `pack_manifest_present`, with
+/// the manifest fields left `None`. A pack with no manifest entry
+/// at all is not an error — inspect is a diagnostic, not a loader —
+/// it lists its entries with `pack_manifest_present: false`.
+///
+/// Entry payloads are read through `PackReader::get` (checksum
+/// verified); an entry that fails verification is listed with its
+/// index length and classified by key alone (usually `"unknown"`).
+///
+/// # Errors
+///
+/// `"failed to open pack <path>: …"` when `bytes` is not a valid
+/// v1 pack (the read itself is the caller's `failed to read`
+/// error, mirroring the other dispatch arms).
+fn pack_inspect_summary(path: &Path, bytes: &[u8]) -> Result<InspectSummary, String> {
+    let reader = dabi_assets::PackReader::open(bytes)
+        .map_err(|error| format!("failed to open pack {}: {error}", path.display()))?;
+    let known_manifest_keys: Vec<String> = [ExportTarget::Desktop, ExportTarget::Mobile]
+        .iter()
+        .map(|target| export_manifest_key(*target).as_str().to_owned())
+        .collect();
+    // Payloads in index order; a checksum failure reads as `None`
+    // (the entry is still listed, classified by key alone).
+    let mut payloads: Vec<Option<&[u8]>> = Vec::with_capacity(reader.len());
+    for entry in reader.entries() {
+        let payload = dabi_assets::CookKey::from_hex(&entry.key)
+            .ok()
+            .and_then(|key| reader.get(&key).ok())
+            .flatten();
+        payloads.push(payload);
+    }
+    let manifest = payloads
+        .iter()
+        .flatten()
+        .find_map(|payload| parse_pack_manifest(payload));
+    let manifest_present = manifest.is_some()
+        || reader
+            .entries()
+            .iter()
+            .any(|entry| known_manifest_keys.iter().any(|known| known == &entry.key));
+    let detail: Vec<PackEntryInfo> = reader
+        .entries()
+        .iter()
+        .zip(payloads.iter())
+        .map(|(entry, payload)| PackEntryInfo {
+            key: entry.key.clone(),
+            bytes: usize::try_from(entry.length).unwrap_or(usize::MAX),
+            kind: classify_pack_entry(
+                &entry.key,
+                *payload,
+                manifest.as_ref(),
+                &known_manifest_keys,
+            ),
+        })
+        .collect();
+    Ok(InspectSummary {
+        path: path.display().to_string(),
+        format: "dabipak".to_owned(),
+        meshes: 0,
+        nodes: 0,
+        vertices: 0,
+        triangles: 0,
+        materials: 0,
+        textures: 0,
+        animations: 0,
+        skins: 0,
+        audios: 0,
+        audio_sample_rate: None,
+        audio_channels: None,
+        audio_duration_secs: None,
+        pack_entries: reader.len(),
+        pack_total_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        pack_scene_key: manifest.as_ref().map(|info| info.scene_key.clone()),
+        pack_project: manifest.as_ref().and_then(|info| info.project.clone()),
+        pack_target: manifest.as_ref().and_then(|info| info.target.clone()),
+        pack_manifest_present: manifest_present,
+        pack_entries_detail: detail,
+        diagnostics: Vec::new(),
+    })
 }
 
 /// Imports the asset at `path` and summarizes the canonical result.
@@ -1131,19 +1481,33 @@ pub fn render_inspect_human(summary: &InspectSummary) -> String {
 /// otherwise `None` is passed. The OBJ `mtllib` line is *not* parsed
 /// (our OBJ importer takes an explicit `mtl_text`), so a differently
 /// named MTL referenced only from `mtllib` is not picked up — that is
-/// the documented sibling-file heuristic for this slice.
+/// the documented sibling-file heuristic for this slice. A
+/// `dabipak` extension instead reads the bytes and lists the pack
+/// through `dabi_assets::PackReader::open` (no import/decode; see
+/// `pack_inspect_summary` there for the manifest-discovery scan and
+/// `classify_pack_entry` for the entry-kind rules): the summary
+/// carries `format: "dabipak"`, zero import counts, the `pack_*`
+/// fields, and the full per-entry listing.
 ///
 /// # Errors
 ///
 /// Returns an `Err` string naming the path when the file cannot be
-/// read, when the importer rejects the file, or when the extension is
-/// unsupported (`"unsupported inspect format: ..."`). Note that
+/// read (`"failed to read <path>: …"`), when the importer rejects
+/// the file (`"failed to import <path>: …"`), when a pack cannot be
+/// opened (`"failed to open pack <path>: …"`), or when the extension
+/// is unsupported (`"unsupported inspect format: ..."`). Note that
 /// `.dabiscene` / `.dabiproject` inspection is not supported in this
 /// slice and reports the unsupported-format error.
+#[allow(clippy::too_many_lines)] // inspect dispatch reads top-to-bottom in one place
 pub fn run_inspect(path: &Path) -> Result<InspectSummary, String> {
     let format = path
         .extension()
         .map_or_default(|extension| extension.to_string_lossy().to_lowercase());
+    if format == "dabipak" {
+        let bytes = std::fs::read(path)
+            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+        return pack_inspect_summary(path, &bytes);
+    }
     if format == "wav" {
         let bytes = std::fs::read(path)
             .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
@@ -1164,6 +1528,13 @@ pub fn run_inspect(path: &Path) -> Result<InspectSummary, String> {
             audio_sample_rate: audio.sample_rate,
             audio_channels: audio.channels,
             audio_duration_secs: audio.duration_secs,
+            pack_entries: 0,
+            pack_total_bytes: 0,
+            pack_scene_key: None,
+            pack_project: None,
+            pack_target: None,
+            pack_manifest_present: false,
+            pack_entries_detail: Vec::new(),
             diagnostics: Vec::new(),
         });
     }
@@ -1231,6 +1602,13 @@ pub fn run_inspect(path: &Path) -> Result<InspectSummary, String> {
         audio_sample_rate: None,
         audio_channels: None,
         audio_duration_secs: None,
+        pack_entries: 0,
+        pack_total_bytes: 0,
+        pack_scene_key: None,
+        pack_project: None,
+        pack_target: None,
+        pack_manifest_present: false,
+        pack_entries_detail: Vec::new(),
         diagnostics: outcome.report.diagnostics,
     })
 }
@@ -4358,6 +4736,199 @@ mod tests {
         assert_eq!(summary.format, "obj");
         assert_eq!(summary.meshes, 1);
         assert_eq!(summary.triangles, 1);
+    }
+
+    /// Synthetic `export.json` manifest payload (target `"desktop"`):
+    /// proves the content scan that `classify_pack_entry` and
+    /// `pack_inspect_summary` share. Keys are fixed 64-hex strings.
+    fn synthetic_manifest_payload() -> Vec<u8> {
+        format!(
+            "{{\"project\":\"synth\",\"target\":\"desktop\",\"scene_key\":\"{}\",\"textures\":[{{\"key\":\"{}\",\"source_index\":0,\"bytes\":12}}],\"audios\":[{{\"key\":\"{}\",\"source_index\":0,\"bytes\":12}}],\"format_version\":1}}",
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64),
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn pack_manifest_parse_requires_scene_key_and_format_version() {
+        let manifest = parse_pack_manifest(&synthetic_manifest_payload()).expect("manifest parses");
+        assert_eq!(manifest.project.as_deref(), Some("synth"));
+        assert_eq!(manifest.target.as_deref(), Some("desktop"));
+        assert_eq!(manifest.scene_key, "a".repeat(64));
+        assert_eq!(manifest.texture_keys, vec!["b".repeat(64)]);
+        assert_eq!(manifest.audio_keys, vec!["c".repeat(64)]);
+
+        // Arbitrary JSON with a `scene_key` but no `format_version`
+        // is not an export manifest.
+        assert!(parse_pack_manifest(br#"{"scene_key":"x"}"#).is_none());
+        assert!(parse_pack_manifest(b"not json").is_none());
+        assert!(parse_pack_manifest(b"[]").is_none());
+    }
+
+    #[test]
+    fn pack_entry_classification_by_manifest_and_content() {
+        let manifest = parse_pack_manifest(&synthetic_manifest_payload()).expect("manifest");
+        let known: Vec<String> = [ExportTarget::Desktop, ExportTarget::Mobile]
+            .iter()
+            .map(|target| export_manifest_key(*target).as_str().to_owned())
+            .collect();
+        let scene_key = "a".repeat(64);
+        let texture_key = "b".repeat(64);
+        let audio_key = "c".repeat(64);
+        let unknown_key = "d".repeat(64);
+
+        // Rule 1: a known manifest key classifies even with no payload.
+        assert_eq!(
+            classify_pack_entry(&known[0], None, None, &known),
+            "manifest"
+        );
+        // Rule 2: the manifest payload itself classifies by content,
+        // under an unknown (future-target) key.
+        assert_eq!(
+            classify_pack_entry(
+                &unknown_key,
+                Some(&synthetic_manifest_payload()),
+                Some(&manifest),
+                &known,
+            ),
+            "manifest"
+        );
+        // Rule 3: manifest-listed keys classify with no payload.
+        assert_eq!(
+            classify_pack_entry(&scene_key, None, Some(&manifest), &known),
+            "scene"
+        );
+        assert_eq!(
+            classify_pack_entry(&texture_key, None, Some(&manifest), &known),
+            "texture"
+        );
+        assert_eq!(
+            classify_pack_entry(&audio_key, None, Some(&manifest), &known),
+            "audio"
+        );
+        // Rule 4: content magics with no manifest at all.
+        let mut ktx2 = PACK_KTX2_MAGIC.to_vec();
+        ktx2.extend_from_slice(b"payload");
+        assert_eq!(
+            classify_pack_entry(&texture_key, Some(&ktx2), None, &known),
+            "texture"
+        );
+        let wav = b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec();
+        assert_eq!(
+            classify_pack_entry(&audio_key, Some(&wav), None, &known),
+            "audio"
+        );
+        let scene = br#"{"format_version":1,"scene":{"name":"main"}}"#.to_vec();
+        assert_eq!(
+            classify_pack_entry(&scene_key, Some(&scene), None, &known),
+            "scene"
+        );
+        // Rule 5: unrecognized payload / no payload.
+        assert_eq!(
+            classify_pack_entry(&unknown_key, Some(b"opaque bytes"), None, &known),
+            "unknown"
+        );
+        assert_eq!(
+            classify_pack_entry(&unknown_key, None, None, &known),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn inspect_pack_without_manifest_lists_entries() {
+        // Hand-built pack through the public writer seam
+        // (`dabi_assets::build_pack`): one opaque entry, no manifest.
+        // Inspect is a diagnostic, not a loader: no error, entries
+        // still listed, manifest fields empty.
+        let dir = temp_dir("inspect_pack_no_manifest");
+        let key = dabi_assets::CookKey::compute(b"opaque-payload", "test", "1", "", 1, "test");
+        let bytes =
+            dabi_assets::build_pack(&[(key.clone(), b"opaque payload".to_vec())]).expect("pack");
+        let path = dir.join("bare.dabipak");
+        std::fs::write(&path, &bytes).expect("pack writes");
+
+        let summary = run_inspect(&path).expect("manifest-less pack still inspects");
+        assert_eq!(summary.format, "dabipak");
+        assert_eq!(summary.meshes, 0);
+        assert_eq!(summary.pack_entries, 1);
+        assert_eq!(
+            summary.pack_total_bytes,
+            u64::try_from(bytes.len()).expect("pack length fits u64")
+        );
+        assert!(!summary.pack_manifest_present);
+        assert_eq!(summary.pack_scene_key, None);
+        assert_eq!(summary.pack_project, None);
+        assert_eq!(summary.pack_target, None);
+        assert_eq!(summary.pack_entries_detail.len(), 1);
+        assert_eq!(summary.pack_entries_detail[0].key, key.as_str());
+        assert_eq!(
+            summary.pack_entries_detail[0].bytes,
+            b"opaque payload".len()
+        );
+        assert_eq!(summary.pack_entries_detail[0].kind, "unknown");
+        let human = render_inspect_human(&summary);
+        assert!(human.contains("pack_manifest_present: false"), "{human}");
+        assert!(human.contains("pack_project: unknown"), "{human}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_pack_garbage_bytes_err_open_pack_prefix() {
+        let dir = temp_dir("inspect_pack_garbage");
+        let path = dir.join("junk.dabipak");
+        std::fs::write(&path, b"this is not a dabipak pack at all").expect("junk writes");
+        let error = run_inspect(&path).expect_err("garbage pack must err");
+        assert!(
+            error.contains(&format!("failed to open pack {}", path.display())),
+            "{error}"
+        );
+
+        let missing = dir.join("missing.dabipak");
+        let error = run_inspect(&missing).expect_err("missing pack must err");
+        assert!(
+            error.contains(&format!("failed to read {}:", missing.display())),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_pack_human_cap_and_more_line() {
+        // 25 opaque entries: human output caps at 20 `pack_entry:`
+        // lines plus a `pack_entries_more: +5 more` remainder; the
+        // JSON form always carries the full detail list.
+        let dir = temp_dir("inspect_pack_cap");
+        let entries: Vec<(dabi_assets::CookKey, Vec<u8>)> = (0_u32..25)
+            .map(|i| {
+                (
+                    dabi_assets::CookKey::compute(
+                        format!("payload-{i}").as_bytes(),
+                        "test",
+                        "1",
+                        "",
+                        1,
+                        "test",
+                    ),
+                    b"x".to_vec(),
+                )
+            })
+            .collect();
+        let bytes = dabi_assets::build_pack(&entries).expect("pack builds");
+        let path = dir.join("many.dabipak");
+        std::fs::write(&path, &bytes).expect("pack writes");
+
+        let summary = run_inspect(&path).expect("many-entry pack inspects");
+        assert_eq!(summary.pack_entries, 25);
+        assert_eq!(summary.pack_entries_detail.len(), 25);
+        let human = render_inspect_human(&summary);
+        assert_eq!(human.matches("pack_entry: ").count(), 20, "{human}");
+        assert!(human.contains("pack_entries_more: +5 more"), "{human}");
+        let back: InspectSummary =
+            serde_json::from_str(&summary.to_json_pretty()).expect("pack JSON parses back");
+        assert_eq!(back, summary);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -147,6 +147,18 @@
 //!   (load-back of a saved scene, completing the editor save/load
 //!   loop), any other extension (including `.gltf` in this slice)
 //!   an `unsupported scene file extension` error.
+//! - Worker-offloaded model import: Assets-tab `.glb` opens go
+//!   through [`open_model_path`], which (when a `dabi_import_worker`
+//!   binary sits next to the editor exe or on `PATH`) spawns a
+//!   per-import worker process with `"include_scene": true`, feeds
+//!   the job from a writer thread, reads the one-line response on a
+//!   reader thread into an `mpsc` channel, and applies it on the
+//!   main thread via [`poll_worker_import`] + [`try_replace_model`]
+//!   — the parse never blocks the draw loop. Any worker failure
+//!   (absent binary, spawn/job error, timeout) falls back to the
+//!   in-process [`load_scene_file`] path for that file. `.dabiscene`
+//!   opens stay in-process (they are canonical load-backs, not
+//!   imports).
 //! - [`load_project_manifest`] / [`resolve_start_scene`]: project
 //!   open used by the binary's `--project <dir>` startup — finds the
 //!   single `*.dabiproject` manifest in the project directory
@@ -458,8 +470,12 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::io::Read as _;
+use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// AI protocol types the host (`main.rs`) drives the ASK panel with,
 /// re-exported so the binary needs no second direct naming path for
@@ -714,6 +730,25 @@ pub struct EditorState {
     /// it — alongside the yaw/pitch bits — to re-render the viewport
     /// texture after an Assets-tab click swaps the loaded scene.
     pub model_generation: u64,
+    /// Monotonic id of the latest model-open attempt (starts at 0,
+    /// `+1` wrapping per attempt in [`open_model_path`]). Worker
+    /// import sessions tag themselves with the id current at queue
+    /// time; a response whose id no longer matches
+    /// ([`should_apply_response`]) is stale — the user opened another
+    /// file meanwhile — and is silently discarded. Deliberately
+    /// separate from [`Self::model_generation`] (which counts
+    /// *applied* replacements): this counts *attempts*, including
+    /// ones that fall back in-process.
+    pub import_generation: u64,
+    /// The one in-flight worker-import session, if any (see
+    /// [`WorkerImportSession`]): a per-import `dabi_import_worker`
+    /// child plus its writer/reader threads, polled non-blockingly
+    /// by [`poll_worker_import`] from `draw_editor_ui`. `None`
+    /// between imports (and always in headless contexts that never
+    /// open a model through [`open_model_path`]). Dropping the
+    /// session (state drop, superseding attempt, timeout) kills and
+    /// reaps the child — see the session's `Drop` impl.
+    pub worker_import: Option<WorkerImportSession>,
     /// Dock layout (tabs/splits/windows), mutated by `egui_dock` while
     /// [`draw_editor_ui`] runs. Starts as [`initial_dock_state`]; a
     /// tab the user closes is removed here and cannot be reopened in
@@ -1279,6 +1314,8 @@ impl EditorState {
             asset_dir_text: String::new(),
             asset_entries: Vec::new(),
             model_generation: 0,
+            import_generation: 0,
+            worker_import: None,
             dock_state: initial_dock_state(),
             playback: PlaybackState::default(),
             input: InputState::new(default_editor_map()),
@@ -6857,6 +6894,440 @@ pub fn load_scene_file(path: &Path) -> Result<LoadedScene, String> {
             "unsupported scene file extension: {shown} for {}",
             path.display()
         ))
+    }
+}
+
+/// File name of the import-worker binary the editor spawns for
+/// off-thread model imports (see [`open_model_path`]). A sibling
+/// `<name>.exe` is also probed on Windows (see
+/// [`locate_worker_binary_in`]).
+pub const WORKER_BINARY_NAME: &str = "dabi_import_worker";
+
+/// How long a queued worker import may run before
+/// [`poll_worker_import`] kills the child and falls back to the
+/// in-process load for that file. Generous on purpose: the worker is
+/// parsing on another core while the editor stays responsive, so
+/// the deadline only guards a wedged/crashed worker.
+pub const WORKER_IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Outcome of one [`open_model_path`] attempt: whether the import
+/// was queued to a worker process (parse completes off-thread; the
+/// scene lands later via [`poll_worker_import`]) or executed
+/// in-process right away (worker unavailable, or the file is not a
+/// `.glb` import at all).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerImportRoute {
+    /// Spawned a `dabi_import_worker --serve` child; see
+    /// [`EditorState::worker_import`].
+    QueuedToWorker,
+    /// Loaded in-process synchronously via [`load_scene_file`].
+    FellBackInProcess,
+}
+
+/// One in-flight per-import worker session: the child process, the
+/// writer thread feeding its stdin, the reader thread forwarding
+/// its single response line over `receiver`, and the deadline after
+/// which [`poll_worker_import`] gives up.
+///
+/// Lifecycle/kill guarantee: the session owns the `Child` handle on
+/// the main thread. The session's `shutdown` (called explicitly by the
+/// poll/apply paths and from `Drop`) kills and waits the child
+/// first — which unblocks both threads (writer gets `EPIPE`, reader
+/// sees EOF) — then joins them. Replacing or dropping the session
+/// (a superseding open attempt, editor-state drop, timeout) runs
+/// the same path, so no worker process or thread outlives its
+/// session. Fields are private: hosts observe routing only through
+/// [`WorkerImportRoute`] and the applied scene.
+pub struct WorkerImportSession {
+    /// [`EditorState::import_generation`] value at queue time; a
+    /// response is applied only while it still matches
+    /// ([`should_apply_response`]).
+    id: u64,
+    /// File being imported; also the `source_path` the applied
+    /// [`LoadedScene`] carries (via `loaded_from_canonical`).
+    path: PathBuf,
+    /// Response lines from the reader thread (exactly one per job).
+    receiver: mpsc::Receiver<String>,
+    /// Worker child (`None` once shut down).
+    child: Option<Child>,
+    /// Writer thread: sends the one job line, then drops stdin
+    /// (EOF ends the worker's read loop after it answers).
+    writer: Option<thread::JoinHandle<()>>,
+    /// Reader thread: forwards the first response line, then exits.
+    reader: Option<thread::JoinHandle<()>>,
+    /// [`WORKER_IMPORT_TIMEOUT`] after queueing.
+    deadline: Instant,
+}
+
+impl WorkerImportSession {
+    /// Kill (if still present), reap, and join both threads.
+    /// Idempotent; safe to call from `Drop`.
+    fn shutdown(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            // Kill first so blocked pipe I/O in the threads ends.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.writer.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Generation id this session was queued under.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// File this session is importing.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for WorkerImportSession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Probe `exe_dir` for a `dabi_import_worker` binary sitting next to
+/// the editor executable: `<exe_dir>/dabi_import_worker` (plus
+/// `<exe_dir>/dabi_import_worker.exe` on Windows). Pure filesystem
+/// check — factored out with the directory as a parameter so tests
+/// can point it at temp dirs (a missing sibling is exactly the
+/// in-process-fallback case). `None` means "no sibling"; the caller
+/// may still attempt a `PATH` lookup by spawning the bare name.
+#[must_use]
+pub fn locate_worker_binary_in(exe_dir: &Path) -> Option<PathBuf> {
+    let plain = exe_dir.join(WORKER_BINARY_NAME);
+    if plain.is_file() {
+        return Some(plain);
+    }
+    #[cfg(windows)]
+    {
+        let exe = exe_dir.join(format!("{WORKER_BINARY_NAME}.exe"));
+        if exe.is_file() {
+            return Some(exe);
+        }
+    }
+    None
+}
+
+/// Locate the worker binary next to the running editor executable
+/// ([`std::env::current_exe`]'s parent directory); `None` when that
+/// fails or no sibling exists (see [`locate_worker_binary_in`]).
+#[must_use]
+pub fn locate_worker_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    locate_worker_binary_in(dir)
+}
+
+/// Encode one worker job line (NDJSON): `path` always, `format` when
+/// `Some`, `include_scene` only when `true` — e.g.
+/// `{"path":"/abs/Box.glb","include_scene":true}`. Field order is
+/// fixed (`path`, `format`, `include_scene`) and string values are
+/// JSON-escaped via `serde_json`, so the encoding is deterministic
+/// and byte-exact testable. (The worker parses fields by name; the
+/// fixed order is for humans/tests, not the protocol.)
+#[must_use]
+pub fn build_worker_job_line(path: &Path, format: Option<&str>, include_scene: bool) -> String {
+    fn quoted(value: &str) -> String {
+        // Serializing a string cannot fail in practice; the fallback
+        // keeps this panic-free on any input anyway.
+        serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
+    }
+    let mut line = format!("{{\"path\":{}", quoted(&path.to_string_lossy()));
+    if let Some(format) = format {
+        line.push_str(",\"format\":");
+        line.push_str(&quoted(format));
+    }
+    if include_scene {
+        line.push_str(",\"include_scene\":true");
+    }
+    line.push('}');
+    line
+}
+
+/// Parse one worker response line into the canonical scene it
+/// carries. Pure seam (no I/O), factored for headless tests:
+///
+/// - malformed JSON, a non-object payload, or a missing/non-boolean
+///   `ok` → `Err("malformed worker response: …")`;
+/// - `{"ok": false, "error": …}` → `Err(<worker error text>)`
+///   (verbatim, so the editor's fallback chaining can quote it);
+/// - `{"ok": true, "result": {"scene": …}}` → the deserialized
+///   [`CanonicalScene`]; a missing or ill-typed `scene` →
+///   `Err("invalid scene in worker response: …")`.
+pub fn parse_worker_response(line: &str) -> Result<CanonicalScene, String> {
+    let value: serde_json::Value = serde_json::from_str(line)
+        .map_err(|error| format!("malformed worker response: {error}"))?;
+    match value.get("ok").and_then(serde_json::Value::as_bool) {
+        Some(true) => {
+            let scene_value = value
+                .get("result")
+                .and_then(|result| result.get("scene"))
+                .cloned()
+                .ok_or_else(|| {
+                    "invalid scene in worker response: missing result.scene".to_owned()
+                })?;
+            serde_json::from_value(scene_value)
+                .map_err(|error| format!("invalid scene in worker response: {error}"))
+        }
+        Some(false) => Err(value
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(
+                || "malformed worker response: ok=false without error text".to_owned(),
+                str::to_owned,
+            )),
+        None => Err("malformed worker response: missing boolean ok".to_owned()),
+    }
+}
+
+/// Whether a worker response tagged `attempt_id` may still be
+/// applied: only while it is the latest attempt
+/// (`current_generation`, i.e. [`EditorState::import_generation`]).
+/// A mismatch means the user opened another file (queued or
+/// in-process) after this job was sent — the stale response is
+/// silently discarded by [`poll_worker_import`].
+#[must_use]
+pub fn should_apply_response(attempt_id: u64, current_generation: u64) -> bool {
+    attempt_id == current_generation
+}
+
+/// Apply the in-process load for `path` (today's [`load_scene_file`]
+/// path) after a worker failure described by `worker_error`.
+///
+/// Error-surfacing decision: the worker failure is chained into
+/// `load_error` **only** when the in-process load then also fails
+/// (`"import worker unavailable (<worker error>); in-process load
+/// failed: <load error>"`) — a fallback *success* shows no error,
+/// exactly as if no worker existed (the worker failure remains
+/// discoverable in code/tests, and load errors only ever describe
+/// failures to load). With `worker_error: None` (non-`.glb` opens,
+/// which never try the worker) the load error is verbatim.
+fn fallback_in_process(
+    state: &mut EditorState,
+    doc: &mut SceneDocument,
+    path: &Path,
+    worker_error: Option<String>,
+) {
+    match load_scene_file(path) {
+        Ok(loaded) => try_replace_model(state, doc, Ok(loaded)),
+        Err(error) => {
+            let shown = match worker_error {
+                Some(worker) => {
+                    format!("import worker unavailable ({worker}); in-process load failed: {error}")
+                }
+                None => error,
+            };
+            try_replace_model(state, doc, Err(shown));
+        }
+    }
+}
+
+/// Spawn one `dabi_import_worker --serve` child for `path`, queue
+/// the job on a writer thread, and forward its single response
+/// line from a reader thread. Per-import spawn (v1): crash
+/// isolation and no lifecycle bookkeeping beyond the returned
+/// [`WorkerImportSession`], at a few-ms process-start cost; the
+/// *parse* — the expensive part — runs in the worker while the
+/// editor thread only ever polls the channel. Errors are strings
+/// for the fallback chain in [`open_model_path`].
+fn spawn_worker_session(
+    binary: &Path,
+    path: &Path,
+    id: u64,
+) -> Result<WorkerImportSession, String> {
+    let mut child = Command::new(binary)
+        .arg("--serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        // Never let worker stderr fill an unread pipe and wedge it.
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("spawn {}: {error}", binary.display()))?;
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "worker {} did not expose stdin/stdout pipes",
+            binary.display()
+        ));
+    };
+    let job_line = build_worker_job_line(path, None, true);
+    let writer = thread::Builder::new()
+        .name("dabi-import-worker-writer".to_owned())
+        .spawn(move || {
+            let mut stdin = stdin;
+            let _ = stdin.write_all(job_line.as_bytes());
+            let _ = stdin.write_all(b"\n");
+            let _ = stdin.flush();
+            // stdin drops here: EOF ends the worker after it replies.
+        })
+        .map_err(|error| {
+            let _ = child.kill();
+            let _ = child.wait();
+            format!("spawn writer thread: {error}")
+        })?;
+    let (sender, receiver) = mpsc::channel::<String>();
+    let reader = thread::Builder::new()
+        .name("dabi-import-worker-reader".to_owned())
+        .spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            if matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+                let _ = sender.send(line);
+            }
+            // EOF/error/no line: drop the sender; the poll side sees
+            // `Disconnected` and falls back in-process.
+        })
+        .map_err(|error| format!("spawn reader thread: {error}"));
+    let reader = match reader {
+        Ok(handle) => handle,
+        Err(message) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = writer.join();
+            return Err(message);
+        }
+    };
+    Ok(WorkerImportSession {
+        id,
+        path: path.to_path_buf(),
+        receiver,
+        child: Some(child),
+        writer: Some(writer),
+        reader: Some(reader),
+        deadline: Instant::now() + WORKER_IMPORT_TIMEOUT,
+    })
+}
+
+/// Open the model at `path` for the Assets tab: the worker-first
+/// replacement for a direct `load_scene_file` + `try_replace_model`
+/// pair.
+///
+/// Every attempt bumps [`EditorState::import_generation`] first, so
+/// any earlier in-flight worker response becomes stale on the spot
+/// ([`should_apply_response`]). For `.glb` files the worker is
+/// tried: the binary is located next to the editor exe
+/// ([`locate_worker_binary`]) or, failing that, by bare name via
+/// `PATH`. On success the import is queued ([`WorkerImportRoute::QueuedToWorker`])
+/// and lands later through [`poll_worker_import`]; on any failure —
+/// binary absent, spawn error, thread-spawn error — the file loads
+/// in-process now ([`WorkerImportRoute::FellBackInProcess`], see
+/// `fallback_in_process` for the error-chaining rule). Non-`.glb`
+/// opens (`.dabiscene` load-backs) never try the worker and behave
+/// exactly as before.
+pub fn open_model_path(
+    state: &mut EditorState,
+    doc: &mut SceneDocument,
+    path: &Path,
+) -> WorkerImportRoute {
+    state.import_generation = state.import_generation.wrapping_add(1);
+    let is_glb = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"));
+    let worker_error: Option<String> = if is_glb {
+        let binary = locate_worker_binary().unwrap_or_else(|| PathBuf::from(WORKER_BINARY_NAME));
+        match spawn_worker_session(&binary, path, state.import_generation) {
+            Ok(session) => {
+                // Replacing the slot drops (kills/reaps) any
+                // superseded session.
+                state.worker_import = Some(session);
+                return WorkerImportRoute::QueuedToWorker;
+            }
+            Err(error) => Some(error),
+        }
+    } else {
+        None
+    };
+    fallback_in_process(state, doc, path, worker_error);
+    WorkerImportRoute::FellBackInProcess
+}
+
+/// Poll the in-flight worker import (called once per frame from
+/// `draw_editor_ui`, on the main/UI thread): non-blocking
+/// `try_recv` on the reader thread's channel. Returns `true` when
+/// a session finished this call (applied, discarded as stale, or
+/// timed out into the in-process fallback).
+///
+/// Outcomes, in order:
+///
+/// - response ready + [`should_apply_response`] + parses: the
+///   canonical scene goes through the shared `loaded_from_canonical`
+///   constructor (identical rules to the in-process path) and is
+///   applied via [`try_replace_model`];
+/// - response ready but stale (a newer open attempt superseded it):
+///   silently discarded — no scene change, no error (the newer
+///   attempt is what the user asked for);
+/// - response ready but unparsable / worker `ok: false`: falls back
+///   to the in-process load for the same file
+///   (`fallback_in_process`);
+/// - no response yet and the [`WORKER_IMPORT_TIMEOUT`] deadline has
+///   passed: kill the child, fall back in-process;
+/// - reader channel disconnected (worker died silently): fall
+///   back in-process.
+pub fn poll_worker_import(state: &mut EditorState, doc: &mut SceneDocument) -> bool {
+    let Some(mut session) = state.worker_import.take() else {
+        return false;
+    };
+    match session.receiver.try_recv() {
+        Ok(line) => {
+            let path = session.path.clone();
+            let id = session.id;
+            session.shutdown();
+            if !should_apply_response(id, state.import_generation) {
+                // Stale: the user opened another file after this job
+                // was queued. Discard silently (documented above).
+                return true;
+            }
+            match parse_worker_response(&line) {
+                Ok(scene) => {
+                    let result = loaded_from_canonical(scene, path);
+                    try_replace_model(state, doc, result);
+                }
+                Err(error) => fallback_in_process(state, doc, &path, Some(error)),
+            }
+            true
+        }
+        Err(mpsc::TryRecvError::Empty) => {
+            if Instant::now() >= session.deadline {
+                let path = session.path.clone();
+                session.shutdown();
+                fallback_in_process(
+                    state,
+                    doc,
+                    &path,
+                    Some(format!(
+                        "timeout after {}s",
+                        WORKER_IMPORT_TIMEOUT.as_secs()
+                    )),
+                );
+                true
+            } else {
+                state.worker_import = Some(session);
+                false
+            }
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            let path = session.path.clone();
+            session.shutdown();
+            fallback_in_process(
+                state,
+                doc,
+                &path,
+                Some("worker exited without a response".to_owned()),
+            );
+            true
+        }
     }
 }
 
@@ -12519,8 +12990,12 @@ impl EditorViewer<'_> {
                 try_instantiate_prefab(state, document, result);
             }
             if let Some(path) = clicked_scene {
-                let result = load_scene_file(&path);
-                try_replace_model(state, document, result);
+                // Worker-first open: `.glb` imports queue to a
+                // `dabi_import_worker` process when one is available
+                // and apply later via `poll_worker_import`; anything
+                // else (`.dabiscene`, worker unavailable) loads
+                // in-process exactly as before.
+                let _route = open_model_path(state, document, &path);
             }
         }
         // Script section (bottom of the Assets tab): the
@@ -12676,6 +13151,10 @@ pub fn draw_editor_ui(
     if let Some(loaded) = document.loaded.as_ref() {
         advance_playback(state, &loaded.scene, dt);
     }
+    // Apply any finished worker import on this (main/UI) thread
+    // before rendering: non-blocking channel poll; the import parse
+    // itself happened in the worker process + its reader thread.
+    let _import_finished = poll_worker_import(state, document);
     // Keyboard orbit before the viewport tab renders below: events
     // fed between presented frames (windowed host's events closure)
     // take effect in this frame's orbit state. The host's viewport

@@ -18,6 +18,17 @@
 //!   extension (text USD by extension is `.usda`; an explicit
 //!   `"format": "usd"` selects the same `import_usd` byte-sniffing path
 //!   as `"usda"`).
+//! - `include_scene` (optional, boolean, default `false`): when
+//!   `true`, a successful response's `result` also carries `"scene"`:
+//!   the full canonical scene (`ImportOutcome.scene`) as JSON. This is
+//!   the shape the editor consumes to build a document without parsing
+//!   in-process. A scene JSON can be large (inline buffers/base64), so
+//!   this mode is meant for the local editor↔worker pipe only — do not
+//!   send it over a network. Absent or `false`, the response is
+//!   byte-identical to the counts-only shape below. A non-boolean
+//!   value (e.g. `"yes"`) makes the whole job malformed (error line,
+//!   loop continues); `include_scene: true` on a `wav` job (no
+//!   canonical scene exists) is likewise a per-job error.
 //!
 //! Each job produces exactly one output line:
 //!
@@ -50,6 +61,13 @@ pub struct JobRequest {
     /// Absent means dispatch by the path's extension.
     #[serde(default)]
     pub format: Option<String>,
+    /// When `true`, a successful response's `result` gains a `"scene"`
+    /// field holding the full canonical scene as JSON (local-pipe
+    /// only; see the module docs). Absent/`false` keeps the historic
+    /// counts-only response byte-identical. A non-boolean value fails
+    /// job deserialization, yielding an `ok: false` line.
+    #[serde(default)]
+    pub include_scene: bool,
 }
 
 /// Summary of one imported asset: the same field set as `dabi_cli`'s
@@ -132,8 +150,25 @@ fn process_line(line: &str) -> String {
             return error_line(&format!("invalid job: {error}"));
         }
     };
-    match inspect_path(Path::new(&job.path), job.format.as_deref()) {
-        Ok(summary) => ok_line(&summary),
+    match inspect_path(
+        Path::new(&job.path),
+        job.format.as_deref(),
+        job.include_scene,
+    ) {
+        Ok((summary, scene)) => {
+            if job.include_scene {
+                match scene {
+                    Some(scene_value) => ok_line_with_scene(&summary, scene_value),
+                    None => error_line(&format!(
+                        "include_scene requested but no canonical scene for {}",
+                        job.path
+                    )),
+                }
+            } else {
+                // Historic counts-only response, byte-identical.
+                ok_line(&summary)
+            }
+        }
         Err(message) => error_line(&message),
     }
 }
@@ -142,6 +177,20 @@ fn ok_line(summary: &WorkerSummary) -> String {
     // Serializing this plain-data struct cannot fail in practice; the
     // fallback keeps the loop panic-free regardless.
     serde_json::to_string(&serde_json::json!({ "ok": true, "result": summary }))
+        .unwrap_or_else(|_| FALLBACK_ERROR_LINE.to_owned())
+}
+
+/// Success line with the canonical scene embedded: `result` is the
+/// summary object plus a `"scene"` field (the
+/// `serde_json::to_value` of the import outcome's canonical scene).
+fn ok_line_with_scene(summary: &WorkerSummary, scene: serde_json::Value) -> String {
+    let Ok(mut result) = serde_json::to_value(summary) else {
+        return FALLBACK_ERROR_LINE.to_owned();
+    };
+    if let serde_json::Value::Object(map) = &mut result {
+        map.insert("scene".to_owned(), scene);
+    }
+    serde_json::to_string(&serde_json::json!({ "ok": true, "result": result }))
         .unwrap_or_else(|_| FALLBACK_ERROR_LINE.to_owned())
 }
 
@@ -163,6 +212,32 @@ fn normalize_format(raw: &str) -> String {
         .to_lowercase()
 }
 
+/// Imports the asset at `path` as wav and builds its single-clip
+/// summary (mesh counts 0, `audios` 1, header fields from the clip).
+fn wav_summary(path: &Path, format: String) -> Result<WorkerSummary, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+    let audio = dabi_import::import_wav(&bytes)
+        .map_err(|error| format!("failed to import {}: {error}", path.display()))?;
+    Ok(WorkerSummary {
+        path: path.display().to_string(),
+        format,
+        meshes: 0,
+        nodes: 0,
+        vertices: 0,
+        triangles: 0,
+        materials: 0,
+        textures: 0,
+        animations: 0,
+        skins: 0,
+        audios: 1,
+        audio_sample_rate: audio.sample_rate,
+        audio_channels: audio.channels,
+        audio_duration_secs: audio.duration_secs,
+        diagnostics: Vec::new(),
+    })
+}
+
 /// Imports the asset at `path` and summarizes the canonical result,
 /// mirroring `dabi_cli::run_inspect`'s dispatch:
 ///
@@ -176,7 +251,11 @@ fn normalize_format(raw: &str) -> String {
 ///   exists (the `run_inspect` heuristic; `<stem>.mtl` always, never an
 ///   `mtllib`-parsed name);
 /// - anything else (or no extension): `unsupported inspect format: ...`.
-fn inspect_path(path: &Path, format_override: Option<&str>) -> Result<WorkerSummary, String> {
+fn inspect_path(
+    path: &Path,
+    format_override: Option<&str>,
+    include_scene: bool,
+) -> Result<(WorkerSummary, Option<serde_json::Value>), String> {
     let (format, from_extension) = match format_override {
         Some(raw) => (normalize_format(raw), false),
         None => (
@@ -186,27 +265,9 @@ fn inspect_path(path: &Path, format_override: Option<&str>) -> Result<WorkerSumm
         ),
     };
     if format == "wav" {
-        let bytes = std::fs::read(path)
-            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-        let audio = dabi_import::import_wav(&bytes)
-            .map_err(|error| format!("failed to import {}: {error}", path.display()))?;
-        return Ok(WorkerSummary {
-            path: path.display().to_string(),
-            format,
-            meshes: 0,
-            nodes: 0,
-            vertices: 0,
-            triangles: 0,
-            materials: 0,
-            textures: 0,
-            animations: 0,
-            skins: 0,
-            audios: 1,
-            audio_sample_rate: audio.sample_rate,
-            audio_channels: audio.channels,
-            audio_duration_secs: audio.duration_secs,
-            diagnostics: Vec::new(),
-        });
+        // A wav import has no canonical scene; `include_scene` on
+        // wav is answered as a per-job error by the caller.
+        return Ok((wav_summary(path, format)?, None));
     }
     // `.usd` by extension is unsupported in run_inspect (text USD is
     // `.usda`); an explicit "usd" format override dispatches to the
@@ -262,23 +323,35 @@ fn inspect_path(path: &Path, format_override: Option<&str>) -> Result<WorkerSumm
     .map_err(|error| format!("failed to import {}: {error}", path.display()))?;
 
     let scene = &outcome.scene;
-    Ok(WorkerSummary {
-        path: path.display().to_string(),
-        format,
-        meshes: outcome.report.mesh_count,
-        nodes: outcome.report.node_count,
-        vertices: outcome.report.vertex_count,
-        triangles: outcome.report.triangle_count,
-        materials: scene.material_count(),
-        textures: scene.texture_count(),
-        animations: scene.animation_count(),
-        skins: scene.skin_count(),
-        audios: scene.audio_count(),
-        audio_sample_rate: None,
-        audio_channels: None,
-        audio_duration_secs: None,
-        diagnostics: outcome.report.diagnostics,
-    })
+    // Serialize the canonical scene only when asked: counts-only jobs
+    // skip the (potentially large) JSON conversion entirely. A
+    // serialization failure degrades to `None`, which the caller
+    // turns into a per-job error when `include_scene` was set.
+    let scene_value = if include_scene {
+        serde_json::to_value(&outcome.scene).ok()
+    } else {
+        None
+    };
+    Ok((
+        WorkerSummary {
+            path: path.display().to_string(),
+            format,
+            meshes: outcome.report.mesh_count,
+            nodes: outcome.report.node_count,
+            vertices: outcome.report.vertex_count,
+            triangles: outcome.report.triangle_count,
+            materials: scene.material_count(),
+            textures: scene.texture_count(),
+            animations: scene.animation_count(),
+            skins: scene.skin_count(),
+            audios: scene.audio_count(),
+            audio_sample_rate: None,
+            audio_channels: None,
+            audio_duration_secs: None,
+            diagnostics: outcome.report.diagnostics,
+        },
+        scene_value,
+    ))
 }
 
 #[cfg(test)]
@@ -495,6 +568,88 @@ mod tests {
             .expect("duration present");
         assert!((duration - 0.5).abs() < 1e-6, "duration: {duration}");
         assert_eq!(result["diagnostics"].as_array().expect("array").len(), 0);
+    }
+
+    #[test]
+    fn include_scene_true_embeds_canonical_scene() {
+        // Box.glb: 1 mesh, 2 nodes (same parity target as the
+        // counts-only test above). The embedded scene is the full
+        // canonical JSON the editor deserializes.
+        let job = format!(
+            "{{\"path\": \"{}\", \"include_scene\": true}}\n",
+            fixture("glb/Box.glb")
+        );
+        let (count, responses) = run_loop(&job);
+        assert_eq!(count, 1);
+        let result = &responses[0]["result"];
+        assert_eq!(responses[0]["ok"], true, "response: {}", responses[0]);
+        assert_eq!(result["meshes"], 1);
+        let scene = &result["scene"];
+        assert!(
+            scene.is_object(),
+            "scene must be present when requested: {result}"
+        );
+        assert_eq!(
+            scene["meshes"]
+                .as_array()
+                .expect("scene meshes array")
+                .len(),
+            1,
+            "scene: {scene}"
+        );
+        assert_eq!(
+            scene["nodes"].as_array().expect("scene nodes array").len(),
+            2,
+            "scene: {scene}"
+        );
+    }
+
+    #[test]
+    fn include_scene_absent_or_false_has_no_scene_key_in_raw_text() {
+        // Regression proof: without the flag the wire shape is the
+        // historic counts-only line — raw text must not mention a
+        // scene payload at all.
+        for job in [
+            format!("{{\"path\": \"{}\"}}\n", fixture("glb/Box.glb")),
+            format!(
+                "{{\"path\": \"{}\", \"include_scene\": false}}\n",
+                fixture("glb/Box.glb")
+            ),
+        ] {
+            let mut out: Vec<u8> = Vec::new();
+            let count = run_worker(Cursor::new(job.as_bytes()), &mut out)
+                .expect("loop over in-memory streams must not io-fail");
+            assert_eq!(count, 1);
+            let text = String::from_utf8(out).expect("responses are utf8");
+            assert!(
+                !text.contains("\"scene\""),
+                "counts-only response must carry no scene key: {text}"
+            );
+            let value: serde_json::Value =
+                serde_json::from_str(text.trim()).expect("response is JSON");
+            assert_eq!(value["ok"], true, "response: {value}");
+        }
+    }
+
+    #[test]
+    fn include_scene_wrong_type_is_per_job_error_and_loop_continues() {
+        let input = format!(
+            "{{\"path\": \"{}\", \"include_scene\": \"yes\"}}\n{{\"path\": \"{}\"}}\n",
+            fixture("glb/Box.glb"),
+            fixture("glb/Box.glb")
+        );
+        let (count, responses) = run_loop(&input);
+        assert_eq!(count, 2);
+        assert_eq!(responses[0]["ok"], false, "first: {}", responses[0]);
+        assert!(
+            responses[0]["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("invalid job")),
+            "first: {}",
+            responses[0]
+        );
+        assert_eq!(responses[1]["ok"], true, "second: {}", responses[1]);
+        assert_eq!(responses[1]["result"]["triangles"], 12);
     }
 
     #[test]

@@ -20,3 +20,10 @@ serde_json.workspace = true
 # pin (=0.11.7) is unchanged; desktop builds link it exactly as before.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 ufbx.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "import_parse"
+harness = false
