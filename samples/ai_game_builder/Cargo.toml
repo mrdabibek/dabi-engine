@@ -1,0 +1,19 @@
+[package]
+name = "ai_game_builder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi sample (Tier 6 app): deterministic headless AI-runner builder with a scripted stub provider"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_ai_protocol = { path = "../../crates/dabi_ai_protocol" }
+dabi_asset_types = { path = "../../crates/dabi_asset_types" }
+dabi_commands = { path = "../../crates/dabi_commands" }
+dabi_scene = { path = "../../crates/dabi_scene" }
+dabi_scene_types = { path = "../../crates/dabi_scene_types" }
+serde_json.workspace = true

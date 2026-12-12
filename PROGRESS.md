@@ -853,6 +853,57 @@ still needs user-desktop confirmation.
   cargo-fuzz adoption, cargo-audit/cargo-sbom installation for
   live gate stages. Everything else is implemented and gated.
 
+## 2026-08 (joint gate) — STL/PLY importers, behavior tree, project templates, AI evals, ai_game_builder sample, docs/api index
+- Status: VERIFIED (gate below, lead-run via tools/gate.sh; one
+  gate attempt was interrupted by a host server restart and
+  re-run clean — tree was intact).
+- VERIFIED FULL GATE (lead-run): ./tools/gate.sh exit 0 — fmt,
+  clippy, test, check, wasm-check, doc PASS; audit/sbom SKIP by
+  design; 1820 tests passed.
+- STL/PLY importers: STL ascii+binary (size-equation precedence,
+  even over "solid" headers), PLY ascii+binary-LE (big-endian
+  typed-error), OBJ-mirrored output policy (zero-normal diagnostic,
+  fan triangulation, typed errors, fuzz-lite no-panic tests).
+  Wired through dabi_cli inspect + formats (drift-guard green)
+  and dabi_import_worker --serve dispatch (lead-added arms;
+  live serve probe returns scene JSON). 12 new tests.
+- Behavior tree in dabi_game_ai: Status/Blackboard (typed-lite,
+  mismatch=>None)/BtContext, memoryful Sequence/Selector,
+  Parallel (success-on-all), Inverter, Repeat (64-iteration
+  per-tick cap), closure Action/Condition adapters, SeekGoal +
+  DistanceLessThan leaves. Guard scenario measured (patrol 7.72m,
+  chase closes 6.60m->0.60m, bit-identical traces). 25 new tests.
+- Project templates: dabi new --template empty|platformer|action|
+  multiplayer (platformer ground+platforms+bodies, action props+
+  implied terrain, multiplayer spawn markers); mobile deliberately
+  rejected (differentiation is export packaging, not scene content
+  — usage error lists valid names). Byte-identical default pinned.
+- AI evals: 8 golden deterministic cases in dabi_ai_protocol
+  (ask read-only, build approve/reject, iteration/tool-call
+  budgets, retrieval inject-once, malformed output, preset cancel)
+  against the real 21-tool catalog. No docs-vs-code discrepancies
+  found; two v1 API limits documented in-suite (provider text
+  discard, adapter-layer arg validation).
+- samples/ai_game_builder: offline stub-provider AiRunner loop ->
+  scene.plan staged -> transaction.apply commits real
+  dabi_commands journal mutations (documented subset) -> scaffold
+  project written and reloaded. Measured: 4 mutations applied,
+  journal revision 1, byte-deterministic output. No network/LLM.
+- docs/api/README.md: verified index of all 35 workspace members
+  (28 crates + 7 samples; completeness script-checked) with
+  grep-verified entry points + cargo doc generation instructions.
+  Lead fixed one broken intra-doc link in ai_game_builder.
+- Coverage matrix updated: 63 VERIFIED / 2 IMPLEMENTED-UNVERIFIED /
+  18 PARTIAL / 2 BLOCKED / 7 MISSING (93 items). Remaining MISSING:
+  dabi_vfs, dae/3ds/blend-direct/usd-binary/CAD formats, clustered
+  lighting, shader graph, visual scripting, plugin/WASM host
+  (ADR-0016 decision), QUIC/lobby (ADR-0017 decision), AI
+  specialists/MCP/evals-marketplace, Tier-5 crates, docs/api
+  generated pages (index landed; per-item HTML generated on
+  demand). BLOCKED-on-user/hardware: windowed C1-C9, physical
+  ARM64, macOS host, Chromium swapchain, nightly fuzz adoption,
+  cargo-audit/sbom installation.
+
 ## 2026-08 (joint gate) — game_ai crate, ragdoll, two-bone IK, 1D blend tree, JSON schemas, mobile_casual, ETXTBSY de-flake
 - Status: VERIFIED (gate below, lead-run via tools/gate.sh).
 - VERIFIED FULL GATE (lead-run): ./tools/gate.sh exit 0 — fmt,

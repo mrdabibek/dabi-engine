@@ -35,6 +35,7 @@ members = [
     "samples/arena_mp",
     "samples/vehicle_drive",
     "samples/mobile_casual",
+    "samples/ai_game_builder",
 ]
 # cargo-fuzz crate (nightly-only): built by `cargo fuzz` from
 # crates/dabi_import/fuzz, never by normal workspace builds.

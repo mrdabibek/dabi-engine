@@ -73,6 +73,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ai_game_builder"
+version = "0.1.0"
+dependencies = [
+ "dabi_ai_protocol",
+ "dabi_asset_types",
+ "dabi_commands",
+ "dabi_scene",
+ "dabi_scene_types",
+ "serde_json",
+]
+
+[[package]]
 name = "alloca"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

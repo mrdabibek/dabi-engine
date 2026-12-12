@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use dabi_asset_types::{ColorSpace, TextureData, TextureSource};
+use dabi_asset_types::{BodyKindData, ColorSpace, ShapeData, TextureData, TextureSource};
 use dabi_cli::{
-    CliCommand, ExportTarget, FormatsReport, InspectSummary, NewOptions, UsageError,
-    ValidateReport, parse_args, render_inspect_human, render_new_human, render_validate_human,
-    run_export, run_inspect, run_new, run_new_opts, run_validate, starter_scene,
+    CliCommand, ExportTarget, FormatsReport, InspectSummary, NewOptions, ProjectTemplate,
+    UsageError, ValidateReport, parse_args, render_inspect_human, render_new_human,
+    render_new_human_with_template, render_validate_human, run_export, run_inspect, run_new,
+    run_new_opts, run_validate, starter_scene, template_implies_terrain, template_scene,
 };
 
 fn strings(parts: &[&str]) -> Vec<String> {
@@ -68,14 +69,16 @@ fn parse_inspect_and_new_variants() {
         parse_args(&strings(&["new", "my-game"])),
         Ok(CliCommand::New {
             dir: PathBuf::from("my-game"),
-            terrain: false
+            terrain: false,
+            template: ProjectTemplate::Empty
         })
     );
     assert_eq!(
         parse_args(&strings(&["new", "my-game", "--terrain"])),
         Ok(CliCommand::New {
             dir: PathBuf::from("my-game"),
-            terrain: true
+            terrain: true,
+            template: ProjectTemplate::Empty
         })
     );
     assert_eq!(
@@ -517,7 +520,8 @@ fn parse_new_terrain_flag_and_usage_errors() {
             parse_args(&strings(args)),
             Ok(CliCommand::New {
                 dir: PathBuf::from("game"),
-                terrain: true
+                terrain: true,
+                template: ProjectTemplate::Empty
             }),
             "args: {args:?}"
         );
@@ -549,8 +553,14 @@ fn parse_new_terrain_flag_and_usage_errors() {
 fn new_terrain_scaffolds_default_terrain_and_keeps_starter_meshes() {
     let base = temp_dir("new_terrain_it");
     let dir = base.join("terraproj");
-    let created = run_new_opts(&dir, &NewOptions { terrain: true })
-        .expect("run_new_opts with terrain creates");
+    let created = run_new_opts(
+        &dir,
+        &NewOptions {
+            terrain: true,
+            template: ProjectTemplate::Empty,
+        },
+    )
+    .expect("run_new_opts with terrain creates");
     assert_eq!(created, dir);
 
     let scene_path = dir.join("scenes/main.dabiscene");
@@ -616,6 +626,418 @@ fn new_without_terrain_scene_is_byte_identical_to_pre_change_save_scene() {
     );
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn parse_new_template_variants() {
+    // Every valid name, space and `=` forms, before or after the
+    // positional.
+    for (name, template) in [
+        ("empty", ProjectTemplate::Empty),
+        ("platformer", ProjectTemplate::Platformer),
+        ("action", ProjectTemplate::Action),
+        ("multiplayer", ProjectTemplate::Multiplayer),
+    ] {
+        for args in [
+            strings(&["new", "game", "--template", name]),
+            strings(&["new", "--template", name, "game"]),
+            strings(&["new", "game", &format!("--template={name}")]),
+        ] {
+            assert_eq!(
+                parse_args(&args),
+                Ok(CliCommand::New {
+                    dir: PathBuf::from("game"),
+                    terrain: false,
+                    template
+                }),
+                "args: {args:?}"
+            );
+        }
+        assert_eq!(template.as_str(), name);
+    }
+    // Combined with --terrain, in either order.
+    assert_eq!(
+        parse_args(&strings(&[
+            "new",
+            "--terrain",
+            "game",
+            "--template",
+            "action"
+        ])),
+        Ok(CliCommand::New {
+            dir: PathBuf::from("game"),
+            terrain: true,
+            template: ProjectTemplate::Action
+        })
+    );
+    // Duplicate --template: last wins (mirrors --target).
+    assert_eq!(
+        parse_args(&strings(&[
+            "new",
+            "game",
+            "--template",
+            "platformer",
+            "--template",
+            "action"
+        ])),
+        Ok(CliCommand::New {
+            dir: PathBuf::from("game"),
+            terrain: false,
+            template: ProjectTemplate::Action
+        })
+    );
+    assert_eq!(
+        parse_args(&strings(&[
+            "new",
+            "game",
+            "--template=action",
+            "--template",
+            "empty"
+        ])),
+        Ok(CliCommand::New {
+            dir: PathBuf::from("game"),
+            terrain: false,
+            template: ProjectTemplate::Empty
+        })
+    );
+}
+
+#[test]
+fn parse_new_template_errors() {
+    let cases: Vec<(Vec<String>, UsageError)> = vec![
+        (
+            strings(&["new", "game", "--template", "bogus"]),
+            UsageError::InvalidFlagValue("--template", "bogus".to_owned()),
+        ),
+        (
+            strings(&["new", "game", "--template=bogus"]),
+            UsageError::InvalidFlagValue("--template", "bogus".to_owned()),
+        ),
+        // Mobile is rejected: it is an export target, not scene
+        // content (see ProjectTemplate docs).
+        (
+            strings(&["new", "game", "--template", "mobile"]),
+            UsageError::InvalidFlagValue("--template", "mobile".to_owned()),
+        ),
+        (
+            strings(&["new", "game", "--template", "Platformer"]),
+            UsageError::InvalidFlagValue("--template", "Platformer".to_owned()),
+        ),
+        (
+            strings(&["new", "game", "--template="]),
+            UsageError::InvalidFlagValue("--template", String::new()),
+        ),
+        (
+            strings(&["new", "game", "--template"]),
+            UsageError::MissingFlagValue("--template"),
+        ),
+        (
+            strings(&["new", "--template", "action"]),
+            UsageError::MissingArgument("<dir>"),
+        ),
+    ];
+    for (args, expected) in cases {
+        assert_eq!(parse_args(&args), Err(expected), "args: {args:?}");
+    }
+    // The invalid-template message lists the valid names.
+    let message = UsageError::InvalidFlagValue("--template", "bogus".to_owned()).to_string();
+    assert!(message.contains("--template"), "{message}");
+    assert!(message.contains("\"bogus\""), "{message}");
+    assert!(
+        message.contains("empty, platformer, action, multiplayer"),
+        "{message}"
+    );
+}
+
+#[test]
+fn template_platformer_and_action_contents_counts_bounds_and_bodies() {
+    let starter = starter_scene();
+    // Empty is exactly today's starter scene.
+    assert_eq!(template_scene(ProjectTemplate::Empty), starter);
+
+    // Platformer: starter + ground + 2 platforms, static bodies.
+    let plat = template_scene(ProjectTemplate::Platformer);
+    let mesh_names: Vec<&str> = plat.meshes.iter().map(|mesh| mesh.name.as_str()).collect();
+    assert_eq!(
+        mesh_names,
+        ["StarterCube", "Ground", "Platform1", "Platform2"]
+    );
+    assert_eq!(plat.meshes[0], starter.meshes[0]);
+    let node_names: Vec<&str> = plat.nodes.iter().map(|node| node.name.as_str()).collect();
+    assert_eq!(
+        node_names,
+        ["StarterCube", "Ground", "Platform1", "Platform2"]
+    );
+    let translations: Vec<[f32; 3]> = plat.nodes.iter().map(|node| node.translation).collect();
+    assert_eq!(
+        translations,
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [-3.0, 1.5, -2.0],
+            [3.0, 2.5, 2.0]
+        ]
+    );
+    // Mesh bounds (centred on origin; node translation places them).
+    assert_eq!(plat.meshes[1].bounds_min, [-8.0, -0.5, -4.0]);
+    assert_eq!(plat.meshes[1].bounds_max, [8.0, 0.5, 4.0]);
+    assert_eq!(plat.meshes[2].bounds_min, [-1.5, -0.25, -1.0]);
+    assert_eq!(plat.meshes[2].bounds_max, [1.5, 0.25, 1.0]);
+    assert_eq!(plat.meshes[2].triangle_count(), 12);
+    assert_eq!(plat.meshes[3].bounds_min, plat.meshes[2].bounds_min);
+    assert_eq!(plat.meshes[3].bounds_max, plat.meshes[2].bounds_max);
+    // Ground top (world) meets the starter cube bottom exactly.
+    assert_eq!(starter.meshes[0].bounds_min, [-0.5, -0.5, -0.5]);
+    assert_eq!(
+        plat.nodes[1].translation[1] + plat.meshes[1].bounds_max[1],
+        -0.5
+    );
+    // One static cuboid body per added mesh, half extents matching.
+    assert_eq!(plat.bodies.len(), 3);
+    for (body, (node, half)) in plat.bodies.iter().zip([
+        (1_usize, [8.0, 0.5, 4.0]),
+        (2_usize, [1.5, 0.25, 1.0]),
+        (3_usize, [1.5, 0.25, 1.0]),
+    ]) {
+        assert_eq!(body.node, node);
+        assert_eq!(body.kind, BodyKindData::Static);
+        assert_eq!(body.shape, ShapeData::Cuboid { half_extents: half });
+        assert!(!body.ccd);
+        assert_eq!(plat.meshes[node].bounds_max, half);
+        assert_eq!(plat.nodes[node].mesh, Some(node));
+    }
+
+    // Action: starter + 3 unit prop cubes, no bodies.
+    let action = template_scene(ProjectTemplate::Action);
+    let mesh_names: Vec<&str> = action
+        .meshes
+        .iter()
+        .map(|mesh| mesh.name.as_str())
+        .collect();
+    assert_eq!(
+        mesh_names,
+        ["StarterCube", "PropCube1", "PropCube2", "PropCube3"]
+    );
+    let translations: Vec<[f32; 3]> = action.nodes.iter().map(|node| node.translation).collect();
+    assert_eq!(
+        translations,
+        [
+            [0.0, 0.0, 0.0],
+            [3.0, 0.5, -2.0],
+            [-4.0, 0.5, 1.0],
+            [0.0, 0.5, 5.0]
+        ]
+    );
+    for mesh in &action.meshes[1..] {
+        assert_eq!(mesh.bounds_min, [-0.5, -0.5, -0.5]);
+        assert_eq!(mesh.bounds_max, [0.5, 0.5, 0.5]);
+        assert_eq!(mesh.triangle_count(), 12);
+    }
+    assert_eq!(action.bodies, [] as [dabi_asset_types::BodyDef; 0]);
+}
+
+#[test]
+fn template_multiplayer_contents_and_terrain_implication() {
+    let starter = starter_scene();
+    // Multiplayer: starter mesh only, 4 mesh-less spawn markers.
+    let multi = template_scene(ProjectTemplate::Multiplayer);
+    assert_eq!(multi.meshes.len(), 1);
+    assert_eq!(multi.meshes[0], starter.meshes[0]);
+    assert_eq!(multi.nodes.len(), 5);
+    let spawns: Vec<(&str, [f32; 3])> = multi.nodes[1..]
+        .iter()
+        .map(|node| (node.name.as_str(), node.translation))
+        .collect();
+    assert_eq!(
+        spawns,
+        [
+            ("Spawn1", [0.0, 0.0, -6.0]),
+            ("Spawn2", [6.0, 0.0, 0.0]),
+            ("Spawn3", [0.0, 0.0, 6.0]),
+            ("Spawn4", [-6.0, 0.0, 0.0]),
+        ]
+    );
+    assert!(multi.nodes[1..].iter().all(|node| node.mesh.is_none()));
+    assert_eq!(multi.bodies, [] as [dabi_asset_types::BodyDef; 0]);
+
+    // Terrain implication matrix (pure).
+    for (template, implies) in [
+        (ProjectTemplate::Empty, false),
+        (ProjectTemplate::Platformer, false),
+        (ProjectTemplate::Action, true),
+        (ProjectTemplate::Multiplayer, false),
+    ] {
+        assert_eq!(template.implies_terrain(), implies, "{template:?}");
+        assert_eq!(template_implies_terrain(template), implies);
+        assert_eq!(template.effective_terrain(false), implies);
+        assert!(template.effective_terrain(true));
+        assert_eq!(
+            NewOptions {
+                terrain: false,
+                template
+            }
+            .effective_terrain(),
+            implies
+        );
+        assert!(
+            NewOptions {
+                terrain: true,
+                template
+            }
+            .effective_terrain()
+        );
+    }
+}
+
+#[test]
+fn new_template_scaffolds_terrain_matrix_and_byte_identity_defaults() {
+    let base = temp_dir("new_tpl_matrix");
+    let default_dir = NewOptions::default();
+
+    // Default via run_new vs explicit --template empty: same bytes.
+    let plain_dir = base.join("plainx");
+    run_new(&plain_dir).expect("plain scaffold");
+    let plain_bytes = std::fs::read(plain_dir.join("scenes/main.dabiscene")).expect("plain reads");
+
+    for (name, opts, terrain_some) in [
+        (
+            "emptyx",
+            NewOptions {
+                terrain: false,
+                template: ProjectTemplate::Empty,
+            },
+            false,
+        ),
+        (
+            "emptyt",
+            NewOptions {
+                terrain: true,
+                template: ProjectTemplate::Empty,
+            },
+            true,
+        ),
+        (
+            "platx",
+            NewOptions {
+                terrain: false,
+                template: ProjectTemplate::Platformer,
+            },
+            false,
+        ),
+        (
+            "platt",
+            NewOptions {
+                terrain: true,
+                template: ProjectTemplate::Platformer,
+            },
+            true,
+        ),
+        (
+            "actx",
+            NewOptions {
+                terrain: false,
+                template: ProjectTemplate::Action,
+            },
+            true,
+        ),
+        (
+            "actt",
+            NewOptions {
+                terrain: true,
+                template: ProjectTemplate::Action,
+            },
+            true,
+        ),
+        (
+            "multx",
+            NewOptions {
+                terrain: false,
+                template: ProjectTemplate::Multiplayer,
+            },
+            false,
+        ),
+        (
+            "multt",
+            NewOptions {
+                terrain: true,
+                template: ProjectTemplate::Multiplayer,
+            },
+            true,
+        ),
+    ] {
+        let dir = base.join(name);
+        run_new_opts(&dir, &opts).expect("template scaffold");
+        let envelope = dabi_scene::load_scene_file_envelope(&dir.join("scenes/main.dabiscene"))
+            .expect("template envelope loads");
+        assert_eq!(
+            envelope.terrain,
+            terrain_some.then_some(dabi_scene_types::TerrainSpec::default()),
+            "dir {name}"
+        );
+        assert_eq!(envelope.scene, template_scene(opts.template), "dir {name}");
+        assert!(!envelope.scene.meshes.is_empty(), "dir {name}");
+        if opts.template == ProjectTemplate::Empty && !opts.terrain {
+            let bytes = std::fs::read(dir.join("scenes/main.dabiscene")).expect("empty bytes read");
+            assert_eq!(
+                bytes, plain_bytes,
+                "--template empty must equal no-flag bytes"
+            );
+            assert_eq!(opts, default_dir);
+        }
+    }
+
+    // Action with and without --terrain: identical scene bytes
+    // (terrain implied either way, deterministic content).
+    let action_implied_bytes =
+        std::fs::read(base.join("actx/scenes/main.dabiscene")).expect("act reads");
+    let action_flag_bytes =
+        std::fs::read(base.join("actt/scenes/main.dabiscene")).expect("actt reads");
+    assert_eq!(action_implied_bytes, action_flag_bytes);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn render_new_template_notes_only_for_nondefault() {
+    let dir = Path::new("someproj");
+    let historical_plain = format!(
+        "created project {} (someproj.dabiproject, scenes/main.dabiscene)",
+        dir.display()
+    );
+    let historical_terrain = format!(
+        "created project {} (someproj.dabiproject, scenes/main.dabiscene, terrain: default TerrainSpec)",
+        dir.display()
+    );
+    // Empty template keeps the historical lines exactly.
+    assert_eq!(
+        render_new_human_with_template(dir, false, ProjectTemplate::Empty),
+        historical_plain
+    );
+    assert_eq!(render_new_human(dir, false), historical_plain);
+    assert_eq!(
+        render_new_human_with_template(dir, true, ProjectTemplate::Empty),
+        historical_terrain
+    );
+    assert_eq!(render_new_human(dir, true), historical_terrain);
+
+    let plat = render_new_human_with_template(dir, false, ProjectTemplate::Platformer);
+    assert_eq!(
+        plat,
+        format!(
+            "created project {} (someproj.dabiproject, scenes/main.dabiscene, template: platformer)",
+            dir.display()
+        )
+    );
+    assert!(!plat.contains("terrain"));
+
+    let action = render_new_human_with_template(dir, true, ProjectTemplate::Action);
+    assert!(
+        action.contains(", template: action, terrain: default TerrainSpec"),
+        "{action}"
+    );
+    let multi = render_new_human_with_template(dir, false, ProjectTemplate::Multiplayer);
+    assert!(multi.contains(", template: multiplayer"), "{multi}");
+    assert!(!multi.contains("terrain"));
 }
 
 // -- Binary behaviour: output + exit codes --
@@ -731,6 +1153,117 @@ fn binary_new_terrain_flag_scaffolds_terrain_project() {
     assert_eq!(help.status.code(), Some(0));
     assert!(
         stdout(&help).contains("dabi new <dir> [--terrain]"),
+        "{}",
+        stdout(&help)
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn binary_new_template_scaffolds_and_unknown_template_exit2() {
+    // Tag deliberately avoids the word for the plain-output assert.
+    let base = temp_dir("new_tpl_bin");
+
+    // Plain (no flag) vs explicit --template empty: same scene bytes.
+    let plain_dir = base.join("plainbin");
+    let plain_arg = plain_dir.to_string_lossy().into_owned();
+    let plain = run_bin(&["new", &plain_arg]);
+    assert_eq!(plain.status.code(), Some(0), "{}", stderr(&plain));
+    assert!(!stdout(&plain).contains("template:"));
+    assert!(!stdout(&plain).contains("terrain"));
+
+    let empty_dir = base.join("emptybin");
+    let empty_arg = empty_dir.to_string_lossy().into_owned();
+    let empty_out = run_bin(&["new", &empty_arg, "--template", "empty"]);
+    assert_eq!(empty_out.status.code(), Some(0), "{}", stderr(&empty_out));
+    assert!(!stdout(&empty_out).contains("template:"));
+    assert_eq!(
+        std::fs::read(empty_dir.join("scenes/main.dabiscene")).expect("empty scene reads"),
+        std::fs::read(plain_dir.join("scenes/main.dabiscene")).expect("plain scene reads")
+    );
+
+    // Platformer: exit 0, template note, no terrain note.
+    let plat_dir = base.join("platbin");
+    let plat_arg = plat_dir.to_string_lossy().into_owned();
+    let plat = run_bin(&["new", &plat_arg, "--template", "platformer"]);
+    assert_eq!(plat.status.code(), Some(0), "{}", stderr(&plat));
+    let plat_text = stdout(&plat);
+    assert!(plat_text.contains(", template: platformer"), "{plat_text}");
+    assert!(!plat_text.contains("terrain: default"), "{plat_text}");
+    let plat_env = dabi_scene::load_scene_file_envelope(&plat_dir.join("scenes/main.dabiscene"))
+        .expect("platformer scene loads");
+    assert_eq!(plat_env.terrain, None);
+    assert_eq!(plat_env.scene, template_scene(ProjectTemplate::Platformer));
+    assert_eq!(plat_env.scene.meshes.len(), 4);
+    assert_eq!(plat_env.scene.bodies.len(), 3);
+
+    // Action (via = form): implies terrain in output and envelope.
+    let act_dir = base.join("actbin");
+    let act_arg = act_dir.to_string_lossy().into_owned();
+    let act = run_bin(&["new", &act_arg, "--template=action"]);
+    assert_eq!(act.status.code(), Some(0), "{}", stderr(&act));
+    let act_text = stdout(&act);
+    assert!(act_text.contains(", template: action"), "{act_text}");
+    assert!(
+        act_text.contains("terrain: default TerrainSpec"),
+        "{act_text}"
+    );
+    let act_env = dabi_scene::load_scene_file_envelope(&act_dir.join("scenes/main.dabiscene"))
+        .expect("action scene loads");
+    assert_eq!(
+        act_env.terrain,
+        Some(dabi_scene_types::TerrainSpec::default())
+    );
+    assert_eq!(act_env.scene, template_scene(ProjectTemplate::Action));
+
+    // Unknown / mobile / missing-value templates: exit 2, the
+    // valid names are listed, and no project is created.
+    for (label, extra) in [
+        ("bogusbin", &["--template", "bogus"][..]),
+        ("mobilebin", &["--template", "mobile"][..]),
+        ("missingbin", &["--template"][..]),
+    ] {
+        let dir = base.join(label);
+        let dir_arg = dir.to_string_lossy().into_owned();
+        let mut args = vec!["new", dir_arg.as_str()];
+        args.extend_from_slice(extra);
+        let usage = run_bin(&args);
+        assert_eq!(usage.status.code(), Some(2), "args: {args:?}");
+        let err_text = stderr(&usage);
+        assert!(err_text.contains("--template"), "{err_text}");
+        assert!(err_text.contains("Usage:"), "{err_text}");
+        assert!(err_text.contains("[--template <name>]"), "{err_text}");
+        assert!(!dir.exists(), "no scaffold on usage error: {label}");
+    }
+    let bogus = run_bin(&[
+        "new",
+        &base.join("bogusbin2").to_string_lossy(),
+        "--template",
+        "bogus",
+    ]);
+    assert_eq!(bogus.status.code(), Some(2));
+    assert!(
+        stderr(&bogus).contains("empty, platformer, action, multiplayer"),
+        "{}",
+        stderr(&bogus)
+    );
+    let mobile = run_bin(&[
+        "new",
+        &base.join("mobilebin2").to_string_lossy(),
+        "--template",
+        "mobile",
+    ]);
+    assert_eq!(mobile.status.code(), Some(2));
+    assert!(
+        stderr(&mobile).contains("mobile template"),
+        "{}",
+        stderr(&mobile)
+    );
+
+    let help = run_bin(&["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(
+        stdout(&help).contains("dabi new <dir> [--terrain] [--template <name>]"),
         "{}",
         stdout(&help)
     );

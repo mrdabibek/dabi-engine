@@ -1,5 +1,5 @@
 //! Dabi Engine game AI (Tier 3): deterministic grid pathfinding, steering
-//! behaviours, and perception over plain data.
+//! behaviours, perception, and behaviour trees over plain data.
 //!
 //! # Scope (v1)
 //!
@@ -13,6 +13,13 @@
 //!   caller-owned seeded [`WanderState`] — there is no global RNG.
 //! * Perception ([`visible_to`], [`perceive`]): distance + field-of-view
 //!   cone tests, with results sorted by distance then id.
+//! * Behaviour trees ([`BtNode`]): tick-based, memoryful composites
+//!   ([`Sequence`], [`Selector`], [`Parallel`]) and decorators
+//!   ([`Inverter`], [`Repeat`]) over a typed-lite [`Blackboard`], with
+//!   closure leaves ([`ActionNode`], [`ConditionNode`]) and the built-in
+//!   [`SeekGoal`] / [`DistanceLessThan`] leaves. Trees are built once from
+//!   `Box<dyn BtNode>` children and ticked per frame; see the `bt` module
+//!   docs for the full semantics table.
 //!
 //! All of v1 is deterministic, headless, and allocation-explicit: no ECS
 //! integration, no physics integration, no wall clock, and no hidden
@@ -29,8 +36,10 @@
 //! # Non-goals (follow-ups)
 //!
 //! Navmesh meshes and off-grid (3D) pathfinding, 8-connected / diagonal-cost
-//! variants, path smoothing, behaviour trees and utility AI, ECS/physics
-//! integration, and nav serialization are deliberately out of v1 scope.
+//! variants, path smoothing, utility AI, behaviour-tree asset
+//! serialization and visual editing, extra `Parallel` policies, cooldown
+//! decorators, ECS/physics integration, and nav serialization are
+//! deliberately out of v1 scope.
 //! Each is a follow-up slice, not silently stubbed behaviour here: this
 //! crate ships only the algorithms listed above, each covered by tests.
 //!
@@ -50,12 +59,17 @@
 
 #![forbid(unsafe_code)]
 
+mod bt;
 mod nav;
 mod perception;
 mod steering;
 
 use dabi_math::Vec3;
 
+pub use bt::{
+    ActionNode, BbValue, Blackboard, BtContext, BtNode, ConditionNode, DistanceLessThan, Inverter,
+    Parallel, REPEAT_MAX_ITERATIONS_PER_TICK, Repeat, SeekGoal, Selector, Sequence, Status,
+};
 pub use nav::{GridNav, GridNavError};
 pub use perception::{Observer, PerceptionParams, perceive, visible_to};
 pub use steering::{

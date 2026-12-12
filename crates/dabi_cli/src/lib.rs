@@ -26,13 +26,18 @@
 //! `dabi_assets::PackReader`, with content-detected per-entry kinds
 //! and the export manifest fields when present. `new` scaffolds a minimal
 //! project directory ([`run_new`], or [`run_new_opts`] with
-//! `--terrain`): a `<name>.dabiproject` manifest
+//! `--terrain` and/or `--template <name>`): a
+//! `<name>.dabiproject` manifest
 //! (v1 shape documented there) plus `scenes/main.dabiscene` holding a
-//! starter cube scene ([`starter_scene`]), written envelope-aware
-//! with `dabi_scene::save_scene_file` — with `--terrain` the
+//! starter cube scene ([`starter_scene`], or a [`template_scene`]
+//! variant), written envelope-aware
+//! with `dabi_scene::save_scene_file` — with `--terrain` (or the
+//! terrain-implying `action` template) the
 //! envelope carries `dabi_scene_types::TerrainSpec::default()`,
 //! without it `terrain` stays `None` and the bytes are identical to
-//! the pre-terrain `dabi_scene::save_scene` output.
+//! the pre-terrain `dabi_scene::save_scene` output. There is no
+//! `mobile` template: mobile differentiation is the export target
+//! (`export --target mobile`), not scene content.
 //!
 //! `export` cooks a project into a `.dabipak` bundle
 //! ([`run_export`]): the manifest's start scene (via the canonical
@@ -80,7 +85,7 @@ use serde::{Deserialize, Serialize};
 pub const USAGE: &str = "\
 Usage: dabi doctor [--json] [--strict] [--project <path>]
        dabi inspect <path> [--json]
-       dabi new <dir> [--terrain]
+       dabi new <dir> [--terrain] [--template <name>]
        dabi export <project> [--target desktop|mobile] [--out <dir>] [--bundle [--build-release]] [--runtime-bin <path>]
        dabi run <scene> [--runtime-bin <path>] [--save-slot <name> [--slot-dir <dir>]]
        dabi validate <path> [--json]
@@ -104,7 +109,11 @@ Commands:
   new <dir>          Create a new Dabi project in <dir> (must not exist
                      or be an empty directory): <name>.dabiproject plus
                      scenes/main.dabiscene (starter cube; --terrain
-                     adds the default terrain spec to that scene)
+                     adds the default terrain spec to that scene;
+                     --template empty|platformer|action|multiplayer
+                     selects a starter-scene variant — action implies
+                     --terrain; there is no mobile template, mobile
+                     is an export target, not scene content)
   export <project>   Cook the project at <project> into
                      <out>/assets.dabipak plus export.json (default
                      out: <project>/dist)
@@ -134,6 +143,19 @@ Options (inspect):
 Options (new):
   --terrain          Starter scene also carries the default
                      terrain spec (TerrainSpec::default())
+  --template <name>  Starter-scene variant (space or = form):
+                     empty (default: the starter cube alone, exactly
+                     the no-flag scaffold — a mesh-less scene would
+                     be refused by the runtime, so the cube is the
+                     honest empty minimum), platformer (starter cube
+                     on a static-bodied ground plus two floating
+                     platforms), action (starter cube plus three
+                     prop cubes; implies --terrain), multiplayer
+                     (starter cube plus Spawn1..Spawn4 markers).
+                     --terrain ORs into any template. There is no
+                     mobile template: mobile differs only by export
+                     target/packaging (see export --target mobile),
+                     not by scene content
 
 Options (export):
   --target <t>       Cook target: desktop (BC7 textures, default)
@@ -1639,6 +1661,16 @@ pub fn run_inspect(path: &Path) -> Result<InspectSummary, String> {
                 .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
             dabi_import::import_usd(&bytes)
         }
+        "stl" => {
+            let bytes = std::fs::read(path)
+                .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+            dabi_import::import_stl(&bytes)
+        }
+        "ply" => {
+            let ply_text = std::fs::read_to_string(path)
+                .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+            dabi_import::import_ply(&ply_text)
+        }
         "" => {
             return Err(format!(
                 "unsupported inspect format: {} (no extension)",
@@ -1686,8 +1718,98 @@ pub fn project_name_for_dir(dir: &Path) -> String {
         .unwrap_or_else(|| "dabi_project".to_owned())
 }
 
+/// Stable `--template` names for `dabi new`, in display order.
+pub const PROJECT_TEMPLATE_NAMES: [&str; 4] = ["empty", "platformer", "action", "multiplayer"];
+
+/// Starter-scene variant for `dabi new --template <name>` (v1
+/// templates are starter-scene variants plus the unchanged v1
+/// project manifest; they are project scaffolds, not copies of the
+/// runnable samples).
+///
+/// There is deliberately **no `Mobile` variant**: mobile
+/// differentiation in this engine is the export target / packaging
+/// (`dabi export --target mobile` cooks ASTC textures), not scene
+/// content, and the fixed v1 [`dabi_scene_types::ProjectManifest`]
+/// has no mobile fields to set. A `mobile` template would be a
+/// starter cube under a misleading name, so the parser rejects it
+/// as an invalid `--template` value listing the valid names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ProjectTemplate {
+    /// `empty` (the default): [`starter_scene`] unchanged — one
+    /// starter cube, no bodies, no extra nodes. A mesh-less scene
+    /// would be refused by the runtime/editor ("no meshes"), so
+    /// the starter cube is the honest empty minimum; scaffolding
+    /// with `--template empty` is byte-identical to no flag.
+    #[default]
+    Empty,
+    /// `platformer`: starter cube resting on a large thin ground
+    /// cuboid plus two floating platform cuboids, each with a
+    /// matching static cuboid body (see [`template_scene`]).
+    Platformer,
+    /// `action`: starter cube plus three scattered prop cubes, and
+    /// the template implies the default terrain spec even without
+    /// `--terrain` (see [`ProjectTemplate::implies_terrain`]).
+    Action,
+    /// `multiplayer`: starter cube plus four mesh-less
+    /// `Spawn1`..`Spawn4` marker nodes at compass offsets. The
+    /// runnable multiplayer demo remains the `arena_mp` sample;
+    /// this template only seeds spawn markers.
+    Multiplayer,
+}
+
+impl ProjectTemplate {
+    /// Stable lowercase label (`"empty"` / `"platformer"` /
+    /// `"action"` / `"multiplayer"`), used in CLI output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Platformer => "platformer",
+            Self::Action => "action",
+            Self::Multiplayer => "multiplayer",
+        }
+    }
+
+    /// Parses a `--template` value. `None` for anything outside
+    /// [`PROJECT_TEMPLATE_NAMES`] (including `"mobile"`; see the
+    /// enum docs).
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "empty" => Some(Self::Empty),
+            "platformer" => Some(Self::Platformer),
+            "action" => Some(Self::Action),
+            "multiplayer" => Some(Self::Multiplayer),
+            _ => None,
+        }
+    }
+
+    /// Whether this template carries the default terrain spec on
+    /// its own, without `--terrain`. Only `action` does; see
+    /// [`template_implies_terrain`].
+    #[must_use]
+    pub const fn implies_terrain(self) -> bool {
+        matches!(self, Self::Action)
+    }
+
+    /// Terrain presence after combining this template with the
+    /// `--terrain` flag: the flag ORs in for every template, and
+    /// `action` forces it on.
+    #[must_use]
+    pub const fn effective_terrain(self, terrain_flag: bool) -> bool {
+        terrain_flag || self.implies_terrain()
+    }
+}
+
+/// Whether `template` carries the default terrain spec without
+/// `--terrain` (only [`ProjectTemplate::Action`]).
+#[must_use]
+pub const fn template_implies_terrain(template: ProjectTemplate) -> bool {
+    template.implies_terrain()
+}
+
 /// Options for [`run_new_opts`]: whether the starter scene also
-/// carries a terrain spec (`--terrain`).
+/// carries a terrain spec (`--terrain`), and which starter-scene
+/// variant (`--template`, default [`ProjectTemplate::Empty`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NewOptions {
     /// Write the starter scene with
@@ -1696,8 +1818,23 @@ pub struct NewOptions {
     /// color `[0.4, 0.8, 0.3, 1.0]`, used verbatim) instead of
     /// `terrain = None`. The starter meshes are kept as-is either
     /// way; a runtime loading the scene expands the terrain after
-    /// the scene meshes.
+    /// the scene meshes. Combined with `template` via
+    /// [`NewOptions::effective_terrain`].
     pub terrain: bool,
+    /// Starter-scene variant (see [`template_scene`]). The default
+    /// ([`ProjectTemplate::Empty`]) keeps today's scaffold bytes.
+    pub template: ProjectTemplate,
+}
+
+impl NewOptions {
+    /// Effective terrain presence for the scaffolded envelope:
+    /// `terrain || template.implies_terrain()` (so `action` always
+    /// carries the default terrain spec, and `--terrain` ORs into
+    /// every other template).
+    #[must_use]
+    pub const fn effective_terrain(&self) -> bool {
+        self.template.effective_terrain(self.terrain)
+    }
 }
 
 /// Creates a new minimal Dabi project in `dir` and returns `dir`.
@@ -1728,14 +1865,20 @@ pub fn run_new(dir: &Path) -> Result<PathBuf, String> {
 ///   read back. No README is written and the manifest schema is
 ///   unchanged by `opts` (there is no description field to extend).
 /// * Creates `scenes/` and writes `scenes/main.dabiscene` with
-///   `dabi_scene::save_scene_file` for the starter scene
-///   ([`starter_scene`], kept as-is in both modes). With
-///   `opts.terrain` the envelope carries
-///   `terrain = Some(TerrainSpec::default())` verbatim; without it
-///   `terrain` stays `None`. The no-terrain bytes are identical to
-///   the pre-option output: `dabi_scene::save_scene` is itself
-///   `save_scene_file` over `SceneFile::new(scene)`, and a `None`
-///   terrain is skipped during serialization.
+///   `dabi_scene::save_scene_file` for
+///   `template_scene(opts.template)` ([`ProjectTemplate::Empty`]
+///   is exactly [`starter_scene`]). Terrain presence follows
+///   [`NewOptions::effective_terrain`]: `--terrain` ORs into every
+///   template, and `action` implies it, so the matrix is
+///   empty/platformer/multiplayer off without the flag and on with
+///   it, action always on. With effective terrain the envelope
+///   carries `terrain = Some(TerrainSpec::default())` verbatim;
+///   without it `terrain` stays `None`. The default (empty, no
+///   terrain) bytes are identical to the pre-option output:
+///   `dabi_scene::save_scene` is itself `save_scene_file` over
+///   `SceneFile::new(scene)`, and a `None` terrain is skipped
+///   during serialization. `--template empty` therefore produces
+///   byte-identical output to no flag at all.
 ///
 /// # Errors
 ///
@@ -1781,14 +1924,15 @@ pub fn run_new_opts(dir: &Path, opts: &NewOptions) -> Result<PathBuf, String> {
         )
     })?;
     let scene_path = scenes_dir.join("main.dabiscene");
-    // Envelope-aware write for both modes: with no terrain this is
-    // exactly what the old envelope-blind `save_scene` did
-    // (`save_scene` is `save_scene_file` over `SceneFile::new`), so
-    // the no-`--terrain` scaffold stays byte-identical; with
-    // `--terrain` the envelope carries the default spec verbatim
-    // alongside the unchanged starter meshes.
-    let mut envelope = dabi_scene_types::SceneFile::new(starter_scene());
-    if opts.terrain {
+    // Envelope-aware write for every mode: with the empty template
+    // and no terrain this is exactly what the old envelope-blind
+    // `save_scene` did (`save_scene` is `save_scene_file` over
+    // `SceneFile::new`), so the default scaffold stays
+    // byte-identical; with effective terrain (`--terrain`, or the
+    // terrain-implying action template) the envelope carries the
+    // default spec verbatim alongside the template meshes.
+    let mut envelope = dabi_scene_types::SceneFile::new(template_scene(opts.template));
+    if opts.effective_terrain() {
         envelope.terrain = Some(dabi_scene_types::TerrainSpec::default());
     }
     dabi_scene::save_scene_file(&scene_path, &envelope)
@@ -1800,16 +1944,38 @@ pub fn run_new_opts(dir: &Path, opts: &NewOptions) -> Result<PathBuf, String> {
 /// Human-readable one-line summary of a successful `dabi new`
 /// (mirrors the binary's historical line): the created directory,
 /// its manifest, and the starter scene, plus a terrain note when
-/// `terrain` was requested.
+/// `terrain` was requested. This is the empty-template form; see
+/// [`render_new_human_with_template`].
 #[must_use]
 pub fn render_new_human(created: &Path, terrain: bool) -> String {
+    render_new_human_with_template(created, terrain, ProjectTemplate::Empty)
+}
+
+/// Like [`render_new_human`], with a template note for non-default
+/// templates. `terrain` is the *effective* terrain presence (see
+/// [`NewOptions::effective_terrain`], so an `action` scaffold
+/// without `--terrain` still reports its implied terrain). The
+/// historical line is unchanged for the empty template: a
+/// `, template: <name>` note appears only when `template` is not
+/// [`ProjectTemplate::Empty`], before any terrain note.
+#[must_use]
+pub fn render_new_human_with_template(
+    created: &Path,
+    terrain: bool,
+    template: ProjectTemplate,
+) -> String {
+    let template_note = if template == ProjectTemplate::Empty {
+        String::new()
+    } else {
+        format!(", template: {}", template.as_str())
+    };
     let terrain_note = if terrain {
         ", terrain: default TerrainSpec"
     } else {
         ""
     };
     format!(
-        "created project {} ({}.dabiproject, scenes/main.dabiscene{terrain_note})",
+        "created project {} ({}.dabiproject, scenes/main.dabiscene{template_note}{terrain_note})",
         created.display(),
         project_name_for_dir(created)
     )
@@ -1889,6 +2055,224 @@ pub fn starter_scene() -> dabi_asset_types::CanonicalScene {
         audios: Vec::new(),
         bodies: Vec::new(),
     }
+}
+
+/// Axis-aligned cuboid mesh centred on the origin with the given
+/// half-extents (24 verts, outward face normals, outward winding —
+/// the [`starter_scene`] face pattern scaled per axis). Placement
+/// is the referencing node's translation, so a node's world bounds
+/// are `translation ± half_extents` and a matching
+/// [`dabi_asset_types::ShapeData::Cuboid`] body uses the same half
+/// extents at the node origin.
+fn cuboid_mesh(name: &str, half_extents: [f32; 3]) -> dabi_asset_types::MeshData {
+    use dabi_asset_types::MeshData;
+    // (face normal, 4 corner signs CCW seen from outside — the
+    // starter-cube pattern, here as signs scaled by half_extents)
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        (
+            [1.0, 0.0, 0.0],
+            [
+                [1.0, -1.0, -1.0],
+                [1.0, 1.0, -1.0],
+                [1.0, 1.0, 1.0],
+                [1.0, -1.0, 1.0],
+            ],
+        ),
+        (
+            [-1.0, 0.0, 0.0],
+            [
+                [-1.0, -1.0, 1.0],
+                [-1.0, 1.0, 1.0],
+                [-1.0, 1.0, -1.0],
+                [-1.0, -1.0, -1.0],
+            ],
+        ),
+        (
+            [0.0, 1.0, 0.0],
+            [
+                [-1.0, 1.0, -1.0],
+                [-1.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [1.0, 1.0, -1.0],
+            ],
+        ),
+        (
+            [0.0, -1.0, 0.0],
+            [
+                [-1.0, -1.0, 1.0],
+                [-1.0, -1.0, -1.0],
+                [1.0, -1.0, -1.0],
+                [1.0, -1.0, 1.0],
+            ],
+        ),
+        (
+            [0.0, 0.0, 1.0],
+            [
+                [-1.0, -1.0, 1.0],
+                [1.0, -1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [-1.0, 1.0, 1.0],
+            ],
+        ),
+        (
+            [0.0, 0.0, -1.0],
+            [
+                [1.0, -1.0, -1.0],
+                [-1.0, -1.0, -1.0],
+                [-1.0, 1.0, -1.0],
+                [1.0, 1.0, -1.0],
+            ],
+        ),
+    ];
+    let mut positions = Vec::with_capacity(24);
+    let mut normals = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(36);
+    for (normal, corners) in faces {
+        // Vertex count fits u32 by construction (24 verts).
+        #[allow(clippy::cast_possible_truncation)]
+        let base = positions.len() as u32;
+        for sign in corners {
+            positions.push([
+                sign[0] * half_extents[0],
+                sign[1] * half_extents[1],
+                sign[2] * half_extents[2],
+            ]);
+            normals.push(normal);
+        }
+        indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    let (bounds_min, bounds_max) = MeshData::compute_bounds(&positions);
+    MeshData {
+        name: name.to_owned(),
+        positions,
+        normals,
+        indices,
+        bounds_min,
+        bounds_max,
+        uvs: Vec::new(),
+        material: None,
+        joint_indices: Vec::new(),
+        joint_weights: Vec::new(),
+    }
+}
+
+/// Scene for a [`ProjectTemplate`]: [`starter_scene`] mutated per
+/// template. Every variant keeps at least the starter mesh, so
+/// every scaffolded scene is loadable by the editor/runtime mesh
+/// requirement; terrain is an envelope field (see
+/// [`NewOptions::effective_terrain`]), never part of this scene.
+///
+/// * `Empty`: [`starter_scene`] unchanged (1 mesh, 1 node, no
+///   bodies) — byte-identical to the no-flag scaffold.
+/// * `Platformer`: starter cube (resting on the ground: its bottom
+///   at `y = -0.5` meets the ground top) plus a `Ground` cuboid
+///   (half `[8, 0.5, 4]` at `[0, -1, 0]`) and `Platform1` /
+///   `Platform2` cuboids (half `[1.5, 0.25, 1]` at
+///   `[-3, 1.5, -2]` / `[3, 2.5, 2]`): 4 meshes, 4 nodes, and one
+///   static cuboid body per added mesh with matching half extents
+///   (the runtime/editor physics build uses bodies, so platforms
+///   without bodies would silently not collide).
+/// * `Action`: starter cube plus `PropCube1`..`PropCube3` unit
+///   cuboids (half `[0.5, 0.5, 0.5]`) at `[3, 0.5, -2]`,
+///   `[-4, 0.5, 1]`, `[0, 0.5, 5]`: 4 meshes, 4 nodes, no bodies.
+///   Terrain is implied at the envelope level, not here.
+/// * `Multiplayer`: starter cube plus mesh-less `Spawn1`..`Spawn4`
+///   nodes at `[0, 0, -6]`, `[6, 0, 0]`, `[0, 0, 6]`, `[-6, 0, 0]`:
+///   1 mesh, 5 nodes, no bodies.
+#[must_use]
+pub fn template_scene(template: ProjectTemplate) -> dabi_asset_types::CanonicalScene {
+    use dabi_asset_types::{BodyDef, BodyKindData, NodeData, ShapeData};
+    let mut scene = starter_scene();
+    // Appends one cuboid mesh + its node (and optionally its static
+    // body); returns nothing — indices stay implicit in push order.
+    let push_cuboid = |scene: &mut dabi_asset_types::CanonicalScene,
+                       name: &str,
+                       half_extents: [f32; 3],
+                       translation: [f32; 3],
+                       with_body: bool| {
+        let mesh_index = scene.meshes.len();
+        let node_index = scene.nodes.len();
+        scene.meshes.push(cuboid_mesh(name, half_extents));
+        scene.nodes.push(NodeData {
+            name: name.to_owned(),
+            translation,
+            mesh: Some(mesh_index),
+            ..NodeData::default()
+        });
+        if with_body {
+            scene.bodies.push(BodyDef {
+                node: node_index,
+                kind: BodyKindData::Static,
+                shape: ShapeData::Cuboid { half_extents },
+                ccd: false,
+            });
+        }
+    };
+    match template {
+        ProjectTemplate::Empty => {}
+        ProjectTemplate::Platformer => {
+            push_cuboid(
+                &mut scene,
+                "Ground",
+                [8.0, 0.5, 4.0],
+                [0.0, -1.0, 0.0],
+                true,
+            );
+            push_cuboid(
+                &mut scene,
+                "Platform1",
+                [1.5, 0.25, 1.0],
+                [-3.0, 1.5, -2.0],
+                true,
+            );
+            push_cuboid(
+                &mut scene,
+                "Platform2",
+                [1.5, 0.25, 1.0],
+                [3.0, 2.5, 2.0],
+                true,
+            );
+        }
+        ProjectTemplate::Action => {
+            push_cuboid(
+                &mut scene,
+                "PropCube1",
+                [0.5, 0.5, 0.5],
+                [3.0, 0.5, -2.0],
+                false,
+            );
+            push_cuboid(
+                &mut scene,
+                "PropCube2",
+                [0.5, 0.5, 0.5],
+                [-4.0, 0.5, 1.0],
+                false,
+            );
+            push_cuboid(
+                &mut scene,
+                "PropCube3",
+                [0.5, 0.5, 0.5],
+                [0.0, 0.5, 5.0],
+                false,
+            );
+        }
+        ProjectTemplate::Multiplayer => {
+            for (name, translation) in [
+                ("Spawn1", [0.0, 0.0, -6.0]),
+                ("Spawn2", [6.0, 0.0, 0.0]),
+                ("Spawn3", [0.0, 0.0, 6.0]),
+                ("Spawn4", [-6.0, 0.0, 0.0]),
+            ] {
+                scene.nodes.push(NodeData {
+                    name: name.to_owned(),
+                    translation,
+                    mesh: None,
+                    ..NodeData::default()
+                });
+            }
+        }
+    }
+    scene
 }
 
 /// Cook target for [`run_export`] (`--target desktop|mobile`).
@@ -3304,6 +3688,7 @@ impl FormatsReport {
 ///   embedded-PNG/JPEG-only and external-texture-rejected limits
 ///   of `dabi_cook::cook_texture` as dispatched by `run_export`.
 #[must_use]
+#[allow(clippy::too_many_lines)] // format table reads top-to-bottom in one place
 pub fn supported_formats() -> Vec<FormatInfo> {
     fn info(format: &str, category: &str, backend: &str, notes: &str) -> FormatInfo {
         FormatInfo {
@@ -3343,6 +3728,18 @@ pub fn supported_formats() -> Vec<FormatInfo> {
             "import",
             "dabi_import::import_usd via run_inspect",
             "USD ASCII subset (#usda) only; binary USD (.usd/.usdc/.usdz) is rejected with a typed error",
+        ),
+        info(
+            "stl",
+            "import",
+            "dabi_import::import_stl via run_inspect",
+            "ASCII and binary STL (binary detected by the 84+50*count size equation, winning over a 'solid' header); triangle soup with facet normals",
+        ),
+        info(
+            "ply",
+            "import",
+            "dabi_import::import_ply via run_inspect",
+            "ASCII PLY 1.0 via inspect (binary_little_endian via dabi_import::import_ply_bytes; binary_big_endian rejected); vertex colors parsed and ignored (no MeshData field)",
         ),
         info(
             "wav",
@@ -3704,13 +4101,17 @@ pub enum CliCommand {
         /// Emit the JSON summary instead of the human rendering.
         json: bool,
     },
-    /// `dabi new <dir> [--terrain]`.
+    /// `dabi new <dir> [--terrain] [--template <name>]`.
     New {
         /// Target project directory.
         dir: PathBuf,
         /// Also scaffold the starter scene with the default
         /// terrain spec (`--terrain`).
         terrain: bool,
+        /// Starter-scene variant (`--template`; default
+        /// [`ProjectTemplate::Empty`]). Combined with `terrain`
+        /// via [`NewOptions::effective_terrain`] at scaffold time.
+        template: ProjectTemplate,
     },
     /// `dabi export <project> [--target desktop|mobile] [--out <dir>] [--bundle [--build-release]] [--runtime-bin <path>]`.
     Export {
@@ -3819,6 +4220,13 @@ impl fmt::Display for UsageError {
             Self::MissingFlagValue(flag) => write!(f, "flag {flag} requires a value"),
             Self::UnexpectedArgument(arg) => write!(f, "unexpected argument: {arg}"),
             Self::MissingArgument(arg) => write!(f, "missing argument: expected {arg}"),
+            Self::InvalidFlagValue(flag, value) if *flag == "--template" => {
+                write!(
+                    f,
+                    "invalid value {value:?} for flag {flag} (expected one of: {})",
+                    PROJECT_TEMPLATE_NAMES.join(", ")
+                )
+            }
             Self::InvalidFlagValue(flag, value) => {
                 write!(f, "invalid value {value:?} for flag {flag}")
             }
@@ -3842,6 +4250,9 @@ impl std::error::Error for UsageError {}
 /// `--json` and `--help`/`-h`; `new` accepts one positional `<dir>`
 /// plus `--terrain` (a boolean flag, before or after the
 /// positional; repeating it is idempotent, like `--bundle`) and
+/// `--template <name>` in space or `=` form (one of
+/// [`PROJECT_TEMPLATE_NAMES`]; duplicate: last wins, like
+/// `--target`), and
 /// `--help`/`-h`; `export` accepts one positional `<project>`
 /// plus `--target desktop|mobile` (default desktop), `--out <dir>`,
 /// `--bundle`, `--build-release` (parses without `--bundle`, then
@@ -3934,15 +4345,35 @@ fn parse_inspect_args(args: &[String]) -> Result<CliCommand, UsageError> {
 /// Parses the arguments after the `new` subcommand: one positional
 /// `<dir>` (required) plus `--terrain` (boolean, before or after
 /// the positional; repeating it simply sets it again, mirroring
-/// `--bundle`/`--json` handling) and `--help`/`-h`. No `=` form:
-/// boolean flags elsewhere in this parser take no value.
+/// `--bundle`/`--json` handling), `--template <name>` in space or
+/// `=` form (one of [`PROJECT_TEMPLATE_NAMES`]; a missing value is
+/// [`UsageError::MissingFlagValue`], an unknown name — including
+/// `mobile`, see [`ProjectTemplate`] — is
+/// [`UsageError::InvalidFlagValue`]; duplicates: last wins,
+/// mirroring `--target`/`--out`), and `--help`/`-h`. No `=` form
+/// for the boolean `--terrain`: boolean flags elsewhere in this
+/// parser take no value.
 fn parse_new_args(args: &[String]) -> Result<CliCommand, UsageError> {
     let mut dir: Option<PathBuf> = None;
     let mut terrain = false;
-    for arg in args {
+    let mut template = ProjectTemplate::Empty;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--help" | "-h" => return Ok(CliCommand::Help),
             "--terrain" => terrain = true,
+            "--template" => {
+                let value = iter
+                    .next()
+                    .ok_or(UsageError::MissingFlagValue("--template"))?;
+                template = ProjectTemplate::parse(value)
+                    .ok_or_else(|| UsageError::InvalidFlagValue("--template", value.clone()))?;
+            }
+            _ if arg.starts_with("--template=") => {
+                let value = &arg["--template=".len()..];
+                template = ProjectTemplate::parse(value)
+                    .ok_or_else(|| UsageError::InvalidFlagValue("--template", value.to_owned()))?;
+            }
             _ if arg.starts_with('-') && arg.len() > 1 => {
                 return Err(UsageError::UnknownFlag(arg.clone()));
             }
@@ -3951,7 +4382,11 @@ fn parse_new_args(args: &[String]) -> Result<CliCommand, UsageError> {
         }
     }
     let dir = dir.ok_or(UsageError::MissingArgument("<dir>"))?;
-    Ok(CliCommand::New { dir, terrain })
+    Ok(CliCommand::New {
+        dir,
+        terrain,
+        template,
+    })
 }
 
 /// Parses the arguments after the `export` subcommand: one
@@ -4227,6 +4662,7 @@ mod tests {
         CliCommand::New {
             dir: PathBuf::from(dir),
             terrain: false,
+            template: ProjectTemplate::Empty,
         }
     }
 
@@ -4234,6 +4670,7 @@ mod tests {
         CliCommand::New {
             dir: PathBuf::from(dir),
             terrain: true,
+            template: ProjectTemplate::Empty,
         }
     }
 
@@ -6725,7 +7162,14 @@ mod tests {
     fn validate_terrain_project_reports_terrain() {
         let base = temp_dir("validate_terrain");
         let dir = base.join("terraval");
-        run_new_opts(&dir, &NewOptions { terrain: true }).expect("terrain project scaffolds");
+        run_new_opts(
+            &dir,
+            &NewOptions {
+                terrain: true,
+                template: ProjectTemplate::Empty,
+            },
+        )
+        .expect("terrain project scaffolds");
         let report = run_validate(&dir.join("scenes/main.dabiscene"));
         assert!(report.valid, "{report:?}");
         assert!(report.terrain);

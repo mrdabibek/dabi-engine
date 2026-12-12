@@ -22,10 +22,11 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use dabi_cli::{
-    CliCommand, ExportOptions, NewOptions, RunOptions, USAGE, collect_args, parse_args,
-    render_export_human, render_formats_human, render_inspect_human, render_new_human,
-    render_open_human, render_run_human, render_validate_human, run_doctor, run_export_opts,
-    run_formats, run_inspect, run_new_opts, run_open, run_scene_opts, run_validate,
+    CliCommand, ExportOptions, NewOptions, ProjectTemplate, RunOptions, USAGE, collect_args,
+    parse_args, render_export_human, render_formats_human, render_inspect_human,
+    render_new_human_with_template, render_open_human, render_run_human, render_validate_human,
+    run_doctor, run_export_opts, run_formats, run_inspect, run_new_opts, run_open, run_scene_opts,
+    run_validate,
 };
 
 fn main() -> ExitCode {
@@ -96,16 +97,11 @@ fn main() -> ExitCode {
                 slot_dir,
             },
         ),
-        Ok(CliCommand::New { dir, terrain }) => match run_new_opts(&dir, &NewOptions { terrain }) {
-            Ok(created) => {
-                println!("{}", render_new_human(&created, terrain));
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("dabi: {error}");
-                ExitCode::from(1)
-            }
-        },
+        Ok(CliCommand::New {
+            dir,
+            terrain,
+            template,
+        }) => dispatch_new(&dir, terrain, template),
         Ok(CliCommand::Validate { path, json }) => dispatch_validate(&path, json),
         Ok(CliCommand::Formats { json }) => dispatch_formats(json),
         Ok(CliCommand::Open { target, editor_bin }) => {
@@ -116,6 +112,26 @@ fn main() -> ExitCode {
             eprintln!();
             eprintln!("{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// `dabi new` dispatch: scaffold with `options`, print the
+/// summary line (effective terrain, so `action` reports its
+/// implied terrain), exit `1` on failure.
+fn dispatch_new(dir: &Path, terrain: bool, template: ProjectTemplate) -> ExitCode {
+    let options = NewOptions { terrain, template };
+    match run_new_opts(dir, &options) {
+        Ok(created) => {
+            println!(
+                "{}",
+                render_new_human_with_template(&created, options.effective_terrain(), template)
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("dabi: {error}");
+            ExitCode::from(1)
         }
     }
 }

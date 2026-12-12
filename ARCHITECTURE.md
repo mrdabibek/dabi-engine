@@ -55,10 +55,10 @@ Intended check (later phase, PLANNED): dependency direction verified by
 Tree-verified 2026-12-12: workspace `Cargo.toml` (resolver 3, edition 2024),
 `Cargo.lock`, and `rust-toolchain.toml` (channel `stable`) exist; `git` on
 branch `main` with commit history. The tier table above is the crate
-inventory: 28 crates plus 5 samples are workspace members (root `Cargo.toml`
+inventory: 28 crates plus 7 samples are workspace members (root `Cargo.toml`
 `members`). Per-slice verification status lives in `PROGRESS.md` (latest
-joint gate recorded there: 1577 tests pass, fmt/clippy `-D warnings`/doc
-clean — see its 2026-08 joint-gate sections); windowed/GUI paths remain
+joint gate recorded there; fmt/clippy `-D warnings`/doc clean — see its
+2026-08 joint-gate sections); windowed/GUI paths remain
 IMPLEMENTED-UNVERIFIED pending user-desktop runs, as recorded there.
 Workspace-pinned dependencies live in root `Cargo.toml`
 `[workspace.dependencies]` (exact pins documented per ADR-0006–0012).

@@ -11,7 +11,8 @@
 //!
 //! - `path` (required, string): filesystem path to import.
 //! - `format` (optional, string): one of `glb`, `gltf`, `fbx`, `obj`,
-//!   `usda`, `usd`, `wav` (case-insensitive; a leading `.` is tolerated).
+//!   `usda`, `usd`, `stl`, `ply`, `wav` (case-insensitive; a leading
+//!   `.` is tolerated).
 //!   When absent, dispatch is by the path's lowercased extension,
 //!   mirroring `dabi_cli::run_inspect`'s table exactly — including the
 //!   OBJ sibling-`<stem>.mtl` heuristic and the rejection of `.usd` by
@@ -57,7 +58,8 @@ pub struct JobRequest {
     /// Filesystem path of the asset to import (required).
     pub path: String,
     /// Optional explicit format override (`glb`, `gltf`, `fbx`, `obj`,
-    /// `usda`, `usd`, `wav`; case-insensitive, leading `.` tolerated).
+    /// `usda`, `usd`, `stl`, `ply`, `wav`; case-insensitive, leading
+    /// `.` tolerated).
     /// Absent means dispatch by the path's extension.
     #[serde(default)]
     pub format: Option<String>,
@@ -82,7 +84,8 @@ pub struct WorkerSummary {
     /// Inspected path, as displayed (lossy).
     pub path: String,
     /// Lowercased format actually dispatched on (`"glb"`, `"gltf"`,
-    /// `"fbx"`, `"obj"`, `"usda"`, `"usd"`, or `"wav"`).
+    /// `"fbx"`, `"obj"`, `"usda"`, `"usd"`, `"stl"`, `"ply"`, or
+    /// `"wav"`).
     pub format: String,
     /// Number of canonical meshes.
     pub meshes: usize,
@@ -242,9 +245,11 @@ fn wav_summary(path: &Path, format: String) -> Result<WorkerSummary, String> {
 /// mirroring `dabi_cli::run_inspect`'s dispatch:
 ///
 /// - `wav`: read bytes, `dabi_import::import_wav`, single-clip summary;
-/// - `glb`/`fbx`/`usda`/`usd`: read bytes, call the matching importer
-///   (`usd` reaches `import_usd` only via an explicit format override;
-///   by extension `.usd` is unsupported, exactly as in `run_inspect`);
+/// - `glb`/`fbx`/`usda`/`usd`/`stl`: read bytes, call the matching
+///   importer (`usd` reaches `import_usd` only via an explicit format
+///   override; by extension `.usd` is unsupported, exactly as in
+///   `run_inspect`);
+/// - `ply`: read text, `dabi_import::import_ply`;
 /// - `gltf`: `dabi_import::import_gltf(path)` (path-based external
 ///   buffer resolution);
 /// - `obj`: read text, sibling `<stem>.mtl` read and passed when it
@@ -311,6 +316,16 @@ fn inspect_path(
             let bytes = std::fs::read(path)
                 .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
             dabi_import::import_usd(&bytes)
+        }
+        "stl" => {
+            let bytes = std::fs::read(path)
+                .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+            dabi_import::import_stl(&bytes)
+        }
+        "ply" => {
+            let ply_text = std::fs::read_to_string(path)
+                .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+            dabi_import::import_ply(&ply_text)
         }
         "" if from_extension => {
             return Err(format!(

@@ -218,6 +218,32 @@
 //! See the [`import_usda`] documentation for the exact rules; failures are
 //! [`ImportError::InvalidUsd`].
 //!
+//! # STL import (ASCII + binary slice)
+//!
+//! [`import_stl`] parses ASCII and binary STL from raw bytes (std only,
+//! no filesystem access) into the same [`CanonicalScene`] /
+//! [`ImportReport`] shapes: one mesh (triangle soup — positions
+//! duplicated per facet, facet normals per vertex, sequential indices)
+//! plus one root node. Binary-vs-ASCII sniffing uses the binary size
+//! equation (`84 + 50 * count == len`) first — a size match wins even
+//! when the 80-byte header starts with `solid` — with an ASCII `solid`
+//! parse as fallback. See the [`import_stl`] documentation for the
+//! exact rules; failures are [`ImportError::InvalidStl`].
+//!
+//! # PLY import (ASCII + binary-little-endian slice)
+//!
+//! [`import_ply`] parses ASCII PLY 1.0 text, and [`import_ply_bytes`]
+//! sniffs the header `format` line to also accept
+//! `binary_little_endian` bodies (std only, no filesystem access).
+//! Supported: the `vertex` element (`x`/`y`/`z`, optional `nx`/`ny`/`nz`,
+//! optional `u`/`v` or `s`/`t`) and the `face` element's
+//! `vertex_indices` list (fan-triangulated like OBJ), producing one
+//! mesh plus one root node. Vertex colors are parsed and ignored
+//! ([`MeshData`] has no vertex-color field); `binary_big_endian` is a
+//! typed unsupported-format error. See the [`import_ply`]
+//! documentation for the exact rules; failures are
+//! [`ImportError::InvalidPly`].
+//!
 //! # WAV import (audio slice, ADR-0011)
 //!
 //! [`import_wav`] parses a WAV (RIFF/WAVE) buffer's header with a
@@ -256,6 +282,8 @@ mod audio;
 #[cfg(not(target_family = "wasm"))]
 mod fbx;
 mod obj;
+mod ply;
+mod stl;
 mod usd;
 
 /// FBX importer stub for the wasm target (ADR-0013 cooked-content
@@ -285,6 +313,8 @@ mod fbx {
 pub use audio::import_wav;
 pub use fbx::{FBX_SCENE_NAME, import_fbx};
 pub use obj::{OBJ_SCENE_NAME, import_obj};
+pub use ply::{PLY_SCENE_NAME, import_ply, import_ply_bytes};
+pub use stl::{STL_SCENE_NAME, import_stl};
 pub use usd::{USD_SCENE_NAME, import_usd, import_usda};
 
 /// Scene name assigned to every GLB import in this Phase 1 slice.
@@ -326,7 +356,8 @@ const IDENTITY_MAT4: [f32; 16] = [
 ];
 
 /// Errors returned by [`import_glb`], [`import_gltf`], [`import_obj`],
-/// [`import_fbx`], [`import_usda`]/[`import_usd`], and [`import_wav`].
+/// [`import_fbx`], [`import_usda`]/[`import_usd`], [`import_wav`],
+/// [`import_stl`], and [`import_ply`]/[`import_ply_bytes`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ImportError {
     /// The first four bytes are not the GLB magic `glTF`.
@@ -506,6 +537,24 @@ pub enum ImportError {
     /// [`InvalidJson`](Self::InvalidJson).
     #[error("invalid USD: {0}")]
     InvalidUsd(String),
+    /// An STL input failed to parse in [`import_stl`]: unrecognized
+    /// (non-binary, non-ASCII) bytes, a truncated binary record,
+    /// malformed ASCII lines, non-finite numbers, or a facet without
+    /// exactly three vertices. The payload is a dynamic detail string
+    /// (it carries line numbers and counts, which a `&'static str`
+    /// cannot), mirroring [`InvalidUsd`](Self::InvalidUsd).
+    #[error("invalid STL: {0}")]
+    InvalidStl(String),
+    /// A PLY input failed to parse in [`import_ply`] or
+    /// [`import_ply_bytes`]: bad magic, an unknown/unsupported `format`
+    /// line (including `binary_big_endian`, the documented limit),
+    /// unknown property types, a missing `vertex` element or `x`/`y`/`z`
+    /// property, a list property on `vertex`, partial normals/UVs,
+    /// out-of-range face indices, or a truncated body. The payload is
+    /// a dynamic detail string, mirroring
+    /// [`InvalidUsd`](Self::InvalidUsd).
+    #[error("invalid PLY: {0}")]
+    InvalidPly(String),
 }
 
 /// Summary of a successful import: final canonical counts plus diagnostics.
@@ -534,7 +583,9 @@ pub struct ImportOutcome {
     /// The normalized canonical scene (scene name `"glb_import"` for GLB
     /// imports, [`GLTF_IMPORTED_SCENE_NAME`] for external glTF imports,
     /// [`OBJ_SCENE_NAME`] for OBJ imports, [`FBX_SCENE_NAME`] for FBX
-    /// imports, [`USD_SCENE_NAME`] for USD imports).
+    /// imports, [`USD_SCENE_NAME`] for USD imports,
+    /// [`STL_SCENE_NAME`] for STL imports, [`PLY_SCENE_NAME`] for PLY
+    /// imports).
     pub scene: CanonicalScene,
     /// Counts and diagnostics describing the import.
     pub report: ImportReport,
