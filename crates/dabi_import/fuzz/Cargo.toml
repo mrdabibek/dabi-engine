@@ -1,0 +1,53 @@
+# cargo-fuzz crate for dabi_import parser targets (docs/research/import-fuzzing.md).
+# This crate is EXCLUDED from the main workspace (root Cargo.toml
+# `workspace.exclude`) and is built only by `cargo fuzz` on a nightly
+# toolchain, which is why its `[workspace]`-inherited fields are spelled
+# out concretely instead of using `*.workspace = true`.
+[package]
+name = "dabi_import-fuzz"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.100"
+publish = false
+description = "cargo-fuzz targets for dabi_import parsers (GLB/USD/OBJ/WAV/FBX); nightly-only, excluded from the main workspace"
+
+[dependencies]
+# Verified with `cargo search libfuzzer-sys` (latest 0.4.13) on 2026-12-12.
+libfuzzer-sys = "=0.4.13"
+dabi_import = { path = ".." }
+
+[[bin]]
+name = "import_glb"
+path = "fuzz_targets/import_glb.rs"
+test = false
+doc = false
+harness = false
+
+[[bin]]
+name = "import_usd"
+path = "fuzz_targets/import_usd.rs"
+test = false
+doc = false
+harness = false
+
+[[bin]]
+name = "import_obj"
+path = "fuzz_targets/import_obj.rs"
+test = false
+doc = false
+harness = false
+
+[[bin]]
+name = "import_wav"
+path = "fuzz_targets/import_wav.rs"
+test = false
+doc = false
+harness = false
+
+[[bin]]
+name = "import_fbx"
+path = "fuzz_targets/import_fbx.rs"
+test = false
+doc = false
+harness = false

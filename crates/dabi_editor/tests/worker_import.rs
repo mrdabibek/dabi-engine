@@ -956,3 +956,537 @@ fn real_import_worker_death_recovers_and_respawns() {
 fn real_import_worker_death_recovers_and_respawns() {
     eprintln!("skipping real-worker death E2E: wrapper proof is unix-only");
 }
+
+// ---------------------------------------------------------------------------
+// Route extension + idle-death + timeout E2Es (additive tests): the
+// scene-bearing route set, a parked-session `.fbx` open, idle-death
+// respawn detection, and the wedged-worker deadline path.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn worker_route_for_path_covers_scene_bearing_extensions() {
+    // Routed: exactly the extensions whose worker response carries
+    // a canonical scene (serve dispatch minus `wav`/`usd`).
+    for path in [
+        "model.glb",
+        "model.GLB",
+        "model.GlB",
+        "model.gltf",
+        "model.GLTF",
+        "model.fbx",
+        "model.FBX",
+        "model.obj",
+        "model.OBJ",
+        "model.usda",
+        "model.USDA",
+        "dir/sub/model.fbx",
+    ] {
+        assert!(
+            dabi_editor::worker_route_for_path(Path::new(path)),
+            "{path} must route to the worker"
+        );
+    }
+    // Not routed: load-backs, sceneless audio, extension-rejected
+    // USD, and everything else (including no extension).
+    for path in [
+        "scene.dabiscene",
+        "scene.DABISCENE",
+        "clip.wav",
+        "clip.WAV",
+        "image.png",
+        "model.usd",
+        "model.USD",
+        "model",
+        "model.",
+        ".glb",
+    ] {
+        assert!(
+            !dabi_editor::worker_route_for_path(Path::new(path)),
+            "{path} must stay in-process"
+        );
+    }
+    // Non-UTF-8 extension: `extension().to_str()` is `None`, so it
+    // stays in-process. A non-UTF-8 stem with a routed UTF-8
+    // extension still routes (only the extension is consulted).
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let non_utf8_ext = PathBuf::from(std::ffi::OsString::from_vec(b"model.\xff".to_vec()));
+        assert!(
+            !dabi_editor::worker_route_for_path(&non_utf8_ext),
+            "non-UTF-8 extension must stay in-process"
+        );
+        let non_utf8_stem = PathBuf::from(std::ffi::OsString::from_vec(b"\xff.glb".to_vec()));
+        assert!(
+            dabi_editor::worker_route_for_path(&non_utf8_stem),
+            "non-UTF-8 stem with .glb extension must route to the worker"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn cube_fbx_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fbx/cube.fbx")
+}
+
+/// Env key selecting the FBX-route E2E child phase.
+#[cfg(unix)]
+const E2E_FBX_ROUTE_PHASE_ENV: &str = "DABI_WORKER_E2E_FBX_ROUTE_PHASE";
+/// Exact test name the FBX-route E2E parent re-executes.
+#[cfg(unix)]
+const E2E_FBX_ROUTE_TEST_NAME: &str = "real_import_worker_routes_fbx_through_parked_session";
+/// Env key selecting the idle-death E2E child phase.
+#[cfg(unix)]
+const E2E_IDLE_DEATH_PHASE_ENV: &str = "DABI_WORKER_E2E_IDLE_DEATH_PHASE";
+/// Exact test name the idle-death E2E parent re-executes.
+#[cfg(unix)]
+const E2E_IDLE_DEATH_TEST_NAME: &str = "real_import_worker_idle_death_respawns_on_next_open";
+/// Env key selecting the timeout E2E child phase.
+#[cfg(unix)]
+const E2E_TIMEOUT_PHASE_ENV: &str = "DABI_WORKER_E2E_TIMEOUT_PHASE";
+/// Exact test name the timeout E2E parent re-executes.
+#[cfg(unix)]
+const E2E_TIMEOUT_TEST_NAME: &str = "real_import_worker_timeout_kills_wedged_worker_and_falls_back";
+
+/// One FBX-route phase inside a child test process: Box lands via
+/// the worker and parks it; `cube.fbx` then lands through the same
+/// parked session (`.fbx` is worker-routed now) with no extra spawn.
+#[cfg(unix)]
+fn run_fbx_route_phase() {
+    let marker = PathBuf::from(
+        std::env::var_os(E2E_MARKER_ENV).expect("parent sets the marker env for fbx phase"),
+    );
+    let dir = PathBuf::from(
+        std::env::var_os(E2E_DIR_ENV).expect("parent sets the temp-dir env for fbx phase"),
+    );
+    let mut state = EditorState::new_with_settings_path(dir.join("settings").join("settings.toml"));
+    let mut doc = SceneDocument::default();
+
+    let route1 = open_model_path(&mut state, &mut doc, &box_glb_path());
+    assert_eq!(route1, WorkerImportRoute::QueuedToWorker);
+    drive_until_settled(&mut state, &mut doc, route1);
+    assert!(state.worker_process.is_some(), "worker parked after Box");
+    assert_eq!(marker_line_count(&marker), 1, "Box spawned the worker once");
+
+    let route2 = open_model_path(&mut state, &mut doc, &cube_fbx_path());
+    assert_eq!(
+        route2,
+        WorkerImportRoute::QueuedToWorker,
+        ".fbx must route to the worker"
+    );
+    drive_until_settled(&mut state, &mut doc, route2);
+    let loaded = doc.loaded.as_ref().expect("cube.fbx scene must land");
+    assert_eq!(loaded.scene.meshes.len(), 1, "cube.fbx has 1 mesh");
+    assert_eq!(loaded.scene.nodes.len(), 2, "cube.fbx has 2 nodes");
+    assert_eq!(loaded.source_path, cube_fbx_path());
+    assert_eq!(state.load_error, None, "no error on success");
+    assert!(state.worker_import.is_none(), "in-flight job settled");
+    assert!(state.worker_process.is_some(), "worker parked again");
+    assert_eq!(
+        marker_line_count(&marker),
+        1,
+        ".fbx open reused the parked worker: still one spawn"
+    );
+}
+
+/// Real-subprocess E2E for the `.fbx` route: after a Box open parks
+/// the long-lived worker, a `cube.fbx` open must land through that
+/// same session (marker stays 1). Same build/skip rules as the other
+/// real-worker E2Es.
+#[test]
+#[cfg(unix)]
+fn real_import_worker_routes_fbx_through_parked_session() {
+    if std::env::var_os(E2E_FBX_ROUTE_PHASE_ENV).is_some() {
+        run_fbx_route_phase();
+        return;
+    }
+
+    let real_worker = real_worker_binary_path();
+    if !real_worker.is_file() {
+        eprintln!(
+            "skipping real-worker fbx-route E2E: worker binary not built at {}; \
+             build it with `cargo build -p dabi_import_worker` from the workspace root",
+            real_worker.display()
+        );
+        return;
+    }
+
+    let dir = TempDir::new("e2e_fbx_route_worker");
+    let marker = dir.path.join("worker-spawned.marker");
+    let wrapper = write_worker_wrapper(&dir.path, &real_worker, &marker);
+    run_e2e_child_named(
+        E2E_FBX_ROUTE_TEST_NAME,
+        E2E_FBX_ROUTE_PHASE_ENV,
+        "fbx_route",
+        &wrapper,
+        &marker,
+        &dir.path,
+    );
+    assert_eq!(
+        marker_line_count(&marker),
+        1,
+        "parent-side marker proof: Box + cube.fbx, one worker spawn"
+    );
+}
+
+/// Non-unix stand-in for the FBX-route E2E (wrapper proof is unix-only).
+#[test]
+#[cfg(not(unix))]
+fn real_import_worker_routes_fbx_through_parked_session() {
+    eprintln!("skipping real-worker fbx-route E2E: wrapper proof is unix-only");
+}
+
+/// Body (after the `REAL_WORKER`/`MARKER`/`EXITED` assignments) of
+/// the idle-death proxy wrapper: forward exactly one job line to
+/// the real worker, forward its response, then exit — simulating a
+/// worker that dies while parked idle after serving one job. The
+/// `EXITED` file is written just before exit so the test can wait
+/// deterministically for the death instead of sleeping blindly.
+#[cfg(unix)]
+const PROXY_ONCE_BODY: &str = r#"
+import subprocess
+import sys
+
+with open(MARKER, "a") as marker_file:
+    marker_file.write("spawned\n")
+
+real = subprocess.Popen(
+    [REAL_WORKER] + sys.argv[1:],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+    text=True,
+)
+try:
+    line = sys.stdin.readline()
+    if line:
+        real.stdin.write(line)
+        real.stdin.flush()
+        response = real.stdout.readline()
+        if response:
+            sys.stdout.write(response)
+            sys.stdout.flush()
+finally:
+    try:
+        real.kill()
+    except Exception:
+        pass
+    try:
+        real.wait(timeout=5)
+    except Exception:
+        pass
+
+with open(EXITED, "w") as exited_file:
+    exited_file.write("exited\n")
+"#;
+
+/// Write the executable python3 proxy-once wrapper (see
+/// [`PROXY_ONCE_BODY`]); every spawn appends one line to `marker`.
+#[cfg(unix)]
+fn write_proxy_once_wrapper(
+    dir: &Path,
+    real_worker: &Path,
+    marker: &Path,
+    exited: &Path,
+) -> PathBuf {
+    let real_json =
+        serde_json::to_string(&real_worker.display().to_string()).expect("worker path as JSON");
+    let marker_json =
+        serde_json::to_string(&marker.display().to_string()).expect("marker path as JSON");
+    let exited_json =
+        serde_json::to_string(&exited.display().to_string()).expect("exited path as JSON");
+    let script = format!(
+        "#!/usr/bin/env python3\nREAL_WORKER = {real_json}\nMARKER = {marker_json}\nEXITED = {exited_json}\n{PROXY_ONCE_BODY}"
+    );
+    let wrapper = dir.join("worker-proxy-once.py");
+    std::fs::write(&wrapper, script).expect("write proxy-once worker wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .expect("make proxy-once worker wrapper executable");
+    wrapper
+}
+
+/// One idle-death phase inside a child test process: Box lands via
+/// the proxy-once wrapper, the wrapper exits (idle death while the
+/// editor holds the parked process), and the next open (`cube.fbx`)
+/// must detect the disconnect, respawn (second wrapper spawn,
+/// marker 2), and land via the worker again — no fallback error.
+#[cfg(unix)]
+fn run_idle_death_phase() {
+    let marker = PathBuf::from(
+        std::env::var_os(E2E_MARKER_ENV).expect("parent sets the marker env for idle phase"),
+    );
+    let dir = PathBuf::from(
+        std::env::var_os(E2E_DIR_ENV).expect("parent sets the temp-dir env for idle phase"),
+    );
+    let exited = dir.join("worker-proxy-exited.flag");
+    let mut state = EditorState::new_with_settings_path(dir.join("settings").join("settings.toml"));
+    let mut doc = SceneDocument::default();
+
+    let route1 = open_model_path(&mut state, &mut doc, &box_glb_path());
+    assert_eq!(route1, WorkerImportRoute::QueuedToWorker);
+    drive_until_settled(&mut state, &mut doc, route1);
+    let loaded = doc.loaded.as_ref().expect("Box scene must land");
+    assert_eq!(loaded.scene.meshes.len(), 1, "Box has 1 mesh");
+    assert!(state.worker_process.is_some(), "worker parked after Box");
+    assert_eq!(marker_line_count(&marker), 1, "first spawn counted");
+
+    // Wait (bounded) for the wrapper to actually exit, then give
+    // the reader thread a moment to observe EOF/disconnect.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !exited.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "proxy-once wrapper did not exit within 5s"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+
+    let route2 = open_model_path(&mut state, &mut doc, &cube_fbx_path());
+    assert_eq!(
+        route2,
+        WorkerImportRoute::QueuedToWorker,
+        "dead parked worker must be detected and respawned, not reused/fallen back"
+    );
+    drive_until_settled(&mut state, &mut doc, route2);
+    let loaded = doc.loaded.as_ref().expect("cube.fbx scene must land");
+    assert_eq!(loaded.scene.meshes.len(), 1, "cube.fbx has 1 mesh");
+    assert_eq!(loaded.scene.nodes.len(), 2, "cube.fbx has 2 nodes");
+    assert_eq!(loaded.source_path, cube_fbx_path());
+    assert_eq!(
+        state.load_error, None,
+        "no fallback error on respawn success"
+    );
+    assert!(state.worker_import.is_none(), "in-flight job settled");
+    assert_eq!(
+        marker_line_count(&marker),
+        2,
+        "idle-dead parked worker respawned exactly once"
+    );
+}
+
+/// Real-subprocess E2E for idle-death respawn: a python3 proxy
+/// wrapper serves one job then exits; the editor parks the (now
+/// dead) process, and the next open must detect the disconnect at
+/// open time, respawn (spawn count 2), and land via the worker.
+/// Same build/skip rules as the other real-worker E2Es.
+#[test]
+#[cfg(unix)]
+fn real_import_worker_idle_death_respawns_on_next_open() {
+    if std::env::var_os(E2E_IDLE_DEATH_PHASE_ENV).is_some() {
+        run_idle_death_phase();
+        return;
+    }
+
+    let real_worker = real_worker_binary_path();
+    if !real_worker.is_file() {
+        eprintln!(
+            "skipping real-worker idle-death E2E: worker binary not built at {}; \
+             build it with `cargo build -p dabi_import_worker` from the workspace root",
+            real_worker.display()
+        );
+        return;
+    }
+
+    let dir = TempDir::new("e2e_idle_death_worker");
+    let marker = dir.path.join("worker-spawn-count.marker");
+    let exited = dir.path.join("worker-proxy-exited.flag");
+    let wrapper = write_proxy_once_wrapper(&dir.path, &real_worker, &marker, &exited);
+    run_e2e_child_named(
+        E2E_IDLE_DEATH_TEST_NAME,
+        E2E_IDLE_DEATH_PHASE_ENV,
+        "idle_death",
+        &wrapper,
+        &marker,
+        &dir.path,
+    );
+    assert_eq!(
+        marker_line_count(&marker),
+        2,
+        "parent-side marker proof: first spawn died idle, second open respawned"
+    );
+}
+
+/// Non-unix stand-in for the idle-death E2E (wrapper proof is unix-only).
+#[test]
+#[cfg(not(unix))]
+fn real_import_worker_idle_death_respawns_on_next_open() {
+    eprintln!("skipping real-worker idle-death E2E: wrapper proof is unix-only");
+}
+
+/// Body (after the `MARKER`/`PIDFILE` assignments) of the wedged
+/// wrapper: record spawn + pid, swallow one job line, then sleep
+/// forever (the editor's injected deadline must kill it).
+#[cfg(unix)]
+const WEDGED_BODY: &str = r#"
+import os
+import sys
+import time
+
+with open(MARKER, "a") as marker_file:
+    marker_file.write("spawned\n")
+with open(PIDFILE, "w") as pid_file:
+    pid_file.write(str(os.getpid()))
+
+sys.stdin.readline()
+while True:
+    time.sleep(3600)
+"#;
+
+/// Write the executable python3 wedged wrapper (see [`WEDGED_BODY`]).
+#[cfg(unix)]
+fn write_wedged_wrapper(dir: &Path, marker: &Path, pidfile: &Path) -> PathBuf {
+    let marker_json =
+        serde_json::to_string(&marker.display().to_string()).expect("marker path as JSON");
+    let pid_json =
+        serde_json::to_string(&pidfile.display().to_string()).expect("pidfile path as JSON");
+    let script = format!(
+        "#!/usr/bin/env python3\nMARKER = {marker_json}\nPIDFILE = {pid_json}\n{WEDGED_BODY}"
+    );
+    let wrapper = dir.join("worker-wedged.py");
+    std::fs::write(&wrapper, script).expect("write wedged worker wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .expect("make wedged worker wrapper executable");
+    wrapper
+}
+
+/// Whether `pid` is still present as a `/proc` entry (unix).
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Read the pid recorded by the wedged wrapper.
+#[cfg(unix)]
+fn read_wedged_pid(pidfile: &Path) -> u32 {
+    let text = std::fs::read_to_string(pidfile).expect("wedged wrapper wrote its pid file");
+    text.trim()
+        .parse::<u32>()
+        .expect("pid file holds a numeric pid")
+}
+
+/// Assert (bounded) that `pid` is gone.
+#[cfg(unix)]
+fn assert_pid_dead(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pid_alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "wedged worker pid {pid} still alive 5s after teardown"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// One timeout phase inside a child test process: with a 300 ms
+/// injected deadline, a wedged worker must be killed at expiry,
+/// the session + parked slot torn down, and Box landed via the
+/// in-process fallback with no error shown.
+#[cfg(unix)]
+fn run_timeout_phase() {
+    let marker = PathBuf::from(
+        std::env::var_os(E2E_MARKER_ENV).expect("parent sets the marker env for timeout phase"),
+    );
+    let dir = PathBuf::from(
+        std::env::var_os(E2E_DIR_ENV).expect("parent sets the temp-dir env for timeout phase"),
+    );
+    let pidfile = dir.join("wedged-worker.pid");
+    let mut state = EditorState::new_with_settings_path(dir.join("settings").join("settings.toml"));
+    // Injected deadline seam: production default stays 30 s.
+    assert_eq!(
+        state.worker_import_timeout,
+        dabi_editor::WORKER_IMPORT_TIMEOUT,
+        "production default deadline is untouched"
+    );
+    state.worker_import_timeout = Duration::from_millis(300);
+    let mut doc = SceneDocument::default();
+
+    let route = open_model_path(&mut state, &mut doc, &box_glb_path());
+    assert_eq!(
+        route,
+        WorkerImportRoute::QueuedToWorker,
+        "Box queues to the wedged wrapper"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.worker_import.is_some() {
+        if !poll_worker_import(&mut state, &mut doc) {
+            assert!(
+                Instant::now() < deadline,
+                "wedged import did not settle within 10s"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let loaded = doc
+        .loaded
+        .as_ref()
+        .expect("Box must land via in-process fallback after timeout");
+    assert_eq!(loaded.scene.meshes.len(), 1, "Box has 1 mesh");
+    assert_eq!(loaded.scene.nodes.len(), 2, "Box has 2 nodes");
+    assert_eq!(loaded.source_path, box_glb_path());
+    assert_eq!(state.load_error, None, "fallback success shows no error");
+    assert!(state.worker_import.is_none(), "timed-out session torn down");
+    assert!(
+        state.worker_process.is_none(),
+        "wedged worker not parked for reuse"
+    );
+    assert_eq!(marker_line_count(&marker), 1, "wedged wrapper spawned once");
+
+    let pid = read_wedged_pid(&pidfile);
+    assert_pid_dead(pid);
+}
+
+/// Real-subprocess E2E for the timeout path: a wedged python3
+/// wrapper swallows the job and sleeps; with the deadline injected
+/// at 300 ms the editor must kill it (pid gone), tear the session
+/// down, and land Box in-process. Total runtime is dominated by
+/// the 300 ms deadline plus fallback load (well under 10 s).
+/// Same build/skip rules as the other real-worker E2Es (the real
+/// worker binary need not even be exercised here, but the skip
+/// rule is kept uniform).
+#[test]
+#[cfg(unix)]
+fn real_import_worker_timeout_kills_wedged_worker_and_falls_back() {
+    if std::env::var_os(E2E_TIMEOUT_PHASE_ENV).is_some() {
+        run_timeout_phase();
+        return;
+    }
+
+    let real_worker = real_worker_binary_path();
+    if !real_worker.is_file() {
+        eprintln!(
+            "skipping real-worker timeout E2E: worker binary not built at {}; \
+             build it with `cargo build -p dabi_import_worker` from the workspace root",
+            real_worker.display()
+        );
+        return;
+    }
+
+    let dir = TempDir::new("e2e_timeout_worker");
+    let marker = dir.path.join("worker-spawn-count.marker");
+    let pidfile = dir.path.join("wedged-worker.pid");
+    let wrapper = write_wedged_wrapper(&dir.path, &marker, &pidfile);
+    run_e2e_child_named(
+        E2E_TIMEOUT_TEST_NAME,
+        E2E_TIMEOUT_PHASE_ENV,
+        "timeout",
+        &wrapper,
+        &marker,
+        &dir.path,
+    );
+    assert_eq!(
+        marker_line_count(&marker),
+        1,
+        "parent-side marker proof: wedged wrapper spawned exactly once"
+    );
+    let pid = read_wedged_pid(&pidfile);
+    assert_pid_dead(pid);
+}
+
+/// Non-unix stand-in for the timeout E2E (wrapper proof is unix-only).
+#[test]
+#[cfg(not(unix))]
+fn real_import_worker_timeout_kills_wedged_worker_and_falls_back() {
+    eprintln!("skipping real-worker timeout E2E: wrapper proof is unix-only");
+}

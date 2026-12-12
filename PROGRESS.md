@@ -771,3 +771,53 @@ still needs user-desktop confirmation.
   host for Apple targets, ADR-0016/0017 acceptance, Chromium
   swapchain fix for WebGPU rendering. Engineering backlog from
   slice residues is otherwise exhausted at this gate.
+
+## 2026-08 (joint gate) — worker hardening, coverage matrix, fuzz fallback, CLI validate/formats/open, gate audit stages, guide
+- Status: VERIFIED (gate below, lead-run through tools/gate.sh
+  after a first run hit only the known ETXTBSY fake-runtime flake;
+  isolated + package reruns and the clean re-gate passed).
+- VERIFIED FULL GATE (lead re-run): ./tools/gate.sh exit 0 — fmt,
+  clippy, test, check, wasm-check, doc PASS; audit/sbom SKIP by
+  design (default OFF); 1663 tests passed.
+- Editor worker hardening: routing extended to glb/gltf/fbx/obj/
+  usda (pure worker_route_for_path; wav/usd/dabiscene excluded and
+  documented); injectable per-job deadline on WorkerQueue via
+  EditorState.worker_import_timeout (30s production default);
+  real-subprocess e2e now proves FBX-through-parked-session reuse
+  (marker stays 1), idle-death respawn (proxy-once wrapper), and
+  wedged-worker timeout teardown + in-process fallback with the
+  wedged pid proven dead. 312 editor tests.
+- Coverage matrix (docs/research/coverage-matrix.md): spec mapped
+  in 93 items — 59 VERIFIED (incl. scoped/headless-qualified),
+  14 PARTIAL, 16 MISSING, 2 BLOCKED plus attached user/hardware/
+  decision blockers. This round closed several matrix gaps:
+  fuzz harness for parsers, 3 CLI subcommands, audit/SBOM gate
+  stages, SECURITY/CONTRIBUTING, getting-started guide.
+- Fuzzing fallback: nightly + cargo-fuzz absent (probe recorded),
+  so five cargo-fuzz targets + seed corpora were created but are
+  IMPLEMENTED-UNVERIFIED; deterministic mutation harness in the
+  normal suite runs 2000 iterations/parser (GLB/OBJ/USD/WAV/FBX)
+  with zero panics. Continuous fuzzing remains blocked on nightly.
+- CLI: validate (project/scene/pak, doctor-style report, exit
+  0/1/2 semantics), formats (14 entries derived from actual
+  dispatch/cook targets with drift-guard test), open (editor spawn
+  with explicit/env/sibling/target/PATH locate precedence; fake
+  editor argv tests). Remaining spec subcommands deliberately not
+  faked: build/import/cook/test/bench/profile/plugins/skills/
+  server need contracts/subsystems not yet present.
+- tools/gate.sh: audit + sbom stages added default-OFF; explicit
+  request without the tool FAILs loud with install hints (never a
+  silent pass). Real cargo-audit/cargo-sbom runs are tool-blocked
+  in this env (binaries absent, intentionally not installed);
+  stage logic verified with stub cargo + --self-test (extended).
+  SECURITY.md (honest threat model; maintainer reporting channel
+  is a marked placeholder) and CONTRIBUTING.md added.
+- Guide: docs/guides/getting-started.md with every command block
+  executed in-session (doctor/build/new/inspect/export/pak inspect/
+  headless samples/runtime+editor headless smokes). Honest gaps
+  found by execution are documented (e.g. dabi inspect rejects
+  .dabiscene today; windowed editor remains manual sign-off).
+- Next: editor autosave/recovery slice, then final coverage
+  matrix refresh; user-blocked items unchanged (desktop windowed
+  sign-off, physical ARM, macOS host, ADR-0016/0017 decisions,
+  Chromium WebGPU swapchain fix, nightly fuzz adoption).

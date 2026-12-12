@@ -147,7 +147,9 @@
 //!   (load-back of a saved scene, completing the editor save/load
 //!   loop), any other extension (including `.gltf` in this slice)
 //!   an `unsupported scene file extension` error.
-//! - Worker-offloaded model import: Assets-tab `.glb` opens go
+//! - Worker-offloaded model import: Assets-tab opens of
+//!   worker-routed formats (`.glb`, `.gltf`, `.fbx`, `.obj`, `.usda`;
+//!   see [`worker_route_for_path`]) go
 //!   through [`open_model_path`], which (when a `dabi_import_worker`
 //!   binary sits next to the editor exe or on `PATH`) sends the job
 //!   (with `"include_scene": true`) to a **long-lived** worker
@@ -164,8 +166,10 @@
 //!   a death/timeout killed the previous one. Any worker failure
 //!   (absent binary, spawn/job error, timeout, death) falls back to
 //!   the in-process [`load_scene_file`] path for that file.
-//!   `.dabiscene` opens stay in-process (they are canonical
-//!   load-backs, not imports).
+//!   Non-routed opens (`.dabiscene` load-backs, `.wav`, …) stay
+//!   in-process (they are not scene imports). Note the in-process
+//!   fallback itself only loads `.glb`/`.dabiscene`, so a routed
+//!   `.fbx` with no reachable worker surfaces the chained error.
 //! - [`load_project_manifest`] / [`resolve_start_scene`]: project
 //!   open used by the binary's `--project <dir>` startup — finds the
 //!   single `*.dabiproject` manifest in the project directory
@@ -774,6 +778,14 @@ pub struct EditorState {
     /// death/timeout/write-error teardown — see
     /// [`WorkerProcess`] lifecycle docs.
     pub worker_process: Option<WorkerProcess>,
+    /// Per-job worker-import deadline applied to a [`WorkerQueue`]
+    /// created by [`open_model_path`]: defaults to
+    /// [`WORKER_IMPORT_TIMEOUT`] (30 s, production). Hosts/tests may
+    /// shorten it (e.g. a wedged-worker timeout E2E drives the real
+    /// deadline path with a sub-second value); a session already in
+    /// flight keeps the timeout its queue was created with, and a
+    /// promoted queued job reuses that same timeout.
+    pub worker_import_timeout: Duration,
     /// Dock layout (tabs/splits/windows), mutated by `egui_dock` while
     /// [`draw_editor_ui`] runs. Starts as [`initial_dock_state`]; a
     /// tab the user closes is removed here and cannot be reopened in
@@ -1342,6 +1354,7 @@ impl EditorState {
             import_generation: 0,
             worker_import: None,
             worker_process: None,
+            worker_import_timeout: WORKER_IMPORT_TIMEOUT,
             dock_state: initial_dock_state(),
             playback: PlaybackState::default(),
             input: InputState::new(default_editor_map()),
@@ -6950,7 +6963,7 @@ pub const WORKER_IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
 /// completes off-thread; the scene lands later via
 /// [`poll_worker_import`]) or executed in-process right away
 /// (worker unavailable, spawn/write failure, or the file is not a
-/// `.glb` import at all).
+/// worker-routed import at all — see [`worker_route_for_path`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerImportRoute {
     /// Sent to the long-lived `dabi_import_worker --serve`
@@ -6961,6 +6974,36 @@ pub enum WorkerImportRoute {
     QueuedToWorker,
     /// Loaded in-process synchronously via [`load_scene_file`].
     FellBackInProcess,
+}
+
+/// Whether `path` is routed to the long-lived import worker by
+/// [`open_model_path`] (pure; the extension match is ASCII
+/// case-insensitive, mirroring the pre-existing `.glb` check).
+///
+/// Routed: `glb`, `gltf`, `fbx`, `obj`, `usda` — exactly the
+/// extensions whose worker response (sent with
+/// `"include_scene": true`) carries a canonical scene (see the
+/// `dabi_import_worker` serve dispatch table; the editor sends no
+/// explicit `format`, so the worker dispatches on the lowercased
+/// extension). Excluded:
+///
+/// - `wav` — the worker supports it, but a wav import has no
+///   canonical scene to apply;
+/// - `usd` — the worker rejects binary USD *by extension* (only an
+///   explicit `"format": "usd"` job field would dispatch it, and
+///   the editor never sends one), so routing it would only ever
+///   error and fall back identically;
+/// - `dabiscene` — canonical load-backs, not imports;
+/// - everything else (including a missing/non-UTF-8 extension):
+///   the in-process [`load_scene_file`] path, as before.
+#[must_use]
+pub fn worker_route_for_path(path: &Path) -> bool {
+    let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    ["glb", "gltf", "fbx", "obj", "usda"]
+        .iter()
+        .any(|routed| extension.eq_ignore_ascii_case(routed))
 }
 
 /// One long-lived `dabi_import_worker --serve` process serving
@@ -7124,8 +7167,9 @@ impl Drop for WorkerProcess {
 /// slot (latest wanted file wins; any earlier queued open is
 /// dropped sight-unseen — its generation is already stale). When
 /// the outstanding response arrives, [`Self::response_arrived`]
-/// promotes the queued job (fresh [`WORKER_IMPORT_TIMEOUT`]
-/// deadline at promotion/send time) for the caller to write next.
+/// promotes the queued job (fresh deadline from the queue's
+/// [`Self::timeout`] budget at promotion/send time) for the caller
+/// to write next.
 ///
 /// No I/O lives here (no process/channel access) so the whole
 /// state machine is headless-unit-testable; [`poll_worker_import`]
@@ -7137,20 +7181,28 @@ impl Drop for WorkerProcess {
 pub struct WorkerQueue {
     outstanding: Option<PendingJob>,
     queued: Option<QueuedJob>,
+    /// Per-job deadline budget: every outstanding job (including a
+    /// promoted queued job) gets `Instant::now() + timeout` at
+    /// enqueue/promotion. Defaults to [`WORKER_IMPORT_TIMEOUT`];
+    /// [`Self::new_with_timeout`] is the seam tests/hosts use to
+    /// shorten it without touching the production constant.
+    timeout: Duration,
 }
 
 /// The one job written to (or about to be written to) the worker
-/// and not yet answered, with the [`WORKER_IMPORT_TIMEOUT`]
-/// deadline starting at enqueue/promotion (the caller writes the
-/// line immediately after, so enqueue/send differ by microseconds;
-/// a queued job's deadline starts at promotion, i.e. at send).
+/// and not yet answered, with its deadline starting at
+/// enqueue/promotion (see [`WorkerQueue::timeout`]; the caller
+/// writes the line immediately after, so enqueue/send differ by
+/// microseconds; a queued job's deadline starts at promotion,
+/// i.e. at send).
 #[derive(Debug, Clone)]
 struct PendingJob {
     /// [`EditorState::import_generation`] value at open time.
     generation: u64,
     /// File being imported (the applied scene's `source_path`).
     path: PathBuf,
-    /// Deadline after which [`poll_worker_import`] gives up.
+    /// Deadline after which [`poll_worker_import`] gives up
+    /// (enqueue/promotion instant + [`WorkerQueue::timeout`]).
     deadline: Instant,
 }
 
@@ -7182,14 +7234,38 @@ impl WorkerQueue {
         Self {
             outstanding: None,
             queued: None,
+            timeout: WORKER_IMPORT_TIMEOUT,
         }
+    }
+
+    /// Empty queue with a custom per-job deadline budget instead of
+    /// the production [`WORKER_IMPORT_TIMEOUT`]. Test seam (also
+    /// usable by hosts): [`open_model_path`] builds its fresh queue
+    /// from [`EditorState::worker_import_timeout`], so an
+    /// integration test can drive the real timeout path — wedged
+    /// worker, deadline expiry, teardown + in-process fallback —
+    /// with a sub-second budget while production keeps 30 s.
+    #[must_use]
+    pub fn new_with_timeout(timeout: Duration) -> Self {
+        Self {
+            outstanding: None,
+            queued: None,
+            timeout,
+        }
+    }
+
+    /// The per-job deadline budget every outstanding job gets at
+    /// enqueue/promotion ([`WORKER_IMPORT_TIMEOUT`] by default).
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     /// Record an open attempt for `path` under `generation`
     /// ([`EditorState::import_generation`]).
     ///
     /// Idle → the job becomes outstanding (deadline
-    /// `now + `[`WORKER_IMPORT_TIMEOUT`]) and
+    /// `now + `[`Self::timeout`]) and
     /// [`WorkerQueueEnqueue::ReadyToSend`] tells the caller to
     /// write it now. Busy → the job becomes the queued superseding
     /// open (replacing any earlier queued open, which is dropped)
@@ -7201,7 +7277,7 @@ impl WorkerQueue {
             self.outstanding = Some(PendingJob {
                 generation,
                 path: path.to_path_buf(),
-                deadline: Instant::now() + WORKER_IMPORT_TIMEOUT,
+                deadline: Instant::now() + self.timeout,
             });
             WorkerQueueEnqueue::ReadyToSend
         } else {
@@ -7225,7 +7301,7 @@ impl WorkerQueue {
         self.outstanding = next.as_ref().map(|queued| PendingJob {
             generation: queued.generation,
             path: queued.path.clone(),
-            deadline: Instant::now() + WORKER_IMPORT_TIMEOUT,
+            deadline: Instant::now() + self.timeout,
         });
         next.map(|queued| (queued.generation, queued.path))
     }
@@ -7500,8 +7576,9 @@ pub fn should_apply_response(attempt_id: u64, current_generation: u64) -> bool {
 /// failed: <load error>"`) — a fallback *success* shows no error,
 /// exactly as if no worker existed (the worker failure remains
 /// discoverable in code/tests, and load errors only ever describe
-/// failures to load). With `worker_error: None` (non-`.glb` opens,
-/// which never try the worker) the load error is verbatim.
+/// failures to load). With `worker_error: None` (non-routed opens,
+/// which never try the worker — see [`worker_route_for_path`]) the
+/// load error is verbatim.
 fn fallback_in_process(
     state: &mut EditorState,
     doc: &mut SceneDocument,
@@ -7558,9 +7635,10 @@ fn take_or_spawn_worker_process(state: &mut EditorState) -> Result<WorkerProcess
 ///
 /// Every attempt bumps [`EditorState::import_generation`] first, so
 /// any earlier in-flight worker response becomes stale on the spot
-/// ([`should_apply_response`]; a non-`.glb` open still loads
+/// ([`should_apply_response`]; a non-routed open still loads
 /// in-process synchronously over it, exactly as before). For
-/// `.glb` files the long-lived worker session is tried:
+/// worker-routed files ([`worker_route_for_path`]: `.glb`, `.gltf`,
+/// `.fbx`, `.obj`, `.usda`) the long-lived worker session is tried:
 ///
 /// - **Worker idle** (no outstanding job): reuse the parked
 ///   process ([`EditorState::worker_process`]) or spawn one
@@ -7584,9 +7662,16 @@ fn take_or_spawn_worker_process(state: &mut EditorState) -> Result<WorkerProcess
 /// and the file loads in-process now
 /// ([`WorkerImportRoute::FellBackInProcess`], see
 /// `fallback_in_process` for the error-chaining rule); the next
-/// `.glb` open re-locates and respawns lazily. Non-`.glb` opens
-/// (`.dabiscene` load-backs) never try the worker and behave
-/// exactly as before (a parked/in-flight worker is untouched).
+/// worker-routed open re-locates and respawns lazily. Note the
+/// in-process fallback ([`load_scene_file`]) itself only loads
+/// `.glb`/`.dabiscene`, so a routed `.fbx`/`.obj`/`.usda`/`.gltf`
+/// with no reachable worker surfaces the chained
+/// unsupported-extension error instead of landing. Non-routed
+/// opens (`.dabiscene` load-backs, `.wav`, anything else) never
+/// try the worker and behave exactly as before (a parked/in-flight
+/// worker is untouched). A fresh session's [`WorkerQueue`] takes
+/// its per-job timeout from [`EditorState::worker_import_timeout`]
+/// ([`WORKER_IMPORT_TIMEOUT`] by default).
 pub fn open_model_path(
     state: &mut EditorState,
     doc: &mut SceneDocument,
@@ -7594,11 +7679,7 @@ pub fn open_model_path(
 ) -> WorkerImportRoute {
     state.import_generation = state.import_generation.wrapping_add(1);
     let generation = state.import_generation;
-    let is_glb = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"));
-    if !is_glb {
+    if !worker_route_for_path(path) {
         fallback_in_process(state, doc, path, None);
         return WorkerImportRoute::FellBackInProcess;
     }
@@ -7643,7 +7724,7 @@ pub fn open_model_path(
             return WorkerImportRoute::FellBackInProcess;
         }
     };
-    let mut queue = WorkerQueue::new();
+    let mut queue = WorkerQueue::new_with_timeout(state.worker_import_timeout);
     // Fresh queue is idle, so this records the outstanding job
     // (ReadyToSend) for the write below.
     let _ready = queue.enqueue(generation, path);
@@ -7728,8 +7809,8 @@ fn advance_after_response(
 /// open superseded it meanwhile — then discard silently, the
 /// synchronous load is the user's latest intent). Dropping the
 /// session kills/reaps the worker; nothing is parked, so the next
-/// `.glb` open re-locates and respawns lazily. Always `true` (the
-/// session finished this call).
+/// worker-routed open re-locates and respawns lazily. Always
+/// `true` (the session finished this call).
 fn teardown_and_fallback(
     state: &mut EditorState,
     doc: &mut SceneDocument,
@@ -7770,11 +7851,13 @@ fn teardown_and_fallback(
 ///   to the in-process load for the same file
 ///   (`fallback_in_process`) — by the generation rule this implies
 ///   nothing is queued behind it;
-/// - no response yet and the [`WORKER_IMPORT_TIMEOUT`] deadline has
-///   passed: kill the worker session, fall back in-process for
-///   the latest wanted file;
+/// - no response yet and the queue's per-job timeout (see
+///   [`WorkerQueue::timeout`]; [`WORKER_IMPORT_TIMEOUT`] by
+///   default) has passed: kill the worker session, fall back
+///   in-process for the latest wanted file;
 /// - reader channel disconnected (worker died silently): same
-///   teardown + fallback. The next `.glb` open respawns lazily.
+///   teardown + fallback. The next worker-routed open respawns
+///   lazily.
 pub fn poll_worker_import(state: &mut EditorState, doc: &mut SceneDocument) -> bool {
     let Some(mut session) = state.worker_import.take() else {
         return false;
@@ -7809,12 +7892,13 @@ pub fn poll_worker_import(state: &mut EditorState, doc: &mut SceneDocument) -> b
         }
         Err(mpsc::TryRecvError::Empty) => {
             if session.queue.pending_expired(Instant::now()) {
-                teardown_and_fallback(
-                    state,
-                    doc,
-                    session,
-                    format!("timeout after {}s", WORKER_IMPORT_TIMEOUT.as_secs()),
-                )
+                let timeout = session.queue.timeout();
+                let timeout_text = if timeout >= Duration::from_secs(1) {
+                    format!("timeout after {}s", timeout.as_secs())
+                } else {
+                    format!("timeout after {}ms", timeout.as_millis())
+                };
+                teardown_and_fallback(state, doc, session, timeout_text)
             } else {
                 state.worker_import = Some(session);
                 false

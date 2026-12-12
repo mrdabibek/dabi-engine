@@ -17,11 +17,25 @@
 #   check      cargo check --workspace --locked
 #   wasm-check cargo check -p dabi_runtime --target wasm32-unknown-unknown --locked
 #   doc        RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+#   audit      cargo audit                     (OPT-IN, default OFF — see below)
+#   sbom       cargo sbom --output-format spdx_json_2_3 > $GATE_SBOM_OUT
+#              (OPT-IN, default OFF — see below)
 #
 # The first four stages are exactly the AGENTS.md commands. wasm-check
 # and doc extend them (the manual lead sequence). The AGENTS.md bench
 # (`cargo bench -p dabi_ecs ...`) is intentionally NOT a gate stage:
 # it is a manual perf probe, not a correctness gate.
+#
+# audit/sbom are OPT-IN and default OFF: they run only when explicitly
+# selected via ONLY=audit|sbom, `--only audit|sbom`, GATE_AUDIT=1, or
+# GATE_SBOM=1 (a GATE_*=1 selects its stage even alongside an ONLY list
+# naming other stages). When not selected they print a loud SKIP and
+# never affect the default gate's result. When explicitly selected but
+# the tool is unavailable, the stage is a loud FAIL with an install
+# hint (never a silent pass). audit runs `cargo audit` at the workspace
+# root and prints the tail of its output; sbom writes SPDX-JSON to
+# ${GATE_SBOM_OUT:-/tmp/opencode/dabi-sbom.json} and PASSes only if the
+# file exists, is non-empty, and parses as JSON (python3 -m json.tool).
 #
 # Exit code: 0 iff every RUN stage is PASS or PASS-WITH-RETRY (SKIPped
 # stages never fail the gate); 1 if any stage is FAIL; 2 on usage error.
@@ -46,6 +60,15 @@
 #                     stages print SKIP (not in ONLY). An unknown stage
 #                     name is a usage error (exit 2), never ignored.
 #                     The --only CLI flag overrides this env var.
+#                     Listing `audit`/`sbom` is one of the two ways to
+#                     enable those default-OFF stages.
+#   GATE_AUDIT=1      run the audit stage (only value `1` selects it;
+#                     any other value leaves it OFF). Independent of
+#                     ONLY/--only: selecting both is fine.
+#   GATE_SBOM=1       run the sbom stage (only value `1` selects it).
+#   GATE_SBOM_OUT=P   sbom JSON output path (default:
+#                     /tmp/opencode/dabi-sbom.json; the parent directory
+#                     is created if needed). Empty = default.
 #   GATE_TIMEOUT=N    bound every cargo stage to N seconds via
 #                     `timeout` when available (default: unbounded;
 #                     full-workspace clippy/test legitimately take
@@ -81,15 +104,19 @@
 # prints exactly one of: clean | sprite_only | other_fail.
 # `--self-test` runs it against embedded fixture logs (clean,
 # sprite-only SIGSEGV, unrelated failure, mixed sprite+other) and
-# exits nonzero on any mismatch. No repo test files are involved.
+# exits nonzero on any mismatch; it also exercises the pure
+# `gate_stage_wanted` selection helper (audit/sbom default OFF).
+# No repo test files are involved.
 #
-# Idempotent: the script writes nothing into the tree (cargo writes
-# target/ as usual); test logs live in mktemp files removed on exit.
+# Idempotent: without the sbom stage the script writes nothing into
+# the tree (cargo writes target/ as usual); test logs live in mktemp
+# files removed on exit. The sbom stage writes only $GATE_SBOM_OUT
+# (outside the tree by default).
 set -uo pipefail
 
 CARGO="${CARGO:-cargo}"
 
-STAGE_ORDER=(fmt clippy test check wasm-check doc)
+STAGE_ORDER=(fmt clippy test check wasm-check doc audit sbom)
 
 # Temp files created by main(), removed by the EXIT trap. Kept at top
 # level (not function-local) so the trap still sees the list after
@@ -105,6 +132,31 @@ gate_cleanup() {
 # tools/build_web.sh with this gate's `[gate]` prefix.
 log() {
   echo "[gate] $*"
+}
+
+# gate_stage_wanted <stage> <only-string> <optin-value> -> 0 if wanted
+# Pure function of its three arguments (safe under `source`; exercised
+# by --self-test). Rules:
+#   * core stages: wanted iff <only-string> is empty (run everything)
+#     or names the stage (`wasm` is an alias for `wasm-check`).
+#   * audit/sbom are default OFF: wanted iff <only-string> names them
+#     OR <optin-value> is exactly "1" (GATE_AUDIT=1 / GATE_SBOM=1).
+#     Any other optin value ("0", "yes", "") leaves them OFF.
+gate_stage_wanted() {
+  local stage="$1" only_str="${2:-}" optin="${3:-}" tok normalized
+  normalized="${only_str//,/ }"
+  if [ "$stage" = "audit" ] || [ "$stage" = "sbom" ]; then
+    [ "$optin" = "1" ] && return 0
+  elif [ -z "$only_str" ]; then
+    return 0
+  fi
+  # Word-splitting of $normalized is intentional (comma/space list).
+  # shellcheck disable=SC2086
+  for tok in $normalized; do
+    [ "$tok" = "wasm" ] && tok="wasm-check"
+    [ "$tok" = "$stage" ] && return 0
+  done
+  return 1
 }
 
 # classify_test_log <logfile> -> clean | sprite_only | other_fail
@@ -217,6 +269,32 @@ EOF
   check_fixture other-fail other_fail "$tmpdir/other.log"
   check_fixture mixed-sprite-and-other other_fail "$tmpdir/mixed.log"
 
+  # Stage-selection logic (gate_stage_wanted): audit/sbom default OFF;
+  # ONLY / --only naming and GATE_*=1 each select; other GATE_* values
+  # do not. Core stages keep their original ONLY semantics.
+  check_selected() {
+    local name="$1" stage="$2" only_str="$3" optin="$4" expected="$5" got
+    if gate_stage_wanted "$stage" "$only_str" "$optin"; then got="wanted"; else got="skipped"; fi
+    if [ "$got" = "$expected" ]; then
+      echo "[gate] self-test $name: expected=$expected got=$got PASS"
+      pass=$((pass + 1))
+    else
+      echo "[gate] self-test $name: expected=$expected got=$got FAIL" >&2
+      fail=$((fail + 1))
+    fi
+  }
+  check_selected audit-default-off audit "" "" skipped
+  check_selected sbom-default-off sbom "" "" skipped
+  check_selected audit-only audit "audit" "" wanted
+  check_selected sbom-only-in-list sbom "fmt,sbom" "" wanted
+  check_selected audit-env1 audit "" "1" wanted
+  check_selected sbom-env1-with-other-only sbom "fmt" "1" wanted
+  check_selected audit-env0-off audit "" "0" skipped
+  check_selected sbom-env-yes-off sbom "fmt" "yes" skipped
+  check_selected core-default-fmt fmt "" "" wanted
+  check_selected core-skipped-by-only fmt "audit" "" skipped
+  check_selected wasm-alias wasm-check "wasm" "" wanted
+
   echo "[gate] self-test: $pass passed, $fail failed"
   rm -rf "$tmpdir"
   [ "$fail" -eq 0 ]
@@ -226,13 +304,20 @@ usage() {
   cat <<'EOF'
 Usage:
   tools/gate.sh [--only LIST]      run the full gate (all stages)
-  tools/gate.sh --self-test        test the test-log classifier only
+  tools/gate.sh --self-test        test the log classifier + stage selection
   tools/gate.sh --help             this text
 
-Stages, in order: fmt, clippy, test, check, wasm-check, doc.
-The first four are the AGENTS.md canonical commands; wasm-check and
-doc extend them. Every stage runs even if an earlier one fails; the
-exit code is nonzero iff any run stage is FAIL (SKIP never fails).
+Stages, in order: fmt, clippy, test, check, wasm-check, doc, audit,
+sbom. The first four are the AGENTS.md canonical commands; wasm-check
+and doc extend them. audit and sbom are OPT-IN / default OFF (louder
+SKIP when not selected): select them via ONLY=audit|sbom,
+--only audit|sbom, GATE_AUDIT=1, or GATE_SBOM=1. If selected but the
+tool (cargo-audit / cargo-sbom) is unavailable, the stage FAILs loudly
+with an install hint. sbom writes SPDX-JSON to GATE_SBOM_OUT
+(default /tmp/opencode/dabi-sbom.json) and PASSes only if the file
+exists, is non-empty, and parses (python3 -m json.tool); its sha256
+and size are printed. Every stage runs even if an earlier one fails;
+the exit code is nonzero iff any run stage is FAIL (SKIP never fails).
 
 Env knobs:
   CARGO=cargo          cargo binary (job parallelism via CARGO_BUILD_JOBS)
@@ -240,6 +325,9 @@ Env knobs:
   SKIP_DOC=1           skip the doc stage (loud SKIP)
   SKIP_WASM=1          skip the wasm-check stage (loud SKIP)
   ONLY=fmt,clippy,...  run only these stages (`wasm` = wasm-check)
+  GATE_AUDIT=1         run the audit stage (default OFF; also ONLY=audit)
+  GATE_SBOM=1          run the sbom stage (default OFF; also ONLY=sbom)
+  GATE_SBOM_OUT=PATH   sbom JSON output (default /tmp/opencode/dabi-sbom.json)
   GATE_TIMEOUT=N       bound each cargo stage to N seconds (default: none)
 
 The test stage retries ONLY a proven sprite-only SIGSEGV flake
@@ -271,7 +359,6 @@ main() {
   fi
 
   # --- ONLY selection (validated loudly; unknown name = exit 2) ---
-  declare -A only_set=()
   if [ -n "$only" ]; then
     local old_ifs="$IFS" s valid
     IFS=', '
@@ -290,12 +377,19 @@ main() {
         IFS="$old_ifs"
         return 2
       fi
-      only_set["$s"]=1
     done
     IFS="$old_ifs"
   fi
+  # Selection goes through the pure gate_stage_wanted helper (the same
+  # function --self-test exercises). audit/sbom additionally honour
+  # GATE_AUDIT=1 / GATE_SBOM=1, independent of ONLY/--only.
   stage_selected() {
-    [ -z "$only" ] || [ -n "${only_set[$1]:-}" ]
+    local optin=""
+    case "$1" in
+      audit) optin="${GATE_AUDIT:-}" ;;
+      sbom) optin="${GATE_SBOM:-}" ;;
+    esac
+    gate_stage_wanted "$1" "$only" "$optin"
   }
 
   # --- optional per-stage timeout (GATE_TIMEOUT seconds) ---
@@ -486,6 +580,93 @@ main() {
     record doc "$doc_status" $((doc_end - doc_start))
   fi
 
+  # ================= audit (opt-in, default OFF) =================
+  if ! stage_selected audit; then
+    if [ -n "$only" ]; then
+      skip_stage audit "not in ONLY=$only (GATE_AUDIT not 1)"
+    else
+      skip_stage audit "default OFF (select via ONLY=audit, --only audit, or GATE_AUDIT=1)"
+    fi
+  else
+    log "=== audit: $CARGO audit (workspace root: $root)"
+    if ! "$CARGO" audit --version >/dev/null 2>&1; then
+      log "audit: 'cargo audit' is NOT available (cargo-audit not installed); counted as FAIL (explicitly requested, never a silent pass)"
+      log "audit: remediation: cargo install cargo-audit"
+      record audit FAIL 0
+    else
+      audit_log="$(mktemp)" || { log "audit: mktemp failed; cannot capture output"; record audit FAIL 0; audit_log=""; }
+      if [ -n "$audit_log" ]; then
+        GATE_TMP_FILES+=("$audit_log")
+        audit_start="$(date +%s)"
+        "${timeout_cmd[@]+"${timeout_cmd[@]}"}" "$CARGO" audit >"$audit_log" 2>&1
+        audit_status=$?
+        log "audit: output tail (last 100 lines):"
+        tail -n 100 "$audit_log" | sed 's/^/[gate] audit:   /' || true
+        audit_end="$(date +%s)"
+        if [ "$audit_status" -eq 0 ]; then
+          record audit PASS $((audit_end - audit_start))
+        else
+          log "audit: cargo audit exited $audit_status; stage is FAIL"
+          record audit FAIL $((audit_end - audit_start))
+        fi
+      fi
+    fi
+  fi
+
+  # ================= sbom (opt-in, default OFF) =================
+  if ! stage_selected sbom; then
+    if [ -n "$only" ]; then
+      skip_stage sbom "not in ONLY=$only (GATE_SBOM not 1)"
+    else
+      skip_stage sbom "default OFF (select via ONLY=sbom, --only sbom, or GATE_SBOM=1)"
+    fi
+  else
+    sbom_out="${GATE_SBOM_OUT:-/tmp/opencode/dabi-sbom.json}"
+    log "=== sbom: $CARGO sbom --output-format spdx_json_2_3 > $sbom_out"
+    if ! "$CARGO" sbom --version >/dev/null 2>&1; then
+      log "sbom: 'cargo sbom' is NOT available (cargo-sbom not installed); counted as FAIL (explicitly requested, never a silent pass)"
+      log "sbom: remediation: cargo install cargo-sbom"
+      record sbom FAIL 0
+    else
+      sbom_start="$(date +%s)"
+      sbom_dir="$(dirname "$sbom_out")"
+      sbom_status=1
+      if mkdir -p "$sbom_dir" 2>/dev/null; then
+        "${timeout_cmd[@]+"${timeout_cmd[@]}"}" "$CARGO" sbom --output-format spdx_json_2_3 >"$sbom_out"
+        sbom_status=$?
+      else
+        log "sbom: cannot create output directory: $sbom_dir"
+      fi
+      sbom_end="$(date +%s)"
+      if [ "$sbom_status" -ne 0 ]; then
+        log "sbom: cargo sbom failed (exit $sbom_status); stage is FAIL"
+        record sbom FAIL $((sbom_end - sbom_start))
+      elif [ ! -s "$sbom_out" ]; then
+        log "sbom: output file missing or empty: $sbom_out; stage is FAIL"
+        record sbom FAIL $((sbom_end - sbom_start))
+      elif ! command -v python3 >/dev/null 2>&1; then
+        log "sbom: python3 not found on PATH; cannot validate JSON output; stage is FAIL"
+        record sbom FAIL $((sbom_end - sbom_start))
+      elif ! python3 -m json.tool "$sbom_out" >/dev/null 2>&1; then
+        log "sbom: output does not parse as JSON: $sbom_out; stage is FAIL"
+        record sbom FAIL $((sbom_end - sbom_start))
+      else
+        sbom_size="$(wc -c < "$sbom_out")"
+        sbom_size="${sbom_size//[[:space:]]/}"
+        if command -v sha256sum >/dev/null 2>&1; then
+          sbom_sha="$(sha256sum "$sbom_out" | awk '{print $1}')"
+          log "sbom: sha256=$sbom_sha size=$sbom_size bytes out=$sbom_out"
+        elif command -v shasum >/dev/null 2>&1; then
+          sbom_sha="$(shasum -a 256 "$sbom_out" | awk '{print $1}')"
+          log "sbom: sha256=$sbom_sha size=$sbom_size bytes out=$sbom_out"
+        else
+          log "sbom: size=$sbom_size bytes out=$sbom_out (no sha256sum/shasum on PATH to print a sha256)"
+        fi
+        record sbom PASS $((sbom_end - sbom_start))
+      fi
+    fi
+  fi
+
   # ================= summary =================
   log "===== summary ====="
   local stage
@@ -501,7 +682,8 @@ main() {
 }
 
 # Execute only when run directly, so `source tools/gate.sh` exposes
-# classify_test_log (and run_self_test) without running any stage.
+# classify_test_log and gate_stage_wanted (and run_self_test) without
+# running any stage.
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   main "$@"
   exit $?

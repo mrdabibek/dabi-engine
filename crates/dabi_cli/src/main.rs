@@ -1,26 +1,31 @@
 //! `dabi` CLI entry point (Tier 6).
 //!
-//! Implements the `doctor`, `inspect`, `new`, `export`, and `run`
-//! commands (spec section 11): environment prerequisite checks, asset
-//! summary, project scaffolding, cooked-bundle export, and launching
-//! the runtime player on a scene. All parsing and logic lives in the
-//! `dabi_cli` library; this file only wires argv/stdout/exit codes.
+//! Implements the `doctor`, `inspect`, `new`, `export`, `run`,
+//! `validate`, `formats`, and `open` commands (spec section 11):
+//! environment prerequisite checks, asset summary, project
+//! scaffolding, cooked-bundle export, launching the runtime player
+//! on a scene, validating a project/scene/pack, listing the
+//! supported formats, and launching the editor on a project. All
+//! parsing and logic lives in the `dabi_cli` library; this file
+//! only wires argv/stdout/exit codes.
 //!
 //! Exit codes: `0` success (doctor: all checks ok, or only warns
 //! without `--strict`); `1` runtime failure (doctor: any `fail`, or
-//! any `warn` with `--strict`; inspect/new/export: the operation
-//! failed, reported as `dabi: ...` on stderr); `2` usage error
-//! (usage on stderr). For `run`, the exit code is the runtime
-//! child's code when it is `>= 0`; a child killed by a signal has
-//! none (`run_scene_opts` returns `-1`) and maps to `1` here.
+//! any `warn` with `--strict`; inspect/new/export/open: the
+//! operation failed, reported as `dabi: ...` on stderr; validate:
+//! the report is invalid); `2` usage error (usage on stderr). For
+//! `run` and `open`, the exit code is the child's code when it is
+//! `>= 0`; a child killed by a signal has none (`run_scene_opts` /
+//! `run_open` return `-1`) and maps to `1` here.
 
 use std::path::Path;
 use std::process::ExitCode;
 
 use dabi_cli::{
     CliCommand, ExportOptions, NewOptions, RunOptions, USAGE, collect_args, parse_args,
-    render_export_human, render_inspect_human, render_new_human, render_run_human, run_doctor,
-    run_export_opts, run_inspect, run_new_opts, run_scene_opts,
+    render_export_human, render_formats_human, render_inspect_human, render_new_human,
+    render_open_human, render_run_human, render_validate_human, run_doctor, run_export_opts,
+    run_formats, run_inspect, run_new_opts, run_open, run_scene_opts, run_validate,
 };
 
 fn main() -> ExitCode {
@@ -37,19 +42,7 @@ fn main() -> ExitCode {
             json,
             strict,
             project,
-        }) => {
-            let report = run_doctor(project.as_deref());
-            if json {
-                println!("{}", report.to_json_pretty());
-            } else {
-                println!("{}", report.render_human());
-            }
-            if report.overall_exit_code(strict) == 0 {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(1)
-            }
-        }
+        }) => dispatch_doctor(json, strict, project.as_deref()),
         Ok(CliCommand::Inspect { path, json }) => match run_inspect(&path) {
             Ok(summary) => {
                 if json {
@@ -113,11 +106,81 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Ok(CliCommand::Validate { path, json }) => dispatch_validate(&path, json),
+        Ok(CliCommand::Formats { json }) => dispatch_formats(json),
+        Ok(CliCommand::Open { target, editor_bin }) => {
+            dispatch_open(&target, editor_bin.as_deref())
+        }
         Err(error) => {
             eprintln!("dabi: {error}");
             eprintln!();
             eprintln!("{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// `dabi doctor` dispatch: print the report (human or JSON) on
+/// stdout; exit `1` when any check failed, or any warned under
+/// `--strict` (see [`dabi_cli::DoctorReport::overall_exit_code`]).
+fn dispatch_doctor(json: bool, strict: bool, project: Option<&Path>) -> ExitCode {
+    let report = run_doctor(project);
+    if json {
+        println!("{}", report.to_json_pretty());
+    } else {
+        println!("{}", report.render_human());
+    }
+    if report.overall_exit_code(strict) == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// `dabi validate` dispatch: print the report (human or JSON) on
+/// stdout either way (mirrors `doctor`); exit `1` when invalid.
+fn dispatch_validate(path: &Path, json: bool) -> ExitCode {
+    let report = run_validate(path);
+    if json {
+        println!("{}", report.to_json_pretty());
+    } else {
+        println!("{}", render_validate_human(&report));
+    }
+    if report.exit_code() == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// `dabi formats` dispatch: print the listing (human or JSON) on
+/// stdout; always exit `0` (the listing itself cannot fail).
+fn dispatch_formats(json: bool) -> ExitCode {
+    let report = run_formats();
+    if json {
+        println!("{}", report.to_json_pretty());
+    } else {
+        println!("{}", render_formats_human(&report));
+    }
+    ExitCode::SUCCESS
+}
+
+/// `dabi open` dispatch: launch the editor (child inherits
+/// stdout/stderr), print the launch summary, and map the child's
+/// exit code as documented in [`run_open`] (signal death maps to
+/// `1`); a locate/launch failure is `dabi: ...` on stderr, exit 1.
+fn dispatch_open(target: &Path, editor_bin: Option<&Path>) -> ExitCode {
+    match run_open(target, editor_bin) {
+        Ok(summary) => {
+            println!("{}", render_open_human(&summary));
+            match u8::try_from(summary.exit_code) {
+                Ok(byte) if summary.exit_code >= 0 => ExitCode::from(byte),
+                _ => ExitCode::from(1),
+            }
+        }
+        Err(error) => {
+            eprintln!("dabi: {error}");
+            ExitCode::from(1)
         }
     }
 }

@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dabi_asset_types::{ColorSpace, TextureData, TextureSource};
 use dabi_cli::{
-    CliCommand, ExportTarget, InspectSummary, NewOptions, UsageError, parse_args,
-    render_inspect_human, render_new_human, run_export, run_inspect, run_new, run_new_opts,
-    starter_scene,
+    CliCommand, ExportTarget, FormatsReport, InspectSummary, NewOptions, UsageError,
+    ValidateReport, parse_args, render_inspect_human, render_new_human, render_validate_human,
+    run_export, run_inspect, run_new, run_new_opts, run_validate, starter_scene,
 };
 
 fn strings(parts: &[&str]) -> Vec<String> {
@@ -866,6 +866,252 @@ fn binary_run_forwards_save_flags_to_fake_runtime() {
         argv,
         vec![scene.display().to_string().as_str(), "--save-slot", "hero"]
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// -- Binary `validate` / `formats` / `open` --
+
+#[test]
+fn binary_validate_project_scene_and_pak_exit_codes() {
+    let base = temp_dir("validate_bin");
+    let project = base.join("binval");
+    run_new(&project).expect("run_new scaffolds");
+
+    // Project dir: exit 0, human report on stdout.
+    let project_arg = project.to_string_lossy().into_owned();
+    let ok = run_bin(&["validate", &project_arg]);
+    assert_eq!(ok.status.code(), Some(0), "{}", stderr(&ok));
+    let text = stdout(&ok);
+    assert!(text.contains("kind: project"), "{text}");
+    assert!(text.contains("valid: true"), "{text}");
+    assert!(text.contains("project: binval"), "{text}");
+
+    // Same target as JSON: parses back to the same report.
+    let json_out = run_bin(&["validate", &project_arg, "--json"]);
+    assert_eq!(json_out.status.code(), Some(0), "{}", stderr(&json_out));
+    let parsed: ValidateReport =
+        serde_json::from_str(&stdout(&json_out)).expect("validate JSON parses");
+    assert!(parsed.valid);
+    assert_eq!(parsed, run_validate(&project));
+
+    // Exported pak validates (manifest-guided scene resolve).
+    run_export(&project, ExportTarget::Desktop, None, false, None).expect("export");
+    let pak_arg = project
+        .join("dist/assets.dabipak")
+        .to_string_lossy()
+        .into_owned();
+    let pak_out = run_bin(&["validate", &pak_arg]);
+    assert_eq!(pak_out.status.code(), Some(0), "{}", stderr(&pak_out));
+    assert!(
+        stdout(&pak_out).contains("kind: pak"),
+        "{}",
+        stdout(&pak_out)
+    );
+    assert!(
+        stdout(&pak_out).contains("pack_target: desktop"),
+        "{}",
+        stdout(&pak_out)
+    );
+
+    // Corrupt scene: report on stdout with the error, exit 1.
+    let junk = base.join("junk.dabiscene");
+    std::fs::write(&junk, b"not a scene").expect("junk scene writes");
+    let junk_arg = junk.to_string_lossy().into_owned();
+    let bad = run_bin(&["validate", &junk_arg]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(stdout(&bad).contains("valid: false"), "{}", stdout(&bad));
+    assert!(stdout(&bad).contains("error: load "), "{}", stdout(&bad));
+    // The library rendering agrees with the binary's human output.
+    assert!(render_validate_human(&run_validate(&junk)).contains("valid: false"));
+
+    // Missing path: exit 1, structured not-found error.
+    let missing = run_bin(&["validate", "/nonexistent/dabi_missing_proj"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        stdout(&missing).contains("validate target not found"),
+        "{}",
+        stdout(&missing)
+    );
+
+    // Usage errors exit 2 with usage on stderr.
+    for args in [
+        &["validate"][..],
+        &["validate", &project_arg, "extra"][..],
+        &["validate", &project_arg, "--bogus"][..],
+    ] {
+        let usage = run_bin(args);
+        assert_eq!(usage.status.code(), Some(2), "args: {args:?}");
+        assert!(stderr(&usage).contains("Usage:"), "{}", stderr(&usage));
+        assert!(
+            stderr(&usage).contains("dabi validate <path>"),
+            "{}",
+            stderr(&usage)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn binary_formats_listing_and_json_exit0() {
+    let human = run_bin(&["formats"]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(text.contains("format: glb (import;"), "{text}");
+    assert!(text.contains("format: usda (import;"), "{text}");
+    assert!(text.contains("binary USD"), "{text}");
+    assert!(text.contains("format: dabipak (export;"), "{text}");
+    assert!(text.contains("format: ktx2/bc7 (cook;"), "{text}");
+    assert!(text.contains("format: ktx2/astc4x4 (cook;"), "{text}");
+    assert!(text.contains("external textures are rejected"), "{text}");
+
+    let json_out = run_bin(&["formats", "--json"]);
+    assert_eq!(json_out.status.code(), Some(0), "{}", stderr(&json_out));
+    let parsed: FormatsReport =
+        serde_json::from_str(&stdout(&json_out)).expect("formats JSON parses");
+    assert!(parsed.formats.len() >= 12, "{}", stdout(&json_out));
+    assert!(
+        parsed
+            .formats
+            .iter()
+            .any(|info| info.format == "fbx" && info.category == "import")
+    );
+
+    for args in [&["formats", "extra"][..], &["formats", "--bogus"][..]] {
+        let usage = run_bin(args);
+        assert_eq!(usage.status.code(), Some(2), "args: {args:?}");
+        assert!(stderr(&usage).contains("Usage:"), "{}", stderr(&usage));
+        assert!(
+            stderr(&usage).contains("dabi formats"),
+            "{}",
+            stderr(&usage)
+        );
+    }
+
+    // --help advertises the new commands.
+    let help = run_bin(&["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let help_text = stdout(&help);
+    assert!(help_text.contains("dabi validate <path>"), "{help_text}");
+    assert!(help_text.contains("dabi formats"), "{help_text}");
+    assert!(help_text.contains("dabi open <project>"), "{help_text}");
+}
+
+/// Fake editor script recording argv (cfg(unix)); exits `exit_code`.
+#[cfg(unix)]
+fn write_fake_editor(dir: &Path, argv_file: &Path, exit_code: i32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let script = dir.join("fake_editor_bin");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit {exit_code}\n",
+            argv_file.display()
+        ),
+    )
+    .expect("write fake editor script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("mark fake editor executable");
+    script
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_open_fake_editor_via_flag_and_env() {
+    let dir = temp_dir("open_bin");
+    let project = dir.join("openproj");
+    run_new(&project).expect("run_new scaffolds");
+    let argv_file = dir.join("argv.txt");
+    let script = write_fake_editor(&dir, &argv_file, 3);
+    let project_arg = project.to_string_lossy().into_owned();
+    let script_arg = script.to_string_lossy().into_owned();
+
+    // Explicit --editor-bin: argv is --project <dir>, the child's
+    // exit code (3) propagates, and the summary line names them.
+    let output = run_bin(&["open", &project_arg, "--editor-bin", &script_arg]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("mode: project"), "{text}");
+    assert!(text.contains("exit_code: 3"), "{text}");
+    assert!(text.contains(&project_arg), "{text}");
+    let recorded = std::fs::read_to_string(&argv_file).expect("argv file written by script");
+    let argv: Vec<&str> = recorded.lines().collect();
+    assert_eq!(argv, vec!["--project", project_arg.as_str()]);
+
+    // $DABI_EDITOR_BIN pin (no flag): same argv recorded.
+    let env_out = Command::new(env!("CARGO_BIN_EXE_dabi_cli"))
+        .args(["open", &project_arg])
+        .env("DABI_EDITOR_BIN", &script_arg)
+        .output()
+        .expect("run dabi_cli binary with editor env pin");
+    assert_eq!(env_out.status.code(), Some(3), "{}", stderr(&env_out));
+    let recorded = std::fs::read_to_string(&argv_file).expect("argv file rewritten by script");
+    let argv: Vec<&str> = recorded.lines().collect();
+    assert_eq!(argv, vec!["--project", project_arg.as_str()]);
+
+    // A file target launches with --model <file>.
+    let model_arg = project.join("scenes/main.dabiscene");
+    let model_str = model_arg.to_string_lossy().into_owned();
+    let model_out = run_bin(&["open", &model_str, "--editor-bin", &script_arg]);
+    assert_eq!(model_out.status.code(), Some(3), "{}", stderr(&model_out));
+    assert!(
+        stdout(&model_out).contains("mode: model"),
+        "{}",
+        stdout(&model_out)
+    );
+    let recorded = std::fs::read_to_string(&argv_file).expect("argv file rewritten by script");
+    let argv: Vec<&str> = recorded.lines().collect();
+    assert_eq!(argv, vec!["--model", model_str.as_str()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn binary_open_missing_editor_and_target_exit1() {
+    let dir = temp_dir("open_bin_errs");
+    let project = dir.join("errproj");
+    run_new(&project).expect("run_new scaffolds");
+    let project_arg = project.to_string_lossy().into_owned();
+
+    // Explicit missing editor binary: loud error, exit 1, no fake
+    // success (the error names the flag and the path).
+    let missing_bin = dir.join("no-such-editor");
+    let missing_bin_arg = missing_bin.to_string_lossy().into_owned();
+    let output = run_bin(&["open", &project_arg, "--editor-bin", &missing_bin_arg]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("--editor-bin"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("editor binary not found"),
+        "{}",
+        stderr(&output)
+    );
+
+    // Missing target: exit 1 naming it (checked before locating).
+    let missing_target = run_bin(&["open", "/nonexistent/dabi_missing_proj"]);
+    assert_eq!(missing_target.status.code(), Some(1));
+    assert!(
+        stderr(&missing_target).contains("target not found"),
+        "{}",
+        stderr(&missing_target)
+    );
+
+    // Usage errors exit 2.
+    for args in [
+        &["open"][..],
+        &["open", &project_arg, "--editor-bin"][..],
+        &["open", &project_arg, "--bogus"][..],
+    ] {
+        let usage = run_bin(args);
+        assert_eq!(usage.status.code(), Some(2), "args: {args:?}");
+        assert!(stderr(&usage).contains("Usage:"), "{}", stderr(&usage));
+        assert!(
+            stderr(&usage).contains("dabi open <project>"),
+            "{}",
+            stderr(&usage)
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

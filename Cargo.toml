@@ -34,6 +34,10 @@ members = [
     "samples/arena_mp",
     "samples/vehicle_drive",
 ]
+# cargo-fuzz crate (nightly-only): built by `cargo fuzz` from
+# crates/dabi_import/fuzz, never by normal workspace builds.
+# See docs/research/import-fuzzing.md.
+exclude = ["crates/dabi_import/fuzz"]
 
 [workspace.package]
 version = "0.1.0"

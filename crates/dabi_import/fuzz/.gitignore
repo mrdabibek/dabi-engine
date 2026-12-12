@@ -1,0 +1,9 @@
+# cargo-fuzz local build/run outputs (never commit these; findings are
+# recorded in docs/research/import-fuzzing.md with their repro bytes).
+/target/
+/artifacts/
+*/crash-*
+*/leak-*
+*/oom-*
+*/timeout-*
+Cargo.lock

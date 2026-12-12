@@ -1,4 +1,5 @@
-//! Dabi CLI logic (Tier 6): `doctor`, `inspect`, `new`, and `export` commands.
+//! Dabi CLI logic (Tier 6): `doctor`, `inspect`, `new`, `export`,
+//! `run`, `validate`, `formats`, and `open` commands.
 //!
 //! `doctor` reports missing prerequisites with remediation (master spec
 //! section 11) in human form by default and as machine-readable JSON
@@ -53,6 +54,17 @@
 //! as built (debug or release) and is **not** a stripped
 //! release-player build yet — stripping editor/AI/importers and
 //! signing per master spec section 11 are future work.
+//!
+//! `validate` checks a project directory (or a lone `.dabiproject`
+//! manifest file), a `.dabiscene` file, or a `.dabipak` bundle with
+//! the existing loaders ([`run_validate`]): manifest load plus
+//! envelope load for projects/scenes, and pack open plus
+//! manifest-guided scene resolve for packs. `formats` lists the
+//! import/native/export/cook formats this CLI actually dispatches
+//! ([`supported_formats`]). `open` launches the located
+//! `dabi_editor` binary (`--project <dir>` for a directory,
+//! `--model <file>` for a file; [`run_open`]), mirroring `run`'s
+//! binary-location precedence for the runtime player.
 
 #![forbid(unsafe_code)]
 
@@ -71,6 +83,9 @@ Usage: dabi doctor [--json] [--strict] [--project <path>]
        dabi new <dir> [--terrain]
        dabi export <project> [--target desktop|mobile] [--out <dir>] [--bundle [--build-release]] [--runtime-bin <path>]
        dabi run <scene> [--runtime-bin <path>] [--save-slot <name> [--slot-dir <dir>]]
+       dabi validate <path> [--json]
+       dabi formats [--json]
+       dabi open <project> [--editor-bin <path>]
        dabi --help
        dabi --version
 
@@ -97,6 +112,14 @@ Commands:
                      (windowed; the child inherits stdout/stderr;
                      --save-slot/--slot-dir are forwarded for
                      save-on-exit; no other args are forwarded in v1)
+  validate <path>    Validate a project directory (or .dabiproject
+                     file), a .dabiscene file, or a .dabipak bundle
+                     with the engine loaders; exit 1 when invalid
+  formats            List the import/native/export/cook formats
+                     this CLI actually dispatches, with limits
+  open <project>     Launch the dabi_editor binary on <project>
+                     (directory: --project; file: --model; the
+                     child inherits stdout/stderr)
 
 Options (doctor):
   --json             Machine-readable JSON report on stdout
@@ -149,15 +172,32 @@ Options (run):
                      (default: saves, the runtime default, when
                      omitted). Requires --save-slot.
 
+Options (validate):
+  --json             Machine-readable JSON report on stdout
+
+Options (formats):
+  --json             Machine-readable JSON listing on stdout
+
+Options (open):
+  --editor-bin <p>   Editor binary to launch (default:
+                     $DABI_EDITOR_BIN, then a dabi_editor sibling
+                     next to this binary, then
+                     <workspace>/target/release/dabi_editor, then
+                     <workspace>/target/debug/dabi_editor, then
+                     dabi_editor on $PATH; the workspace is
+                     searched from the target, then the cwd)
+
 Common:
   -h, --help         Show this help and exit 0
 
 Exit codes: 0 success (doctor: all checks ok, or only warns without
 --strict); 1 runtime failure (doctor: a check failed, or any check
-warned with --strict; inspect/new/export: the operation failed);
-2 usage error. For `run`, the exit code is the runtime child's exit
-code when it is >= 0; a child killed by a signal has no exit code
-and maps to 1 (run_scene itself returns -1 for that case).
+warned with --strict; inspect/new/export: the operation failed;
+validate: the target is invalid; open: the editor was not found,
+failed to launch, or exited non-zero); 2 usage error. For `run`
+and `open`, the exit code is the child's exit code when it is
+>= 0; a child killed by a signal has no exit code and maps to 1
+(run_scene/run_open themselves return -1 for that case).
 
 Blender detection order: $DABI_BLENDER_BIN, then `blender` on $PATH
 (probed with --version), then ~/.local/bin/blender.";
@@ -360,9 +400,20 @@ fn find_on_path(
     path_var: Option<&std::ffi::OsStr>,
     exists: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
+    find_named_on_path(path_var, "blender", exists)
+}
+
+/// Finds an executable named `name` in a PATH-style directory list,
+/// using the injected `exists` checker (the named generalization of
+/// [`find_on_path`], for the `open` command's editor lookup).
+fn find_named_on_path(
+    path_var: Option<&std::ffi::OsStr>,
+    name: &str,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     let paths = path_var?;
     std::env::split_paths(paths)
-        .map(|dir| dir.join("blender"))
+        .map(|dir| dir.join(name))
         .find(|candidate| exists(candidate))
 }
 
@@ -2800,6 +2851,840 @@ fn run_export_core(
     })
 }
 
+/// Report of one [`run_validate`] check: the target kind, whether
+/// it validated, structured error strings (empty when valid), the
+/// loaded scene's canonical counts when a scene was loaded, and
+/// pack fields for `.dabipak` inputs. Counts stay `0` when no scene
+/// loaded (the `errors` say why).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidateReport {
+    /// Validated path, as displayed (lossy).
+    pub path: String,
+    /// Target kind: `"project"`, `"scene"`, `"pak"`, or `"unknown"`
+    /// (missing path or unsupported extension).
+    pub kind: String,
+    /// Whether the target loaded cleanly through the engine
+    /// loaders (`errors.is_empty()`).
+    pub valid: bool,
+    /// Structured validation errors, in check order.
+    pub errors: Vec<String>,
+    /// Project name from the manifest (`project` / `pak` kinds,
+    /// when a manifest was read).
+    pub project: Option<String>,
+    /// Manifest `start_scene` string (project kind only).
+    pub start_scene: Option<String>,
+    /// Loaded scene mesh count.
+    pub meshes: usize,
+    /// Loaded scene node count.
+    pub nodes: usize,
+    /// Loaded scene material count.
+    pub materials: usize,
+    /// Loaded scene texture count.
+    pub textures: usize,
+    /// Loaded scene animation count.
+    pub animations: usize,
+    /// Loaded scene skin count.
+    pub skins: usize,
+    /// Loaded scene audio count.
+    pub audios: usize,
+    /// Whether the loaded scene envelope carries a terrain spec.
+    pub terrain: bool,
+    /// Pack entry count (`pak` kind only; `0` otherwise).
+    pub pack_entries: usize,
+    /// Pack file size in bytes (`pak` kind only; `0` otherwise).
+    pub pack_total_bytes: u64,
+    /// Export target (`"desktop"` / `"mobile"`) from the pack
+    /// manifest, when present (`pak` kind only).
+    pub pack_target: Option<String>,
+}
+
+impl ValidateReport {
+    /// Process exit code for this report: `0` when valid, else `1`
+    /// (mirrors [`DoctorReport::overall_exit_code`]'s convention).
+    #[must_use]
+    pub const fn exit_code(&self) -> i32 {
+        if self.errors.is_empty() { 0 } else { 1 }
+    }
+
+    /// Pretty-printed JSON form (the `validate --json` output).
+    ///
+    /// Serialization of this plain-data struct cannot fail in
+    /// practice; the fallback keeps the CLI panic-free regardless.
+    #[must_use]
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_owned())
+    }
+}
+
+/// Human-readable rendering of a [`ValidateReport`]: `key: value`
+/// lines (mirrors [`render_inspect_human`]), `project`/`start_scene`
+/// only when known, pack lines only for the `pak` kind, then one
+/// `error: ...` line per error.
+#[must_use]
+pub fn render_validate_human(report: &ValidateReport) -> String {
+    let mut lines = vec![
+        format!("path: {}", report.path),
+        format!("kind: {}", report.kind),
+        format!("valid: {}", report.valid),
+    ];
+    if let Some(project) = &report.project {
+        lines.push(format!("project: {project}"));
+    }
+    if let Some(start_scene) = &report.start_scene {
+        lines.push(format!("start_scene: {start_scene}"));
+    }
+    lines.push(format!("meshes: {}", report.meshes));
+    lines.push(format!("nodes: {}", report.nodes));
+    lines.push(format!("materials: {}", report.materials));
+    lines.push(format!("textures: {}", report.textures));
+    lines.push(format!("animations: {}", report.animations));
+    lines.push(format!("skins: {}", report.skins));
+    lines.push(format!("audios: {}", report.audios));
+    lines.push(format!("terrain: {}", report.terrain));
+    if report.kind == "pak" {
+        lines.push(format!("pack_entries: {}", report.pack_entries));
+        lines.push(format!("pack_total_bytes: {}", report.pack_total_bytes));
+        lines.push(format!(
+            "pack_target: {}",
+            report
+                .pack_target
+                .as_deref()
+                .map_or("unknown", |target| target)
+        ));
+    }
+    for error in &report.errors {
+        lines.push(format!("error: {error}"));
+    }
+    lines.join("\n")
+}
+
+/// Empty [`ValidateReport`] base for one validate target.
+fn empty_validate_report(path: &Path, kind: &str) -> ValidateReport {
+    ValidateReport {
+        path: path.display().to_string(),
+        kind: kind.to_owned(),
+        valid: false,
+        errors: Vec::new(),
+        project: None,
+        start_scene: None,
+        meshes: 0,
+        nodes: 0,
+        materials: 0,
+        textures: 0,
+        animations: 0,
+        skins: 0,
+        audios: 0,
+        terrain: false,
+        pack_entries: 0,
+        pack_total_bytes: 0,
+        pack_target: None,
+    }
+}
+
+/// Fills the scene-count fields of `report` from a loaded envelope.
+fn fill_validate_scene_counts(report: &mut ValidateReport, file: &dabi_scene_types::SceneFile) {
+    let scene = &file.scene;
+    report.meshes = scene.meshes.len();
+    report.nodes = scene.nodes.len();
+    report.materials = scene.material_count();
+    report.textures = scene.texture_count();
+    report.animations = scene.animation_count();
+    report.skins = scene.skin_count();
+    report.audios = scene.audio_count();
+    report.terrain = file.terrain.is_some();
+}
+
+/// Validates the project in `project_dir` into `report`: the
+/// manifest load (`dabi_scene::load_project_manifest`, which also
+/// guards the `start_scene` string) and the start-scene envelope
+/// load (`dabi_scene::load_scene_file_envelope`, terrain included).
+/// A missing start-scene file surfaces at the envelope load, since
+/// the manifest loader does not check existence.
+fn validate_project_dir(project_dir: &Path, report: &mut ValidateReport) {
+    let (manifest, start_path) = match dabi_scene::load_project_manifest(project_dir) {
+        Ok(pair) => pair,
+        Err(error) => {
+            report.errors.push(format!(
+                "load project manifest in {}: {error}",
+                project_dir.display()
+            ));
+            return;
+        }
+    };
+    report.project = Some(manifest.name);
+    report.start_scene = Some(manifest.start_scene);
+    match dabi_scene::load_scene_file_envelope(&start_path) {
+        Ok(file) => fill_validate_scene_counts(report, &file),
+        Err(error) => {
+            report.errors.push(format!(
+                "load start scene {}: {error}",
+                start_path.display()
+            ));
+        }
+    }
+}
+
+/// Validates the `.dabipak` pack at `path` into `report`: pack open
+/// (`dabi_assets::PackReader::open`), the target-agnostic manifest
+/// scan shared with `inspect` ([`parse_pack_manifest`]), a
+/// manifest-guided scene resolve (the manifest's `scene_key`
+/// entry, checksum-verified, parsed as a scene envelope), and
+/// presence/readability of every manifest-listed texture/audio
+/// entry. Unlike `inspect` (a diagnostic listing), `validate`
+/// requires the manifest: without it the scene cannot be resolved.
+fn validate_pak(path: &Path, report: &mut ValidateReport) {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            report
+                .errors
+                .push(format!("failed to read {}: {error}", path.display()));
+            return;
+        }
+    };
+    report.pack_total_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let reader = match dabi_assets::PackReader::open(&bytes) {
+        Ok(reader) => reader,
+        Err(error) => {
+            report
+                .errors
+                .push(format!("failed to open pack {}: {error}", path.display()));
+            return;
+        }
+    };
+    report.pack_entries = reader.len();
+
+    // Manifest scan over payloads in index order; an entry that
+    // fails its checksum (or whose key is not valid hex) is a
+    // structured error, never a silent skip.
+    let mut manifest: Option<PackManifestInfo> = None;
+    for entry in reader.entries() {
+        match dabi_assets::CookKey::from_hex(&entry.key) {
+            Ok(key) => match reader.get(&key) {
+                Ok(Some(payload)) => {
+                    if manifest.is_none() {
+                        manifest = parse_pack_manifest(payload);
+                    }
+                }
+                Ok(None) => report.errors.push(format!(
+                    "pack entry {} disappeared from pack index",
+                    entry.key
+                )),
+                Err(error) => report
+                    .errors
+                    .push(format!("read pack entry {}: {error}", entry.key)),
+            },
+            Err(error) => report
+                .errors
+                .push(format!("invalid pack entry key {}: {error}", entry.key)),
+        }
+    }
+    let Some(manifest) = manifest else {
+        report.errors.push(format!(
+            "no export manifest entry found in pack {}",
+            path.display()
+        ));
+        return;
+    };
+    report.project.clone_from(&manifest.project);
+    report.pack_target.clone_from(&manifest.target);
+
+    // Manifest-listed texture/audio entries must exist and read
+    // back (checksum-verified) through the pack.
+    for key_text in manifest
+        .texture_keys
+        .iter()
+        .chain(manifest.audio_keys.iter())
+    {
+        match dabi_assets::CookKey::from_hex(key_text) {
+            Ok(key) => match reader.get(&key) {
+                Ok(Some(_)) => {}
+                Ok(None) => report
+                    .errors
+                    .push(format!("manifest entry {key_text} not found in pack")),
+                Err(error) => report
+                    .errors
+                    .push(format!("read manifest entry {key_text}: {error}")),
+            },
+            Err(error) => report
+                .errors
+                .push(format!("invalid manifest entry key {key_text}: {error}")),
+        }
+    }
+
+    validate_pak_scene_entry(&reader, &manifest, report);
+}
+
+/// Manifest-guided scene resolve for [`validate_pak`]: the
+/// manifest's `scene_key` entry (checksum-verified through the
+/// reader), parsed as a scene envelope into `report`'s counts.
+fn validate_pak_scene_entry(
+    reader: &dabi_assets::PackReader<'_>,
+    manifest: &PackManifestInfo,
+    report: &mut ValidateReport,
+) {
+    let scene_key = match dabi_assets::CookKey::from_hex(&manifest.scene_key) {
+        Ok(key) => key,
+        Err(error) => {
+            report.errors.push(format!(
+                "invalid manifest scene_key {}: {error}",
+                manifest.scene_key
+            ));
+            return;
+        }
+    };
+    let payload = match reader.get(&scene_key) {
+        Ok(Some(payload)) => payload,
+        Ok(None) => {
+            report.errors.push(format!(
+                "export manifest scene_key {} not found in pack",
+                manifest.scene_key
+            ));
+            return;
+        }
+        Err(error) => {
+            report
+                .errors
+                .push(format!("read scene entry {}: {error}", manifest.scene_key));
+            return;
+        }
+    };
+    let text = match std::str::from_utf8(payload) {
+        Ok(text) => text,
+        Err(error) => {
+            report.errors.push(format!(
+                "scene entry {} is not valid UTF-8: {error}",
+                manifest.scene_key
+            ));
+            return;
+        }
+    };
+    match dabi_scene::scene_file_from_json(text) {
+        Ok(file) => fill_validate_scene_counts(report, &file),
+        Err(error) => {
+            report
+                .errors
+                .push(format!("parse scene entry {}: {error}", manifest.scene_key));
+        }
+    }
+}
+
+/// Validates `path` and returns the [`ValidateReport`] (never
+/// fails: every failure mode becomes a structured `errors` entry,
+/// like [`run_doctor`]'s report).
+///
+/// Dispatch, in order:
+///
+/// * a directory → project validation (`validate_project_dir`);
+/// * a `.dabiproject` file → project validation of its parent
+///   directory (the loader reads the directory's sole manifest);
+/// * a `.dabiscene` file → envelope load
+///   (`dabi_scene::load_scene_file_envelope`, terrain included),
+///   counts in the report;
+/// * a `.dabipak` file → `validate_pak`;
+/// * anything else → `kind: "unknown"` with an unsupported-target
+///   error (arbitrary assets such as `.glb` are `inspect`'s job,
+///   not validate's), and a missing path likewise reports
+///   `validate target not found: <path>`.
+#[must_use]
+pub fn run_validate(path: &Path) -> ValidateReport {
+    let mut report = if path.is_dir() {
+        let mut report = empty_validate_report(path, "project");
+        validate_project_dir(path, &mut report);
+        report
+    } else if path.is_file() {
+        let extension = path
+            .extension()
+            .map_or_default(|extension| extension.to_string_lossy().to_lowercase());
+        match extension.as_str() {
+            "dabiproject" => {
+                let mut report = empty_validate_report(path, "project");
+                let project_dir = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty());
+                match project_dir {
+                    Some(project_dir) => validate_project_dir(project_dir, &mut report),
+                    None => report
+                        .errors
+                        .push("project manifest has no parent directory".to_owned()),
+                }
+                report
+            }
+            "dabiscene" => {
+                let mut report = empty_validate_report(path, "scene");
+                match dabi_scene::load_scene_file_envelope(path) {
+                    Ok(file) => fill_validate_scene_counts(&mut report, &file),
+                    Err(error) => {
+                        report
+                            .errors
+                            .push(format!("load {}: {error}", path.display()));
+                    }
+                }
+                report
+            }
+            "dabipak" => {
+                let mut report = empty_validate_report(path, "pak");
+                validate_pak(path, &mut report);
+                report
+            }
+            _ => {
+                let mut report = empty_validate_report(path, "unknown");
+                report.errors.push(format!(
+                    "unsupported validate target: {} (expected a project directory, .dabiproject, .dabiscene, or .dabipak)",
+                    path.display()
+                ));
+                report
+            }
+        }
+    } else {
+        let mut report = empty_validate_report(path, "unknown");
+        report
+            .errors
+            .push(format!("validate target not found: {}", path.display()));
+        report
+    };
+    report.valid = report.errors.is_empty();
+    report
+}
+
+/// One format this CLI actually dispatches (see
+/// [`supported_formats`]): its extension/label, the capability
+/// category (`"import"`, `"native"`, `"export"`, or `"cook"`), the
+/// backend that implements it, and honest limit notes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormatInfo {
+    /// Extension or label (e.g. `"glb"`, `"dabipak"`, `"ktx2/bc7"`).
+    pub format: String,
+    /// Capability category: `"import"`, `"native"`, `"export"`, or
+    /// `"cook"`.
+    pub category: String,
+    /// Implementing backend (function/crate that dispatches it).
+    pub backend: String,
+    /// Limits and exclusions that apply to this format.
+    pub notes: String,
+}
+
+/// The `formats` listing: every [`FormatInfo`] this CLI dispatches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormatsReport {
+    /// Format entries in dispatch order (import, native, export,
+    /// then cook).
+    pub formats: Vec<FormatInfo>,
+}
+
+impl FormatsReport {
+    /// Pretty-printed JSON form (the `formats --json` output).
+    ///
+    /// Serialization of this plain-data struct cannot fail in
+    /// practice; the fallback keeps the CLI panic-free regardless.
+    #[must_use]
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_owned())
+    }
+}
+
+/// Lists the formats this CLI actually dispatches, derived from the
+/// real dispatch tables in this crate (there is no importer
+/// registry in `dabi_import` to enumerate — `run_inspect`'s
+/// extension dispatch and `run_export`'s cook targets are the
+/// source of truth, and unit tests pin this list against them):
+///
+/// * **import** — exactly the extensions `run_inspect` accepts
+///   (`glb`, `gltf`, `fbx`, `obj`, `usda`, `wav`, `dabipak`),
+///   each with its `dabi_import` backend and limits (binary USD
+///   rejected; `obj` sibling-MTL heuristic; `wav` header-only;
+///   `dabipak` listed, not imported);
+/// * **native** — `dabiproject` / `dabiscene` through
+///   `dabi_scene`'s loaders;
+/// * **export** — the `run_export` bundle (`dabipak`, plaintext
+///   `export.json`, embedded-audio passthrough);
+/// * **cook** — one `ktx2/<compression>` entry per
+///   [`ExportTarget`] (the compression string is derived from
+///   `ExportTarget::compression`, not hand-copied), with the
+///   embedded-PNG/JPEG-only and external-texture-rejected limits
+///   of `dabi_cook::cook_texture` as dispatched by `run_export`.
+#[must_use]
+pub fn supported_formats() -> Vec<FormatInfo> {
+    fn info(format: &str, category: &str, backend: &str, notes: &str) -> FormatInfo {
+        FormatInfo {
+            format: format.to_owned(),
+            category: category.to_owned(),
+            backend: backend.to_owned(),
+            notes: notes.to_owned(),
+        }
+    }
+    let mut formats = vec![
+        info(
+            "glb",
+            "import",
+            "dabi_import::import_glb via run_inspect",
+            "binary glTF 2.0 (GLB container)",
+        ),
+        info(
+            "gltf",
+            "import",
+            "dabi_import::import_gltf via run_inspect",
+            "external buffers loaded with URI containment; uri images are recorded external and never read",
+        ),
+        info(
+            "fbx",
+            "import",
+            "dabi_import::import_fbx via run_inspect",
+            "ufbx loader on native targets; the wasm target returns a typed unsupported error",
+        ),
+        info(
+            "obj",
+            "import",
+            "dabi_import::import_obj via run_inspect",
+            "sibling <stem>.mtl beside the .obj is used when present (no mtllib parsing)",
+        ),
+        info(
+            "usda",
+            "import",
+            "dabi_import::import_usd via run_inspect",
+            "USD ASCII subset (#usda) only; binary USD (.usd/.usdc/.usdz) is rejected with a typed error",
+        ),
+        info(
+            "wav",
+            "import",
+            "dabi_import::import_wav via run_inspect",
+            "header-only validation; samples decode at runtime (ADR-0011)",
+        ),
+        info(
+            "dabipak",
+            "import",
+            "dabi_assets::PackReader via run_inspect",
+            "listed only (entries and export manifest); not imported or decoded by inspect",
+        ),
+        info(
+            "dabiproject",
+            "native",
+            "dabi_scene::load_project_manifest",
+            "project manifest v1 (new/export/validate/open)",
+        ),
+        info(
+            "dabiscene",
+            "native",
+            "dabi_scene::load_scene_file_envelope",
+            "scene envelope v1 including the optional terrain spec",
+        ),
+        info(
+            "dabipak",
+            "export",
+            "run_export (dabi_assets::build_pack)",
+            "cooked bundle: scene entry plus export.json manifest entry, cooked textures, and audio passthrough entries",
+        ),
+        info(
+            "export.json",
+            "export",
+            "run_export",
+            "plaintext copy of the pack manifest entry, written beside assets.dabipak",
+        ),
+        info(
+            "audio passthrough",
+            "export",
+            "run_export embedded-audio passthrough (ADR-0011)",
+            "embedded clip bytes stored verbatim in the pack; external audio is rejected at export",
+        ),
+    ];
+    for target in [ExportTarget::Desktop, ExportTarget::Mobile] {
+        formats.push(FormatInfo {
+            format: format!("ktx2/{}", target.compression().as_str()),
+            category: "cook".to_owned(),
+            backend: format!("dabi_cook::cook_texture via run_export --target {target}"),
+            notes: "embedded PNG/JPEG textures only (dabi_cook decode); external textures are rejected at export"
+                .to_owned(),
+        });
+    }
+    formats
+}
+
+/// The `dabi formats` report: [`supported_formats`] wrapped for
+/// rendering/JSON (mirrors [`run_inspect`]'s summary shape).
+#[must_use]
+pub fn run_formats() -> FormatsReport {
+    FormatsReport {
+        formats: supported_formats(),
+    }
+}
+
+/// Human-readable rendering of a [`FormatsReport`]: one
+/// `format: <format> (<category>; <backend>): <notes>` line per
+/// entry (mirrors [`render_inspect_human`]'s `key: value` style).
+#[must_use]
+pub fn render_formats_human(report: &FormatsReport) -> String {
+    report
+        .formats
+        .iter()
+        .map(|info| {
+            format!(
+                "format: {} ({}; {}): {}",
+                info.format, info.category, info.backend, info.notes
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// File name of the editor binary (`dabi_editor`, the binary built
+/// by `crates/dabi_editor`).
+pub const EDITOR_BINARY_NAME: &str = "dabi_editor";
+
+/// Environment variable pinning the editor binary for `dabi open`
+/// (`$DABI_EDITOR_BIN`, mirroring `$DABI_RUNTIME_BIN` for `run`).
+pub const EDITOR_BINARY_ENV_VAR: &str = "DABI_EDITOR_BIN";
+
+/// Candidate editor-binary paths for `dabi open`, in the order they
+/// are tried after the explicit `--editor-bin` path,
+/// `$DABI_EDITOR_BIN`, and the sibling next to this binary (see
+/// [`locate_editor_binary`]):
+///
+/// 1. `<hint>/target/release/dabi_editor` (plus the `.exe` variant
+///    under `#[cfg(windows)]`),
+/// 2. `<hint>/target/debug/dabi_editor` (plus its `.exe` variant),
+/// 3. the bare name `dabi_editor` (cwd-relative; selected only
+///    when the production `is_file` check succeeds for it — the
+///    `$PATH` search is a separate candidate in
+///    [`locate_editor_binary`]).
+///
+/// With no workspace hint, only the bare-name candidate(s) remain.
+#[must_use]
+pub fn editor_binary_candidates(workspace_root_hint: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(hint) = workspace_root_hint {
+        candidates.push(hint.join("target/release").join(EDITOR_BINARY_NAME));
+        #[cfg(windows)]
+        candidates.push(hint.join("target/release/dabi_editor.exe"));
+        candidates.push(hint.join("target/debug").join(EDITOR_BINARY_NAME));
+        #[cfg(windows)]
+        candidates.push(hint.join("target/debug/dabi_editor.exe"));
+    }
+    candidates.push(PathBuf::from(EDITOR_BINARY_NAME));
+    #[cfg(windows)]
+    candidates.push(PathBuf::from("dabi_editor.exe"));
+    candidates
+}
+
+/// Locates the editor binary for `dabi open`, given an injected
+/// existence checker (for hermetic tests). Mirrors
+/// [`locate_runtime_binary_with`]'s precedence exactly:
+///
+/// 1. `explicit` (`--editor-bin`): returned when it exists; an
+///    explicit path that does not exist is an `Err` naming it (no
+///    fall-through).
+/// 2. `env_bin` (`$DABI_EDITOR_BIN`): same must-exist rule, with
+///    an `Err` naming the variable and path.
+/// 3. `candidates` in order: the first existing candidate wins.
+///
+/// When nothing exists, the error says to build it first with
+/// `cargo build -p dabi_editor --release`, or to pass
+/// `--editor-bin <path>`.
+pub fn locate_editor_binary_with(
+    explicit: Option<&Path>,
+    env_bin: Option<&Path>,
+    candidates: &[PathBuf],
+    exists: impl Fn(&Path) -> bool,
+) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        if exists(path) {
+            return Ok(path.to_path_buf());
+        }
+        return Err(format!(
+            "editor binary not found: --editor-bin {} does not exist",
+            path.display()
+        ));
+    }
+    if let Some(path) = env_bin {
+        if exists(path) {
+            return Ok(path.to_path_buf());
+        }
+        return Err(format!(
+            "editor binary not found: $DABI_EDITOR_BIN {} does not exist",
+            path.display()
+        ));
+    }
+    if let Some(found) = candidates
+        .iter()
+        .find(|candidate| exists(candidate.as_path()))
+    {
+        return Ok(found.clone());
+    }
+    Err(
+        "editor binary not found: build it first with `cargo build -p dabi_editor --release`, or pass --editor-bin <path>"
+            .to_owned(),
+    )
+}
+
+/// Locates the editor binary for `dabi open` in production:
+///
+/// reads `$DABI_EDITOR_BIN` (via [`EDITOR_BINARY_ENV_VAR`]; empty
+/// values ignored) and builds the candidate list as:
+///
+/// 1. a `dabi_editor` sibling next to this executable
+///    (`std::env::current_exe`'s parent — the `cargo build` layout
+///    puts both binaries in the same `target/<profile>` directory;
+///    `.exe` variant included on Windows),
+/// 2. [`editor_binary_candidates`] for `workspace_root_hint`
+///    (release, debug, bare name),
+/// 3. `dabi_editor` found on `$PATH` (`find_named_on_path`).
+///
+/// The production existence check is `is_file`.
+///
+/// # Errors
+///
+/// See [`locate_editor_binary_with`] for precedence and messages.
+pub fn locate_editor_binary(
+    explicit: Option<&Path>,
+    workspace_root_hint: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let env_bin = non_empty_var(EDITOR_BINARY_ENV_VAR);
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(EDITOR_BINARY_NAME));
+        #[cfg(windows)]
+        candidates.push(dir.join("dabi_editor.exe"));
+    }
+    candidates.extend(editor_binary_candidates(workspace_root_hint));
+    if let Some(on_path) = find_named_on_path(
+        std::env::var_os("PATH").as_deref(),
+        EDITOR_BINARY_NAME,
+        Path::is_file,
+    ) {
+        candidates.push(on_path);
+    }
+    locate_editor_binary_with(explicit, env_bin.as_deref(), &candidates, Path::is_file)
+}
+
+/// How [`run_open`] launches the editor on its target (mirrors the
+/// editor binary's own `--project`/`--model` startup-source flags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenMode {
+    /// Target is a directory: the editor gets `--project <dir>`.
+    Project,
+    /// Target is a file: the editor gets `--model <file>`.
+    Model,
+}
+
+impl OpenMode {
+    /// Stable lowercase label (`"project"` / `"model"`), used in
+    /// CLI output.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Model => "model",
+        }
+    }
+}
+
+impl fmt::Display for OpenMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Summary of one [`run_open`] editor launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenSummary {
+    /// The located editor binary that was launched.
+    pub editor_bin: PathBuf,
+    /// The target path passed to the editor.
+    pub target: PathBuf,
+    /// Launch mode (`--project` for a directory, `--model` for a
+    /// file).
+    pub mode: OpenMode,
+    /// The editor child's exit code (`-1` when killed by a signal;
+    /// `dabi open` maps that to process exit `1`).
+    pub exit_code: i32,
+}
+
+/// Human-readable rendering of an [`OpenSummary`]: one
+/// `key: value` line per field (mirrors [`render_export_human`]).
+#[must_use]
+pub fn render_open_human(summary: &OpenSummary) -> String {
+    [
+        format!("editor: {}", summary.editor_bin.display()),
+        format!("mode: {}", summary.mode),
+        format!("target: {}", summary.target.display()),
+        format!("exit_code: {}", summary.exit_code),
+    ]
+    .join("\n")
+}
+
+/// Derives the workspace-root hint for [`run_open`]: search up from
+/// the target itself (a directory target) or its parent (a file
+/// target), canonicalizing first so ancestors are real, then fall
+/// back to the current directory.
+fn derive_editor_workspace_hint(target: &Path) -> Option<PathBuf> {
+    let start = if target.is_dir() {
+        target.to_path_buf()
+    } else {
+        target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    };
+    let start = std::fs::canonicalize(&start).unwrap_or(start);
+    if let Some(root) = find_workspace_root(&start) {
+        return Some(root);
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    find_workspace_root(&cwd)
+}
+
+/// Launches the `dabi_editor` binary on `target` and returns the
+/// [`OpenSummary`] (including the child's exit code).
+///
+/// Order (documented, unit-tested, mirroring [`run_scene_opts`]):
+/// the target is validated first — a directory launches with
+/// `--project <dir>`, a regular file with `--model <file>`, and
+/// anything else is `Err("target not found: <path>")` before any
+/// binary locate or spawn. The binary is then located by
+/// [`locate_editor_binary`] (explicit `editor_bin`, then
+/// `$DABI_EDITOR_BIN`, then sibling/workspace/`$PATH` candidates;
+/// the workspace hint is derived by
+/// `derive_editor_workspace_hint`). The child inherits this
+/// process's stdin/stdout/stderr and is waited on; its exit code
+/// is recorded via `exit_code_of` (`-1` when killed by a signal).
+/// No editor flags beyond the startup source are forwarded in v1.
+///
+/// # Errors
+///
+/// `Err("target not found: <path>")` when `target` is neither an
+/// existing directory nor a file; the [`locate_editor_binary_with`]
+/// error when no usable editor binary exists (there is no silent
+/// fallback — a missing editor is a loud failure); or
+/// `"failed to launch editor <bin>: <error>"` when the spawn
+/// itself fails.
+pub fn run_open(target: &Path, editor_bin: Option<&Path>) -> Result<OpenSummary, String> {
+    let mode = if target.is_dir() {
+        OpenMode::Project
+    } else if target.is_file() {
+        OpenMode::Model
+    } else {
+        return Err(format!("target not found: {}", target.display()));
+    };
+    let hint = derive_editor_workspace_hint(target);
+    let bin = locate_editor_binary(editor_bin, hint.as_deref())?;
+    let mut command = Command::new(&bin);
+    match mode {
+        OpenMode::Project => command.arg("--project"),
+        OpenMode::Model => command.arg("--model"),
+    }
+    .arg(target);
+    let status = command
+        .status()
+        .map_err(|error| format!("failed to launch editor {}: {error}", bin.display()))?;
+    Ok(OpenSummary {
+        editor_bin: bin,
+        target: target.to_path_buf(),
+        mode,
+        exit_code: exit_code_of(status),
+    })
+}
+
 /// Parsed top-level command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliCommand {
@@ -2865,6 +3750,28 @@ pub enum CliCommand {
         /// parser rejects it alone as a usage error).
         slot_dir: Option<PathBuf>,
     },
+    /// `dabi validate <path> [--json]`.
+    Validate {
+        /// Project directory / `.dabiproject` / `.dabiscene` /
+        /// `.dabipak` path to validate.
+        path: PathBuf,
+        /// Emit the JSON report instead of the human rendering.
+        json: bool,
+    },
+    /// `dabi formats [--json]`.
+    Formats {
+        /// Emit the JSON listing instead of the human rendering.
+        json: bool,
+    },
+    /// `dabi open <project> [--editor-bin <path>]`.
+    Open {
+        /// Project directory (or model file) to open in the editor.
+        target: PathBuf,
+        /// Explicit editor binary to launch, or `None` to locate
+        /// via `$DABI_EDITOR_BIN`/sibling/workspace/`$PATH`
+        /// candidates (see [`run_open`]).
+        editor_bin: Option<PathBuf>,
+    },
     /// `dabi --help` / `dabi -h` / `dabi doctor --help`.
     Help,
     /// `dabi --version`.
@@ -2904,7 +3811,7 @@ impl fmt::Display for UsageError {
             Self::MissingCommand => {
                 write!(
                     f,
-                    "missing command (expected `doctor`, `inspect`, `new`, `export`, or `run`)"
+                    "missing command (expected `doctor`, `inspect`, `new`, `export`, `run`, `validate`, `formats`, or `open`)"
                 )
             }
             Self::UnknownCommand(command) => write!(f, "unknown command: {command}"),
@@ -2928,7 +3835,8 @@ impl std::error::Error for UsageError {}
 ///
 /// Hand-written (no `clap` dependency): top level accepts
 /// `--help`/`-h`, `--version`, and the `doctor`, `inspect`, `new`,
-/// `export`, and `run` subcommands; `doctor` accepts `--json`,
+/// `export`, `run`, `validate`, `formats`, and `open` subcommands;
+/// `doctor` accepts `--json`,
 /// `--strict`, `--project <path>` (or `--project=<path>`), and
 /// `--help`/`-h`; `inspect` accepts one positional `<path>` plus
 /// `--json` and `--help`/`-h`; `new` accepts one positional `<dir>`
@@ -2941,11 +3849,15 @@ impl std::error::Error for UsageError {}
 /// the value flags) and `--help`/`-h`; `run` accepts one positional
 /// `<scene>` plus `--runtime-bin <path>`, `--save-slot <name>`, and
 /// `--slot-dir <dir>` (space or `=` form for the value flags) and
-/// `--help`/`-h`. Anything else is a [`UsageError`]. Duplicate
-/// flags: the last one wins. For `run`, `--slot-dir` without
-/// `--save-slot` is a usage error, as are empty `--save-slot` /
-/// `--slot-dir` values; the slot name's other validation is the
-/// runtime's (see [`RunOptions`]).
+/// `--help`/`-h`; `validate` accepts one positional `<path>` plus
+/// `--json` and `--help`/`-h`; `formats` accepts `--json` and
+/// `--help`/`-h` only (no positional); `open` accepts one
+/// positional `<project>` plus `--editor-bin <path>` (space or `=`
+/// form) and `--help`/`-h`. Anything else is a [`UsageError`].
+/// Duplicate flags: the last one wins. For `run`, `--slot-dir`
+/// without `--save-slot` is a usage error, as are empty
+/// `--save-slot` / `--slot-dir` values; the slot name's other
+/// validation is the runtime's (see [`RunOptions`]).
 pub fn parse_args(args: &[String]) -> Result<CliCommand, UsageError> {
     let Some((first, rest)) = args.split_first() else {
         return Err(UsageError::MissingCommand);
@@ -2958,6 +3870,9 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, UsageError> {
         "new" => parse_new_args(rest),
         "export" => parse_export_args(rest),
         "run" => parse_run_args(rest),
+        "validate" => parse_validate_args(rest),
+        "formats" => parse_formats_args(rest),
+        "open" => parse_open_args(rest),
         other if other.starts_with('-') => Err(UsageError::UnknownFlag(other.to_owned())),
         other => Err(UsageError::UnknownCommand(other.to_owned())),
     }
@@ -3194,6 +4109,75 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, UsageError> {
         save_slot,
         slot_dir,
     })
+}
+
+/// Parses the arguments after the `validate` subcommand: one
+/// positional `<path>` (required) plus `--json` before or after it
+/// (mirrors `parse_inspect_args`).
+fn parse_validate_args(args: &[String]) -> Result<CliCommand, UsageError> {
+    let mut json = false;
+    let mut path: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(CliCommand::Help),
+            "--json" => json = true,
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                return Err(UsageError::UnknownFlag(arg.clone()));
+            }
+            _ if path.is_none() => path = Some(PathBuf::from(arg)),
+            _ => return Err(UsageError::UnexpectedArgument(arg.clone())),
+        }
+    }
+    let path = path.ok_or(UsageError::MissingArgument("<path>"))?;
+    Ok(CliCommand::Validate { path, json })
+}
+
+/// Parses the arguments after the `formats` subcommand: `--json`
+/// only (no positional; mirroring `doctor`'s flag-only shape).
+fn parse_formats_args(args: &[String]) -> Result<CliCommand, UsageError> {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(CliCommand::Help),
+            "--json" => json = true,
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                return Err(UsageError::UnknownFlag(arg.clone()));
+            }
+            _ => return Err(UsageError::UnexpectedArgument(arg.clone())),
+        }
+    }
+    Ok(CliCommand::Formats { json })
+}
+
+/// Parses the arguments after the `open` subcommand: one positional
+/// `<project>` (required) plus `--editor-bin <path>` in space or
+/// `=` form, before or after the positional. Duplicate
+/// `--editor-bin`: last wins (mirroring `--runtime-bin`).
+fn parse_open_args(args: &[String]) -> Result<CliCommand, UsageError> {
+    let mut target: Option<PathBuf> = None;
+    let mut editor_bin: Option<PathBuf> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(CliCommand::Help),
+            "--editor-bin" => {
+                let value = iter
+                    .next()
+                    .ok_or(UsageError::MissingFlagValue("--editor-bin"))?;
+                editor_bin = Some(PathBuf::from(value));
+            }
+            _ if arg.starts_with("--editor-bin=") => {
+                editor_bin = Some(PathBuf::from(&arg["--editor-bin=".len()..]));
+            }
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                return Err(UsageError::UnknownFlag(arg.clone()));
+            }
+            _ if target.is_none() => target = Some(PathBuf::from(arg)),
+            _ => return Err(UsageError::UnexpectedArgument(arg.clone())),
+        }
+    }
+    let target = target.ok_or(UsageError::MissingArgument("<project>"))?;
+    Ok(CliCommand::Open { target, editor_bin })
 }
 
 /// Collects `std::env::args_os()` (skipping the program name) as
@@ -5529,5 +6513,626 @@ mod tests {
             parsed["checks"].as_array().expect("checks array").len(),
             report.checks.len()
         );
+    }
+
+    // -- Validate / formats / open parsing --
+
+    #[test]
+    fn parse_validate_formats_open_variants() {
+        assert_eq!(
+            parse_args(&strings(&["validate", "scenes/main.dabiscene"])),
+            Ok(CliCommand::Validate {
+                path: PathBuf::from("scenes/main.dabiscene"),
+                json: false
+            })
+        );
+        assert_eq!(
+            parse_args(&strings(&["validate", "--json", "game"])),
+            Ok(CliCommand::Validate {
+                path: PathBuf::from("game"),
+                json: true
+            })
+        );
+        assert_eq!(
+            parse_args(&strings(&["validate", "game", "--json"])),
+            Ok(CliCommand::Validate {
+                path: PathBuf::from("game"),
+                json: true
+            })
+        );
+        assert_eq!(
+            parse_args(&strings(&["validate", "--help"])),
+            Ok(CliCommand::Help)
+        );
+        assert_eq!(
+            parse_args(&strings(&["formats"])),
+            Ok(CliCommand::Formats { json: false })
+        );
+        assert_eq!(
+            parse_args(&strings(&["formats", "--json"])),
+            Ok(CliCommand::Formats { json: true })
+        );
+        assert_eq!(
+            parse_args(&strings(&["open", "my-game"])),
+            Ok(CliCommand::Open {
+                target: PathBuf::from("my-game"),
+                editor_bin: None
+            })
+        );
+        // Space and equals forms for --editor-bin, before/after
+        // the positional; duplicates: last wins (mirrors run).
+        assert_eq!(
+            parse_args(&strings(&[
+                "open",
+                "my-game",
+                "--editor-bin",
+                "target/debug/dabi_editor"
+            ])),
+            Ok(CliCommand::Open {
+                target: PathBuf::from("my-game"),
+                editor_bin: Some(PathBuf::from("target/debug/dabi_editor"))
+            })
+        );
+        assert_eq!(
+            parse_args(&strings(&[
+                "open",
+                "--editor-bin=/opt/dabi/dabi_editor",
+                "my-game"
+            ])),
+            Ok(CliCommand::Open {
+                target: PathBuf::from("my-game"),
+                editor_bin: Some(PathBuf::from("/opt/dabi/dabi_editor"))
+            })
+        );
+        assert_eq!(
+            parse_args(&strings(&[
+                "open",
+                "my-game",
+                "--editor-bin",
+                "/first/dabi_editor",
+                "--editor-bin=/second/dabi_editor"
+            ])),
+            Ok(CliCommand::Open {
+                target: PathBuf::from("my-game"),
+                editor_bin: Some(PathBuf::from("/second/dabi_editor"))
+            })
+        );
+        assert_eq!(
+            parse_args(&strings(&["open", "--help"])),
+            Ok(CliCommand::Help)
+        );
+        assert_eq!(
+            parse_args(&strings(&["formats", "-h"])),
+            Ok(CliCommand::Help)
+        );
+    }
+
+    #[test]
+    fn parse_validate_formats_open_usage_errors() {
+        let cases: Vec<(Vec<String>, UsageError)> = vec![
+            (
+                strings(&["validate"]),
+                UsageError::MissingArgument("<path>"),
+            ),
+            (
+                strings(&["validate", "--json"]),
+                UsageError::MissingArgument("<path>"),
+            ),
+            (
+                strings(&["validate", "a", "b"]),
+                UsageError::UnexpectedArgument("b".to_owned()),
+            ),
+            (
+                strings(&["validate", "a", "--bogus"]),
+                UsageError::UnknownFlag("--bogus".to_owned()),
+            ),
+            (
+                strings(&["formats", "extra"]),
+                UsageError::UnexpectedArgument("extra".to_owned()),
+            ),
+            (
+                strings(&["formats", "--bogus"]),
+                UsageError::UnknownFlag("--bogus".to_owned()),
+            ),
+            (strings(&["open"]), UsageError::MissingArgument("<project>")),
+            (
+                strings(&["open", "--editor-bin", "/opt/dabi_editor"]),
+                UsageError::MissingArgument("<project>"),
+            ),
+            (
+                strings(&["open", "game", "--editor-bin"]),
+                UsageError::MissingFlagValue("--editor-bin"),
+            ),
+            (
+                strings(&["open", "game", "--json"]),
+                UsageError::UnknownFlag("--json".to_owned()),
+            ),
+            (
+                strings(&["open", "a", "b"]),
+                UsageError::UnexpectedArgument("b".to_owned()),
+            ),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(parse_args(&args), Err(expected), "args: {args:?}");
+        }
+    }
+
+    // -- Validate command execution --
+
+    #[test]
+    fn validate_project_and_scene_ok() {
+        let base = temp_dir("validate_ok");
+        let dir = base.join("valproj");
+        run_new(&dir).expect("run_new scaffolds");
+
+        let report = run_validate(&dir);
+        assert!(report.valid, "{report:?}");
+        assert_eq!(report.exit_code(), 0);
+        assert_eq!(report.kind, "project");
+        assert_eq!(report.project.as_deref(), Some("valproj"));
+        assert_eq!(report.start_scene.as_deref(), Some("scenes/main.dabiscene"));
+        assert_eq!(report.meshes, 1);
+        assert_eq!(report.nodes, 1);
+        assert!(!report.terrain);
+        assert_eq!(report.errors, Vec::<String>::new(), "{report:?}");
+        let human = render_validate_human(&report);
+        assert!(human.contains("kind: project"), "{human}");
+        assert!(human.contains("valid: true"), "{human}");
+        assert!(human.contains("meshes: 1"), "{human}");
+        let back: ValidateReport =
+            serde_json::from_str(&report.to_json_pretty()).expect("validate JSON parses back");
+        assert_eq!(back, report);
+
+        // A lone .dabiproject file validates its project directory.
+        let manifest_file = dir.join("valproj.dabiproject");
+        let by_file = run_validate(&manifest_file);
+        assert!(by_file.valid, "{by_file:?}");
+        assert_eq!(by_file.kind, "project");
+
+        // The starter scene alone validates as kind `scene`.
+        let scene_report = run_validate(&dir.join("scenes/main.dabiscene"));
+        assert!(scene_report.valid, "{scene_report:?}");
+        assert_eq!(scene_report.kind, "scene");
+        assert_eq!(scene_report.meshes, 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_terrain_project_reports_terrain() {
+        let base = temp_dir("validate_terrain");
+        let dir = base.join("terraval");
+        run_new_opts(&dir, &NewOptions { terrain: true }).expect("terrain project scaffolds");
+        let report = run_validate(&dir.join("scenes/main.dabiscene"));
+        assert!(report.valid, "{report:?}");
+        assert!(report.terrain);
+        assert!(render_validate_human(&report).contains("terrain: true"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_project_missing_manifest_and_missing_start_scene() {
+        let base = temp_dir("validate_bad_proj");
+        let empty = base.join("emptydir");
+        std::fs::create_dir_all(&empty).expect("empty dir");
+        let report = run_validate(&empty);
+        assert!(!report.valid);
+        assert_eq!(report.exit_code(), 1);
+        assert_eq!(report.kind, "project");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("no .dabiproject manifest")),
+            "{report:?}"
+        );
+
+        let dir = base.join("brokenproj");
+        run_new(&dir).expect("run_new scaffolds");
+        std::fs::remove_file(dir.join("scenes/main.dabiscene")).expect("remove start scene");
+        let report = run_validate(&dir);
+        assert!(!report.valid, "{report:?}");
+        assert_eq!(report.project.as_deref(), Some("brokenproj"));
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("load start scene")),
+            "{report:?}"
+        );
+        let human = render_validate_human(&report);
+        assert!(human.contains("valid: false"), "{human}");
+        assert!(human.contains("error: load start scene"), "{human}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_corrupt_scene_missing_and_unsupported() {
+        let dir = temp_dir("validate_scene_errs");
+        let junk = dir.join("junk.dabiscene");
+        std::fs::write(&junk, b"this is not a scene").expect("junk scene writes");
+        let report = run_validate(&junk);
+        assert!(!report.valid);
+        assert_eq!(report.kind, "scene");
+        assert!(
+            report.errors.iter().any(|error| error.contains("load ")),
+            "{report:?}"
+        );
+
+        let missing = dir.join("no-such.dabiscene");
+        let report = run_validate(&missing);
+        assert!(!report.valid);
+        assert_eq!(report.kind, "unknown");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("validate target not found")),
+            "{report:?}"
+        );
+
+        let glb = dir.join("model.glb");
+        std::fs::write(&glb, b"glTF").expect("glb writes");
+        let report = run_validate(&glb);
+        assert!(!report.valid);
+        assert_eq!(report.kind, "unknown");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("unsupported validate target")),
+            "{report:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_exported_pak_ok_and_manifestless_pak_invalid() {
+        let base = temp_dir("validate_pak");
+        let project = base.join("pakproj");
+        run_new(&project).expect("run_new scaffolds");
+        run_export(&project, ExportTarget::Desktop, None, false, None).expect("desktop export");
+        let pak = project.join("dist/assets.dabipak");
+        let report = run_validate(&pak);
+        assert!(report.valid, "{report:?}");
+        assert_eq!(report.kind, "pak");
+        assert_eq!(report.project.as_deref(), Some("pakproj"));
+        assert_eq!(report.pack_target.as_deref(), Some("desktop"));
+        assert_eq!(report.pack_entries, 2);
+        assert_eq!(report.meshes, 1);
+        let human = render_validate_human(&report);
+        assert!(human.contains("pack_entries: 2"), "{human}");
+        assert!(human.contains("pack_target: desktop"), "{human}");
+
+        // A pack with no export manifest cannot resolve its scene:
+        // validate (unlike inspect's listing) must say so.
+        let key = dabi_assets::CookKey::compute(b"opaque", "test", "1", "", 1, "test");
+        let opaque_bytes =
+            dabi_assets::build_pack(&[(key, b"opaque payload".to_vec())]).expect("pack");
+        let bare_path = base.join("bare.dabipak");
+        std::fs::write(&bare_path, &opaque_bytes).expect("bare pack writes");
+        let report = run_validate(&bare_path);
+        assert!(!report.valid, "{report:?}");
+        assert_eq!(report.pack_entries, 1);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("no export manifest entry")),
+            "{report:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_pak_dangling_manifest_refs_and_garbage() {
+        let dir = temp_dir("validate_pak_dangling");
+        // Synthetic manifest naming scene/texture/audio keys that
+        // are not in the pack: every dangling reference is an error.
+        let manifest_key =
+            dabi_assets::CookKey::compute(b"manifest-entry", "test", "1", "", 1, "test");
+        let bytes = dabi_assets::build_pack(&[(manifest_key, synthetic_manifest_payload())])
+            .expect("pack builds");
+        let path = dir.join("dangling.dabipak");
+        std::fs::write(&path, &bytes).expect("pack writes");
+        let report = run_validate(&path);
+        assert!(!report.valid, "{report:?}");
+        assert_eq!(report.project.as_deref(), Some("synth"));
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("not found in pack")),
+            "{report:?}"
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("scene_key")),
+            "{report:?}"
+        );
+
+        let junk = dir.join("junk.dabipak");
+        std::fs::write(&junk, b"not a pack").expect("junk writes");
+        let report = run_validate(&junk);
+        assert!(!report.valid);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("failed to open pack")),
+            "{report:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- Formats command --
+
+    #[test]
+    fn formats_list_matches_dispatch_and_derived_cook_targets() {
+        let report = run_formats();
+        let formats: Vec<&str> = report
+            .formats
+            .iter()
+            .map(|info| info.format.as_str())
+            .collect();
+        for expected in [
+            "glb",
+            "gltf",
+            "fbx",
+            "obj",
+            "usda",
+            "wav",
+            "dabipak",
+            "dabiproject",
+            "dabiscene",
+            "export.json",
+            "audio passthrough",
+        ] {
+            assert!(
+                formats.contains(&expected),
+                "missing {expected} in {formats:?}"
+            );
+        }
+        // Cook entries are derived from the ExportTarget dispatch:
+        // their format labels carry each target's compression.
+        for target in [ExportTarget::Desktop, ExportTarget::Mobile] {
+            let label = format!("ktx2/{}", target.compression().as_str());
+            let entry = report
+                .formats
+                .iter()
+                .find(|info| info.format == label)
+                .unwrap_or_else(|| panic!("missing cook entry {label}"));
+            assert_eq!(entry.category, "cook");
+            assert!(entry.backend.contains(target.as_str()), "{}", entry.backend);
+            assert!(
+                entry.notes.contains("external textures are rejected"),
+                "{}",
+                entry.notes
+            );
+        }
+        // Honest limit notes are part of the contract.
+        let usda = report
+            .formats
+            .iter()
+            .find(|info| info.format == "usda")
+            .expect("usda entry");
+        assert!(usda.notes.contains("binary USD"), "{}", usda.notes);
+        assert!(usda.notes.contains("rejected"), "{}", usda.notes);
+
+        let human = render_formats_human(&report);
+        assert!(human.contains("format: glb (import;"), "{human}");
+        assert!(human.contains("format: ktx2/bc7 (cook;"), "{human}");
+        assert!(human.contains("format: ktx2/astc4x4 (cook;"), "{human}");
+        let back: FormatsReport =
+            serde_json::from_str(&report.to_json_pretty()).expect("formats JSON parses back");
+        assert_eq!(back, report);
+    }
+
+    #[test]
+    fn formats_import_entries_match_inspect_dispatch() {
+        // Drift guard: every import-category extension in the
+        // formats list must be accepted by run_inspect's dispatch
+        // (a missing file yields a read/import error, never the
+        // unsupported-format error).
+        let dir = temp_dir("formats_drift");
+        for info in supported_formats() {
+            if info.category != "import" {
+                continue;
+            }
+            let path = dir.join(format!("missing.{}", info.format));
+            let error = run_inspect(&path).expect_err("missing import path must err");
+            assert!(
+                !error.contains("unsupported inspect format"),
+                "{} via {}: {error}",
+                info.format,
+                info.backend
+            );
+        }
+        // Binary USD is deliberately not an inspect format.
+        let usd = dir.join("model.usd");
+        let error = run_inspect(&usd).expect_err("usd must err");
+        assert!(error.contains("unsupported inspect format"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- Open command: locate precedence (injected exists checker) --
+
+    #[test]
+    fn locate_editor_precedence_explicit_then_env_then_candidates() {
+        let explicit = Path::new("/explicit/dabi_editor");
+        let env_bin = Path::new("/env/dabi_editor");
+        let release = PathBuf::from("/ws/target/release/dabi_editor");
+        let debug = PathBuf::from("/ws/target/debug/dabi_editor");
+        let candidates = vec![release.clone(), debug.clone(), PathBuf::from("dabi_editor")];
+        assert_eq!(
+            locate_editor_binary_with(Some(explicit), Some(env_bin), &candidates, |_| true),
+            Ok(explicit.to_path_buf())
+        );
+        assert_eq!(
+            locate_editor_binary_with(None, Some(env_bin), &candidates, |_| true),
+            Ok(env_bin.to_path_buf())
+        );
+        assert_eq!(
+            locate_editor_binary_with(None, None, &candidates, |_| true),
+            Ok(release.clone())
+        );
+        assert_eq!(
+            locate_editor_binary_with(None, None, &candidates, |path| path == debug),
+            Ok(debug.clone())
+        );
+    }
+
+    #[test]
+    fn locate_editor_explicit_and_env_missing_err_naming_source() {
+        let explicit = Path::new("/explicit/missing_editor");
+        let env_bin = Path::new("/env/missing_editor");
+        let candidates = vec![PathBuf::from("/ws/target/release/dabi_editor")];
+        let error = locate_editor_binary_with(Some(explicit), Some(env_bin), &candidates, |path| {
+            path != explicit
+        })
+        .expect_err("missing explicit must err before env fallback");
+        assert!(error.contains("/explicit/missing_editor"), "{error}");
+        assert!(error.contains("--editor-bin"), "{error}");
+
+        let error =
+            locate_editor_binary_with(None, Some(env_bin), &candidates, |path| path != env_bin)
+                .expect_err("missing env binary must err before candidates");
+        assert!(error.contains("DABI_EDITOR_BIN"), "{error}");
+        assert!(error.contains("/env/missing_editor"), "{error}");
+
+        let error = locate_editor_binary_with(None, None, &candidates, |_| false)
+            .expect_err("no existing candidate must err (no fake success)");
+        assert!(error.contains("cargo build -p dabi_editor"), "{error}");
+        assert!(error.contains("--editor-bin"), "{error}");
+        assert_eq!(
+            error,
+            "editor binary not found: build it first with `cargo build -p dabi_editor --release`, or pass --editor-bin <path>"
+        );
+    }
+
+    #[test]
+    fn editor_binary_candidates_order_release_debug_bare() {
+        let hint = Path::new("/ws");
+        let candidates = editor_binary_candidates(Some(hint));
+        let release = hint.join("target/release/dabi_editor");
+        let debug = hint.join("target/debug/dabi_editor");
+        let pos = |needle: &Path| {
+            candidates
+                .iter()
+                .position(|candidate| candidate == needle)
+                .expect("candidate present")
+        };
+        assert!(pos(&release) < pos(&debug), "{candidates:?}");
+        assert!(
+            pos(&debug) < pos(Path::new("dabi_editor")),
+            "{candidates:?}"
+        );
+        let bare_only = editor_binary_candidates(None);
+        assert!(
+            bare_only.contains(&PathBuf::from(EDITOR_BINARY_NAME)),
+            "{bare_only:?}"
+        );
+        assert!(
+            !bare_only.iter().any(|candidate| candidate.is_absolute()),
+            "{bare_only:?}"
+        );
+    }
+
+    #[test]
+    fn find_named_on_path_scans_dirs_in_order() {
+        use std::ffi::OsStr;
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let joined = format!("/a{sep}/b{sep}/c");
+        let found = find_named_on_path(Some(OsStr::new(&joined)), "dabi_editor", |candidate| {
+            candidate == Path::new("/c/dabi_editor")
+        });
+        assert_eq!(found, Some(PathBuf::from("/c/dabi_editor")));
+        assert_eq!(find_named_on_path(None, "dabi_editor", |_| true), None);
+        // The blender helper keeps its exact legacy behavior.
+        assert_eq!(
+            find_on_path(Some(OsStr::new(&joined)), |candidate| {
+                candidate == Path::new("/a/blender")
+            }),
+            Some(PathBuf::from("/a/blender"))
+        );
+    }
+
+    // -- Open command execution (fake editor scripts, cfg(unix)) --
+
+    #[cfg(unix)]
+    #[test]
+    fn run_open_fake_editor_project_and_model_argv() {
+        let dir = temp_dir("open_fake_argv");
+        let project = dir.join("gameproj");
+        std::fs::create_dir_all(&project).expect("project dir");
+        let model = dir.join("scene.glb");
+        std::fs::write(&model, b"fake model").expect("model file");
+        let argv_file = dir.join("argv.txt");
+        let script = write_unix_script(
+            &dir,
+            "fake_editor",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nexit 7\n",
+                argv_file.display()
+            ),
+        );
+
+        // Directory target: --project <dir>, exit code propagated.
+        let summary = run_open(&project, Some(&script)).expect("open project with fake editor");
+        assert_eq!(summary.mode, OpenMode::Project);
+        assert_eq!(summary.exit_code, 7);
+        assert_eq!(summary.editor_bin, script);
+        let recorded = std::fs::read_to_string(&argv_file).expect("argv file written");
+        let argv: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            argv,
+            vec!["--project", project.display().to_string().as_str()]
+        );
+        let human = render_open_human(&summary);
+        assert!(human.contains("mode: project"), "{human}");
+        assert!(human.contains("exit_code: 7"), "{human}");
+
+        // File target: --model <file>.
+        let summary = run_open(&model, Some(&script)).expect("open model with fake editor");
+        assert_eq!(summary.mode, OpenMode::Model);
+        let recorded = std::fs::read_to_string(&argv_file).expect("argv file rewritten");
+        let argv: Vec<&str> = recorded.lines().collect();
+        assert_eq!(argv, vec!["--model", model.display().to_string().as_str()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_open_missing_target_errs_before_spawn() {
+        let dir = temp_dir("open_missing_target");
+        let marker = dir.join("spawned.marker");
+        let script = write_unix_script(
+            &dir,
+            "marker_editor",
+            &format!("touch '{}'\nexit 0\n", marker.display()),
+        );
+        let missing = dir.join("no-such-project");
+        let error = run_open(&missing, Some(&script))
+            .expect_err("missing target must err before locating/spawning");
+        assert_eq!(error, format!("target not found: {}", missing.display()));
+        assert!(!marker.exists(), "editor script must not have executed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_open_explicit_missing_editor_bin_errs_naming_it() {
+        let dir = temp_dir("open_missing_bin");
+        let project = dir.join("gameproj");
+        std::fs::create_dir_all(&project).expect("project dir");
+        let missing_bin = dir.join("no-such-editor");
+        let error = run_open(&project, Some(&missing_bin))
+            .expect_err("explicit missing editor binary must err");
+        assert!(
+            error.contains(&missing_bin.display().to_string()),
+            "{error}"
+        );
+        assert!(error.contains("--editor-bin"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
