@@ -821,3 +821,34 @@ still needs user-desktop confirmation.
   matrix refresh; user-blocked items unchanged (desktop windowed
   sign-off, physical ARM, macOS host, ADR-0016/0017 decisions,
   Chromium WebGPU swapchain fix, nightly fuzz adoption).
+
+## 2026-08 (joint gate) — editor autosave/recovery + coverage matrix refresh
+- Status: VERIFIED (headless logic + file roundtrips; windowed
+  banner IMPLEMENTED-UNVERIFIED pending user desktop check C9).
+- VERIFIED FULL GATE (lead-run via tools/gate.sh): exit 0 — fmt,
+  clippy, test, check, wasm-check, doc PASS; audit/sbom SKIP by
+  design (default OFF); 1675 tests passed.
+- Editor autosave: envelope autosave to settings-adjacent
+  `autosave.dabiscene` (atomic via dabi_scene save), 120s interval
+  on the existing predicted_dt clock, skipped entirely while PIE
+  runs. Dirty = journal WorldRevision + clamped terrain + script
+  refs vs last-save baseline (documented limits: undo-to-saved
+  still counts dirty, harmless extra write). Explicit recovery
+  only (banner Restore/Discard above the hub; corrupt file shows
+  unreadable state, never auto-applied, never panics). Manual
+  Inspector save clears autosave. 12 new tests incl. bit-exact
+  TRS roundtrip with terrain + script refs.
+- Coverage matrix refreshed post-slices: autosave row -> VERIFIED
+  (headless), fuzz -> PARTIAL (harness landed, continuous blocked
+  on nightly), audit/SBOM -> PARTIAL (opt-in stages landed, tools
+  absent), CLI -> 8/17 implemented. Tallies: 60 VERIFIED / 2
+  IMPLEMENTED-UNVERIFIED / 16 PARTIAL / 2 BLOCKED / 13 MISSING
+  (93 items). ARCHITECTURE.md Tier-6 worker-consumption cell
+  corrected to landed reality.
+- Engineering backlog from the coverage matrix is now exhausted
+  except items blocked on user/hardware/upstream/toolchain:
+  windowed sign-off checklist C1-C9 (docs/research/
+  coverage-matrix.md), physical ARM64 run, macOS host (ADR-0015),
+  ADR-0016/0017 acceptance, Chromium swapchain fix, nightly +
+  cargo-fuzz adoption, cargo-audit/cargo-sbom installation for
+  live gate stages. Everything else is implemented and gated.

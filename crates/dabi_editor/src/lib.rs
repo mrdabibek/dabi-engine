@@ -234,6 +234,31 @@
 //!   `dabi_commands` is not used by the editor yet (commands are
 //!   constructed directly and executed with
 //!   [`dabi_commands::Permission::Write`]).
+//! - **Autosave/recovery (v1, explicit restore)**: every
+//!   [`AUTOSAVE_INTERVAL`] of accumulated editor frame time
+//!   ([`advance_autosave`], fed the same egui `predicted_dt` as
+//!   animation playback from [`draw_editor_ui`]) a dirty document
+//!   is written as a `.dabiscene` envelope (canonical scene +
+//!   terrain spec + script refs, through the same
+//!   [`save_loaded_scene_with_terrain`] conversion as the Inspector
+//!   save, atomically via `dabi_scene`) to
+//!   [`autosave_path_from`] (the settings file's sibling
+//!   `autosave.dabiscene`). Dirty is the coarse documented proxy in
+//!   [`autosave_is_dirty`] (journal revision plus terrain/script
+//!   fingerprints vs. the last autosave/manual save — undoing back
+//!   to the saved content still counts dirty and autosaves
+//!   harmlessly). Autosave never runs while PIE is active (the
+//!   document, not the PIE world, is what it would serialize).
+//!   At construction an existing parseable autosave sets
+//!   [`EditorState::pending_recovery`] and is **not** auto-applied:
+//!   the Viewport tab (hub included) shows a recovery banner with
+//!   Restore/Discard buttons ([`restore_pending_recovery`] /
+//!   [`discard_pending_recovery`]); a successful manual
+//!   [`apply_save_action`] deletes the autosave (the document it
+//!   described is saved now). A corrupt autosave is left on disk
+//!   and surfaced via [`EditorState::autosave_load_error`] with a
+//!   Discard button. There is still **no unsaved-changes prompt**
+//!   on close (see the Save-scene limits below).
 //! - [`run_headless_smoke`]: one real egui frame on a real headless GPU
 //!   device (`Renderer::new` → `run_pass` → tessellate → texture upload →
 //!   render into an offscreen texture → submitted-work completion).
@@ -330,8 +355,10 @@
 //!   derivation yields the same path, so the save overwrites the
 //!   scene's own file in place; a GLB-loaded scene saves to its new
 //!   sibling `.dabiscene` as before. Saved scenes load back through
-//!   [`load_scene_file`] (Assets tab / `--model`). There is no
-//!   dirty-state tracking or unsaved-changes prompt.
+//!   [`load_scene_file`] (Assets tab / `--model`). There is still no
+//!   unsaved-changes prompt on close; the coarse autosave dirty
+//!   definition ([`autosave_is_dirty`]) backs only the timed
+//!   autosave, not any prompt (see the autosave bullet above).
 //! - **Hierarchy/Inspector editing limits (documented, wired data)**: the
 //!   Inspector edits the selected node's `translation` in the loaded
 //!   scene directly (real scene data, mutated in place), and the
@@ -408,9 +435,11 @@
 //!   journal revision still bumps (the old journal had no
 //!   revision; `model_generation` is untouched either way, and
 //!   [`EditorState::apply_undo`] reports `true` because a receipt
-//!   exists). There is no dirty-state tracking: undoing past a
-//!   save does not mark the scene modified, and saving does not
-//!   clear the journal. Journal revision and
+//!   exists). There is no unsaved-changes prompt tracking:
+//!   undoing past a save does not mark the scene modified for any
+//!   prompt (the autosave dirty check is a separate coarse
+//!   revision/fingerprint comparison — see [`autosave_is_dirty`]),
+//!   and saving does not clear the journal. Journal revision and
 //!   [`EditorState::model_generation`] are separate counters: the
 //!   revision bumps on every commit (execute/undo/redo), the
 //!   generation only on a whole-scene replacement/apply.
@@ -487,7 +516,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// AI protocol types the host (`main.rs`) drives the ASK panel with,
 /// re-exported so the binary needs no second direct naming path for
@@ -506,7 +535,7 @@ use dabi_asset_types::{
 };
 use dabi_commands::{
     CommandContext, CommandJournal, DynCommand, Permission, Transaction, TransactionReceipt,
-    doc_mut,
+    WorldRevision, doc_mut,
 };
 use dabi_input::{Control, InputMap, InputState};
 use dabi_math::{EulerRot, Mat4, Quat, Transform3, Vec3, Vec4};
@@ -1051,6 +1080,83 @@ pub struct EditorState {
     /// [`settings::default_settings_path`]; tests point it at a
     /// temp path via [`Self::new_with_settings_path`].
     pub settings_path: PathBuf,
+    /// Editor time accumulated toward the next autosave, fed by
+    /// [`advance_autosave`] from [`draw_editor_ui`]'s `predicted_dt`
+    /// (the same dt source as animation playback). Reset to zero by
+    /// a successful autosave write, a failed autosave attempt (so a
+    /// broken path retries at most once per [`AUTOSAVE_INTERVAL`],
+    /// never per frame), a successful manual save
+    /// ([`apply_save_action`]), and a successful recovery restore.
+    /// While the document stays clean the counter keeps growing
+    /// (saturating), so the first edit after a long clean session
+    /// autosaves on the next tick — see [`autosave_due`].
+    pub autosave_elapsed: Duration,
+    /// Journal revision captured at the last successful autosave,
+    /// manual save, or recovery restore: one half of the coarse
+    /// dirty definition in [`autosave_is_dirty`]. The revision
+    /// bumps on **every** journal commit (execute/undo/redo,
+    /// including a tolerant no-op entry), so undoing back to the
+    /// exact saved content still counts dirty and the next due
+    /// autosave rewrites the (identical) envelope harmlessly —
+    /// the documented v1 limit of the proxy.
+    pub autosave_baseline_revision: WorldRevision,
+    /// Terrain spec captured at the last successful autosave,
+    /// manual save, or recovery restore, in the clamped form the
+    /// envelope write uses ([`clamped_terrain_spec`]): the terrain
+    /// half of the [`autosave_is_dirty`] fingerprint. Inspector
+    /// terrain edits are not journaled, so without this half a
+    /// terrain-only change would never autosave.
+    pub autosave_baseline_terrain: Option<TerrainSpec>,
+    /// Script refs captured at the last successful autosave,
+    /// manual save, or recovery restore (converted by
+    /// `script_refs_from_attachments`): the script half of the
+    /// [`autosave_is_dirty`] fingerprint, for the same
+    /// not-journaled reason as [`Self::autosave_baseline_terrain`].
+    pub autosave_baseline_scripts: Vec<ScriptRef>,
+    /// Autosave file ([`autosave_path_from`] of
+    /// [`Self::settings_path`]) that existed **and parsed** as a
+    /// scene envelope at construction, awaiting an explicit user
+    /// decision: recovery is never auto-applied, so a host-seeded
+    /// document (direct `loaded` assignment in `main.rs`) wins
+    /// until the user clicks Restore in the recovery banner (see
+    /// [`restore_pending_recovery`]). `None` when no autosave file
+    /// was present (or it was unreadable — see
+    /// [`Self::autosave_load_error`]). Cleared by a successful
+    /// restore ([`restore_pending_recovery`] also deletes the
+    /// file), by [`discard_pending_recovery`], by a successful
+    /// manual save, by a successful autosave write (the new file
+    /// supersedes the offered one), and by any successful
+    /// [`try_replace_model`] load (Assets/hub/envelope opens go
+    /// through it; the file itself is left on disk in that case,
+    /// so a later restart re-offers it if it is still there).
+    pub pending_recovery: Option<PathBuf>,
+    /// Display summary captured alongside [`Self::pending_recovery`]
+    /// at construction (scene name, mesh/node counts, file mtime)
+    /// for the recovery banner: the autosave envelope carries no
+    /// source-project binding in v1 (scene names/counts/mtime are
+    /// the only provenance shown, so an autosave written under a
+    /// different project can mislead — documented v1 limit, see
+    /// the [`AUTOSAVE_INTERVAL`] docs). `Some` exactly when
+    /// [`Self::pending_recovery`] is `Some`.
+    pub pending_recovery_info: Option<AutosaveRecoveryInfo>,
+    /// Startup autosave failure text (`"autosave unreadable: …"`),
+    /// set at construction when an autosave file exists but does
+    /// not parse as a scene envelope (corrupt/truncated/directory).
+    /// [`Self::pending_recovery`] stays `None` in that case; the
+    /// file is left on disk untouched and the recovery banner shows
+    /// this text with a Discard button ([`discard_pending_recovery`]
+    /// deletes the file and clears this). `None` when no autosave
+    /// file was present or it parsed.
+    pub autosave_load_error: Option<String>,
+    /// Last autosave **write** failure text, shown in the recovery
+    /// banner area. Set **once** (the first failure wins until a
+    /// success clears it): [`advance_autosave`] resets the elapsed
+    /// counter on failure and retries at most once per interval, so
+    /// a broken autosave path never spams the disk or the UI, and
+    /// editing continues unaffected (autosave is best-effort by
+    /// design). Cleared by the next successful autosave write, by
+    /// a successful manual save, and by a successful restore.
+    pub autosave_error: Option<String>,
 }
 
 /// Animation playback transport state. Pure data (seconds + indices);
@@ -1331,9 +1437,19 @@ impl EditorState {
     /// never fails) and later [`record_recent`] calls persist
     /// back to the same path. Tests pass an explicit temp path
     /// here so they never touch the developer's real config.
+    ///
+    /// The sibling autosave file ([`autosave_path_from`]) is also
+    /// checked here: a present, parseable envelope sets
+    /// [`Self::pending_recovery`] (plus its banner summary) and a
+    /// present-but-corrupt file sets [`Self::autosave_load_error`];
+    /// a missing file sets neither. Construction never applies the
+    /// autosave and never fails — recovery is the user's explicit
+    /// Restore click (see [`restore_pending_recovery`]).
     #[must_use]
     pub fn new_with_settings_path(settings_path: PathBuf) -> Self {
         let loaded_settings = EditorSettings::load(&settings_path);
+        let (pending_recovery, pending_recovery_info, autosave_load_error) =
+            check_startup_autosave(&autosave_path_from(&settings_path));
         Self {
             clear_color: DEFAULT_CLEAR_COLOR,
             frame_count: 0,
@@ -1387,6 +1503,14 @@ impl EditorState {
             current_project_dir: None,
             hub_project_dir_text: String::new(),
             settings_path,
+            autosave_elapsed: Duration::ZERO,
+            autosave_baseline_revision: WorldRevision::default(),
+            autosave_baseline_terrain: None,
+            autosave_baseline_scripts: Vec::new(),
+            pending_recovery,
+            pending_recovery_info,
+            autosave_load_error,
+            autosave_error: None,
         }
     }
 
@@ -8416,17 +8540,23 @@ fn script_refs_from_attachments(
 /// `.dabiscene` (unchanged behavior).
 ///
 /// - On `Ok`: `state.last_saved_path` becomes the target,
-///   `state.save_error` is cleared, and `Ok(target)` is returned.
+///   `state.save_error` is cleared, the autosave is cleared (file
+///   deleted best-effort, any pending-recovery offer dropped, the
+///   autosave baseline re-captured — the saved document makes the
+///   autosave obsolete), and `Ok(target)` is returned.
 /// - On `Err`: `state.save_error` is set to the error text,
-///   `state.last_saved_path` is left unchanged, and the error text is
-///   returned.
+///   `state.last_saved_path` is left unchanged, the autosave is
+///   left untouched (the document is still unsaved), and the error
+///   text is returned.
 ///
 /// Saving does not change the scene, so `model_generation` is
 /// deliberately **not** bumped: the windowed host re-renders the
 /// viewport keyed on that counter, and a save must not churn the
 /// viewport texture. Saving also does **not** clear
-/// `state.journal` (documented v1 behavior: there is no dirty-state
-/// tracking, so undo history survives a save). This is the exact logic the Inspector button
+/// `state.journal` (documented v1 behavior: there is no
+/// unsaved-changes-prompt tracking, so undo history survives a
+/// save; the journal revision only feeds the coarse autosave
+/// dirty check). This is the exact logic the Inspector button
 /// runs, factored out for headless unit tests (the button click
 /// itself is egui behavior).
 pub fn apply_save_action(state: &mut EditorState, loaded: &LoadedScene) -> Result<PathBuf, String> {
@@ -8436,12 +8566,399 @@ pub fn apply_save_action(state: &mut EditorState, loaded: &LoadedScene) -> Resul
         Ok(()) => {
             state.last_saved_path = Some(target.clone());
             state.save_error = None;
+            // The document is saved now, so any autosave of it is
+            // obsolete: delete the file (best-effort), drop any
+            // pending-recovery offer, and re-capture the baseline
+            // so the document counts clean until the next edit.
+            clear_autosave_after_manual_save(state, loaded);
             Ok(target)
         }
         Err(error) => {
             state.save_error = Some(error.clone());
             Err(error)
         }
+    }
+}
+
+/// Interval between timed autosaves ([`advance_autosave`]): 120 s
+/// of accumulated editor frame time. Two minutes balances crash
+/// loss (at most ~2 min of edits, plus the in-flight drag) against
+/// cost: a write clones + serializes + atomically rewrites the
+/// whole scene envelope on the UI thread, so a shorter cadence
+/// would tax every large scene for little gain during normal
+/// editing (manual saves remain the precise path). The counter
+/// only advances in [`draw_editor_ui`] via egui's `predicted_dt`
+/// (the same dt the animation transport consumes), and only
+/// redirects into a write when [`autosave_is_dirty`] says the
+/// document changed since the last autosave/manual save.
+///
+/// Provenance limit (v1): the autosave is a plain [`dabi_scene::SceneFile`]
+/// envelope with no source-project binding (the format has no
+/// such field, and this slice adds none), so the recovery banner
+/// can only show the autosaved scene's name, mesh/node counts and
+/// file mtime — an autosave left over from a *different* project
+/// is indistinguishable except by those hints. Recovery is
+/// therefore always an explicit user click, never silent.
+pub const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(120);
+
+/// Autosave file name inside the settings directory (see
+/// [`autosave_path_from`]): a sibling of `settings.json`, kept
+/// separate from every project file so an autosave can never
+/// overwrite a user's saved scene.
+pub const AUTOSAVE_FILE_NAME: &str = "autosave.dabiscene";
+
+/// Banner summary of a pending autosave recovery (see
+/// [`EditorState::pending_recovery_info`]), captured from the
+/// autosave envelope + file metadata at construction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutosaveRecoveryInfo {
+    /// Autosaved scene's `CanonicalScene::name` (may be empty).
+    pub scene_name: String,
+    /// Mesh count of the autosaved scene.
+    pub mesh_count: usize,
+    /// Node count of the autosaved scene.
+    pub node_count: usize,
+    /// Autosave file modification time, when the metadata read
+    /// succeeded (`None` on an unreadable-metadata file).
+    pub modified: Option<SystemTime>,
+}
+
+/// Autosave file path for a settings file path: the sibling
+/// [`AUTOSAVE_FILE_NAME`] in the same directory
+/// (`…/dabi-studio/settings.json` → `…/dabi-studio/autosave.dabiscene`,
+/// a custom settings path's directory is respected verbatim, a bare
+/// relative `settings.json` yields a bare `autosave.dabiscene`).
+/// Pure path computation (no filesystem access); mirrors
+/// [`scene_save_path_for`]'s style. Tests point the settings path
+/// at a temp dir so the autosave never touches real config.
+#[must_use]
+pub fn autosave_path_from(settings_path: &Path) -> PathBuf {
+    match settings_path.parent() {
+        Some(parent) => parent.join(AUTOSAVE_FILE_NAME),
+        None => PathBuf::from(AUTOSAVE_FILE_NAME),
+    }
+}
+
+/// Startup autosave check (see [`EditorState::pending_recovery`]):
+/// a missing file yields `(None, None, None)`; a file that parses
+/// as a [`dabi_scene::SceneFile`] envelope yields the path plus its
+/// [`AutosaveRecoveryInfo`] summary; a present-but-unparseable file
+/// (corrupt, truncated, a directory, …) yields the
+/// `"autosave unreadable: …"` error text and leaves the file on
+/// disk untouched. Never panics, never applies anything.
+fn check_startup_autosave(
+    path: &Path,
+) -> (
+    Option<PathBuf>,
+    Option<AutosaveRecoveryInfo>,
+    Option<String>,
+) {
+    if !path.exists() {
+        return (None, None, None);
+    }
+    match dabi_scene::load_scene_file_envelope(path) {
+        Ok(file) => {
+            let modified = std::fs::metadata(path)
+                .and_then(|meta| meta.modified())
+                .ok();
+            (
+                Some(path.to_path_buf()),
+                Some(AutosaveRecoveryInfo {
+                    scene_name: file.scene.name,
+                    mesh_count: file.scene.meshes.len(),
+                    node_count: file.scene.nodes.len(),
+                    modified,
+                }),
+                None,
+            )
+        }
+        Err(error) => (None, None, Some(format!("autosave unreadable: {error}"))),
+    }
+}
+
+/// The coarse v1 autosave dirty definition: the document counts
+/// dirty iff it differs from the last successful autosave, manual
+/// save, or recovery restore in any of three captured baselines:
+///
+/// - **journal revision** ([`EditorState::autosave_baseline_revision`]
+///   vs. [`CommandJournal::revision`]): every committed execute/
+///   undo/redo bumps the revision, so any journaled edit (and any
+///   scene replacement) counts. This is a *change counter*, not a
+///   content comparison — undoing back to the exact saved content
+///   still counts dirty (harmless: one redundant autosave write),
+///   and an edit made mid-drag only counts once its transaction
+///   commits at drag finish.
+/// - **terrain spec** (clamped comparison, so an unsanitized
+///   in-memory spec compares by what would be written): inspector
+///   terrain edits are state-only and not journaled, so this half
+///   catches them.
+/// - **script refs** (converted by `script_refs_from_attachments`
+///   against the current scene): attach/detach are likewise not
+///   journaled.
+///
+/// With no scene loaded the document is never dirty. Known limits
+/// (documented, no instrumentation beyond these proxies): a direct
+/// scene mutation that bypasses the journal *and* happens to leave
+/// revision/terrain/scripts untouched is missed until the next
+/// journaled commit; a freshly loaded scene counts dirty (its
+/// replace bumped the revision) until the first autosave/manual
+/// save re-captures the baseline — that first write stores the
+/// scene unmodified, which is harmless.
+#[must_use]
+pub fn autosave_is_dirty(state: &EditorState, document: &SceneDocument) -> bool {
+    let Some(loaded) = &document.loaded else {
+        return false;
+    };
+    state.journal.revision() != state.autosave_baseline_revision
+        || state.terrain_spec.map(clamped_terrain_spec) != state.autosave_baseline_terrain
+        || script_refs_from_attachments(&state.script_attachments, &loaded.scene)
+            != state.autosave_baseline_scripts
+}
+
+/// Whether a timed autosave should fire now (see
+/// [`advance_autosave`]): not while PIE runs (autosave serializes
+/// the canonical document; skipping while PIE is active is the
+/// documented v1 choice — PIE worlds are discarded on stop and
+/// must never reach the autosave file), the accumulated elapsed
+/// time ([`EditorState::autosave_elapsed`]) has reached
+/// [`AUTOSAVE_INTERVAL`], and [`autosave_is_dirty`] holds. Pure
+/// check over state + document; the write itself is
+/// [`advance_autosave`]'s.
+#[must_use]
+pub fn autosave_due(state: &EditorState, document: &SceneDocument) -> bool {
+    !state.pie_active
+        && state.autosave_elapsed >= AUTOSAVE_INTERVAL
+        && autosave_is_dirty(state, document)
+}
+
+/// Advance the autosave timer by one frame's `dt_secs` (the same
+/// egui `predicted_dt` [`draw_editor_ui`] feeds
+/// [`advance_playback`]) and write the autosave when due. Returns
+/// `true` iff an autosave file was written this call.
+///
+/// Rules (v1):
+/// - Non-finite or negative `dt_secs` is ignored (mirroring
+///   [`advance_playback`]), as is any tick while
+///   [`EditorState::pie_active`] (the elapsed counter does not
+///   advance during PIE — see [`autosave_due`]).
+/// - Otherwise the elapsed counter accumulates (saturating;
+///   absurdly large finite `dt` values are clamped to ~100 years
+///   before conversion so no `Duration` conversion can panic).
+///   While the document is clean the counter keeps growing, so
+///   the first edit after a long clean stretch autosaves on the
+///   next tick rather than waiting a fresh interval.
+/// - When [`autosave_due`] holds, the document envelope (scene +
+///   terrain + script refs, the exact [`apply_save_action`]
+///   conversion) is written atomically to
+///   [`autosave_path_from`] (parent directories are created, like
+///   the settings save), the baseline is re-captured, the counter
+///   resets, any write-failure status clears, and any
+///   pending-recovery offer is dropped (the fresh autosave
+///   supersedes the offered one). The write clones the scene —
+///   the documented per-autosave cost, at most once per interval.
+/// - On write failure nothing panics and editing continues: the
+///   counter resets (retry at most once per interval, never per
+///   frame), the baseline stays stale (still dirty), and
+///   [`EditorState::autosave_error`] is set **once** (the first
+///   failure text wins until a success clears it).
+pub fn advance_autosave(state: &mut EditorState, document: &SceneDocument, dt_secs: f32) -> bool {
+    if state.pie_active || !dt_secs.is_finite() || dt_secs < 0.0 {
+        return false;
+    }
+    let step = Duration::from_secs_f32(dt_secs.min(3_155_760_000.0));
+    state.autosave_elapsed = state.autosave_elapsed.saturating_add(step);
+    if !autosave_due(state, document) {
+        return false;
+    }
+    match try_write_autosave(state, document) {
+        Ok(_) => true,
+        Err(error) => {
+            state.autosave_elapsed = Duration::ZERO;
+            if state.autosave_error.is_none() {
+                state.autosave_error = Some(format!("autosave failed: {error}"));
+            }
+            false
+        }
+    }
+}
+
+/// Write the autosave envelope for the current document and
+/// re-capture the baseline on success (see [`advance_autosave`]
+/// for the caller-visible contract). Errors are display text:
+/// no scene loaded, autosave-directory creation failure, or the
+/// `dabi_scene` save error text.
+fn try_write_autosave(
+    state: &mut EditorState,
+    document: &SceneDocument,
+) -> Result<PathBuf, String> {
+    let Some(loaded) = &document.loaded else {
+        return Err("no scene loaded".to_owned());
+    };
+    let scripts = script_refs_from_attachments(&state.script_attachments, &loaded.scene);
+    let path = autosave_path_from(&state.settings_path);
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create autosave directory {}: {error}", parent.display()))?;
+    }
+    save_loaded_scene_with_terrain(loaded, &path, state.terrain_spec, scripts.clone())?;
+    update_autosave_baseline(state, scripts);
+    state.autosave_error = None;
+    // The fresh autosave supersedes any startup offer: the file
+    // now describes the current document, not the offered one.
+    state.pending_recovery = None;
+    state.pending_recovery_info = None;
+    state.autosave_load_error = None;
+    Ok(path)
+}
+
+/// Re-capture the autosave baseline from the state's current
+/// revision/terrain plus the caller-supplied converted `scripts`,
+/// and reset the elapsed counter (the interval now runs from this
+/// persistence point). Shared by the autosave write, the manual
+/// save clear, and the recovery restore.
+fn update_autosave_baseline(state: &mut EditorState, scripts: Vec<ScriptRef>) {
+    state.autosave_baseline_revision = state.journal.revision();
+    state.autosave_baseline_terrain = state.terrain_spec.map(clamped_terrain_spec);
+    state.autosave_baseline_scripts = scripts;
+    state.autosave_elapsed = Duration::ZERO;
+}
+
+/// Autosave bookkeeping for a successful manual
+/// [`apply_save_action`] (see its docs): delete the autosave file
+/// best-effort (a missing file is the normal case; any other
+/// removal failure is ignored — the next startup simply re-offers
+/// the stale file, and the next due autosave overwrites it),
+/// drop any pending-recovery offer/write-failure status, and
+/// re-capture the baseline against the just-saved scene.
+fn clear_autosave_after_manual_save(state: &mut EditorState, loaded: &LoadedScene) {
+    let _removed = std::fs::remove_file(autosave_path_from(&state.settings_path));
+    state.pending_recovery = None;
+    state.pending_recovery_info = None;
+    state.autosave_load_error = None;
+    state.autosave_error = None;
+    let scripts = script_refs_from_attachments(&state.script_attachments, &loaded.scene);
+    update_autosave_baseline(state, scripts);
+}
+
+/// Restore the pending autosave ([`EditorState::pending_recovery`])
+/// into the document through the existing envelope open pair
+/// ([`open_scene_envelope`] + [`apply_open_scene_envelope`], so
+/// terrain spec and script attachments restore exactly like a
+/// manual envelope open). Returns `true` iff the document was
+/// actually replaced.
+///
+/// On success the autosave is **consumed**: the file is deleted
+/// (best-effort), the offer clears, and the baseline re-captures
+/// against the restored document (it counts clean until the next
+/// edit) — a later crash recovers only edits made after the
+/// restore, through fresh autosaves. On failure (no pending
+/// recovery, the file vanished/went corrupt since construction,
+/// or the scene failed to replace) the previous document and the
+/// pending offer stay untouched (`load_error` carries the failure
+/// via [`try_replace_model`], and the banner keeps its Discard
+/// button for the now-stale file).
+pub fn restore_pending_recovery(state: &mut EditorState, document: &mut SceneDocument) -> bool {
+    let Some(path) = state.pending_recovery.clone() else {
+        return false;
+    };
+    let generation_before = state.model_generation;
+    apply_open_scene_envelope(state, document, open_scene_envelope(&path));
+    if state.model_generation == generation_before {
+        return false;
+    }
+    let _removed = std::fs::remove_file(&path);
+    state.pending_recovery = None;
+    state.pending_recovery_info = None;
+    state.autosave_load_error = None;
+    state.autosave_error = None;
+    // `apply_open_scene_envelope` only installs terrain/scripts on
+    // a successful replace, so the document here carries the
+    // restored envelope state; capture it as the clean baseline.
+    let scripts = document.loaded.as_ref().map_or_else(Vec::new, |loaded| {
+        script_refs_from_attachments(&state.script_attachments, &loaded.scene)
+    });
+    update_autosave_baseline(state, scripts);
+    true
+}
+
+/// Discard the pending autosave offer and delete its file: the
+/// explicit "no" to a recovery banner (valid autosave) and the
+/// cleanup for an unreadable one ([`EditorState::autosave_load_error`]).
+/// Returns `true` iff there was something to discard (a pending
+/// offer, an unreadable-autosave error, or a file actually
+/// removed). The current document is never touched. Deletion
+/// failures other than a missing file are swallowed into the
+/// return value only — the in-memory offer still clears, so the
+/// banner cannot get stuck.
+pub fn discard_pending_recovery(state: &mut EditorState) -> bool {
+    let removed = std::fs::remove_file(autosave_path_from(&state.settings_path)).is_ok();
+    let had_pending = state.pending_recovery.take().is_some();
+    state.pending_recovery_info = None;
+    let had_error = state.autosave_load_error.take().is_some();
+    removed || had_pending || had_error
+}
+
+/// Display form for an autosave mtime in the recovery banner: a
+/// unix-seconds timestamp (the editor has no date-formatting
+/// dependency in v1; the raw value is unambiguous and honest).
+fn format_autosave_mtime(mtime: SystemTime) -> String {
+    match mtime.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(age) => format!("unix time {}.{:03}s", age.as_secs(), age.subsec_millis()),
+        Err(error) => format!("{}s before the unix epoch", error.duration().as_secs()),
+    }
+}
+
+/// Draw the autosave recovery banner at the top of the Viewport
+/// tab (before the project-hub branch, so it shows with no scene
+/// loaded too — the crash-recovery case): an unreadable-autosave
+/// notice with its Discard button, or the pending-recovery offer
+/// (scene name / mesh + node counts / mtime from
+/// [`EditorState::pending_recovery_info`]) with Restore/Discard
+/// buttons, plus the last autosave write-failure status
+/// ([`EditorState::autosave_error`]) when set. Nothing draws when
+/// no autosave state is pending.
+fn draw_autosave_recovery_banner(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    document: &mut SceneDocument,
+) {
+    if let Some(error) = state.autosave_load_error.clone() {
+        ui.horizontal(|ui| {
+            // `error` already reads "autosave unreadable: …".
+            ui.label(egui::RichText::new(error).color(egui::Color32::RED));
+            if ui.button("Discard autosave").clicked() {
+                let _discarded = discard_pending_recovery(state);
+            }
+        });
+    } else if state.pending_recovery.is_some() {
+        let text = match &state.pending_recovery_info {
+            Some(info) => {
+                let modified = info.modified.map_or_else(
+                    || "modified unknown".to_owned(),
+                    |mtime| format!("modified {}", format_autosave_mtime(mtime)),
+                );
+                format!(
+                    "Recovered autosave available: scene \"{}\" ({} meshes, {} nodes, {})",
+                    info.scene_name, info.mesh_count, info.node_count, modified
+                )
+            }
+            None => "Recovered autosave available".to_owned(),
+        };
+        ui.horizontal(|ui| {
+            ui.label(text);
+            if ui.button("Restore autosave").clicked() {
+                let _restored = restore_pending_recovery(state, document);
+            }
+            if ui.button("Discard autosave").clicked() {
+                let _discarded = discard_pending_recovery(state);
+            }
+        });
+    }
+    if let Some(error) = &state.autosave_error {
+        ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
     }
 }
 
@@ -11156,7 +11673,12 @@ pub fn note_ai_apply_applied(state: &mut EditorState, call_id: &str, ok: bool, m
 /// described the old scene), and the frozen fit centre clears
 /// ([`EditorState::camera_target`] → `None`, so the new scene
 /// auto-fits) — the windowed host's viewport-texture refresh
-/// keys off that generation bump. A running PIE session was
+/// keys off that generation bump. Any startup autosave offer
+/// ([`EditorState::pending_recovery`] /
+/// [`EditorState::autosave_load_error`]) also clears: the offer
+/// described the replaced document (the autosave file itself is
+/// left on disk; see [`restore_pending_recovery`] for the one
+/// path that deletes it). A running PIE session was
 /// built from the *old* scene, so success also requests its
 /// stop (`pie_wants_stop` set when `pie_active`, both request
 /// flags otherwise cleared, `pie_active`/`pie_error` cleared):
@@ -11222,6 +11744,19 @@ pub fn try_replace_model(
                     // The frozen fit centre described the old scene:
                     // clear it so the new scene auto-fits.
                     state.camera_target = None;
+                    // A load through this funnel (Assets click, hub
+                    // open, envelope open pair, recovery restore)
+                    // supersedes any startup autosave offer: the
+                    // document it described is being replaced. The
+                    // autosave file itself is left on disk here (a
+                    // later restart re-offers it if still present);
+                    // `restore_pending_recovery` deletes it because
+                    // the restore consumed it. Host seeds assigned
+                    // directly to `document.loaded` bypass this fn
+                    // and keep the offer until an explicit decision.
+                    state.pending_recovery = None;
+                    state.pending_recovery_info = None;
+                    state.autosave_load_error = None;
                 }
                 Err(error) => {
                     state.load_error = Some(format!("replace scene failed: {error}"));
@@ -13125,6 +13660,9 @@ impl EditorViewer<'_> {
     /// Alt+drag camera-plane translation of the mesh node feeding
     /// the undo journal (see [`apply_viewport_drag`] /
     /// [`finish_viewport_drag`]) — or the unavailable label.
+    // At the clippy line cap before the autosave banner call; the
+    // tab body stays one sequential draw pipeline by design.
+    #[allow(clippy::too_many_lines)]
     fn draw_viewport_tab(&mut self, ui: &mut egui::Ui) {
         // Disjoint field split: transport reads the loaded scene's
         // clips while writing `state.playback`.
@@ -13194,6 +13732,9 @@ impl EditorViewer<'_> {
         } else {
             state.pie_vehicle_controls = dabi_physics::VehicleControls::default();
         }
+        // Autosave recovery banner (explicit only; above the hub
+        // branch so it shows with nothing loaded too).
+        draw_autosave_recovery_banner(ui, state, document);
         // Project hub: with no project/scene loaded the main
         // area is the start screen (recents + open-by-path +
         // disabled create) instead of the empty viewport. Any
@@ -13733,6 +14274,15 @@ pub fn draw_editor_ui(
     if let Some(loaded) = document.loaded.as_ref() {
         advance_playback(state, &loaded.scene, dt);
     }
+    // Timed autosave on the same `predicted_dt` source as playback
+    // (see `advance_autosave`): at most one envelope write per
+    // `AUTOSAVE_INTERVAL` of accumulated frame time, only when the
+    // document changed since the last persistence point, never
+    // during PIE. Runs before the dock renders so a due write
+    // carries this frame's pre-UI document (the same 1-frame lag
+    // playback already documents); a failure only sets the
+    // banner status field once and never breaks the frame.
+    let _autosaved = advance_autosave(state, document, dt);
     // Apply any finished worker import on this (main/UI) thread
     // before rendering: non-blocking channel poll; the import parse
     // itself happened in the worker process + its reader thread.
