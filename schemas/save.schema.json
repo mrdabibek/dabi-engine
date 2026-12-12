@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "save.schema.json",
+  "title": "Dabi runtime save slot (RuntimeSaveData v1)",
+  "description": "Mirror of dabi_runtime::RuntimeSaveData and its hand-written writer/reader (crates/dabi_runtime/src/lib.rs: write_save / read_save). The WRITER always emits all six keys (format_version, scene_source, orbit, clip_index, playhead_secs, playing). The READER requires every key except `playing`: a legacy v1 file without `playing` loads as paused (playing == false), while a present non-boolean `playing` is an error. This schema therefore lists the five reader-required keys as required and gives `playing` a boolean type when present but does NOT require it — the same reader-default principle the scene schema applies to #[serde(default)] fields. Unknown extra fields are ignored by the reader (test read_ignores_unknown_extra_fields), hence additionalProperties: true. Finiteness of floats is a reader rule (validate_runtime_save_data) that JSON Schema numbers cannot express; it is noted here, not encoded.",
+  "type": "object",
+  "required": ["format_version", "scene_source", "orbit", "clip_index", "playhead_secs"],
+  "properties": {
+    "format_version": {
+      "type": "integer",
+      "minimum": 0,
+      "const": 1,
+      "description": "RUNTIME_SAVE_FORMAT_VERSION (u32) in dabi_runtime; stamped by RuntimeSaveData::new and required to equal 1 by read_save."
+    },
+    "scene_source": {
+      "type": "string",
+      "description": "Scene source path as loaded (lossy UTF-8 string), e.g. \"scenes/demo.glb\"."
+    },
+    "orbit": {
+      "type": "object",
+      "required": ["yaw", "pitch"],
+      "properties": {
+        "yaw": {
+          "type": "number",
+          "description": "Orbit yaw in radians (RuntimeSaveOrbit::yaw, f32)."
+        },
+        "pitch": {
+          "type": "number",
+          "description": "Orbit pitch in radians (RuntimeSaveOrbit::pitch, f32)."
+        }
+      },
+      "additionalProperties": true,
+      "description": "RuntimeSaveOrbit { yaw, pitch }. Extra keys (e.g. a future `distance`) are ignored by read_save."
+    },
+    "clip_index": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Selected animation clip index (usize); reader accepts only non-negative integers."
+    },
+    "playhead_secs": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Playhead within the active clip in seconds (f32). The reader rejects negative and non-finite values; minimum: 0 encodes the negative check, finiteness cannot be encoded in JSON Schema."
+    },
+    "playing": {
+      "type": "boolean",
+      "description": "Play/pause flag. Always emitted by write_save; reader-optional with default false for legacy v1 files written before this additive-v1 field existed. Deliberately NOT in `required` (see schema description)."
+    }
+  },
+  "additionalProperties": true
+}

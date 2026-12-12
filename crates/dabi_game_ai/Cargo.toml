@@ -1,0 +1,14 @@
+[package]
+name = "dabi_game_ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine game AI: grid A* + steering + perception (Tier 3)"
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_math = { path = "../dabi_math" }
+thiserror.workspace = true

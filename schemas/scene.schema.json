@@ -1,0 +1,457 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "scene.schema.json",
+  "title": "Dabi scene file (.dabiscene, SceneFile v1)",
+  "description": "Mirror of dabi_scene_types::SceneFile (crates/dabi_scene_types/src/lib.rs) wrapping dabi_asset_types::CanonicalScene (crates/dabi_asset_types/src/lib.rs). Required-vs-optional mirrors serde exactly: a field with #[serde(default)] (or #[serde(default, skip_serializing_if = ...)]) is NOT required here, because current readers load files that omit it; a field without #[serde(default)] IS required, even when it is an Option (its key must be present, its value may be null). additionalProperties is true throughout because no involved struct uses deny_unknown_fields and the SceneFile docs state old binaries silently drop additive fields. Format version is SCENE_FORMAT_VERSION (= 1) in dabi_scene_types, stamped by SceneFile::new and enforced by SceneFile::validate.",
+  "type": "object",
+  "required": ["format_version", "scene"],
+  "properties": {
+    "format_version": {
+      "type": "integer",
+      "minimum": 0,
+      "const": 1,
+      "description": "SCENE_FORMAT_VERSION (u32) in dabi_scene_types; only 1 exists and any other value is UnsupportedVersion."
+    },
+    "scene": {
+      "$ref": "#/$defs/CanonicalScene",
+      "description": "The persisted canonical scene. No #[serde(default)] on SceneFile::scene, hence required."
+    },
+    "terrain": {
+      "anyOf": [
+        { "$ref": "#/$defs/TerrainSpec" },
+        { "type": "null" }
+      ],
+      "description": "Optional procedural-terrain spec (SceneFile::terrain: Option<TerrainSpec> with #[serde(default, skip_serializing_if = \"Option::is_none\")]). Absent in every terrain-less file; explicit null also loads as None. Hence NOT required. When present as an object, all TerrainSpec fields are required (TerrainSpec has no serde defaults)."
+    },
+    "scripts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/ScriptRef" },
+      "description": "Optional per-node Luau script attachments (SceneFile::scripts: Vec<ScriptRef> with #[serde(default, skip_serializing_if = \"Vec::is_empty\")]). Absent in script-less files. Hence NOT required."
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "nonnegInt": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "u32/usize field (serde rejects negative values for unsigned Rust integers)."
+    },
+    "nullableNonnegInt": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "u8": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    },
+    "u16": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "nullableU16": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "vec2": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "type": "number" },
+      "description": "[f32; 2] (serde tuple-array; exact arity enforced)."
+    },
+    "vec3": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "number" },
+      "description": "[f32; 3] (serde tuple-array; exact arity enforced)."
+    },
+    "vec4": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": { "type": "number" },
+      "description": "[f32; 4] (serde tuple-array; exact arity enforced)."
+    },
+    "vec16": {
+      "type": "array",
+      "minItems": 16,
+      "maxItems": 16,
+      "items": { "type": "number" },
+      "description": "[f32; 16] (serde tuple-array; exact arity enforced)."
+    },
+    "u16x4": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": { "$ref": "#/$defs/u16" },
+      "description": "[u16; 4] (serde tuple-array; exact arity enforced)."
+    },
+
+    "CanonicalScene": {
+      "type": "object",
+      "required": ["name", "nodes", "meshes", "materials"],
+      "properties": {
+        "name": { "type": "string" },
+        "nodes": { "type": "array", "items": { "$ref": "#/$defs/NodeData" } },
+        "meshes": { "type": "array", "items": { "$ref": "#/$defs/MeshData" } },
+        "materials": { "type": "array", "items": { "$ref": "#/$defs/MaterialData" } },
+        "textures": { "type": "array", "items": { "$ref": "#/$defs/TextureData" }, "description": "#[serde(default)] Vec<TextureData>: legacy scene JSON without this key loads with an empty vec, hence NOT required." },
+        "animations": { "type": "array", "items": { "$ref": "#/$defs/AnimClip" }, "description": "#[serde(default)] Vec<AnimClip>: NOT required (see textures)." },
+        "skins": { "type": "array", "items": { "$ref": "#/$defs/SkinData" }, "description": "#[serde(default)] Vec<SkinData>: NOT required (see textures)." },
+        "audios": { "type": "array", "items": { "$ref": "#/$defs/AudioData" }, "description": "#[serde(default)] Vec<AudioData>: NOT required (see textures)." },
+        "bodies": { "type": "array", "items": { "$ref": "#/$defs/BodyDef" }, "description": "#[serde(default)] Vec<BodyDef>: NOT required (see textures)." },
+        "prefabs": { "type": "array", "items": { "$ref": "#/$defs/PrefabData" }, "description": "#[serde(default)] Vec<PrefabData>: NOT required (see textures)." }
+      },
+      "additionalProperties": true,
+      "description": "dabi_asset_types::CanonicalScene. Required: name, nodes, meshes, materials (no #[serde(default)]). The six additive vec fields carry #[serde(default)] and are optional."
+    },
+
+    "NodeData": {
+      "type": "object",
+      "required": ["name", "translation", "rotation_xyzw", "scale", "mesh", "children"],
+      "properties": {
+        "name": { "type": "string" },
+        "translation": { "$ref": "#/$defs/vec3" },
+        "rotation_xyzw": { "$ref": "#/$defs/vec4", "description": "Unit quaternion (x, y, z, w)." },
+        "scale": { "$ref": "#/$defs/vec3" },
+        "mesh": { "$ref": "#/$defs/nullableNonnegInt", "description": "Option<usize> WITHOUT #[serde(default)]: key required, value may be null." },
+        "skin": { "$ref": "#/$defs/nullableNonnegInt", "description": "#[serde(default)] Option<usize>: NOT required; legacy node JSON without it loads as null." },
+        "children": { "type": "array", "items": { "$ref": "#/$defs/nonnegInt" } },
+        "prefab_source": { "$ref": "#/$defs/nullableNonnegInt", "description": "#[serde(default)] Option<usize>: NOT required." },
+        "prefab_overrides": { "type": "array", "items": { "$ref": "#/$defs/PrefabOverride" }, "description": "#[serde(default)] Vec<PrefabOverride>: NOT required." }
+      },
+      "additionalProperties": true,
+      "description": "dabi_asset_types::NodeData."
+    },
+
+    "MeshData": {
+      "type": "object",
+      "required": ["name", "positions", "normals", "indices", "bounds_min", "bounds_max"],
+      "properties": {
+        "name": { "type": "string" },
+        "positions": { "type": "array", "items": { "$ref": "#/$defs/vec3" } },
+        "normals": { "type": "array", "items": { "$ref": "#/$defs/vec3" } },
+        "indices": { "type": "array", "items": { "$ref": "#/$defs/nonnegInt" }, "description": "Vec<u32> triangle indices." },
+        "bounds_min": { "$ref": "#/$defs/vec3" },
+        "bounds_max": { "$ref": "#/$defs/vec3" },
+        "uvs": { "type": "array", "items": { "$ref": "#/$defs/vec2" }, "description": "#[serde(default)] Vec<[f32; 2]>: NOT required; empty means no UVs." },
+        "material": { "$ref": "#/$defs/nullableNonnegInt", "description": "#[serde(default)] Option<usize>: NOT required; index into the scene materials when present." },
+        "joint_indices": { "type": "array", "items": { "$ref": "#/$defs/u16x4" }, "description": "#[serde(default)] Vec<[u16; 4]>: NOT required." },
+        "joint_weights": { "type": "array", "items": { "$ref": "#/$defs/vec4" }, "description": "#[serde(default)] Vec<[f32; 4]>: NOT required." }
+      },
+      "additionalProperties": true,
+      "description": "dabi_asset_types::MeshData."
+    },
+
+    "MaterialData": {
+      "type": "object",
+      "required": ["name", "base_color_factor"],
+      "properties": {
+        "name": { "type": "string" },
+        "base_color_factor": { "$ref": "#/$defs/vec4" },
+        "base_color_texture": { "$ref": "#/$defs/nullableNonnegInt", "description": "#[serde(default)] Option<usize>: NOT required." },
+        "metallic_factor": { "type": "number", "description": "#[serde(default = \"default_metallic_factor\")] (0.0 canonical): NOT required. No 0..=1 bound is encoded because serde accepts any f32; the range is a semantic expectation in the struct docs, not a deserialization rule." },
+        "roughness_factor": { "type": "number", "description": "#[serde(default = \"default_roughness_factor\")] (1.0 canonical): NOT required. No 0..=1 bound encoded (see metallic_factor)." }
+      },
+      "additionalProperties": true,
+      "description": "dabi_asset_types::MaterialData."
+    },
+
+    "TextureData": {
+      "type": "object",
+      "required": ["name", "source", "width", "height", "color_space"],
+      "properties": {
+        "name": { "type": "string" },
+        "source": { "$ref": "#/$defs/TextureSource" },
+        "width": { "$ref": "#/$defs/nullableNonnegInt", "description": "Option<u32> without #[serde(default)]: key required, value may be null." },
+        "height": { "$ref": "#/$defs/nullableNonnegInt", "description": "Option<u32> without #[serde(default)]: key required, value may be null." },
+        "color_space": { "$ref": "#/$defs/ColorSpace" }
+      },
+      "additionalProperties": true,
+      "description": "dabi_asset_types::TextureData; no field carries #[serde(default)], so every key is required."
+    },
+
+    "ColorSpace": {
+      "type": "string",
+      "enum": ["SRgb", "Linear", "Unknown"],
+      "description": "dabi_asset_types::ColorSpace unit variants (serde serializes unit variants as their name)."
+    },
+
+    "TextureSource": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": ["Embedded"],
+          "properties": {
+            "Embedded": {
+              "type": "object",
+              "required": ["bytes", "mime"],
+              "properties": {
+                "bytes": { "type": "array", "items": { "$ref": "#/$defs/u8" } },
+                "mime": { "type": ["string", "null"] }
+              },
+              "additionalProperties": true
+            }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": ["External"],
+          "properties": {
+            "External": {
+              "type": "object",
+              "required": ["relative_path"],
+              "properties": {
+                "relative_path": { "type": "string" }
+              },
+              "additionalProperties": true
+            }
+          },
+          "additionalProperties": true
+        }
+      ],
+      "description": "dabi_asset_types::TextureSource, serde externally-tagged enum: {\"Embedded\": {bytes, mime}} or {\"External\": {relative_path}}. `mime` is Option<String> without #[serde(default)], so the key is required but nullable."
+    },
+
+    "AudioData": {
+      "type": "object",
+      "required": ["name", "source", "sample_rate", "channels", "duration_secs"],
+      "properties": {
+        "name": { "type": "string" },
+        "source": { "$ref": "#/$defs/AudioSource" },
+        "sample_rate": { "$ref": "#/$defs/nullableNonnegInt", "description": "Option<u32> without #[serde(default)]: key required, value may be null." },
+        "channels": { "$ref": "#/$defs/nullableU16", "description": "Option<u16> without #[serde(default)]: key required, value may be null." },
+        "duration_secs": { "type": ["number", "null"], "description": "Option<f32> without #[serde(default)]: key required, value may be null." }
+      },
+      "additionalProperties": true,
+      "description": "dabi_asset_types::AudioData; no field carries #[serde(default)], so every key is required."
+    },
+
+    "AudioSource": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": ["Embedded"],
+          "properties": {
+            "Embedded": {
+              "type": "object",
+              "required": ["bytes", "mime"],
+              "properties": {
+                "bytes": { "type": "array", "items": { "$ref": "#/$defs/u8" } },
+                "mime": { "type": ["string", "null"] }
+              },
+              "additionalProperties": true
+            }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": ["External"],
+          "properties": {
+            "External": {
+              "type": "object",
+              "required": ["relative_path"],
+              "properties": {
+                "relative_path": { "type": "string" }
+              },
+              "additionalProperties": true
+            }
+          },
+          "additionalProperties": true
+        }
+      ],
+      "description": "dabi_asset_types::AudioSource, serde externally-tagged enum (mirrors TextureSource)."
+    },
+
+    "AnimClip": {
+      "type": "object",
+      "required": ["name", "channels", "samplers"],
+      "properties": {
+        "name": { "type": "string" },
+        "channels": { "type": "array", "items": { "$ref": "#/$defs/AnimChannel" } },
+        "samplers": { "type": "array", "items": { "$ref": "#/$defs/AnimSampler" } }
+      },
+      "additionalProperties": true,
+      "description": "dabi_asset_types::AnimClip. Deriving Default in Rust does not make serde fields optional: no field has #[serde(default)], so all three keys are required."
+    },
+
+    "AnimChannel": {
+      "type": "object",
+      "required": ["target_node", "path", "sampler"],
+      "properties": {
+        "target_node": { "$ref": "#/$defs/nonnegInt" },
+        "path": { "$ref": "#/$defs/AnimPath" },
+        "sampler": { "$ref": "#/$defs/nonnegInt" }
+      },
+      "additionalProperties": true,
+      "description": "dabi_asset_types::AnimChannel."
+    },
+
+    "AnimPath": {
+      "type": "string",
+      "enum": ["Translation", "Rotation", "Scale", "Weights"],
+      "description": "dabi_asset_types::AnimPath unit variants."
+    },
+
+    "AnimSampler": {
+      "type": "object",
+      "required": ["times", "interpolation", "outputs"],
+      "properties": {
+        "times": { "type": "array", "items": { "type": "number" } },
+        "interpolation": { "$ref": "#/$defs/Interpolation" },
+        "outputs": { "$ref": "#/$defs/AnimOutputs" }
+      },
+      "additionalProperties": true,
+      "description": "dabi_asset_types::AnimSampler."
+    },
+
+    "Interpolation": {
+      "type": "string",
+      "enum": ["Step", "Linear", "CubicSpline"],
+      "description": "dabi_asset_types::Interpolation unit variants."
+    },
+
+    "AnimOutputs": {
+      "anyOf": [
+        { "type": "object", "required": ["Translation"], "properties": { "Translation": { "type": "array", "items": { "$ref": "#/$defs/vec3" } } }, "additionalProperties": true },
+        { "type": "object", "required": ["Rotation"], "properties": { "Rotation": { "type": "array", "items": { "$ref": "#/$defs/vec4" } } }, "additionalProperties": true },
+        { "type": "object", "required": ["Scale"], "properties": { "Scale": { "type": "array", "items": { "$ref": "#/$defs/vec3" } } }, "additionalProperties": true },
+        { "type": "object", "required": ["Weights"], "properties": { "Weights": { "type": "array", "items": { "type": "number" } } }, "additionalProperties": true }
+      ],
+      "description": "dabi_asset_types::AnimOutputs, serde externally-tagged newtype variants: {\"Translation\": [[x,y,z], ...]}, {\"Rotation\": [[x,y,z,w], ...]}, {\"Scale\": [[x,y,z], ...]} or {\"Weights\": [f32, ...]}. The variant must match the consuming channel's AnimPath (a semantic rule serde does not enforce and this schema does not either)."
+    },
+
+    "SkinData": {
+      "type": "object",
+      "required": ["name", "joints", "inverse_bind_matrices", "skeleton"],
+      "properties": {
+        "name": { "type": "string" },
+        "joints": { "type": "array", "items": { "$ref": "#/$defs/nonnegInt" } },
+        "inverse_bind_matrices": { "type": "array", "items": { "$ref": "#/$defs/vec16" } },
+        "skeleton": { "$ref": "#/$defs/nullableNonnegInt", "description": "Option<usize> without #[serde(default)]: key required, value may be null." }
+      },
+      "additionalProperties": true,
+      "description": "dabi_asset_types::SkinData; no field carries #[serde(default)], so every key is required."
+    },
+
+    "BodyDef": {
+      "type": "object",
+      "required": ["node", "kind", "shape", "ccd"],
+      "properties": {
+        "node": { "$ref": "#/$defs/nonnegInt" },
+        "kind": { "$ref": "#/$defs/BodyKindData" },
+        "shape": { "$ref": "#/$defs/ShapeData" },
+        "ccd": { "type": "boolean" }
+      },
+      "additionalProperties": true,
+      "description": "dabi_asset_types::BodyDef; the struct docs state every field is named explicitly (no serde defaults)."
+    },
+
+    "BodyKindData": {
+      "type": "string",
+      "enum": ["Static", "Dynamic"],
+      "description": "dabi_asset_types::BodyKindData unit variants."
+    },
+
+    "ShapeData": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": ["Ball"],
+          "properties": {
+            "Ball": {
+              "type": "object",
+              "required": ["radius"],
+              "properties": { "radius": { "type": "number" } },
+              "additionalProperties": true
+            }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": ["Cuboid"],
+          "properties": {
+            "Cuboid": {
+              "type": "object",
+              "required": ["half_extents"],
+              "properties": { "half_extents": { "$ref": "#/$defs/vec3" } },
+              "additionalProperties": true
+            }
+          },
+          "additionalProperties": true
+        }
+      ],
+      "description": "dabi_asset_types::ShapeData, serde externally-tagged enum: {\"Ball\": {radius}} or {\"Cuboid\": {half_extents}}. Positivity of sizes is validated by the runtime physics build, not by serde, hence no minimum here."
+    },
+
+    "PrefabData": {
+      "type": "object",
+      "required": ["name", "template"],
+      "properties": {
+        "name": { "type": "string" },
+        "template": { "$ref": "#/$defs/CanonicalScene" }
+      },
+      "additionalProperties": true,
+      "description": "dabi_asset_types::PrefabData. template is itself a CanonicalScene, so prefabs nest recursively through this $ref."
+    },
+
+    "PrefabOverride": {
+      "type": "object",
+      "required": ["path", "value"],
+      "properties": {
+        "path": { "type": "array", "items": { "$ref": "#/$defs/nonnegInt" } },
+        "value": { "$ref": "#/$defs/PrefabOverrideValue" }
+      },
+      "additionalProperties": true,
+      "description": "dabi_asset_types::PrefabOverride."
+    },
+
+    "PrefabOverrideValue": {
+      "anyOf": [
+        { "type": "object", "required": ["Translation"], "properties": { "Translation": { "$ref": "#/$defs/vec3" } }, "additionalProperties": true },
+        { "type": "object", "required": ["Rotation"], "properties": { "Rotation": { "$ref": "#/$defs/vec4" } }, "additionalProperties": true },
+        { "type": "object", "required": ["Scale"], "properties": { "Scale": { "$ref": "#/$defs/vec3" } }, "additionalProperties": true }
+      ],
+      "description": "dabi_asset_types::PrefabOverrideValue, serde externally-tagged newtype variants carrying a replacement transform component."
+    },
+
+    "TerrainSpec": {
+      "type": "object",
+      "required": ["size", "resolution", "seed", "octaves", "base_height", "amplitude"],
+      "anyOf": [
+        { "required": ["base_color"] },
+        { "required": ["base_color_factor"] }
+      ],
+      "properties": {
+        "size": { "type": "number" },
+        "resolution": { "$ref": "#/$defs/nonnegInt" },
+        "seed": { "$ref": "#/$defs/nonnegInt" },
+        "octaves": { "$ref": "#/$defs/nonnegInt" },
+        "base_height": { "type": "number" },
+        "amplitude": { "type": "number" },
+        "base_color": { "$ref": "#/$defs/vec4", "description": "Canonical key written by serde ([f32; 4] linear RGBA)." },
+        "base_color_factor": { "$ref": "#/$defs/vec4", "description": "Read alias: #[serde(alias = \"base_color_factor\")] on TerrainSpec::base_color accepts this key on input for symmetry with MaterialData; serde never writes it. Either key satisfies the anyOf below." }
+      },
+      "additionalProperties": true,
+      "description": "dabi_scene_types::TerrainSpec. No field carries #[serde(default)] (the impl Default is a Rust-side constructor default, not a serde default), so the six non-color fields are always required and exactly one color key (canonical or alias) must be present. Value ranges (size > 0 etc.) are validated by terrain generation, not serde, hence unencoded here."
+    },
+
+    "ScriptRef": {
+      "type": "object",
+      "required": ["node_name", "script_path"],
+      "properties": {
+        "node_name": { "type": "string" },
+        "script_path": { "type": "string" }
+      },
+      "additionalProperties": true,
+      "description": "dabi_scene_types::ScriptRef; script_path is stored verbatim (relative or absolute), with no existence/extension validation at this layer."
+    }
+  }
+}

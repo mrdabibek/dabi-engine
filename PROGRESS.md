@@ -852,3 +852,45 @@ still needs user-desktop confirmation.
   ADR-0016/0017 acceptance, Chromium swapchain fix, nightly +
   cargo-fuzz adoption, cargo-audit/cargo-sbom installation for
   live gate stages. Everything else is implemented and gated.
+
+## 2026-08 (joint gate) — game_ai crate, ragdoll, two-bone IK, 1D blend tree, JSON schemas, mobile_casual, ETXTBSY de-flake
+- Status: VERIFIED (gate below, lead-run via tools/gate.sh).
+- VERIFIED FULL GATE (lead-run): ./tools/gate.sh exit 0 — fmt,
+  clippy, test, check, wasm-check, doc PASS; audit/sbom SKIP by
+  design; 1759 tests passed in the preceding direct full run
+  (gate re-run count in gate log). One gate attempt failed only
+  on the recurring dabi_cli ETXTBSY fake-script race; root-caused
+  to parallel test-thread write/exec churn and fixed in the test
+  harness (atomic rename publish + FAKE_SCRIPT_LOCK serialization
+  across the 7 fake-binary tests; 6/6 consecutive lib runs clean).
+- dabi_game_ai (new Tier-3 crate, deps: dabi_math only): grid A*
+  (4-connected, deterministic (f,h,counter) tie-break), steering
+  suite (seek/flee/arrive/separation/pursuit/seeded wander +
+  integrate), perception (distance+FOV, sorted stable output).
+  44 tests incl. A*+seek scenario (602 steps, 0.199m) and pursuit
+  intercept measured. Navmesh/BT/ECS integration are follow-ups.
+- Ragdoll v1 (dabi_physics): cuboid segments + spherical joints
+  (facade has no capsule shape; anchors at segment midpoints),
+  validated spec -> spawn/query/impulse/remove with cascade.
+  Measured: chain settle min_y 0.084 (no tunnelling), shin impulse
+  +0.478m rise with root stable to 1.5e-6, bit-deterministic. 7 tests.
+- dabi_anim: analytic two-bone IK (law of cosines, reach clamp,
+  documented degenerate/pole fallbacks, 10 tests) and 1D blend
+  tree (TRS decompose-blend over existing posed locals, same-time
+  sampling v1, 11 tests; midpoint T=(2,1,-1), 45deg slerp exact).
+  Pose application of IK / per-clip sync offsets are follow-ups.
+- schemas/: project/scene/save JSON Schemas derived from serde
+  structs (required == no-default fields), stdlib validator
+  (29/29 self-test, real generated instances PASS, jsonschema
+  4.26 cross-check agrees). Drift risk documented (schemars
+  codegen is the future fix, no new deps now).
+- samples/mobile_casual: deterministic headless target-rush
+  (seeded spawner, dabi_input bot driver, combo scoring);
+  measured demo score=1080 hits=17 expired=1, bit-deterministic.
+  12 tests. ai_game_builder remains MISSING (row 90 PARTIAL).
+- Coverage matrix updated: 62 VERIFIED / 2 IMPLEMENTED-UNVERIFIED /
+  18 PARTIAL / 2 BLOCKED / 9 MISSING (93 items). Remaining
+  MISSING are large subsystems (vfs, shader graph, visual
+  scripting, BT/navmesh-mesh, plugin host pending ADR-0016,
+  QUIC pending ADR-0017, templates, tier-5 crates, docs/api) or
+  user/hardware-blocked (windowed C1-C9, physical ARM, macOS).

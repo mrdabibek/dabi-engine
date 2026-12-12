@@ -19,6 +19,13 @@
 //! [`sample_weights`] but not evaluated by [`posed_local_matrices`]
 //! (morph evaluation deferred, as in the editor viewport that this
 //! math was extracted from unchanged).
+//!
+//! Analytic two-bone IK ([`solve_two_bone_ik`], [`two_bone_angles`])
+//! solves the two interior joint positions for a
+//! root/target/pole triple by the law of cosines (reach-clamped;
+//! see those functions for the degenerate-input rules). Applying
+//! IK solutions to poses/scenes is follow-up wiring — v1 is the
+//! pure solver only.
 
 #![forbid(unsafe_code)]
 
@@ -715,6 +722,388 @@ pub fn skin_matrices_with_worlds(
             mesh_inverse * joint_world * inverse_bind
         })
         .collect()
+}
+
+/// One entry of a [`BlendTree1D`]: the clip at index `clip` (into the
+/// caller-supplied clip list passed to [`blended_local_matrices`])
+/// reaches full weight at `parameter == threshold`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlendEntry {
+    /// Blend-parameter value at which this entry's clip is pure.
+    pub threshold: f32,
+    /// Index into the caller's clip list.
+    pub clip: usize,
+}
+
+/// A 1D blend tree (v1): a threshold-sorted list of clips blended by
+/// one scalar parameter. Construct via [`BlendTree1D::new`], which
+/// sorts entries by threshold and validates them; sampled via
+/// [`blended_local_matrices`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlendTree1D {
+    entries: Vec<BlendEntry>,
+}
+
+impl BlendTree1D {
+    /// Build a blend tree from `entries`, sorted ascending by
+    /// threshold. Returns `None` when `entries` is empty, any
+    /// threshold is non-finite, or any two thresholds are equal
+    /// (thresholds must be strictly increasing after sorting) —
+    /// mirroring this crate's sampler validation, which reports bad
+    /// input as `None` rather than erroring or panicking. Clip
+    /// indices are not resolved here (the clip list belongs to the
+    /// caller); an out-of-range index is caught at sample time.
+    #[must_use]
+    pub fn new(mut entries: Vec<BlendEntry>) -> Option<Self> {
+        if entries.is_empty() || entries.iter().any(|entry| !entry.threshold.is_finite()) {
+            return None;
+        }
+        entries.sort_by(|a, b| a.threshold.total_cmp(&b.threshold));
+        if entries
+            .windows(2)
+            .any(|pair| pair[0].threshold >= pair[1].threshold)
+        {
+            return None;
+        }
+        Some(Self { entries })
+    }
+
+    /// The tree's entries in ascending threshold order.
+    #[must_use]
+    pub fn entries(&self) -> &[BlendEntry] {
+        &self.entries
+    }
+
+    /// Number of entries in the tree.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True when the tree has no entries. (A tree built by
+    /// [`BlendTree1D::new`] always has at least one; this exists for
+    /// `len` API completeness.)
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Blend two per-node local matrices at weight `weight` on `b`
+/// (`0.0` = pure `a`, `1.0` = pure `b`): each matrix is decomposed
+/// with [`Mat4::to_scale_rotation_translation`], translation and
+/// scale lerp linearly, rotation slerps via [`Quat::slerp`]
+/// (shortest arc), and the result is recomposed as `T * R * S`.
+///
+/// Sound for the poses this crate produces: every local from
+/// [`posed_local_matrices`] / [`node_local_matrix`] is
+/// TRS-generated (`trs_matrix`), so the decomposition is exact up
+/// to floating-point round-trip. A sheared matrix (not producible
+/// by those paths) would lose its shear, per the `dabi_math`
+/// decomposition caveat; a determinant-sign flip between the two
+/// poses puts the sign on `scale.x`, so that component lerps
+/// through zero.
+fn blend_local_pair(a: Mat4, b: Mat4, weight: f32) -> Mat4 {
+    let (scale_a, rotation_a, translation_a) = a.to_scale_rotation_translation();
+    let (scale_b, rotation_b, translation_b) = b.to_scale_rotation_translation();
+    Transform3 {
+        translation: translation_a.lerp(translation_b, weight),
+        rotation: rotation_a.slerp(rotation_b, weight),
+        scale: scale_a.lerp(scale_b, weight),
+    }
+    .to_matrix()
+}
+
+/// Per-node local matrices of `scene` sampled through the 1D blend
+/// tree `tree` at blend `parameter` and playback `time`: the
+/// blended counterpart of [`posed_local_matrices`], returning a
+/// `Vec<Mat4>` parallel to `scene.nodes`.
+///
+/// Same-time sampling (v1): both neighbouring clips are sampled at
+/// the *same* caller-supplied `time` via [`posed_local_matrices`]
+/// (each clip clamps to its own key range exactly as a single-clip
+/// sample does); per-clip time offset/speed synchronization is a
+/// follow-up, not part of this slice. Entries resolve against one
+/// clip list whose clips target `scene`'s nodes, so both poses are
+/// parallel to `scene.nodes`; a node a clip does not animate keeps
+/// its base pose in that clip's sample (existing
+/// [`posed_local_matrices`] semantics), and blending two such poses
+/// remains well-defined. `Weights` channels stay unevaluated, as in
+/// [`posed_local_matrices`].
+///
+/// | `parameter` region | Result |
+/// | --- | --- |
+/// | `<=` first threshold | pure first clip (bit-identical to its single-clip sample) |
+/// | between thresholds `t0 < p < t1` | `(1-w) · pose(t0)` + `w · pose(t1)`, `w = (p-t0)/(t1-t0)`, translation/scale lerp, rotation slerp |
+/// | exactly on a threshold | pure clip at that threshold (bit-identical) |
+/// | `>=` last threshold | pure last clip (bit-identical) |
+/// | single-entry tree | always that clip, pure |
+/// | both neighbours name the same clip index | that clip, pure, at any weight (bit-identical) |
+///
+/// Returns `None` (mirroring the samplers' non-finite/empty rules)
+/// when `parameter` is non-finite (NaN or infinite — even for a
+/// single-entry tree), when the tree's entries are empty (not
+/// constructible via [`BlendTree1D::new`], handled defensively),
+/// or when a clip index that must be sampled is out of range for
+/// `clips`. A non-finite `time` is not special-cased: it flows into
+/// [`posed_local_matrices`], where every channel samples to `None`
+/// and the base poses blend.
+#[must_use]
+pub fn blended_local_matrices(
+    scene: &CanonicalScene,
+    clips: &[AnimClip],
+    tree: &BlendTree1D,
+    parameter: f32,
+    time: f32,
+) -> Option<Vec<Mat4>> {
+    if !parameter.is_finite() {
+        return None;
+    }
+    let entries = tree.entries();
+    let first = entries.first()?;
+    let last = entries.last()?;
+    // Pure ends (and the single-entry tree): return the clip's own
+    // sample untouched, so the result is bit-identical to sampling
+    // that clip alone.
+    if parameter <= first.threshold {
+        return Some(posed_local_matrices(scene, clips.get(first.clip)?, time));
+    }
+    if parameter >= last.threshold {
+        return Some(posed_local_matrices(scene, clips.get(last.clip)?, time));
+    }
+    let segment = entries
+        .windows(2)
+        .position(|pair| parameter >= pair[0].threshold && parameter <= pair[1].threshold)?;
+    let (a, b) = (&entries[segment], &entries[segment + 1]);
+    let clip_a = clips.get(a.clip)?;
+    let clip_b = clips.get(b.clip)?;
+    if a.clip == b.clip {
+        return Some(posed_local_matrices(scene, clip_a, time));
+    }
+    let weight = ((parameter - a.threshold) / (b.threshold - a.threshold)).clamp(0.0, 1.0);
+    let locals_a = posed_local_matrices(scene, clip_a, time);
+    if weight <= 0.0 {
+        return Some(locals_a);
+    }
+    let locals_b = posed_local_matrices(scene, clip_b, time);
+    if weight >= 1.0 {
+        return Some(locals_b);
+    }
+    Some(
+        locals_a
+            .iter()
+            .zip(&locals_b)
+            .map(|(&local_a, &local_b)| blend_local_pair(local_a, local_b, weight))
+            .collect(),
+    )
+}
+
+/// Whether every component of `value` is finite (IK input guard).
+fn ik_vec3_is_finite(value: Vec3) -> bool {
+    value.x.is_finite() && value.y.is_finite() && value.z.is_finite()
+}
+
+/// Deterministic unit vector perpendicular to the (unit) `direction`:
+/// the coordinate axis least aligned with `direction` (smallest
+/// `|dot(axis, direction)|`, ties broken in `+X`, `+Y`, `+Z` order),
+/// orthogonalized against `direction` and normalized. The
+/// orthogonalized length is at least `sqrt(2/3)` for a unit
+/// `direction`, so the normalization never divides by ~0.
+fn ik_fallback_perpendicular(direction: Vec3) -> Vec3 {
+    let mut axis = Vec3::X;
+    let mut best_alignment = direction.dot(axis).abs();
+    for candidate in [Vec3::Y, Vec3::Z] {
+        let alignment = direction.dot(candidate).abs();
+        if alignment < best_alignment {
+            axis = candidate;
+            best_alignment = alignment;
+        }
+    }
+    let perpendicular = axis - direction * axis.dot(direction);
+    perpendicular / perpendicular.length()
+}
+
+/// Interior joint angles, in radians, of a two-bone chain with
+/// segment lengths `len1`/`len2` whose end sits `dist` from the
+/// root: `(angle_at_root, angle_at_mid)` — the angle at the root
+/// between the first segment and the root-to-end line, and the
+/// interior angle at the mid joint between the two segments
+/// (`0` = folded flat back onto the first segment, `π` = fully
+/// extended straight).
+///
+/// Pure law of cosines on the `(len1, len2, dist)` triangle
+/// (`angle_at_root = acos((len1² + dist² − len2²) / (2·len1·dist))`,
+/// `angle_at_mid = acos((len1² + len2² − dist²) / (2·len1·len2))`,
+/// arguments clamped to `[-1, 1]`). `dist` is clamped into the
+/// reachable band `[|len1 − len2|, len1 + len2]` first, exactly as
+/// [`solve_two_bone_ik`] clamps the target distance, so the two
+/// functions always describe the same triangle. Useful when
+/// applying a solved position pair to a pose (follow-up wiring;
+/// this slice is the pure solver).
+///
+/// Returns `None` for a non-positive or non-finite segment length,
+/// a negative or non-finite `dist`, a non-finite length sum, or a
+/// clamped `dist` of `0` (equal segment lengths with the end on
+/// the root: the angle at the root is undefined there).
+#[must_use]
+pub fn two_bone_angles(len1: f32, len2: f32, dist: f32) -> Option<(f32, f32)> {
+    if !len1.is_finite()
+        || !len2.is_finite()
+        || !dist.is_finite()
+        || len1 <= 0.0
+        || len2 <= 0.0
+        || dist < 0.0
+    {
+        return None;
+    }
+    let max_dist = len1 + len2;
+    if !max_dist.is_finite() {
+        return None;
+    }
+    let clamped = dist.clamp((len1 - len2).abs(), max_dist);
+    if clamped <= 0.0 {
+        return None;
+    }
+    let at_root = ((len1 * len1 + clamped * clamped - len2 * len2) / (2.0 * len1 * clamped))
+        .clamp(-1.0, 1.0)
+        .acos();
+    let at_mid = ((len1 * len1 + len2 * len2 - clamped * clamped) / (2.0 * len1 * len2))
+        .clamp(-1.0, 1.0)
+        .acos();
+    if at_root.is_finite() && at_mid.is_finite() {
+        Some((at_root, at_mid))
+    } else {
+        None
+    }
+}
+
+/// Solve analytic two-bone IK: given the `root` joint position, a
+/// `mid_hint_pole` position whose side of the root-to-target line
+/// the mid joint should bend toward, a `target` position, and the
+/// two segment lengths, return the `(mid, end)` joint positions.
+///
+/// Math (law of cosines in the plane spanned by the root-to-target
+/// direction and the pole direction): with `d` the clamped
+/// root-to-target distance (below),
+/// `along = (len1² − len2² + d²) / (2d)` is the mid joint's offset
+/// along the root-to-end direction and
+/// `height = sqrt(len1² − along²)` (a negative radicand, reachable
+/// only through float rounding at the band edges, clamps to `0`)
+/// its perpendicular offset toward the pole side — the normalized
+/// component of `pole − root` perpendicular to the direction. The
+/// returned positions satisfy `|mid − root| = len1` and
+/// `|end − mid| = len2` to float tolerance, with `end` on the
+/// clamped root-to-target ray. The function is pure and
+/// deterministic: identical inputs give bit-identical outputs.
+///
+/// Reach clamp: the target distance is clamped to
+/// `[|len1 − len2|, len1 + len2]` along the root-to-target
+/// direction, so `end` lands at the clamped distance toward the
+/// target and never beyond reach:
+///
+/// - distance `≥ len1 + len2`: fully extended straight — `mid` is
+///   on the root-to-end segment and `end` is at `len1 + len2`.
+/// - distance `≤ |len1 − len2|`: folded flat — `end` is at
+///   `|len1 − len2|` along the direction and `mid` is placed by
+///   the law of cosines (the height is `0` at the band edge, so
+///   the chain is collinear: past `end` when `len1 > len2`,
+///   opposite the direction when `len2 > len1`).
+/// - inside the band: `end` equals `target` (to float tolerance).
+///
+/// Degenerate rules (all deterministic, all unit-tested):
+///
+/// - `root == target` (zero direction): the direction is
+///   `normalize(pole − root)` when that is nonzero, else `+X`.
+///   Unequal lengths fold along that direction (`end` at
+///   `|len1 − len2|`). Equal lengths clamp to `d = 0`: `end` is
+///   the root and `mid` sits `len1` from the root toward the pole
+///   (along `+X` when the pole also coincides with the root).
+/// - Pole on the root-to-target axis (perpendicular component
+///   length `≤ 1e-6 · |pole − root|`), including `pole == root`:
+///   the bend direction is the deterministic fallback
+///   perpendicular — the coordinate axis least aligned
+///   with the direction (ties in `+X`, `+Y`, `+Z` order),
+///   orthogonalized and normalized.
+///
+/// Returns `None` for any non-finite component of `root`,
+/// `mid_hint_pole`, or `target`; for a non-positive or non-finite
+/// `len1`/`len2`; or when a computed distance (`len1 + len2`,
+/// `|target − root|`, `|pole − root|`) or a result position is
+/// non-finite (overflow at extreme scales).
+///
+/// Non-goals (v1): chains longer than two bones, joint limits,
+/// collision/self-collision avoidance, and applying the solution
+/// to a pose/scene (follow-up wiring; [`two_bone_angles`]
+/// provides the joint angles that wiring needs).
+#[must_use]
+pub fn solve_two_bone_ik(
+    root: Vec3,
+    mid_hint_pole: Vec3,
+    target: Vec3,
+    len1: f32,
+    len2: f32,
+) -> Option<(Vec3, Vec3)> {
+    if !ik_vec3_is_finite(root)
+        || !ik_vec3_is_finite(mid_hint_pole)
+        || !ik_vec3_is_finite(target)
+        || !len1.is_finite()
+        || !len2.is_finite()
+        || len1 <= 0.0
+        || len2 <= 0.0
+    {
+        return None;
+    }
+    let max_dist = len1 + len2;
+    if !max_dist.is_finite() {
+        return None;
+    }
+    let offset = target - root;
+    let raw_dist = offset.length();
+    let pole_offset = mid_hint_pole - root;
+    let pole_len = pole_offset.length();
+    if !raw_dist.is_finite() || !pole_len.is_finite() {
+        return None;
+    }
+    // Direction root -> end: toward the target, or (zero-length
+    // root-to-target offset) toward the pole, else +X.
+    let direction = if raw_dist > 0.0 {
+        offset / raw_dist
+    } else if pole_len > 0.0 {
+        pole_offset / pole_len
+    } else {
+        Vec3::X
+    };
+    let dist = raw_dist.clamp((len1 - len2).abs(), max_dist);
+    let end = root + direction * dist;
+    if dist == 0.0 {
+        // Equal lengths with the end on the root: any mid at
+        // distance len1 works; point it at the pole (else +X).
+        let mid_direction = if pole_len > 0.0 {
+            pole_offset / pole_len
+        } else {
+            Vec3::X
+        };
+        let mid = root + mid_direction * len1;
+        if ik_vec3_is_finite(mid) && ik_vec3_is_finite(end) {
+            return Some((mid, end));
+        }
+        return None;
+    }
+    let pole_perpendicular = pole_offset - direction * pole_offset.dot(direction);
+    let pole_perpendicular_len = pole_perpendicular.length();
+    let bend = if pole_perpendicular_len.is_finite() && pole_perpendicular_len > 1e-6 * pole_len {
+        pole_perpendicular / pole_perpendicular_len
+    } else {
+        ik_fallback_perpendicular(direction)
+    };
+    let along = (len1 * len1 - len2 * len2 + dist * dist) / (2.0 * dist);
+    let height = (len1 * len1 - along * along).max(0.0).sqrt();
+    let mid = root + direction * along + bend * height;
+    if ik_vec3_is_finite(mid) && ik_vec3_is_finite(end) {
+        Some((mid, end))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

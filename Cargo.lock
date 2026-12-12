@@ -1039,6 +1039,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dabi_game_ai"
+version = "0.1.0"
+dependencies = [
+ "dabi_math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "dabi_import"
 version = "0.1.0"
 dependencies = [
@@ -2445,6 +2453,13 @@ dependencies = [
  "luajit-src",
  "luau0-src",
  "pkg-config",
+]
+
+[[package]]
+name = "mobile_casual"
+version = "0.1.0"
+dependencies = [
+ "dabi_input",
 ]
 
 [[package]]

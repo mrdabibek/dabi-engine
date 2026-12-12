@@ -5021,16 +5021,36 @@ mod tests {
     #[cfg(unix)]
     fn write_unix_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
+        // Publish atomically: write+chmod a sibling temp file, then
+        // rename. Executing the final path directly after writing
+        // it intermittently fails with ETXTBSY ("Text file busy")
+        // under parallel test load (the file is still open for
+        // writing in the writer's flush window); a closed-then-
+        // renamed file can never be exec'd while open for write.
         let script = dir.join(name);
-        std::fs::write(&script, format!("#!/bin/sh\n{body}")).expect("write fake runtime script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("mark fake runtime executable");
+        let staging = dir.join(format!("{name}.tmp-{}", std::process::id()));
+        std::fs::write(&staging, format!("#!/bin/sh\n{body}"))
+            .expect("write fake runtime script (staging)");
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
+            .expect("mark fake runtime executable (staging)");
+        std::fs::rename(&staging, &script).expect("publish fake runtime script");
         script
     }
+
+    /// Serializes the fake-binary spawn tests: under parallel test
+    /// threads their write-then-exec sequences intermittently hit
+    /// ETXTBSY ("Text file busy", os error 26) on this host even
+    /// though each test owns a unique temp dir — concurrent
+    /// script writes/execs churn triggers it. Holding this lock for
+    /// each test's whole body (write -> spawn -> wait) removes the
+    /// race; cost is negligible (7 short-lived tests).
+    #[cfg(unix)]
+    static FAKE_SCRIPT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[cfg(unix)]
     #[test]
     fn run_scene_fake_runtime_records_argv_and_returns_its_exit_code() {
+        let _script_guard = FAKE_SCRIPT_LOCK.lock().expect("fake script lock");
         let dir = temp_dir("run_fake_argv");
         let scene = dir.join("scene.glb");
         std::fs::write(&scene, b"fake scene").expect("write scene file");
@@ -5061,6 +5081,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_scene_opts_fake_runtime_forwards_save_flags_after_scene() {
+        let _script_guard = FAKE_SCRIPT_LOCK.lock().expect("fake script lock");
         let dir = temp_dir("run_fake_save_argv");
         let scene = dir.join("scene.glb");
         std::fs::write(&scene, b"fake scene").expect("write scene file");
@@ -5122,6 +5143,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_scene_opts_invalid_save_options_err_before_spawn() {
+        let _script_guard = FAKE_SCRIPT_LOCK.lock().expect("fake script lock");
         let dir = temp_dir("run_invalid_save_opts");
         let scene = dir.join("scene.glb");
         std::fs::write(&scene, b"fake scene").expect("write scene file");
@@ -5183,6 +5205,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_scene_missing_scene_errs_before_spawn() {
+        let _script_guard = FAKE_SCRIPT_LOCK.lock().expect("fake script lock");
         let dir = temp_dir("run_missing_scene");
         let marker = dir.join("spawned.marker");
         let script = write_unix_script(
@@ -5222,6 +5245,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_scene_signal_death_maps_to_minus_one() {
+        let _script_guard = FAKE_SCRIPT_LOCK.lock().expect("fake script lock");
         // Script kills itself: the wait status has no exit code, so
         // exit_code_of yields -1 (documented; `dabi run` maps it to 1).
         let dir = temp_dir("run_signal_death");
@@ -7063,6 +7087,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_open_fake_editor_project_and_model_argv() {
+        let _script_guard = FAKE_SCRIPT_LOCK.lock().expect("fake script lock");
         let dir = temp_dir("open_fake_argv");
         let project = dir.join("gameproj");
         std::fs::create_dir_all(&project).expect("project dir");
@@ -7105,6 +7130,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_open_missing_target_errs_before_spawn() {
+        let _script_guard = FAKE_SCRIPT_LOCK.lock().expect("fake script lock");
         let dir = temp_dir("open_missing_target");
         let marker = dir.join("spawned.marker");
         let script = write_unix_script(

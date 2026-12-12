@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "project.schema.json",
+  "title": "Dabi project manifest (.dabiproject)",
+  "description": "Mirror of dabi_scene_types::ProjectManifest (crates/dabi_scene_types/src/lib.rs). All four fields have no #[serde(default)] in the struct, so all four are required here. format_version is stamped by `dabi new` as PROJECT_FORMAT_VERSION (= 1) and readers reject any other value. Unknown fields are ignored by serde's default struct behaviour, hence additionalProperties: true.",
+  "type": "object",
+  "required": ["name", "format_version", "engine_version", "start_scene"],
+  "properties": {
+    "name": {
+      "type": "string",
+      "description": "Project name (derived by `dabi new` from the project directory file name)."
+    },
+    "format_version": {
+      "type": "integer",
+      "minimum": 0,
+      "const": 1,
+      "description": "PROJECT_FORMAT_VERSION (u32) in dabi_scene_types; only 1 is accepted by manifest readers."
+    },
+    "engine_version": {
+      "type": "string",
+      "description": "Engine version stamp recorded at creation (\"0.1.0\" at v1); informational only, not compared against the running engine."
+    },
+    "start_scene": {
+      "type": "string",
+      "description": "Path of the start scene relative to the project directory, e.g. \"scenes/main.dabiscene\". Path containment (non-empty, relative, no `..`) is a reader guard in dabi_scene/dabi_editor, not expressed in this schema."
+    }
+  },
+  "additionalProperties": true
+}

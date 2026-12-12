@@ -254,7 +254,50 @@
 //! negative throttle simply drives backwards), and no wheel visual
 //! state exposed.
 //!
-//! # Limitations (slice 1 + character + joints + heightfield + vehicle slices)
+//! # Ragdolls (physics-only v1)
+//!
+//! [`PhysicsWorld::spawn_ragdoll`] builds a tree of dynamic segment
+//! bodies from a [`RagdollSpec`]: one cuboid-collider body per
+//! [`RagdollBoneDesc`] (the facade [`ColliderShape`] has only
+//! `Cuboid`/`Ball` variants in v1, so segments are cuboids), every
+//! bone spawned with the root rotation and linked to its parent by
+//! a [`JointKind::Spherical`] joint ([`PhysicsWorld::spawn_joint`]:
+//! ball-and-socket, relative rotation free). Bone `0` is the single
+//! root (`parent: None`, placed at [`RagdollSpec::root_position`]);
+//! every other bone's `parent` index must be smaller than its own
+//! index, which keeps the tree acyclic by construction. A bone's
+//! `local_offset` is its centre relative to its parent bone's
+//! centre, expressed in the ragdoll-local (root-rotated) frame, so
+//! a grandchild accumulates offsets down the chain. Each joint's
+//! anchors are the midpoint of the parent→child centre segment:
+//! `local_offset / 2` in the parent body and `-local_offset / 2` in
+//! the child body, entering the same body-local anchor semantics as
+//! the Joints section — the two anchor world points coincide at
+//! spawn for any offset direction, and sit exactly at the shared
+//! face when neighbouring segment sizes sum to the offset length
+//! along that direction. Bone mass comes from
+//! [`RagdollBoneDesc::mass`] through the collider density
+//! (`mass / (8 * hx * hy * hz)`, the vehicle pattern), bones are
+//! spawned `can_sleep(false)` like vehicle chassis (truthful
+//! velocity readouts and immediate impulses), and
+//! [`RagdollSpec::collide_connected`] (default `false`) maps to the
+//! joints' contact flag — touching segments at a joint usually
+//! want it off. This is physics only: no skeleton/mesh binding,
+//! no muscle actuation or joint motors, no joint limits (the
+//! facade joint API exposes anchors only; upstream Rapier
+//! `GenericJoint` limits/motors are not wired), and no fixed or
+//! kinematic root option — follow-ups, not placeholder API.
+//! Bone bodies are ordinary [`BodyId`]s
+//! ([`PhysicsWorld::ragdoll_bodies`]):
+//! [`PhysicsWorld::apply_ragdoll_impulse`] applies a centre impulse
+//! to one bone through its Rapier body, and
+//! [`PhysicsWorld::remove_ragdoll`] despawns every bone body.
+//! Despawning any single bone body removes the ragdoll record
+//! (surviving bones and their remaining joints keep simulating),
+//! mirroring the vehicle chassis cascade; after either path,
+//! ragdoll queries return [`PhysicsError::UnknownRagdoll`].
+//!
+//! # Limitations (slice 1 + character + joints + heightfield + vehicle + ragdoll slices)
 //!
 //! No sensors/events, shape/point queries (the single-ray
 //! [`PhysicsWorld::raycast`] query is the one query in v1), 2D world,
@@ -773,6 +816,133 @@ impl Default for VehicleSpec {
     }
 }
 
+/// Sequential ragdoll identifier owned by this facade.
+///
+/// Ids are handed out `0, 1, 2, …` in spawn order and are never reused
+/// within a [`PhysicsWorld`]: a removed ragdoll's id stays invalid
+/// forever, so stale ids fail loudly with
+/// [`PhysicsError::UnknownRagdoll`] instead of silently aliasing a
+/// newer ragdoll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RagdollId(pub u32);
+
+impl fmt::Display for RagdollId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RagdollId({})", self.0)
+    }
+}
+
+/// Description of one rigid segment ("bone") of a ragdoll spawned
+/// with [`PhysicsWorld::spawn_ragdoll`] (see the crate-level
+/// Ragdolls section for the placement and anchor semantics).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RagdollBoneDesc {
+    /// Index into [`RagdollSpec::bones`] of the bone this segment
+    /// joints to, or `None` for the single root bone (bone `0`).
+    /// A `Some(parent)` must satisfy `parent < own index` (acyclic
+    /// by construction).
+    pub parent: Option<usize>,
+    /// Centre of this bone relative to its parent bone's centre, in
+    /// the ragdoll-local frame (rotated by
+    /// [`RagdollSpec::root_rotation_xyzw`] at spawn); every
+    /// component must be finite. Ignored for placement on the root
+    /// bone (the root sits at [`RagdollSpec::root_position`]) but
+    /// must still be finite there.
+    pub local_offset: [f32; 3],
+    /// Cuboid collider half-extents in meters (bone-local axes;
+    /// every bone spawns with the root rotation); every component
+    /// must be finite and `> 0`.
+    pub half_extents: [f32; 3],
+    /// Segment mass in kilograms; must be finite and `> 0`.
+    /// Applied through the collider density
+    /// (`mass / (8 * hx * hy * hz)`, validated finite and `> 0`).
+    pub mass: f32,
+}
+
+impl Default for RagdollBoneDesc {
+    /// A root bone: no parent, zero offset, half-extents
+    /// `[0.15, 0.25, 0.15]`, mass `5` kg. Passes bone-level
+    /// validation as-is (a spec still needs exactly one root).
+    fn default() -> Self {
+        Self {
+            parent: None,
+            local_offset: [0.0, 0.0, 0.0],
+            half_extents: [0.15, 0.25, 0.15],
+            mass: 5.0,
+        }
+    }
+}
+
+/// Description of a physics-only ragdoll to spawn with
+/// [`PhysicsWorld::spawn_ragdoll`] (see the crate-level Ragdolls
+/// section for the tree/placement semantics and the v1 limits).
+///
+/// All fields are public and the type implements `Default` with a
+/// valid, documented default (a three-bone vertical chain at the
+/// origin: pelvis, thigh, shin, segments touching end to end), so
+/// callers typically write
+/// `RagdollSpec { root_position: …, bones: …, ..Default::default() }`.
+/// `spawn_ragdoll` validates the whole spec before touching the
+/// simulation and rejects violations with
+/// [`PhysicsError::InvalidDesc`]; nothing spawns on error.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RagdollSpec {
+    /// World-space position (root bone centre) in meters.
+    pub root_position: [f32; 3],
+    /// Orientation as a quaternion in `x, y, z, w` order; normalized
+    /// at spawn, must be finite and non-zero. Every bone spawns
+    /// with this rotation; `local_offset`s are expressed in this
+    /// rotated frame.
+    pub root_rotation_xyzw: [f32; 4],
+    /// Bone list in parent-before-child order: bone `0` is the
+    /// single root (`parent: None`), every other bone's `parent`
+    /// index is smaller than its own index. Must be non-empty.
+    pub bones: Vec<RagdollBoneDesc>,
+    /// Whether the joint-connected segment pairs collide with each
+    /// other (Rapier joint `contacts_enabled`, see
+    /// [`JointDesc::collide_connected`]). Default `false`:
+    /// neighbouring segments touch at their joint midpoint.
+    pub collide_connected: bool,
+}
+
+impl Default for RagdollSpec {
+    /// A three-bone vertical chain at the origin, identity
+    /// rotation: pelvis (half-extents `[0.16, 0.14, 0.11]`, mass
+    /// `12` kg), a thigh `0.35` m below it (half-extents
+    /// `[0.09, 0.21, 0.09]`, mass `6` kg), and a shin `0.42` m
+    /// below the thigh (half-extents `[0.08, 0.21, 0.08]`, mass
+    /// `4` kg) — segment sizes sum to the offsets, so the segments
+    /// touch end to end. `collide_connected` is `false`. Valid by
+    /// construction (passes `spawn_ragdoll` validation as-is).
+    fn default() -> Self {
+        Self {
+            root_position: [0.0, 0.0, 0.0],
+            root_rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            bones: vec![
+                RagdollBoneDesc {
+                    parent: None,
+                    local_offset: [0.0, 0.0, 0.0],
+                    half_extents: [0.16, 0.14, 0.11],
+                    mass: 12.0,
+                },
+                RagdollBoneDesc {
+                    parent: Some(0),
+                    local_offset: [0.0, -0.35, 0.0],
+                    half_extents: [0.09, 0.21, 0.09],
+                    mass: 6.0,
+                },
+                RagdollBoneDesc {
+                    parent: Some(1),
+                    local_offset: [0.0, -0.42, 0.0],
+                    half_extents: [0.08, 0.21, 0.08],
+                    mass: 4.0,
+                },
+            ],
+            collide_connected: false,
+        }
+    }
+}
+
 /// Errors returned by [`PhysicsWorld`] operations.
 #[derive(Debug, thiserror::Error)]
 pub enum PhysicsError {
@@ -807,6 +977,13 @@ pub enum PhysicsError {
     /// are never reused).
     #[error("unknown vehicle {0}")]
     UnknownVehicle(VehicleId),
+    /// The [`RagdollId`] does not refer to a live ragdoll in this
+    /// world (never spawned, already removed via
+    /// [`PhysicsWorld::remove_ragdoll`], or removed by a
+    /// [`PhysicsWorld::despawn_body`] cascade on one of its bone
+    /// bodies; ids are never reused).
+    #[error("unknown ragdoll {0}")]
+    UnknownRagdoll(RagdollId),
 }
 
 /// ECS component pairing an entity with its facade body.
@@ -853,6 +1030,17 @@ struct VehicleEntry {
     controller: DynamicRayCastVehicleController,
 }
 
+/// One live-ragdoll record: the bone [`BodyId`]s in
+/// [`RagdollSpec::bones`] order (bone `0` first). The spherical
+/// joints linking them are ordinary facade joints (spawned through
+/// `spawn_joint`, removed by the `despawn_body`/remove cascades),
+/// so the record only needs the bodies. Stored in an append-only
+/// id table mirroring `entries`/`vehicle_entries`.
+#[derive(Debug, Clone)]
+struct RagdollEntry {
+    bodies: Vec<BodyId>,
+}
+
 /// A physics world: Rapier's distinct components (pipeline, islands,
 /// broad/narrow phase, body+collider sets, joint sets, CCD solver)
 /// held private behind the owned-type facade API. Construct with
@@ -894,6 +1082,11 @@ pub struct PhysicsWorld {
     /// ids are never reused, mirroring `entries`.
     vehicle_entries: Vec<Option<VehicleEntry>>,
     live_vehicle_count: usize,
+    /// Ragdoll id table: index is `RagdollId.0`; `None` after
+    /// removal (including bone-despawn cascades). Append only —
+    /// ids are never reused, mirroring `entries`.
+    ragdoll_entries: Vec<Option<RagdollEntry>>,
+    live_ragdoll_count: usize,
 }
 
 impl Default for PhysicsWorld {
@@ -950,6 +1143,8 @@ impl PhysicsWorld {
             live_joint_count: 0,
             vehicle_entries: Vec::new(),
             live_vehicle_count: 0,
+            ragdoll_entries: Vec::new(),
+            live_ragdoll_count: 0,
         }
     }
 
@@ -1418,6 +1613,22 @@ impl PhysicsWorld {
                 self.live_vehicle_count = self.live_vehicle_count.saturating_sub(1);
             }
         }
+        // Cascade: if this body was any bone of a ragdoll, the
+        // ragdoll record dies with it (the record no longer
+        // describes a whole ragdoll; surviving bones keep
+        // simulating as ordinary bodies, still jointed among
+        // themselves except for the joints touching this body,
+        // which the joint cascade below removes).
+        // `remove_ragdoll` goes through this same path per bone.
+        for slot in &mut self.ragdoll_entries {
+            if slot
+                .as_ref()
+                .is_some_and(|ragdoll| ragdoll.bodies.contains(&id))
+            {
+                *slot = None;
+                self.live_ragdoll_count = self.live_ragdoll_count.saturating_sub(1);
+            }
+        }
         if entry.ccd {
             self.ccd_body_count = self.ccd_body_count.saturating_sub(1);
         }
@@ -1780,6 +1991,229 @@ impl PhysicsWorld {
         self.live_vehicle_count
     }
 
+    /// Spawn a physics-only ragdoll from `spec` (see the
+    /// crate-level Ragdolls section): one dynamic cuboid body per
+    /// bone plus one spherical joint per non-root bone, anchored
+    /// at the midpoint of the parent→child centre segment. Bones
+    /// are spawned `can_sleep(false)` (mirrors the vehicle chassis:
+    /// truthful velocity readouts, immediate impulses). Returns the
+    /// ragdoll's sequential [`RagdollId`]; bone bodies are ordinary
+    /// bodies reachable via [`PhysicsWorld::ragdoll_bodies`].
+    /// Nothing is spawned on error (a mid-spawn failure rolls back
+    /// every bone body and joint created so far).
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::InvalidDesc`] if `bones` is empty, if there
+    /// is not exactly one root bone (`parent: None` — bone `0`),
+    /// if any bone's `parent` is `>=` its own index, if any
+    /// `root_position`/`local_offset` component is non-finite, if
+    /// the root quaternion is non-finite or zero, if any bone
+    /// half-extent is non-finite or `<= 0`, if any bone mass is
+    /// non-finite or `<= 0` (or the derived density
+    /// `mass / (8 * hx * hy * hz)` is not finite and `> 0`), if a
+    /// derived bone world position overflows to non-finite, or if
+    /// the body/joint/ragdoll id space would overflow.
+    pub fn spawn_ragdoll(&mut self, spec: &RagdollSpec) -> Result<RagdollId, PhysicsError> {
+        let (quat, positions) = validate_ragdoll_spec(spec)?;
+        // Reserve every id up front so an id-space overflow cannot
+        // leak a half-spawned ragdoll (mirrors `spawn_body`).
+        let raw_ragdoll_id = u32::try_from(self.ragdoll_entries.len())
+            .map_err(|_| PhysicsError::InvalidDesc("ragdoll id space exhausted"))?;
+        let raw_first_body = u32::try_from(self.entries.len())
+            .map_err(|_| PhysicsError::InvalidDesc("ragdoll body id space exhausted"))?;
+        let body_end = self
+            .entries
+            .len()
+            .checked_add(spec.bones.len())
+            .ok_or(PhysicsError::InvalidDesc("ragdoll body id space exhausted"))?;
+        u32::try_from(body_end)
+            .map_err(|_| PhysicsError::InvalidDesc("ragdoll body id space exhausted"))?;
+        // `validate_ragdoll_spec` guaranteed a non-empty bone list
+        // with exactly one root, so there is one joint per
+        // non-root bone.
+        let joint_end = self
+            .joint_entries
+            .len()
+            .checked_add(spec.bones.len() - 1)
+            .ok_or(PhysicsError::InvalidDesc(
+                "ragdoll joint id space exhausted",
+            ))?;
+        u32::try_from(joint_end)
+            .map_err(|_| PhysicsError::InvalidDesc("ragdoll joint id space exhausted"))?;
+        let ragdoll_id = RagdollId(raw_ragdoll_id);
+
+        let mut bodies: Vec<BodyId> = Vec::with_capacity(spec.bones.len());
+        let mut next_body_raw = raw_first_body;
+        for (bone, position) in spec.bones.iter().zip(&positions) {
+            // Density from the requested mass (volume =
+            // 8*hx*hy*hz); validated finite and > 0.
+            let half = bone.half_extents;
+            let volume = 8.0 * half[0] * half[1] * half[2];
+            let density = bone.mass / volume;
+            let builder = RigidBodyBuilder::dynamic()
+                .can_sleep(false)
+                .pose(Pose::from_parts(
+                    Vector::new(position[0], position[1], position[2]),
+                    Rotation::from_xyzw(quat[0], quat[1], quat[2], quat[3]),
+                ));
+            let handle = self.bodies.insert(builder.build());
+            let collider = ColliderBuilder::cuboid(half[0], half[1], half[2]).density(density);
+            self.colliders
+                .insert_with_parent(collider, handle, &mut self.bodies);
+            self.live_count = self.live_count.saturating_add(1);
+            self.entries.push(Some(BodyEntry { handle, ccd: false }));
+            bodies.push(BodyId(next_body_raw));
+            next_body_raw = next_body_raw.saturating_add(1);
+        }
+
+        // One spherical joint per non-root bone, through the public
+        // `spawn_joint` path (identical validation/cascade
+        // semantics): midpoint anchors, `offset / 2` in the parent
+        // body and `-offset / 2` in the child body, so the anchor
+        // world points coincide at spawn (see crate docs). On the
+        // (post-validation, practically unreachable) error path,
+        // despawn every spawned bone — which also cascades away
+        // any joints already created — so nothing leaks.
+        for (index, bone) in spec.bones.iter().enumerate().skip(1) {
+            let Some(parent) = bone.parent else {
+                continue;
+            };
+            let parent_body = bodies[parent];
+            let child_body = bodies[index];
+            let anchor_a = [
+                bone.local_offset[0] / 2.0,
+                bone.local_offset[1] / 2.0,
+                bone.local_offset[2] / 2.0,
+            ];
+            let anchor_b = [-anchor_a[0], -anchor_a[1], -anchor_a[2]];
+            let joint_result = self.spawn_joint(&JointDesc {
+                body_a: parent_body,
+                body_b: child_body,
+                kind: JointKind::Spherical,
+                anchor_a,
+                anchor_b,
+                collide_connected: spec.collide_connected,
+            });
+            if let Err(error) = joint_result {
+                for body in &bodies {
+                    let _despawned = self.despawn_body(*body);
+                }
+                return Err(error);
+            }
+        }
+
+        self.live_ragdoll_count = self.live_ragdoll_count.saturating_add(1);
+        self.ragdoll_entries.push(Some(RagdollEntry { bodies }));
+        Ok(ragdoll_id)
+    }
+
+    /// The bone [`BodyId`]s of a ragdoll, in
+    /// [`RagdollSpec::bones`] order (root first). Bone bodies are
+    /// ordinary facade bodies: `body_position`,
+    /// `body_linear_velocity`, `set_body_position`,
+    /// `set_linear_velocity`, ECS sync via [`PhysicsBody`], and
+    /// `despawn_body` (which cascades the ragdoll record — see the
+    /// crate-level Ragdolls section) all work on them unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::UnknownRagdoll`] if `id` is not a live ragdoll.
+    pub fn ragdoll_bodies(&self, id: RagdollId) -> Result<&[BodyId], PhysicsError> {
+        Ok(&self.ragdoll_entry(id)?.bodies)
+    }
+
+    /// Current world-space positions `[x, y, z]` (meters) of a
+    /// ragdoll's bone centres, in [`RagdollSpec::bones`] order —
+    /// exactly [`PhysicsWorld::body_position`] on each of
+    /// [`PhysicsWorld::ragdoll_bodies`].
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::UnknownRagdoll`] if `id` is not a live ragdoll.
+    pub fn ragdoll_positions(&self, id: RagdollId) -> Result<Vec<[f32; 3]>, PhysicsError> {
+        let entry = self.ragdoll_entry(id)?;
+        let mut positions = Vec::with_capacity(entry.bodies.len());
+        for body in &entry.bodies {
+            positions.push(
+                self.body_position(*body)
+                    .map_err(|_| PhysicsError::UnknownRagdoll(id))?,
+            );
+        }
+        Ok(positions)
+    }
+
+    /// Apply a centre impulse (kilogram-meters/second) to one bone
+    /// body of a ragdoll, waking it — Rapier's
+    /// `RigidBody::apply_impulse` on that bone (the facade has no
+    /// general body-impulse entry point; bone bodies remain
+    /// reachable via [`PhysicsWorld::ragdoll_bodies`] for
+    /// `set_linear_velocity` and friends). The impulse acts at the
+    /// bone centre, so it produces no angular impulse in v1 (a
+    /// point impulse via upstream `apply_impulse_at_point` is a
+    /// follow-up). `bone_index` indexes
+    /// [`RagdollSpec::bones`] order.
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::InvalidDesc`] if any impulse component is
+    /// non-finite or `bone_index` is out of range;
+    /// [`PhysicsError::UnknownRagdoll`] if `id` is not a live
+    /// ragdoll.
+    pub fn apply_ragdoll_impulse(
+        &mut self,
+        id: RagdollId,
+        bone_index: usize,
+        impulse: [f32; 3],
+    ) -> Result<(), PhysicsError> {
+        if !impulse.iter().all(|component| component.is_finite()) {
+            return Err(PhysicsError::InvalidDesc(
+                "ragdoll impulse components must be finite",
+            ));
+        }
+        let body_id = {
+            let entry = self.ragdoll_entry(id)?;
+            *entry
+                .bodies
+                .get(bone_index)
+                .ok_or(PhysicsError::InvalidDesc("ragdoll bone index out of range"))?
+        };
+        let entry = *self.entry(body_id)?;
+        let body = self
+            .bodies
+            .get_mut(entry.handle)
+            .ok_or(PhysicsError::UnknownBody(body_id))?;
+        body.apply_impulse(Vector::new(impulse[0], impulse[1], impulse[2]), true);
+        Ok(())
+    }
+
+    /// Remove a ragdoll and despawn every bone body (which also
+    /// removes the joints between them). The ragdoll id is never
+    /// reused; later ragdoll operations on it return
+    /// [`PhysicsError::UnknownRagdoll`] and body operations on the
+    /// bone bodies return [`PhysicsError::UnknownBody`].
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::UnknownRagdoll`] if `id` is not a live ragdoll
+    /// (including double-remove).
+    pub fn remove_ragdoll(&mut self, id: RagdollId) -> Result<(), PhysicsError> {
+        let bodies = self.ragdoll_entry(id)?.bodies.clone();
+        // `despawn_body` cascades the ragdoll record away on the
+        // first bone (see `despawn_body`), so the record and count
+        // stay exact while the remaining bones despawn identically.
+        for body in bodies {
+            self.despawn_body(body)?;
+        }
+        Ok(())
+    }
+
+    /// Number of live ragdolls in this world.
+    #[must_use]
+    pub const fn ragdoll_count(&self) -> usize {
+        self.live_ragdoll_count
+    }
+
     /// Apply every live vehicle's controls and run its Rapier
     /// vehicle controller for one [`FIXED_DT`], in spawn order.
     /// Called by [`PhysicsWorld::step_fixed`] before the pipeline
@@ -1882,6 +2316,14 @@ impl PhysicsWorld {
             .get_mut(index)
             .and_then(Option::as_mut)
             .ok_or(PhysicsError::UnknownVehicle(id))
+    }
+
+    fn ragdoll_entry(&self, id: RagdollId) -> Result<&RagdollEntry, PhysicsError> {
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        self.ragdoll_entries
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(PhysicsError::UnknownRagdoll(id))
     }
 
     /// Current world-space position `[x, y, z]` (meters) of a body,
@@ -2258,6 +2700,120 @@ fn validate_vehicle_spec(spec: &VehicleSpec) -> Result<[f32; 4], PhysicsError> {
         ));
     }
     Ok(quat)
+}
+
+/// Validate a [`RagdollSpec`], returning its normalized quaternion
+/// and the derived bone-centre world positions in bone order
+/// (root first). Placement: bone `0` at `root_position`, every
+/// other bone at its parent's centre plus its `local_offset`
+/// rotated by the root quaternion (bones are listed
+/// parent-before-child, so parents are always placed first).
+fn validate_ragdoll_spec(spec: &RagdollSpec) -> Result<([f32; 4], Vec<[f32; 3]>), PhysicsError> {
+    if spec.bones.is_empty() {
+        return Err(PhysicsError::InvalidDesc("ragdoll bones must be non-empty"));
+    }
+    if !spec
+        .root_position
+        .iter()
+        .all(|component| component.is_finite())
+    {
+        return Err(PhysicsError::InvalidDesc(
+            "ragdoll root_position components must be finite",
+        ));
+    }
+    let quat = normalized_quat(spec.root_rotation_xyzw)?;
+    let root_count = spec
+        .bones
+        .iter()
+        .filter(|bone| bone.parent.is_none())
+        .count();
+    if root_count != 1 {
+        return Err(PhysicsError::InvalidDesc(
+            "ragdoll must have exactly one root bone (parent None)",
+        ));
+    }
+    for (index, bone) in spec.bones.iter().enumerate() {
+        if let Some(parent) = bone.parent
+            && parent >= index
+        {
+            return Err(PhysicsError::InvalidDesc(
+                "ragdoll bone parent index must be < bone index",
+            ));
+        }
+        if !bone
+            .local_offset
+            .iter()
+            .all(|component| component.is_finite())
+        {
+            return Err(PhysicsError::InvalidDesc(
+                "ragdoll bone local_offset components must be finite",
+            ));
+        }
+        if !bone
+            .half_extents
+            .iter()
+            .all(|component| component.is_finite() && *component > 0.0)
+        {
+            return Err(PhysicsError::InvalidDesc(
+                "ragdoll bone half_extents must be finite and > 0",
+            ));
+        }
+        if !bone.mass.is_finite() || bone.mass <= 0.0 {
+            return Err(PhysicsError::InvalidDesc(
+                "ragdoll bone mass must be finite and > 0",
+            ));
+        }
+        // Density from the requested mass (volume = 8*hx*hy*hz);
+        // extreme specs overflow to a non-finite density and are
+        // rejected here (mirrors `spawn_vehicle`).
+        let volume = 8.0 * bone.half_extents[0] * bone.half_extents[1] * bone.half_extents[2];
+        let density = bone.mass / volume;
+        if !density.is_finite() || density <= 0.0 {
+            return Err(PhysicsError::InvalidDesc(
+                "ragdoll bone mass / volume density must be finite and > 0",
+            ));
+        }
+    }
+    let rotation = dabi_math::Quat::from_xyzw(quat[0], quat[1], quat[2], quat[3]);
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(spec.bones.len());
+    for (index, bone) in spec.bones.iter().enumerate() {
+        let position = if index == 0 {
+            spec.root_position
+        } else {
+            // Exactly one root exists and bone 0's parent must be
+            // `None` (a `Some(parent)` there fails `parent < 0`
+            // above), so every later bone names a parent here.
+            let parent = bone.parent.ok_or(PhysicsError::InvalidDesc(
+                "ragdoll must have exactly one root bone (parent None)",
+            ))?;
+            let parent_position =
+                positions
+                    .get(parent)
+                    .copied()
+                    .ok_or(PhysicsError::InvalidDesc(
+                        "ragdoll bone parent index must be < bone index",
+                    ))?;
+            let offset = rotation
+                * dabi_math::Vec3::new(
+                    bone.local_offset[0],
+                    bone.local_offset[1],
+                    bone.local_offset[2],
+                );
+            let offset = offset.to_array();
+            [
+                parent_position[0] + offset[0],
+                parent_position[1] + offset[1],
+                parent_position[2] + offset[2],
+            ]
+        };
+        if !position.iter().all(|component| component.is_finite()) {
+            return Err(PhysicsError::InvalidDesc(
+                "ragdoll bone world position must be finite",
+            ));
+        }
+        positions.push(position);
+    }
+    Ok((quat, positions))
 }
 
 /// Validate a [`BodyDesc`], returning its normalized quaternion.

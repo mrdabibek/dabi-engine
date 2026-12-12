@@ -17,6 +17,7 @@ members = [
     "crates/dabi_editor",
     "crates/dabi_cli",
     "crates/dabi_physics",
+    "crates/dabi_game_ai",
     "crates/dabi_script",
     "crates/dabi_input",
     "crates/dabi_jobs",
@@ -33,6 +34,7 @@ members = [
     "samples/platformer_2d",
     "samples/arena_mp",
     "samples/vehicle_drive",
+    "samples/mobile_casual",
 ]
 # cargo-fuzz crate (nightly-only): built by `cargo fuzz` from
 # crates/dabi_import/fuzz, never by normal workspace builds.
