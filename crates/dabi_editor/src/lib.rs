@@ -10,7 +10,7 @@
 //!   Viewport-size/orbit limitation below), and an optional model-load
 //!   error shown in the UI.
 //! - [`draw_editor_ui`]: one `egui_dock` dock area (see
-//!   [`initial_dock_state`]) with five real tabs — **Viewport** (the
+//!   [`initial_dock_state`]) with six real tabs — **Viewport** (the
 //!   rendered mesh image with drag-to-orbit when the host supplies a
 //!   viewport texture id (Alt+drag instead translates the mesh node
 //!   in the camera plane, feeding the undo journal — see
@@ -117,7 +117,21 @@
 //!   only the main-thread bridge execution does, through the
 //!   journal. See
 //!   [`apply_orbit_drag`] / [`orbit_mvp`] / [`viewport_mvp`] for the
-//!   viewport orbit.
+//!   viewport orbit), and **Profiler** (spec §9 Developer tools, v1
+//!   frame-time only): frames recorded count, average/p95/max/latest
+//!   milliseconds, and a 120 px bar graph (y-max
+//!   `max(33.34, max sample)` ms, white 16.67 ms target line; bars
+//!   green ≤16.7 ms, amber ≤33.4 ms, red above — see
+//!   [`frame_bar_color`]). Samples are real host frame dt from the
+//!   editor's own loop, **not** egui's `predicted_dt`: the windowed
+//!   host records each frame's `Instant` delta into
+//!   [`EditorState::profiler`] before the UI pass (`main.rs`
+//!   `draw_frame`, the same dt PIE steps with; the first frame's
+//!   zero dt is ignored by [`ProfilerState::record`]). The headless
+//!   smoke path has no loop and records nothing. **No GPU timing,
+//!   render-pass breakdown, or memory counters in v1** (a
+//!   puffin-style integration is deferred; spec §9's CPU/GPU/memory
+//!   counters are only partly covered by this frame-time slice).
 //! - [`load_scene`]: GLB-only v1 scene loading (other formats arrive
 //!   worker-converted to GLB; see `dabi_import_worker`) returning the
 //!   full canonical scene, the first-mesh index the viewport draws,
@@ -350,7 +364,7 @@
 //!   generation only on a whole-scene replacement/apply.
 //! - **Docking (real, in-memory only)**: [`EditorState::dock_state`]
 //!   starts as [`initial_dock_state`] — Viewport, Hierarchy, Inspector,
-//!   Assets and AI as tabs of one leaf (Viewport active first); users can drag/split/undock
+//!   Assets, AI and Profiler as tabs of one leaf (Viewport active first); users can drag/split/undock
 //!   tabs via `egui_dock` 0.23 (its MIT-only license is recorded in
 //!   ADR-0008). The layout is **not persisted**: a restart returns to
 //!   the initial state. Closing a tab removes it from the dock state
@@ -481,10 +495,13 @@ pub enum EditorTab {
     /// ASK-mode AI assistant over the loaded scene (read-only tools;
     /// see [`SceneReadExecutor`]).
     Ai,
+    /// Frame-time profiler over host-recorded dt samples (see
+    /// [`ProfilerState`]).
+    Profiler,
 }
 
-/// Fresh dock layout: all five tabs in the main surface's root leaf,
-/// in the order `[Viewport, Hierarchy, Inspector, Assets, Ai]`.
+/// Fresh dock layout: all six tabs in the main surface's root leaf,
+/// in the order `[Viewport, Hierarchy, Inspector, Assets, Ai, Profiler]`.
 /// `egui_dock`'s `Tree::new` makes tab index 0 active, so the Viewport
 /// content shows first and Hierarchy/Inspector/Assets are one tab
 /// click (or drag/split) away. In-memory only: nothing persists this
@@ -497,6 +514,7 @@ pub fn initial_dock_state() -> egui_dock::DockState<EditorTab> {
         EditorTab::Inspector,
         EditorTab::Assets,
         EditorTab::Ai,
+        EditorTab::Profiler,
     ])
 }
 
@@ -617,7 +635,7 @@ pub struct EditorState {
     /// Dock layout (tabs/splits/windows), mutated by `egui_dock` while
     /// [`draw_editor_ui`] runs. Starts as [`initial_dock_state`]; a
     /// tab the user closes is removed here and cannot be reopened in
-    /// v1 (no reopen UI; restart restores all five tabs).
+    /// v1 (no reopen UI; restart restores all six tabs).
     pub dock_state: egui_dock::DockState<EditorTab>,
     /// Animation transport state (clip selection + play/pause + time
     /// in seconds); advanced per frame by [`advance_playback`] from
@@ -755,6 +773,13 @@ pub struct EditorState {
     /// Pure UI-boundary state like the rest of this struct: the
     /// worker thread + channel live in the host (`main.rs`).
     pub ai: AiPanelState,
+    /// Profiler panel state: bounded frame-time samples (capacity
+    /// [`PROFILER_SAMPLE_CAP`]) recorded by the windowed host from
+    /// its own frame `Instant` delta before each UI pass (see
+    /// [`ProfilerState::record`] / `main.rs` `draw_frame`). The
+    /// headless smoke path never records (no loop), so a fresh
+    /// state's Profiler tab shows the empty state.
+    pub profiler: ProfilerState,
 }
 
 /// Animation playback transport state. Pure data (seconds + indices);
@@ -769,6 +794,236 @@ pub struct PlaybackState {
     /// Index into the loaded scene's `animations`; clamped to range
     /// at every use site (see [`active_clip`]).
     pub clip_index: usize,
+}
+
+/// Maximum retained frame-time samples in [`ProfilerState`]
+/// (240 at 60 Hz ≈ 4 s of history; documented v1 cap).
+pub const PROFILER_SAMPLE_CAP: usize = 240;
+
+/// 60 Hz frame budget in milliseconds (`1000 / 60`, rounded to
+/// 16.67), drawn as the Profiler graph's white target line. The
+/// bar-color green threshold ([`FRAME_BAR_GREEN_MAX_MS`], 16.7) is
+/// deliberately a hair above this line's position.
+pub const FRAME_TARGET_MS: f32 = 16.67;
+
+/// Bar-color threshold: samples `<=` this many ms are green
+/// (at/under the 60 Hz budget, within rounding).
+pub const FRAME_BAR_GREEN_MAX_MS: f32 = 16.7;
+
+/// Bar-color threshold: samples `<=` this many ms (but above
+/// [`FRAME_BAR_GREEN_MAX_MS`]) are amber (at/under the 30 Hz
+/// budget); anything above is red. See [`frame_bar_color`].
+pub const FRAME_BAR_AMBER_MAX_MS: f32 = 33.4;
+
+/// Profiler bar-graph height in points (egui units), fixed v1.
+pub const PROFILER_GRAPH_HEIGHT: f32 = 120.0;
+
+/// Minimum y-axis maximum (ms) of the Profiler bar graph: the
+/// graph's y-max is `max(PROFILER_GRAPH_MIN_Y_MAX_MS, max sample)`,
+/// so a quiet 60 Hz run still shows headroom above the 30 Hz line.
+pub const PROFILER_GRAPH_MIN_Y_MAX_MS: f32 = 33.34;
+
+/// Bounded ring of frame-time samples in milliseconds, oldest
+/// first / newest last (see [`Self::samples`]). Pure data: the
+/// windowed host feeds it the real elapsed dt between presented
+/// frames via [`ProfilerState::record`]; no timing happens here.
+///
+/// Storage is a plain `Vec` with `drain(..excess)` eviction of the
+/// oldest samples on overflow — O(capacity) per push, documented
+/// v1 fine at the [`PROFILER_SAMPLE_CAP`] (240) cap (a `VecDeque`
+/// ring is the obvious upgrade if the cap ever grows).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameStats {
+    /// Retained samples, oldest first / newest last; every entry
+    /// is finite and `>= 0.0` (enforced by [`Self::push`]).
+    samples: Vec<f32>,
+    /// Maximum retained samples; always `>= 1` (enforced by
+    /// [`Self::new`]'s documented clamp).
+    capacity: usize,
+}
+
+impl Default for FrameStats {
+    fn default() -> Self {
+        Self::new(PROFILER_SAMPLE_CAP)
+    }
+}
+
+impl FrameStats {
+    /// Fresh, empty stats retaining at most `capacity` samples.
+    /// A `capacity` of 0 is clamped to 1 (documented): a zero-cap
+    /// ring could never retain the latest frame, which is the one
+    /// sample the Profiler always shows.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            samples: Vec::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Maximum retained samples (see [`Self::new`]).
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Free slots before the next push evicts an old sample
+    /// (`capacity - count`, saturating).
+    #[must_use]
+    pub fn headroom(&self) -> usize {
+        self.capacity.saturating_sub(self.samples.len())
+    }
+
+    /// Retained samples in milliseconds, oldest first / newest
+    /// last (so the newest sample is the rightmost bar).
+    #[must_use]
+    pub fn samples(&self) -> &[f32] {
+        &self.samples
+    }
+
+    /// Number of retained samples.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Append one frame-time sample in milliseconds, evicting the
+    /// oldest sample(s) past capacity (newest-last order kept).
+    /// Non-finite (`NaN`/`±∞`) and negative values are ignored
+    /// (documented no-op: a broken clock reading must not poison
+    /// the averages); `0.0` is accepted (`-0.0` is normalized to
+    /// `0.0`).
+    pub fn push(&mut self, ms: f32) {
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        let ms = if ms == 0.0 { 0.0 } else { ms };
+        self.samples.push(ms);
+        let excess = self.samples.len().saturating_sub(self.capacity);
+        if excess > 0 {
+            self.samples.drain(..excess);
+        }
+    }
+
+    /// Newest retained sample, or `None` when empty.
+    #[must_use]
+    pub fn latest(&self) -> Option<f32> {
+        self.samples.last().copied()
+    }
+
+    /// Mean of the retained samples; `0.0` when empty.
+    #[must_use]
+    pub fn average(&self) -> f32 {
+        let (sum, count) = self
+            .samples
+            .iter()
+            .fold((0.0_f32, 0.0_f32), |(sum, count), &ms| {
+                (sum + ms, count + 1.0)
+            });
+        if count == 0.0 { 0.0 } else { sum / count }
+    }
+
+    /// 95th percentile by the **nearest-rank** method (no
+    /// interpolation, documented): sort a copy ascending, take
+    /// rank `ceil(0.95 * n)` (1-based), i.e. index
+    /// `ceil(0.95 * n) - 1`. So `n = 1` → the only sample,
+    /// `n = 20` → the 19th smallest, `n = 100` → the 95th
+    /// smallest. `0.0` when empty. The rank is computed in integer
+    /// arithmetic (`(95 * n).div_ceil(100)`) so float rounding can
+    /// never shift the pinned index.
+    #[must_use]
+    pub fn p95(&self) -> f32 {
+        let n = self.samples.len();
+        if n == 0 {
+            return 0.0;
+        }
+        let mut sorted = self.samples.clone();
+        sorted.sort_by(f32::total_cmp);
+        // ceil(0.95 * n) in integer arithmetic; rank >= 1 for n >= 1.
+        let rank = (95 * n).div_ceil(100);
+        let index = rank.saturating_sub(1).min(n - 1);
+        sorted[index]
+    }
+
+    /// Largest retained sample; `0.0` when empty.
+    #[must_use]
+    pub fn max(&self) -> f32 {
+        self.samples.iter().copied().fold(0.0, f32::max)
+    }
+}
+
+/// Profiler panel state: the bounded [`FrameStats`] ring plus the
+/// last recorded frame dt. Pure UI-boundary state like the rest of
+/// [`EditorState`]: the windowed host calls
+/// [`Self::record`] once per presented frame (from its own
+/// `Instant` delta, before the UI pass — see `main.rs`
+/// `draw_frame`); the headless smoke path has no loop and never
+/// records.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfilerState {
+    /// Retained frame-time samples (capacity
+    /// [`PROFILER_SAMPLE_CAP`]), fed by [`Self::record`].
+    pub stats: FrameStats,
+    /// Last recorded frame dt in milliseconds (`0.0` until the
+    /// first accepted [`Self::record`]).
+    pub last_dt_ms: f32,
+}
+
+impl Default for ProfilerState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProfilerState {
+    /// Fresh state: empty 240-sample ring, no frame recorded yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            stats: FrameStats::new(PROFILER_SAMPLE_CAP),
+            last_dt_ms: 0.0,
+        }
+    }
+
+    /// Record one host frame dt (seconds, from the host's own
+    /// `Instant` delta between presented frames — not egui's
+    /// `predicted_dt`): converts to milliseconds, stores it as
+    /// [`Self::last_dt_ms`], and pushes it into [`Self::stats`].
+    /// Only finite, strictly positive values are recorded
+    /// (documented no-op otherwise — including the host's first
+    /// frame, whose dt is `0.0` by construction, and overflow to
+    /// non-finite milliseconds).
+    pub fn record(&mut self, dt_secs: f32) {
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return;
+        }
+        let ms = dt_secs * 1000.0;
+        if !ms.is_finite() {
+            return;
+        }
+        self.last_dt_ms = ms;
+        self.stats.push(ms);
+    }
+}
+
+/// Bar color for one frame-time sample (milliseconds), by the
+/// documented thresholds: green (`[80, 200, 120]`) at
+/// `<= `[`FRAME_BAR_GREEN_MAX_MS`] (16.7 ms, the 60 Hz budget
+/// within rounding), amber (`[240, 180, 80]`) at
+/// `<= `[`FRAME_BAR_AMBER_MAX_MS`] (33.4 ms, the 30 Hz budget),
+/// red (`[240, 90, 90]`) above. A `NaN` input falls through to
+/// red (both `<=` comparisons are false); stored samples are
+/// never `NaN` (see [`FrameStats::push`]), so this only matters
+/// for direct callers. Pure and unit-tested at the boundaries.
+#[must_use]
+pub fn frame_bar_color(ms: f32) -> egui::Color32 {
+    if ms <= FRAME_BAR_GREEN_MAX_MS {
+        egui::Color32::from_rgb(80, 200, 120)
+    } else if ms <= FRAME_BAR_AMBER_MAX_MS {
+        egui::Color32::from_rgb(240, 180, 80)
+    } else {
+        egui::Color32::from_rgb(240, 90, 90)
+    }
 }
 
 impl Default for EditorState {
@@ -828,6 +1083,7 @@ impl EditorState {
             selected_script: None,
             script_run_request: None,
             ai: AiPanelState::new(),
+            profiler: ProfilerState::new(),
         }
     }
 
@@ -7854,6 +8110,76 @@ fn draw_hierarchy_tab(ui: &mut egui::Ui, scene: &CanonicalScene, selected: &mut 
     });
 }
 
+/// Draw the Profiler tab content: recorded-frame count and
+/// average/p95/max/latest in milliseconds (2 decimal places, real
+/// host-recorded values only — see [`ProfilerState::record`]),
+/// then a bar graph `ui.available_width()` wide and
+/// [`PROFILER_GRAPH_HEIGHT`] px tall. One bar per retained sample,
+/// oldest left / newest right, each `rect.width() / capacity`
+/// wide (so the graph fills left-to-right as the ring fills) and
+/// tall in proportion to the y-max
+/// `max(PROFILER_GRAPH_MIN_Y_MAX_MS, max sample)`; bar colors come
+/// from [`frame_bar_color`]. A white line marks
+/// [`FRAME_TARGET_MS`] (16.67 ms, the 60 Hz budget). With no
+/// samples the tab shows only the empty-state label (the headless
+/// smoke path never records, so this is its state too).
+// `capacity as f32` below: the production cap is 240, exactly
+// representable; a hypothetical huge custom cap only makes the
+// bar width approximate, never wrong enough to misrender.
+#[allow(clippy::cast_precision_loss)]
+fn draw_profiler_tab(ui: &mut egui::Ui, profiler: &ProfilerState) {
+    ui.heading("Profiler");
+    let stats = &profiler.stats;
+    if stats.count() == 0 {
+        ui.label("No frame samples yet — interact with the editor to record frames.");
+        return;
+    }
+    ui.label(format!("frames recorded: {}", stats.count()));
+    ui.label(format!("average: {:.2} ms", stats.average()));
+    ui.label(format!("p95: {:.2} ms", stats.p95()));
+    ui.label(format!("max: {:.2} ms", stats.max()));
+    ui.label(format!("latest: {:.2} ms", stats.latest().unwrap_or(0.0)));
+    let width = ui.available_width();
+    let width = if width.is_finite() && width > 0.0 {
+        width
+    } else {
+        0.0
+    };
+    let (rect, _response) = ui.allocate_exact_size(
+        egui::vec2(width, PROFILER_GRAPH_HEIGHT),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    let y_max = PROFILER_GRAPH_MIN_Y_MAX_MS.max(stats.max());
+    // `capacity >= 1` by construction (see `FrameStats::new`).
+    let bar_width = rect.width() / stats.capacity() as f32;
+    let mut x_offset = 0.0_f32;
+    for &ms in stats.samples() {
+        if ms > 0.0 && x_offset < rect.width() {
+            let bar_height = (ms / y_max * rect.height())
+                .clamp(0.0, rect.height())
+                .max(1.0);
+            let bar_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.min.x + x_offset, rect.max.y - bar_height),
+                egui::vec2(bar_width, bar_height),
+            )
+            .intersect(rect);
+            painter.rect_filled(bar_rect, egui::CornerRadius::ZERO, frame_bar_color(ms));
+        }
+        x_offset += bar_width;
+    }
+    // 16.67 ms target line (white, alpha) across the graph.
+    let target_y = rect.max.y - (FRAME_TARGET_MS / y_max * rect.height());
+    painter.line_segment(
+        [
+            egui::pos2(rect.min.x, target_y),
+            egui::pos2(rect.max.x, target_y),
+        ],
+        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(180)),
+    );
+    ui.label(format!("target: {FRAME_TARGET_MS:.2} ms (60 Hz)"));
+}
+
 /// Draw one hierarchy row (and, for parents, its collapsing subtree).
 ///
 /// Selection: leaf rows are `selectable_label`s (selected state shown
@@ -9332,6 +9658,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
             EditorTab::Inspector => "Inspector".into(),
             EditorTab::Assets => "Assets".into(),
             EditorTab::Ai => "AI".into(),
+            EditorTab::Profiler => "Profiler".into(),
         }
     }
 
@@ -9366,6 +9693,9 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
             EditorTab::Ai => {
                 self.draw_ai_tab(ui);
             }
+            EditorTab::Profiler => {
+                draw_profiler_tab(ui, &self.state.profiler);
+            }
         }
     }
 
@@ -9384,7 +9714,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
 }
 
 /// Draw the Phase-3 shell UI for one frame as a `egui_dock` dock area
-/// with the five [`EditorTab`] tabs (see [`EditorViewer`] for tab
+/// with the six [`EditorTab`] tabs (see [`EditorViewer`] for tab
 /// content). `document` is the host-owned scene document
 /// (`document.loaded` is `None` when no model loaded or in contexts without one):
 /// Hierarchy reads its scene's node tree, Inspector edits the
@@ -9741,6 +10071,11 @@ fn run_headless_smoke_loaded(loaded: LoadedScene, project_label: &str) -> Result
         // Headless smoke: gizmo handles are a windowed-host
         // overlay only (nothing to drag without a window), so the
         // smoke passes `None` and its pixel counts are unchanged.
+        // Profiler likewise records nothing here: there is no host
+        // frame loop / `Instant` dt in this one-shot path (the
+        // windowed host records in `draw_frame` before its UI
+        // pass), so the smoke's Profiler tab stays in its empty
+        // state and only the tab-bar title adds shapes.
         draw_editor_ui(
             inner_ctx,
             &mut state,
@@ -9880,6 +10215,11 @@ mod tests {
         assert!(!state.journal.can_redo());
         assert_eq!(state.translation_edit_session, None);
         assert_eq!(state.viewport_drag, None);
+        // Fresh profiler: empty 240-sample ring, nothing recorded.
+        assert_eq!(state.profiler.stats.capacity(), PROFILER_SAMPLE_CAP);
+        assert_eq!(state.profiler.stats.capacity(), 240);
+        assert_eq!(state.profiler.stats.count(), 0);
+        assert_eq!(state.profiler.last_dt_ms, 0.0);
         // Fresh state auto-fits: no frozen viewport centre.
         assert_eq!(state.camera_target, None);
     }
@@ -9897,7 +10237,8 @@ mod tests {
                 EditorTab::Hierarchy,
                 EditorTab::Inspector,
                 EditorTab::Assets,
-                EditorTab::Ai
+                EditorTab::Ai,
+                EditorTab::Profiler
             ]
         );
     }
@@ -9917,10 +10258,250 @@ mod tests {
                     EditorTab::Hierarchy,
                     EditorTab::Inspector,
                     EditorTab::Assets,
-                    EditorTab::Ai
+                    EditorTab::Ai,
+                    EditorTab::Profiler
                 ]
             );
         }
+    }
+
+    #[test]
+    fn frame_stats_push_evicts_oldest_newest_last() {
+        let mut stats = FrameStats::new(3);
+        assert_eq!(stats.capacity(), 3);
+        assert_eq!(stats.headroom(), 3);
+        stats.push(1.0);
+        stats.push(2.0);
+        stats.push(3.0);
+        // Newest-last order, ring exactly full.
+        assert_eq!(stats.samples(), &[1.0, 2.0, 3.0]);
+        assert_eq!(stats.count(), 3);
+        assert_eq!(stats.headroom(), 0);
+        assert_eq!(stats.latest(), Some(3.0));
+        // Overflow evicts the oldest, preserving order.
+        stats.push(4.0);
+        assert_eq!(stats.samples(), &[2.0, 3.0, 4.0]);
+        assert_eq!(stats.latest(), Some(4.0));
+        stats.push(5.0);
+        assert_eq!(stats.samples(), &[3.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn frame_stats_capacity_zero_clamps_to_one() {
+        // Documented clamp: capacity 0 -> 1 (the latest frame is
+        // always retainable).
+        let mut stats = FrameStats::new(0);
+        assert_eq!(stats.capacity(), 1);
+        assert_eq!(stats.headroom(), 1);
+        stats.push(5.0);
+        assert_eq!(stats.count(), 1);
+        assert_eq!(stats.headroom(), 0);
+        assert_eq!(stats.latest(), Some(5.0));
+        stats.push(6.0);
+        assert_eq!(stats.samples(), &[6.0]);
+    }
+
+    #[test]
+    fn frame_stats_ignores_non_finite_and_negative() {
+        let mut stats = FrameStats::new(10);
+        stats.push(f32::NAN);
+        stats.push(f32::INFINITY);
+        stats.push(f32::NEG_INFINITY);
+        stats.push(-1.0);
+        // Every rejected push is a no-op; empty stats read as 0.
+        assert_eq!(stats.count(), 0);
+        assert_eq!(stats.latest(), None);
+        assert_eq!(stats.average(), 0.0);
+        assert_eq!(stats.p95(), 0.0);
+        assert_eq!(stats.max(), 0.0);
+        // A rejected push between valid ones changes nothing.
+        stats.push(10.0);
+        stats.push(f32::NAN);
+        stats.push(-5.0);
+        assert_eq!(stats.count(), 1);
+        assert_eq!(stats.latest(), Some(10.0));
+        // Zero is a valid sample (and -0.0 normalizes to 0.0).
+        stats.push(-0.0);
+        assert_eq!(stats.count(), 2);
+        assert_eq!(stats.latest(), Some(0.0));
+        assert_eq!(stats.average(), 5.0);
+    }
+
+    #[test]
+    fn frame_stats_average_and_max_exact() {
+        let mut stats = FrameStats::new(10);
+        for ms in [10.0, 20.0, 30.0] {
+            stats.push(ms);
+        }
+        assert_eq!(stats.average(), 20.0);
+        assert_eq!(stats.max(), 30.0);
+        // Eviction is reflected in both aggregates.
+        let mut small = FrameStats::new(2);
+        small.push(100.0);
+        small.push(4.0);
+        small.push(8.0);
+        assert_eq!(small.samples(), &[4.0, 8.0]);
+        assert_eq!(small.average(), 6.0);
+        assert_eq!(small.max(), 8.0);
+    }
+
+    // Values 1..=100 are all exactly representable in f32.
+    #[allow(clippy::cast_precision_loss)]
+    #[test]
+    fn frame_stats_p95_nearest_rank_cases() {
+        // Nearest-rank (documented, no interpolation): sorted
+        // index ceil(0.95 * n) - 1.
+        // n = 1 -> rank 1 -> the only sample.
+        let mut one = FrameStats::new(10);
+        one.push(42.0);
+        assert_eq!(one.p95(), 42.0);
+        // n = 20 -> rank ceil(19.0) = 19 -> 19th smallest of 1..=20.
+        // (An interpolating percentile would give 19.05; nearest-
+        // rank pins exactly 19.0.)
+        let mut twenty = FrameStats::new(100);
+        for value in 1..=20 {
+            twenty.push(value as f32);
+        }
+        assert_eq!(twenty.count(), 20);
+        assert_eq!(twenty.p95(), 19.0);
+        // n = 21 -> rank ceil(19.95) = 20 -> 20th smallest.
+        let mut twenty_one = FrameStats::new(100);
+        for value in 1..=21 {
+            twenty_one.push(value as f32);
+        }
+        assert_eq!(twenty_one.p95(), 20.0);
+        // n = 100 -> rank 95 -> 95th smallest of 1..=100.
+        let mut hundred = FrameStats::new(200);
+        for value in 1..=100 {
+            hundred.push(value as f32);
+        }
+        assert_eq!(hundred.count(), 100);
+        assert_eq!(hundred.p95(), 95.0);
+        // Input order does not matter (p95 sorts a copy; the
+        // retained newest-last order is untouched).
+        let mut shuffled = FrameStats::new(100);
+        for value in (1..=20).rev() {
+            shuffled.push(value as f32);
+        }
+        assert_eq!(shuffled.p95(), 19.0);
+        assert_eq!(shuffled.latest(), Some(1.0));
+    }
+
+    #[test]
+    fn profiler_state_record_converts_and_ignores_non_positive() {
+        let mut profiler = ProfilerState::new();
+        assert_eq!(profiler.stats.capacity(), 240);
+        assert_eq!(profiler.stats.count(), 0);
+        assert_eq!(profiler.last_dt_ms, 0.0);
+        // 0.016 s -> 16 ms (f32 rounding well under 0.001 ms).
+        profiler.record(0.016);
+        assert!(
+            (profiler.last_dt_ms - 16.0).abs() < 0.001,
+            "last_dt_ms {} must be ~16",
+            profiler.last_dt_ms
+        );
+        assert_eq!(profiler.stats.count(), 1);
+        assert_eq!(profiler.stats.latest(), Some(profiler.last_dt_ms));
+        // Zero / negative / non-finite are documented no-ops.
+        for rejected in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            profiler.record(rejected);
+        }
+        assert_eq!(profiler.stats.count(), 1);
+        assert!(
+            (profiler.last_dt_ms - 16.0).abs() < 0.001,
+            "rejected records must not move last_dt_ms, got {}",
+            profiler.last_dt_ms
+        );
+        profiler.record(0.033);
+        assert_eq!(profiler.stats.count(), 2);
+        assert!(
+            (profiler.last_dt_ms - 33.0).abs() < 0.001,
+            "last_dt_ms {} must be ~33",
+            profiler.last_dt_ms
+        );
+    }
+
+    #[test]
+    fn frame_bar_color_threshold_boundaries() {
+        let green = egui::Color32::from_rgb(80, 200, 120);
+        let amber = egui::Color32::from_rgb(240, 180, 80);
+        let red = egui::Color32::from_rgb(240, 90, 90);
+        assert_eq!(frame_bar_color(0.0), green);
+        assert_eq!(
+            frame_bar_color(16.7),
+            green,
+            "16.7 is the green bound (inclusive)"
+        );
+        assert_eq!(frame_bar_color(16.8), amber);
+        assert_eq!(
+            frame_bar_color(33.4),
+            amber,
+            "33.4 is the amber bound (inclusive)"
+        );
+        assert_eq!(frame_bar_color(33.5), red);
+        assert_eq!(frame_bar_color(100.0), red);
+    }
+
+    #[test]
+    fn profiler_tab_draws_with_prefilled_samples_and_empty_state() {
+        // Same draw pattern as the other tab tests: set the dock
+        // to the single Profiler tab and run one headless pass
+        // (draw_one_frame also asserts non-empty shapes).
+        fn shape_count_with(state: &mut EditorState) -> usize {
+            let ctx = egui::Context::default();
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(0.0),
+                ..Default::default()
+            };
+            let mut document = SceneDocument::default();
+            let output = ctx.run_pass(raw_input, |inner_ctx| {
+                draw_editor_ui(
+                    inner_ctx,
+                    state,
+                    &mut document,
+                    "Test Adapter (fake) backend=test",
+                    None,
+                    None,
+                );
+            });
+            let count = output.shapes.len();
+            output.drop_without_applying_deltas();
+            count
+        }
+
+        // Empty state: the "No frame samples yet" label path draws.
+        let mut empty = EditorState::new();
+        empty.dock_state = egui_dock::DockState::new(vec![EditorTab::Profiler]);
+        let empty_shapes = shape_count_with(&mut empty);
+        assert!(empty_shapes > 0, "empty profiler tab must draw shapes");
+        assert_eq!(empty.profiler.stats.count(), 0);
+
+        // Pre-filled through the same pure path the host uses:
+        // labels + one bar per sample + the target line draw, so
+        // the shape count strictly exceeds the empty tab's.
+        let mut state = EditorState::new();
+        state.dock_state = egui_dock::DockState::new(vec![EditorTab::Profiler]);
+        state.profiler.record(0.008);
+        state.profiler.stats.push(16.7);
+        state.profiler.stats.push(40.0);
+        let filled_shapes = shape_count_with(&mut state);
+        assert!(
+            filled_shapes > empty_shapes,
+            "prefilled profiler ({filled_shapes} shapes) must draw more than empty ({empty_shapes})"
+        );
+        // Drawing records nothing itself: samples are the host's
+        // to feed, exactly as pre-filled before the pass.
+        assert_eq!(state.profiler.stats.count(), 3);
+        assert_eq!(state.profiler.stats.latest(), Some(40.0));
+
+        // And via the shared draw_one_frame helper (loaded=None).
+        let mut loaded_slot = None;
+        draw_one_frame(&mut state, &mut loaded_slot);
+        assert_eq!(state.profiler.stats.count(), 3);
     }
 
     #[test]

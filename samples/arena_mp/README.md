@@ -12,23 +12,24 @@ cargo run -q -p arena_mp
 cargo test -p arena_mp
 ```
 
-Expected output shape (measured values in the slice report):
+Expected output shape (measured values below):
 
 ```text
 client 0 final=(x, y, z) divergence=0.xxxxxx snapshots=9x
 ... (8 lines)
-SIM_OK max_divergence=0.xxxxxx steps=600
+SIM_OK max_divergence=0.xxxxxx steps=600 snapshot_bytes_sent=N full_bytes_baseline=M ratio_permille=R decode_errors=D
 ```
 
 Exit code is 1 with the reason on stderr if the run fails any hard
-check (not grounded, divergence > 0.5 m, or < 50 applied snapshots
-for any client).
+check (not grounded, divergence > 0.5 m, < 50 applied snapshots
+for any client, or snapshot bytes never beating the full
+baseline).
 
 ## Architecture
 
 ```text
 client i (predicted / rendered)
-  │  InputPacket, unreliable latest-wins     ▲ Snapshot, unreliable newest-tick-wins
+  │  InputPacket, unreliable latest-wins     ▲ Snapshot (full/delta), unreliable newest-tick-wins
   ▼                                          │
 PacketSim<FakeTransport> ◀─ paired queues ─▶ PacketSim<FakeTransport> ⊥ server
 ```
@@ -49,8 +50,23 @@ PacketSim<FakeTransport> ◀─ paired queues ─▶ PacketSim<FakeTransport> �
   inputs, velocity-drives each ball
   (`[axis_x*4, vy-preserved, -axis_z*4]`, jump sets `vy=6` once per
   consumed jump input for client 0 at tick 150), steps physics, syncs
-  to ECS, and every 6 ticks broadcasts a full transform `Snapshot`
+  to ECS, and every 6 ticks broadcasts a transform `Snapshot`
   (packed entity ids) to all clients.
+- Snapshot delta adoption: payloads are kind-prefixed `*_any`
+  bytes on the same unreliable lane. Per client the server keeps
+  the last-sent snapshot as baseline and sends a delta against it
+  iff the delta is strictly smaller than the kind-prefixed full
+  (393 B for 8 entities), otherwise a full; broadcast indices
+  divisible by 10 are always forced fulls. The stateless
+  `encode_snapshot_any`/`decode_snapshot_any` functions are used
+  directly rather than the `SnapshotDeltas` tracker (whose fixed
+  60-tick/encode resync bound would starve clients for most of
+  this 100-broadcast run after a lost delta, and which has no
+  broadcast-count forced-full hook). Clients decode against
+  their last applied snapshot; a decode error (baseline mismatch
+  after a lost delta) drops the snapshot, increments
+  `decode_errors`, and leaves the baseline untouched until the
+  next forced full — at most 9 further dropped broadcasts.
 - Clients: scripted inputs (ticks 0–199 `+X`, 200–399 forward/−Z,
   400–599 idle), kinematic planar prediction, snapshot reconciliation
   (snap if error > 0.25 m, else blend 10%), rendered interpolation
@@ -60,11 +76,41 @@ PacketSim<FakeTransport> ◀─ paired queues ─▶ PacketSim<FakeTransport> �
 
 `max_divergence` is `max_i |client_predicted_after_final_reconcile −
 server_final|`. `snapshots_received` counts applied snapshots
-(100 broadcasts expected → ~98 after 2% loss).
+(100 broadcasts; 2% sim loss plus delta-loss cascades between
+forced fulls reduce it — measured 90–100 per client, see below).
+`snapshot_bytes_sent` sums the kind-prefixed payload bytes
+actually sent per client broadcast; `full_bytes_baseline` sums
+the kind-prefixed full length (393 B) for the same broadcasts —
+the no-delta cost on the same wire format.
+`decode_errors` counts payloads dropped at decode (baseline
+mismatch after a lost delta; packets lost inside `PacketSim`
+never reach decode).
+
+## Measured delta stats (this host)
+
+```text
+SIM_OK max_divergence=0.023163 steps=600 snapshot_bytes_sent=271712 full_bytes_baseline=314400 ratio_permille=864 decode_errors=16
+```
+
+Applied snapshots per client: 98, 93, 90, 92, 100, 99, 99, 99.
+The whole saving (42688 B, ratio 0.864) comes from the idle
+phase: from tick ~450 translations stop changing, but 3 of the
+8 balls keep rolling in place, so their rotation changes every
+broadcast and idle deltas carry 3 changed records (161 B), not
+the 17 B of an empty delta: 8 clients × 23 non-forced idle
+delta broadcasts × (393 − 161) B = 42688 B. While all balls
+move (ticks 0–~440) a delta would cost 401 B > the 393 B full,
+so size choice sends fulls and bytes never exceed the baseline.
+(The physics facade exposes no angular-velocity/damping control
+for the arena to stop the 3 perpetually rolling balls; that is
+also why the ratio is 0.864 rather than lower.)
 
 ## Limitations (v1)
 
-Transform-only full snapshots (no delta compression); in-process
-clients on a fake transport (not separate processes or real UDP);
-prediction does not model contacts/gravity/jumps; no interest
-management. See the `lib.rs` module docs for the full list.
+Transform-only snapshots with one-baseline delta compression
+(no bitmask/packing/quantization, no ack feedback channel —
+loss recovery is bounded by the 10-broadcast forced-full
+interval, not by a resync request); in-process clients on a
+fake transport (not separate processes or real UDP); prediction
+does not model contacts/gravity/jumps; no interest management.
+See the `lib.rs` module docs for the full list.

@@ -17,8 +17,9 @@
 use std::process::ExitCode;
 
 use dabi_cli::{
-    CliCommand, USAGE, collect_args, parse_args, project_name_for_dir, render_export_human,
-    render_inspect_human, run_doctor, run_export, run_inspect, run_new, run_scene,
+    CliCommand, ExportOptions, USAGE, collect_args, parse_args, project_name_for_dir,
+    render_export_human, render_inspect_human, run_doctor, run_export_opts, run_inspect, run_new,
+    run_scene,
 };
 
 fn main() -> ExitCode {
@@ -67,13 +68,17 @@ fn main() -> ExitCode {
             target,
             out,
             bundle,
+            build_release,
             runtime_bin,
-        }) => match run_export(
+        }) => match run_export_opts(
             &project,
             target,
             out.as_deref(),
-            bundle,
-            runtime_bin.as_deref(),
+            &ExportOptions {
+                bundle,
+                build_release,
+                runtime_bin,
+            },
         ) {
             Ok(summary) => {
                 println!("{}", render_export_human(&summary));

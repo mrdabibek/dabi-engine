@@ -43,8 +43,9 @@
 //!   pattern for the Assets Script panel's Run flag; runs on the
 //!   lazily created `ScriptHost` in `EditorInner::script_host`, in
 //!   its own world) → PIE step (dt from the previous frame's
-//!   `Instant`, clamped at 0.25 s inside `step_pie`) → viewport
-//!   texture refresh (PIE MVP while active) → UI pass, so start/
+//!   `Instant`, clamped at 0.25 s inside `step_pie`; the same dt
+//!   is recorded into the Profiler tab's ring before the UI pass)
+//!   → viewport texture refresh (PIE MVP while active) → UI pass, so start/
 //!   stop transitions land one frame after the click, like
 //!   transport edits.
 //!   The Assets tab starts in that model's parent directory
@@ -64,7 +65,10 @@
 //!   `dabi_editor::run_headless_smoke` /
 //!   `run_headless_smoke_project`); prints the summary line
 //!   (always carrying `project=<name|none>`) and exits 0 on
-//!   success, 1 on failure. No window is created.
+//!   success, 1 on failure. No window is created, and no Profiler
+//!   samples are recorded (there is no frame loop / `Instant` dt
+//!   in this one-shot path; the windowed host records in
+//!   `draw_frame`).
 //! - `--help`: usage. Unknown args exit 2.
 //!
 //! Runtime status of the windowed path: IMPLEMENTED-UNVERIFIED. It
@@ -74,8 +78,8 @@
 //! screenshot is the spec §9 proof step, pending authorization.
 //!
 //! V1 limitations (documented in the lib crate docs): docking is
-//! real but in-memory only (five tabs — Viewport/Hierarchy/Inspector/
-//! Assets/AI — in one `egui_dock` area; a closed tab cannot be reopened until restart),
+//! real but in-memory only (six tabs — Viewport/Hierarchy/Inspector/
+//! Assets/AI/Profiler — in one `egui_dock` area; a closed tab cannot be reopened until restart),
 //! busy repaint (the draw callback re-requests a redraw after every
 //! presented frame, on top of egui's per-frame `request_repaint`),
 //! Esc-to-exit owned by the platform after event forwarding, and only
@@ -1275,6 +1279,15 @@ fn draw_frame(
         .last_instant
         .map_or(0.0, |instant| instant.elapsed().as_secs_f32());
     inner.last_instant = Some(std::time::Instant::now());
+    // Profiler: record this frame's host dt (the same `Instant`
+    // delta PIE steps with above) into the Profiler tab's ring
+    // BEFORE the UI pass below, so the panel shows the current
+    // frame. The first frame's dt is 0.0 by construction and
+    // `record` ignores it (finite-and-positive only). The
+    // headless smoke path bypasses `draw_frame` entirely (no
+    // loop, no `Instant`), so it records nothing — its Profiler
+    // tab stays empty (documented in `dabi_editor`).
+    inner.editor.profiler.record(pie_dt);
     if inner.editor.pie_active
         && let Some(pie) = inner.pie.as_mut()
     {

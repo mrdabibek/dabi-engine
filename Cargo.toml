@@ -24,6 +24,7 @@ members = [
     "crates/dabi_commands",
     "crates/dabi_ai_protocol",
     "crates/dabi_net",
+    "crates/dabi_reflect",
     "crates/dabi_runtime",
     "crates/dabi_audio",
     "crates/dabi_ui",

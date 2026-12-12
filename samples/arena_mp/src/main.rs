@@ -24,9 +24,18 @@ fn main() {
                     client_pos[0], client_pos[1], client_pos[2], outcome.snapshots_received[index]
                 );
             }
+            // Integer permille avoids any float ratio rounding here;
+            // run_simulation has already rejected a zero baseline.
+            let ratio_permille =
+                outcome.snapshot_bytes_sent.saturating_mul(1000) / outcome.full_bytes_baseline;
             println!(
-                "SIM_OK max_divergence={:.6} steps={}",
-                outcome.max_divergence, outcome.steps
+                "SIM_OK max_divergence={:.6} steps={} snapshot_bytes_sent={} full_bytes_baseline={} ratio_permille={} decode_errors={}",
+                outcome.max_divergence,
+                outcome.steps,
+                outcome.snapshot_bytes_sent,
+                outcome.full_bytes_baseline,
+                ratio_permille,
+                outcome.decode_errors
             );
         }
         Err(error) => {

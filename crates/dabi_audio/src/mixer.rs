@@ -34,8 +34,7 @@
 //! master multiply). Bus gains are sanitized on the way in: `NaN` becomes
 //! `0.0` in [`Mixer::add_bus`] (silence rather than a poisoned mix) and
 //! `±∞` clamps to `±f32::MAX`; [`Mixer::set_bus_gain`] instead rejects
-//! non-finite gains outright (`false`, gain unchanged). There is no
-//! per-bus metering in this slice.
+//! non-finite gains outright (`false`, gain unchanged).
 //!
 //! ## Pan (mono → stereo only)
 //!
@@ -53,6 +52,52 @@
 //! center would silently rescale every existing mix. Pan is clamped to
 //! `[-1.0, 1.0]` by [`Mixer::set_voice_pan`]; non-finite pan is rejected
 //! there (`false`, pan unchanged).
+//!
+//! ## Metering (per-bus, AU4 slice)
+//!
+//! Every bus — including master bus 0 — has a [`BusMeter`] accumulated
+//! during [`Mixer::render_into`] (see [`Mixer::bus_meter`]). The metered
+//! signal is the *bus output*: post-voice-gain, post-bus-gain, post-pan,
+//! and summed across all contributing voices on that bus. Precisely, for
+//! rendered frame `f`, bus `b`, and channel `c`, `bus_sample[b][f][c]` is
+//! the sum of the exact contributions (the same values added into `out`)
+//! of every non-skipped voice routed to `b`. Skipped (mismatched) voices
+//! contribute nothing, exactly as they contribute nothing to `out`.
+//!
+//! - Frame magnitude: `max_c |bus_sample[b][f][c]|` over the first
+//!   `min(channels, 8)` channels (mono ⇒ `|sample|`). Mixer channel
+//!   counts above 8 are not produced by decoding (`MAX_CHANNELS` is 8);
+//!   for a directly-constructed `Mixer::new(.., >8)` the render itself
+//!   still sums every channel into `out`, but metering sees only the
+//!   first 8 channels. This cap exists so the per-frame accumulator is a
+//!   fixed `[f32; 8]`.
+//! - `peak`: maximum frame magnitude since the last reset. No decay or
+//!   ballistics in this slice — decay is a UI-side concern, later.
+//! - `rms`: `sqrt(rms_sum_sq / frames)` as `f32`, or `0.0` when
+//!   `frames == 0`. `rms_sum_sq` accumulates `magnitude²` in `f64`.
+//! - `frames`: rendered-frames accounting. *Every* bus meter's `frames`
+//!   advances by the number of whole frames each `render_into` renders
+//!   (`out.len() / channels`, floor), including silent buses, buses with
+//!   no voices, and frames after a bus's voices have finished. The RMS
+//!   denominator is therefore rendered frames over the render timeline
+//!   since reset — silence legitimately dilutes RMS.
+//! - Master metering is *bus 0 only*: [`Mixer::master_meter`] is the
+//!   meter of bus 0's own voices. A voice on bus 1 does **not** move the
+//!   master meter, even though it is audible in the summed `out`. There
+//!   is no total-mix meter in this slice; metering is per-bus
+//!   pre-master-summing, with no per-channel meter vectors.
+//!
+//! Metering never changes rendered samples: each contribution is
+//! computed once, identically to the pre-metering sums, and added to
+//! both `out` and the meter accumulator. The accumulator is a reusable
+//! scratch buffer stored on the mixer (grown on demand, zeroed per
+//! render) — steady-state renders do not allocate.
+//!
+//! Non-finite voice gains/samples are not sanitized for metering (as
+//! with the mix itself, slice-1 semantics let them propagate): a NaN
+//! frame magnitude poisons `rms_sum_sq` (hence `rms()`) rather than
+//! being silently dropped, while `peak` only ever rises on a strict
+//! `>` comparison, so NaN never replaces a finite peak.
 
 use crate::decode::PcmData;
 
@@ -108,6 +153,66 @@ struct Bus {
     gain: f32,
 }
 
+/// Per-bus level meter, accumulated by [`Mixer::render_into`] (see the
+/// module-level *Metering* section for the exact definition). In short:
+/// `peak` is the largest per-frame magnitude of the summed bus output
+/// (post voice/bus gain, post pan; magnitude = max absolute channel
+/// value over the first `min(channels, 8)` channels) since the last
+/// reset — no decay in this slice; `rms_sum_sq` is the `f64` sum of
+/// squared frame magnitudes; `frames` counts rendered frames for this
+/// bus (every rendered frame, silent or not). Fields are public for
+/// cheap inspection, and the accessor methods mirror them so callers
+/// need not think about which form they used.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BusMeter {
+    /// Maximum frame magnitude since the last [`BusMeter::reset`].
+    pub peak: f32,
+    /// Sum of squared frame magnitudes (`f64`, grows with the number of
+    /// rendered frames; see [`BusMeter::rms`]).
+    pub rms_sum_sq: f64,
+    /// Whole frames rendered since the last reset, for every bus alike
+    /// (silent frames included).
+    pub frames: u64,
+}
+
+impl BusMeter {
+    /// Peak frame magnitude since the last reset (no decay; see type
+    /// docs).
+    #[must_use]
+    pub const fn peak(&self) -> f32 {
+        self.peak
+    }
+
+    /// Root-mean-square frame magnitude since the last reset:
+    /// `sqrt(rms_sum_sq / frames)`, or `0.0` when no frames have been
+    /// rendered yet.
+    #[must_use]
+    #[allow(
+        clippy::cast_precision_loss, // >2^53 rendered frames is not a real timeline
+        clippy::cast_possible_truncation // the API returns f32 by definition
+    )]
+    pub fn rms(&self) -> f32 {
+        if self.frames == 0 {
+            0.0
+        } else {
+            (self.rms_sum_sq / self.frames as f64).sqrt() as f32
+        }
+    }
+
+    /// Whole frames rendered since the last reset.
+    #[must_use]
+    pub const fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    /// Zero `peak`, `rms_sum_sq`, and `frames`.
+    pub const fn reset(&mut self) {
+        self.peak = 0.0;
+        self.rms_sum_sq = 0.0;
+        self.frames = 0;
+    }
+}
+
 /// Sanitize a bus gain supplied at bus creation: `NaN` → `0.0` (silence,
 /// not a poisoned mix), `±∞` → `±f32::MAX` (clamped to the finite range),
 /// finite values unchanged (including negative, i.e. phase-inverting,
@@ -155,6 +260,45 @@ fn bus_gain_of(buses: &[Bus], bus: BusId) -> f32 {
         .map_or(1.0, |b| b.gain)
 }
 
+/// Fold one render's metering scratch into the bus meters: every meter
+/// counts this render's frames (silent or not — see the module-level
+/// *Metering* docs); magnitudes additionally fold in only when the
+/// scratch was sized (`metering_enabled`, scratch laid out
+/// `[bus][frame]`). Free function, like [`bus_gain_of`], so the render
+/// loop can call it after its voice borrow ends without holding several
+/// `self` field borrows at once.
+fn fold_meters(
+    meters: &mut [BusMeter],
+    scratch: &[[f32; 8]],
+    frames: usize,
+    meter_channels: usize,
+    bus_count: usize,
+    metering_enabled: bool,
+) {
+    let rendered = u64::try_from(frames).unwrap_or(u64::MAX);
+    for (bus_idx, meter) in meters.iter_mut().enumerate() {
+        meter.frames = meter.frames.saturating_add(rendered);
+        if !metering_enabled || bus_idx >= bus_count {
+            continue;
+        }
+        for f in 0..frames {
+            let acc = scratch[bus_idx * frames + f];
+            let mut magnitude = 0.0_f32;
+            for &channel_sum in &acc[..meter_channels] {
+                let level = channel_sum.abs();
+                if level > magnitude {
+                    magnitude = level;
+                }
+            }
+            if magnitude > meter.peak {
+                meter.peak = magnitude;
+            }
+            let magnitude64 = f64::from(magnitude);
+            meter.rms_sum_sq += magnitude64 * magnitude64;
+        }
+    }
+}
+
 /// Offline mixer with a fixed sample rate / channel count.
 #[derive(Clone, Debug)]
 pub struct Mixer {
@@ -162,6 +306,15 @@ pub struct Mixer {
     /// Append-only bus list; index 0 is always the master bus (created
     /// by [`Mixer::new`], never removed).
     buses: Vec<Bus>,
+    /// Per-bus meters, parallel to `buses` (same length, same indices;
+    /// created with the master bus in [`Mixer::new`] and appended by
+    /// [`Mixer::add_bus`]).
+    meters: Vec<BusMeter>,
+    /// Reusable per-(bus, frame) metering accumulator scratch:
+    /// `[bus][frame] -> [f32; 8]` channel sums for the in-flight render.
+    /// Emptied (capacity retained) between renders so steady-state
+    /// rendering allocates nothing.
+    meter_scratch: Vec<[f32; 8]>,
     /// Mixer sample rate (Hz). Voices at any other rate are skipped.
     pub sample_rate: u32,
     /// Mixer channel count. Expected `1..=8`; `0` is defensively treated
@@ -184,6 +337,8 @@ impl Mixer {
                 name: "master".to_string(),
                 gain: 1.0,
             }],
+            meters: vec![BusMeter::default()],
+            meter_scratch: Vec::new(),
             sample_rate,
             channels,
         }
@@ -246,6 +401,7 @@ impl Mixer {
             name: name.to_string(),
             gain: sanitize_bus_gain(gain),
         });
+        self.meters.push(BusMeter::default());
         id
     }
 
@@ -284,6 +440,40 @@ impl Mixer {
     #[must_use]
     pub fn bus_count(&self) -> usize {
         self.buses.len()
+    }
+
+    /// Level meter of bus `id`, or `None` for an unknown id. The meter
+    /// measures that bus's own summed output only (see module-level
+    /// *Metering* docs) — notably, non-master buses never feed the
+    /// master meter.
+    #[must_use]
+    pub fn bus_meter(&self, id: BusId) -> Option<&BusMeter> {
+        self.meters.get(id.0)
+    }
+
+    /// Level meter of the master bus (bus 0): the summed output of the
+    /// voices routed to bus 0 only, *not* the total mix. See
+    /// [`Mixer::bus_meter`] and the module-level *Metering* docs.
+    #[must_use]
+    pub fn master_meter(&self) -> &BusMeter {
+        // Defensive fallback mirrors `master_gain`: the master meter
+        // always exists (created in `new`, buses are append-only), so
+        // the zeroed static is unreachable through the public API.
+        static ZERO_METER: BusMeter = BusMeter {
+            peak: 0.0,
+            rms_sum_sq: 0.0,
+            frames: 0,
+        };
+        self.meters.first().unwrap_or(&ZERO_METER)
+    }
+
+    /// Zero every bus meter, including the master bus's: `peak`,
+    /// `rms_sum_sq`, and `frames` all return to `0` (see
+    /// [`BusMeter::reset`]).
+    pub fn reset_meters(&mut self) {
+        for meter in &mut self.meters {
+            meter.reset();
+        }
     }
 
     /// Current master-bus gain (bus 0). The master bus always exists, so
@@ -361,6 +551,10 @@ impl Mixer {
     /// no panic path in the render loop). Finished voices are removed
     /// when this call returns. Skipped (mismatched) voices neither
     /// advance nor finish.
+    ///
+    /// Metering (see module docs) is accumulated during this call and
+    /// never changes the rendered samples: every bus meter's `frames`
+    /// advances by the whole frames rendered here, silent or not.
     pub fn render_into(&mut self, out: &mut [f32]) -> usize {
         let channels = self.render_channels();
         let frames = out.len() / channels;
@@ -368,6 +562,31 @@ impl Mixer {
         for sample in usable.iter_mut() {
             *sample = 0.0;
         }
+
+        let meter_channels = channels.min(8);
+        let bus_count = self.buses.len();
+        // Metering scratch, taken out of `self` so the voice loop below
+        // can accumulate into it while `self.voices` is mutably borrowed.
+        // Layout is [bus][frame] -> per-channel sums, zeroed here and
+        // emptied (capacity retained for reuse) after the meters are
+        // folded in below. The checked multiply + `try_reserve_exact`
+        // keep this path panic-free for pathological bus/frame counts:
+        // on overflow or allocation failure, frames still count
+        // (below) but magnitudes are skipped for this render.
+        let mut meter_scratch = std::mem::take(&mut self.meter_scratch);
+        let metering_enabled = match bus_count.checked_mul(frames) {
+            Some(len) if bus_count > 0 => {
+                meter_scratch.clear();
+                match meter_scratch.try_reserve_exact(len) {
+                    Ok(()) => {
+                        meter_scratch.resize(len, [0.0; 8]);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            }
+            _ => false,
+        };
 
         for voice in &mut self.voices {
             if voice.finished {
@@ -393,6 +612,15 @@ impl Mixer {
             // per-sample multiply below is then exactly the slice-1
             // `sample * voice.gain`.
             let combined_gain = voice.gain * bus_gain_of(&self.buses, voice.bus);
+            // Meter row for this voice's bus ([bus][frame] layout). The
+            // `0` fallback mirrors `bus_gain_of`'s master fallback and
+            // is unreachable through the public API (bus ids are
+            // resolved at registration; buses are append-only).
+            let meter_base = if metering_enabled && voice.bus.0 < bus_count {
+                voice.bus.0 * frames
+            } else {
+                0
+            };
             let start = voice.position_frames.min(total);
             let count = (total - start).min(frames);
             if mono_upmix {
@@ -400,8 +628,19 @@ impl Mixer {
                 for f in 0..count {
                     let sample = voice.pcm.samples[start + f];
                     let dst_base = f * channels;
-                    usable[dst_base] += sample * combined_gain * gain_l;
-                    usable[dst_base + 1] += sample * combined_gain * gain_r;
+                    // Contributions use the exact same products as the
+                    // pre-metering sums, then are added to both `out`
+                    // and this bus's meter row: binding them to locals
+                    // first changes no bits.
+                    let contrib_l = sample * combined_gain * gain_l;
+                    usable[dst_base] += contrib_l;
+                    let contrib_r = sample * combined_gain * gain_r;
+                    usable[dst_base + 1] += contrib_r;
+                    if metering_enabled {
+                        let acc = &mut meter_scratch[meter_base + f];
+                        acc[0] += contrib_l;
+                        acc[1] += contrib_r;
+                    }
                 }
             } else {
                 for f in 0..count {
@@ -409,7 +648,11 @@ impl Mixer {
                     let dst_base = f * channels;
                     let src_base = src_frame * channels;
                     for c in 0..channels {
-                        usable[dst_base + c] += voice.pcm.samples[src_base + c] * combined_gain;
+                        let contrib = voice.pcm.samples[src_base + c] * combined_gain;
+                        usable[dst_base + c] += contrib;
+                        if metering_enabled && c < meter_channels {
+                            meter_scratch[meter_base + f][c] += contrib;
+                        }
                     }
                 }
             }
@@ -418,6 +661,19 @@ impl Mixer {
                 voice.finished = true;
             }
         }
+
+        // Fold the scratch into the meters (independently of the voice
+        // removal below), then hand the emptied scratch back for reuse.
+        fold_meters(
+            &mut self.meters,
+            &meter_scratch,
+            frames,
+            meter_channels,
+            bus_count,
+            metering_enabled,
+        );
+        meter_scratch.clear();
+        self.meter_scratch = meter_scratch;
 
         self.voices.retain(|v| !v.finished);
         frames

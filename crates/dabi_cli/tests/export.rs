@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use dabi_asset_types::{AudioData, AudioSource, ColorSpace, TextureData, TextureSource};
 use dabi_assets::{CookKey, PackReader};
 use dabi_cli::{
-    CliCommand, ExportTarget, parse_args, render_export_human, run_export, run_new, starter_scene,
+    CliCommand, ExportOptions, ExportTarget, parse_args, render_export_human, run_export,
+    run_export_opts, run_new, starter_scene,
 };
 
 /// Hand-built minimal 2x2 solid-red PNG (RGB, 8-bit): the standard
@@ -108,6 +109,7 @@ fn parse_export_binary_usage_errors_exit2() {
             target: ExportTarget::Mobile,
             out: None,
             bundle: false,
+            build_release: false,
             runtime_bin: None
         })
     );
@@ -543,6 +545,116 @@ fn export_bundle_locate_failure_writes_nothing() {
     assert!(
         !out_dir.exists(),
         "out dir must not be created when runtime locate fails (fail fast)"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn export_opts_explicit_runtime_bin_beats_build_release_public_path() {
+    // Public-path precedence pin: explicit --runtime-bin wins over
+    // --build-release, so the real cargo builder must NOT run here
+    // (this test stays fast/hermetic — no real cargo build). The
+    // builder-called case is unit-tested with a stub in lib tests.
+    let base = temp_dir("opts_explicit_beats_build");
+    let project = base.join("optsproj");
+    run_new(&project).expect("run_new scaffolds");
+
+    let fake_bytes: &[u8] = b"PUBLIC-OPTS-PINNED-RUNTIME";
+    let fake_bin = base.join("fake_dabi_runtime");
+    std::fs::write(&fake_bin, fake_bytes).expect("fake runtime writes");
+
+    let out_dir = base.join("dist_opts");
+    let summary = run_export_opts(
+        &project,
+        ExportTarget::Desktop,
+        Some(&out_dir),
+        &ExportOptions {
+            bundle: true,
+            build_release: true,
+            runtime_bin: Some(fake_bin),
+        },
+    )
+    .expect("opts bundle export with explicit runtime pin");
+
+    let expected_binary = out_dir.join(bundled_binary_name());
+    assert_eq!(summary.bundle_binary, Some(expected_binary.clone()));
+    assert_eq!(
+        std::fs::read(&expected_binary).expect("copied binary reads"),
+        fake_bytes,
+        "explicit pin bytes must be copied (build skipped)"
+    );
+    assert!(out_dir.join("assets.dabipak").is_file());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn export_opts_build_release_without_bundle_is_noop_public_path() {
+    // --build-release without --bundle: documented no-op on the
+    // public path too (no bundle binary, no build attempted).
+    let base = temp_dir("opts_build_no_bundle");
+    let project = base.join("noopproj");
+    run_new(&project).expect("run_new scaffolds");
+
+    let out_dir = base.join("dist_noop");
+    let summary = run_export_opts(
+        &project,
+        ExportTarget::Desktop,
+        Some(&out_dir),
+        &ExportOptions {
+            bundle: false,
+            build_release: true,
+            runtime_bin: None,
+        },
+    )
+    .expect("opts export with build_release but no bundle");
+
+    assert_eq!(summary.bundle_binary, None);
+    assert_eq!(summary.bundle_bytes, 0);
+    assert!(out_dir.join("assets.dabipak").is_file());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn binary_export_bundle_build_release_with_explicit_pin_exit0() {
+    // Binary wiring for --build-release: with an explicit
+    // --runtime-bin pin the build step is skipped (precedence), so
+    // this exercises parse -> opts -> bundle copy with no real
+    // cargo build. Exit 1 would mean the build ran and failed.
+    let base = temp_dir("binary_build_release_pin");
+    let project = base.join("binbuildproj");
+    run_new(&project).expect("run_new scaffolds");
+    let project_arg = project.to_string_lossy().into_owned();
+
+    let fake_bytes: &[u8] = b"BINARY-PINNED-RUNTIME";
+    let fake_bin = base.join("fake_dabi_runtime");
+    std::fs::write(&fake_bin, fake_bytes).expect("fake runtime writes");
+    let fake_arg = fake_bin.to_string_lossy().into_owned();
+
+    let out_dir = base.join("dist_binbuild");
+    let out_arg = out_dir.to_string_lossy().into_owned();
+    let output = run_bin(&[
+        "export",
+        &project_arg,
+        "--bundle",
+        "--build-release",
+        "--runtime-bin",
+        &fake_arg,
+        "--out",
+        &out_arg,
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let expected_binary = out_dir.join(bundled_binary_name());
+    assert_eq!(
+        std::fs::read(&expected_binary).expect("copied binary reads"),
+        fake_bytes
+    );
+    assert!(
+        stdout(&output).contains(&format!("binary: {}", expected_binary.display())),
+        "{}",
+        stdout(&output)
     );
 
     let _ = std::fs::remove_dir_all(&base);

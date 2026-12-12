@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! client i (ClientSim: predicted / rendered / buffers)
-//!   │  InputPacket (unreliable, latest-wins)   ▲ Snapshot (unreliable, newest tick wins)
+//!   │  InputPacket (unreliable, latest-wins)   ▲ Snapshot/full-or-delta (unreliable, newest tick wins)
 //!   ▼                                          │
 //! PacketSim<FakeTransport>  ◀── paired queues ──▶  PacketSim<FakeTransport>   (server endpoint i)
 //!   client endpoint i                              server endpoint i ──▶ ECS World + PhysicsWorld
@@ -48,9 +48,26 @@
 //! (`set_linear_velocity([axis_x * SPEED, vy, -axis_z * SPEED])` with
 //! `vy` read back and preserved, except a consumed jump input sets
 //! `vy = ` [`JUMP_VELOCITY`] once), `step_fixed`, `sync_to_ecs`. Every
-//! 6 ticks (10 Hz) the server broadcasts a full `dabi_net::Snapshot`
-//! (all 8 player transforms, packed entity ids, `Entity::to_packed`)
-//! to every client. The static ground is level geometry, not a
+//! 6 ticks (10 Hz) the server broadcasts a kind-prefixed
+//! `dabi_net::Snapshot` in the `*_any` wire format (all 8 player
+//! transforms, packed entity ids, `Entity::to_packed`) to every
+//! client: a delta against that client's last-sent snapshot when
+//! the delta payload is strictly smaller than the full payload,
+//! otherwise a full snapshot, and a forced full every
+//! [`FORCED_FULL_BROADCAST_INTERVAL`] broadcasts. The stateless
+//! `encode_snapshot_any`/`decode_snapshot_any` codec functions are
+//! used directly (per-endpoint last-sent / last-applied baselines
+//! are explicit fields), not the `SnapshotDeltas` tracker: the
+//! tracker's fixed 60-tick/encode resync bound would let a client
+//! starve for most of this 100-broadcast run after its first lost
+//! delta, and its internal counters offer no arena-count-based
+//! forced-full hook (only a full `reset()`), whereas the arena
+//! policy here forces a full on broadcast indices divisible by
+//! [`FORCED_FULL_BROADCAST_INTERVAL`] (10). That bounds recovery
+//! after a lost delta to at most 9 further dropped broadcasts
+//! (plus the lost packet itself) before the next forced full,
+//! which `decode_snapshot_any` applies regardless of the client's
+//! stale baseline. The static ground is level geometry, not a
 //! replicated entity, so it is not in snapshots.
 //!
 //! # Clients (in-process, same virtual loop)
@@ -59,8 +76,14 @@
 //! [`scripted_axis`] pattern, integrates its own player kinematically
 //! (`predicted += [axis_x, 0, -axis_z] * SPEED * dt`; prediction knows
 //! nothing about contacts, gravity, or jumps — documented limitation),
-//! and applies incoming snapshots: stale ticks are dropped, the own
-//! entity's authoritative position reconciles the prediction
+//! and applies incoming snapshots: each payload is decoded against
+//! the client's last *applied* snapshot baseline (a full ignores
+//! the baseline; a delta requires the exact baseline tick) — a
+//! decode error (baseline mismatch after a lost delta) drops that
+//! snapshot, counts it in `decode_errors`, and leaves the baseline
+//! untouched until the next forced full resyncs it; stale ticks
+//! are then dropped by [`apply_snapshot`], the own entity's
+//! authoritative position reconciles the prediction
 //! ([`reconcile_predicted`]: snap when the error exceeds
 //! [`RECONCILE_SNAP_DISTANCE`], otherwise blend 10% per snapshot), and
 //! `rendered` interpolates between the previous/current snapshot
@@ -89,16 +112,35 @@
 //!   `|client_final[i] − server_final[i]|` (Euclidean, meters).
 //! * `snapshots_received[i]` — snapshots *applied* by client `i`
 //!   (stale drops and sim losses are not counted).
+//! * `snapshot_bytes_sent` — sum over every per-client broadcast of
+//!   the kind-prefixed payload actually handed to the unreliable
+//!   lane (`encode_snapshot_any` full or delta bytes).
+//! * `full_bytes_baseline` — the same sum if every broadcast had
+//!   been a kind-prefixed full (per broadcast:
+//!   `encode_snapshot_any(full, None).len()`, i.e. the bare
+//!   `encode_snapshot` length plus the one kind byte — the wire
+//!   format actually on the lane, so the ratio is apples-to-apples
+//!   and `sent <= baseline` holds by the size-choice construction).
+//! * `decode_errors` — total over clients of snapshot payloads
+//!   dropped at decode (baseline mismatch after a lost delta is
+//!   the expected cause; packets lost inside `PacketSim` never
+//!   reach decode and are not counted here).
 //!
 //! # Limitations (v1, honest)
 //!
-//! Transform-only full snapshots (no delta compression, no component
-//! bitmask — ADR-0014 Decision 5 is the later slice); in-process clients
-//! driven by the same loop (not separate processes/sockets); fake
-//! transport on virtual time; client prediction is kinematic planar and
-//! does not predict physics contacts, gravity, or jumps; no interest
-//! management (every client receives every player); spawn/despawn and
-//! the reliable lane are not exercised.
+//! Transform-only snapshots with delta compression against a
+//! one-snapshot baseline (no component bitmask, no bit-packing or
+//! quantization — unchanged entities are free, changed entities
+//! cost the full 48-byte record); no acknowledgement/feedback
+//! channel, so a lost delta makes every later delta fail decode
+//! until the next forced full (at most 9 dropped broadcasts after
+//! the loss at the 10-broadcast forced-full interval — roughly
+//! 0.9 s at 10 Hz); in-process clients driven by the same loop
+//! (not separate processes/sockets); fake transport on virtual
+//! time; client prediction is kinematic planar and does not
+//! predict physics contacts, gravity, or jumps; no interest
+//! management (every client receives every player); spawn/despawn
+//! and the reliable lane are not exercised.
 
 #![forbid(unsafe_code)]
 
@@ -108,7 +150,7 @@ use dabi_ecs::{Entity, World};
 use dabi_math::{Transform3, Vec3};
 use dabi_net::{
     EntitySnapshot, FakeTransport, NO_ACK_SENTINEL, PacketKind, PacketSim, SimConfig, Snapshot,
-    Transport, decode_snapshot, encode_snapshot,
+    Transport, decode_snapshot_any, encode_snapshot_any,
 };
 use dabi_physics::{
     BodyDesc, BodyId, BodyKind, ColliderShape, FIXED_DT, PhysicsBody, PhysicsWorld,
@@ -122,6 +164,15 @@ pub const TOTAL_STEPS: u32 = 600;
 pub const SPEED: f32 = 4.0;
 /// Snapshot broadcast period in ticks: every 6 ticks = 10 Hz at 60 Hz.
 pub const SNAPSHOT_INTERVAL_TICKS: u32 = 6;
+/// Forced-full resync interval in broadcasts: a broadcast whose index
+/// (`tick / SNAPSHOT_INTERVAL_TICKS`, starting at 0) is a multiple of
+/// this value is always encoded as a kind-prefixed full snapshot, so
+/// a client that lost a delta recovers at the next such broadcast —
+/// after at most `FORCED_FULL_BROADCAST_INTERVAL - 1` decoded-and-
+/// dropped deltas. (The `SnapshotDeltas` tracker in `dabi_net` uses
+/// its own fixed 60 bound; see the module docs for why this arena
+/// uses the stateless codec with its own interval instead.)
+pub const FORCED_FULL_BROADCAST_INTERVAL: u32 = 10;
 /// Ball radius in meters.
 pub const BALL_RADIUS: f32 = 0.5;
 /// Resting ball-centre height: ground top (`-1`) + radius (`0.5`).
@@ -403,6 +454,18 @@ pub struct SimOutcome {
     /// Fixed steps executed (always [`TOTAL_STEPS`] on success; the
     /// virtual settle drain after the run is not counted as steps).
     pub steps: u32,
+    /// Sum over every per-client broadcast of the kind-prefixed
+    /// (`*_any`) payload bytes actually sent on the unreliable lane.
+    pub snapshot_bytes_sent: usize,
+    /// Sum over the same broadcasts of the kind-prefixed full
+    /// payload length (`encode_snapshot_any(full, None).len()`ed
+    /// per broadcast and client) — the no-delta baseline the sent
+    /// total is compared against.
+    pub full_bytes_baseline: usize,
+    /// Total snapshot payloads dropped at decode across all clients
+    /// (expected cause: baseline mismatch after a lost delta,
+    /// recovered at the next forced full).
+    pub decode_errors: usize,
 }
 
 struct PlayerRec {
@@ -417,12 +480,24 @@ struct ClientEndpoint {
     buffers: InterpolationBuffers,
     tx_seq: u32,
     server_addr: SocketAddr,
+    /// Last *applied* decoded snapshot: the baseline the next delta
+    /// must be encoded against. `None` until the first snapshot
+    /// applies (a delta before that fails decode and is counted).
+    snapshot_baseline: Option<Snapshot>,
+    /// Payloads dropped at decode (baseline mismatch after loss).
+    decode_errors: usize,
 }
 
 struct ServerEndpoint {
     sim: PacketSim<FakeTransport>,
     tx_seq: u32,
     client_addr: SocketAddr,
+    /// Last snapshot *sent* to this client: the baseline the next
+    /// delta for this client is encoded against. Advances on every
+    /// successful send whether or not `PacketSim` later loses the
+    /// packet — that divergence is exactly the loss case the forced
+    /// fulls recover from.
+    snapshot_baseline: Option<Snapshot>,
 }
 
 #[allow(clippy::cast_precision_loss)] // grid indices are 0..=3, exact in f32
@@ -453,29 +528,41 @@ fn entity_position(ecs: &World, entity: Entity) -> Result<[f32; 3], String> {
 }
 
 /// Drain every snapshot a client link currently offers, applying fresh
-/// ones. Malformed snapshot payloads are a hard `Err` (internal wire —
-/// a decode failure here is a bug, not untrusted input).
+/// ones. Each payload is decoded against the last applied baseline
+/// (fulls ignore it; deltas require its exact tick). A decode error —
+/// the expected case is a baseline mismatch after a lost delta — is
+/// *not* a hard failure: the snapshot is dropped, `decode_errors`
+/// increments, the baseline stays untouched, and the next forced
+/// full resyncs it. The baseline advances only when a decoded
+/// snapshot actually applies (never backwards on a stale tick).
 fn drain_client_snapshots(
     endpoint: &mut ClientEndpoint,
     own_entity: u64,
     now_ms: u64,
     current_tick: u32,
-) -> Result<(), String> {
+) {
     while let Some((_src, kind, _header, payload)) = endpoint.sim.poll_recv(now_ms) {
         if kind != PacketKind::Unreliable {
             continue;
         }
-        let snap = decode_snapshot(&payload).map_err(|e| format!("snapshot decode: {e}"))?;
+        let snap = match decode_snapshot_any(&payload, endpoint.snapshot_baseline.as_ref()) {
+            Ok(snap) => snap,
+            Err(_decode) => {
+                endpoint.decode_errors += 1;
+                continue;
+            }
+        };
         let applied = apply_snapshot(
             &mut endpoint.client,
             &mut endpoint.buffers,
             &snap,
             own_entity,
         );
-        let _ = applied; // stale drops are normal under jitter/loss
+        if applied {
+            endpoint.snapshot_baseline = Some(snap);
+        }
         update_rendered(&mut endpoint.client, &endpoint.buffers, current_tick);
     }
-    Ok(())
 }
 
 /// Static ground + 8 dynamic ball players (see the module docs).
@@ -557,11 +644,14 @@ fn build_endpoints() -> (Vec<ClientEndpoint>, Vec<ServerEndpoint>) {
             buffers: InterpolationBuffers::new(predicted),
             tx_seq: 0,
             server_addr: server_addr(index),
+            snapshot_baseline: None,
+            decode_errors: 0,
         });
         servers.push(ServerEndpoint {
             sim: PacketSim::new(server_fake, SimConfig::default(), server_seed),
             tx_seq: 0,
             client_addr: client_addr(index),
+            snapshot_baseline: None,
         });
     }
     (clients, servers)
@@ -576,16 +666,10 @@ fn advance_all(clients: &mut [ClientEndpoint], servers: &mut [ServerEndpoint], n
     }
 }
 
-fn pump_clients(
-    clients: &mut [ClientEndpoint],
-    players: &[PlayerRec],
-    now_ms: u64,
-    tick: u32,
-) -> Result<(), String> {
+fn pump_clients(clients: &mut [ClientEndpoint], players: &[PlayerRec], now_ms: u64, tick: u32) {
     for (index, endpoint) in clients.iter_mut().enumerate() {
-        drain_client_snapshots(endpoint, players[index].packed, now_ms, tick)?;
+        drain_client_snapshots(endpoint, players[index].packed, now_ms, tick);
     }
-    Ok(())
 }
 
 /// Drain one server link's inputs; newest tick per client wins.
@@ -651,12 +735,81 @@ fn drive_players(
     Ok(())
 }
 
-/// Broadcast one full snapshot of all players to every client.
+/// Byte counters accumulated across all broadcasts (see
+/// [`SimOutcome::snapshot_bytes_sent`] / [`SimOutcome::full_bytes_baseline`]).
+#[derive(Debug, Default)]
+struct SnapshotByteCounters {
+    sent: usize,
+    full_baseline: usize,
+}
+
+/// One encoded broadcast payload plus the kind-prefixed full length
+/// for the same snapshot (the per-broadcast baseline contribution).
+struct BroadcastEncoding {
+    payload: Vec<u8>,
+    full_len: usize,
+}
+
+/// Encode one broadcast snapshot for one client with the stateless
+/// `*_any` codec (see the module docs for why the `SnapshotDeltas`
+/// tracker is not used here):
+///
+/// * forced full when `broadcast_index` is a multiple of
+///   [`FORCED_FULL_BROADCAST_INTERVAL`], when there is no baseline,
+///   or when the baseline tick is not strictly older than `full`
+///   (mirrors the tracker's rule);
+/// * otherwise a delta against `baseline` iff it is strictly
+///   smaller than the kind-prefixed full payload (the tracker's
+///   size-choice rule, restated statelessly), else a full.
+///
+/// The strictly-smaller rule is what makes
+/// `snapshot_bytes_sent <= full_bytes_baseline` hold by
+/// construction: every payload is at most the full length.
+fn encode_broadcast_payload(
+    full: &Snapshot,
+    baseline: Option<&Snapshot>,
+    broadcast_index: u32,
+) -> Result<BroadcastEncoding, String> {
+    let full_bytes =
+        encode_snapshot_any(full, None).map_err(|e| format!("snapshot encode: {e}"))?;
+    let full_len = full_bytes.len();
+    let forced_full = broadcast_index.is_multiple_of(FORCED_FULL_BROADCAST_INTERVAL);
+    let Some(baseline) = baseline else {
+        return Ok(BroadcastEncoding {
+            payload: full_bytes,
+            full_len,
+        });
+    };
+    if forced_full || baseline.tick >= full.tick {
+        return Ok(BroadcastEncoding {
+            payload: full_bytes,
+            full_len,
+        });
+    }
+    let delta =
+        encode_snapshot_any(full, Some(baseline)).map_err(|e| format!("snapshot encode: {e}"))?;
+    let payload = if delta.len() < full_len {
+        delta
+    } else {
+        full_bytes
+    };
+    Ok(BroadcastEncoding { payload, full_len })
+}
+
+/// Broadcast one snapshot of all players to every client: per
+/// client, a delta against that client's last-sent baseline when
+/// it wins on size (forced fulls every
+/// [`FORCED_FULL_BROADCAST_INTERVAL`] broadcasts — see
+/// [`encode_broadcast_payload`]), sent on the existing unreliable
+/// lane. Byte counters accumulate the payload sent and the
+/// kind-prefixed full length it is compared against.
 fn broadcast_snapshot(
     ecs: &World,
     players: &[PlayerRec],
     servers: &mut [ServerEndpoint],
     tick: u32,
+    broadcast_index: u32,
+    counters: &mut SnapshotByteCounters,
 ) -> Result<(), String> {
     let mut entities = Vec::with_capacity(players.len());
     for player in players {
@@ -671,8 +824,12 @@ fn broadcast_snapshot(
         });
     }
     let snapshot = Snapshot { tick, entities };
-    let bytes = encode_snapshot(&snapshot).map_err(|e| format!("snapshot encode: {e}"))?;
     for endpoint in servers.iter_mut() {
+        let encoding = encode_broadcast_payload(
+            &snapshot,
+            endpoint.snapshot_baseline.as_ref(),
+            broadcast_index,
+        )?;
         endpoint
             .sim
             .send_with_seq(
@@ -681,10 +838,13 @@ fn broadcast_snapshot(
                 endpoint.tx_seq,
                 NO_ACK_SENTINEL,
                 0,
-                &bytes,
+                &encoding.payload,
             )
             .map_err(|e| format!("snapshot broadcast: {e}"))?;
         endpoint.tx_seq = endpoint.tx_seq.wrapping_add(1);
+        endpoint.snapshot_baseline = Some(snapshot.clone());
+        counters.sent = counters.sent.saturating_add(encoding.payload.len());
+        counters.full_baseline = counters.full_baseline.saturating_add(encoding.full_len);
     }
     Ok(())
 }
@@ -694,7 +854,7 @@ fn settle_drain(
     clients: &mut [ClientEndpoint],
     servers: &mut [ServerEndpoint],
     players: &[PlayerRec],
-) -> Result<(), String> {
+) {
     for settle_tick in TOTAL_STEPS..TOTAL_STEPS + SETTLE_STEPS {
         let now_ms = u64::from(settle_tick) * 1000 / 60;
         advance_all(clients, servers, now_ms);
@@ -702,9 +862,8 @@ fn settle_drain(
         for endpoint in servers.iter_mut() {
             while endpoint.sim.poll_recv(now_ms).is_some() {}
         }
-        pump_clients(clients, players, now_ms, settle_tick)?;
+        pump_clients(clients, players, now_ms, settle_tick);
     }
-    Ok(())
 }
 
 /// Final positions + divergence + hard checks (see the module docs).
@@ -712,6 +871,7 @@ fn build_outcome(
     ecs: &World,
     players: &[PlayerRec],
     clients: &[ClientEndpoint],
+    counters: &SnapshotByteCounters,
 ) -> Result<SimOutcome, String> {
     let mut server_final: Vec<[f32; 3]> = Vec::with_capacity(CLIENT_COUNT);
     for player in players {
@@ -766,12 +926,50 @@ fn build_outcome(
             ));
         }
     }
+    let snapshot_bytes_sent = counters.sent;
+    let full_bytes_baseline = counters.full_baseline;
+    let decode_errors: usize = clients.iter().map(|endpoint| endpoint.decode_errors).sum();
+    if snapshot_bytes_sent == 0 || full_bytes_baseline == 0 {
+        return Err(format!(
+            "snapshot byte counters empty: sent={snapshot_bytes_sent} \
+             full_baseline={full_bytes_baseline}"
+        ));
+    }
+    // Size-choice invariant: every payload is at most the full
+    // length, so the delta total can never exceed the baseline.
+    if snapshot_bytes_sent > full_bytes_baseline {
+        return Err(format!(
+            "snapshot_bytes_sent {snapshot_bytes_sent} exceeds \
+             full_bytes_baseline {full_bytes_baseline} (size-choice invariant)"
+        ));
+    }
+    // The delta adoption must actually win somewhere in this
+    // scenario (the idle phase produces smaller deltas; see the
+    // test for the measured ratio and why it is not lower). On
+    // this host the ratio is 271712 / 314400 ≈ 0.864: from tick
+    // ~450 translations are static, but 3 of 8 balls keep rolling
+    // (rotation-only changes every broadcast — the physics facade
+    // exposes no angular-velocity/damping control to stop them
+    // from here), so idle deltas cost 161 B (3 changed records),
+    // not the 17 B an empty delta would. The < 0.9 band is
+    // asserted in the tests; the hard invariant here is the
+    // construction-guaranteed `sent <= baseline` above plus at
+    // least one broadcast strictly below its full length.
+    if snapshot_bytes_sent >= full_bytes_baseline {
+        return Err(format!(
+            "snapshot_bytes_sent {snapshot_bytes_sent} never beats \
+             full_bytes_baseline {full_bytes_baseline} (delta not winning)"
+        ));
+    }
     Ok(SimOutcome {
         server_final,
         client_final,
         max_divergence,
         snapshots_received,
         steps: TOTAL_STEPS,
+        snapshot_bytes_sent,
+        full_bytes_baseline,
+        decode_errors,
     })
 }
 
@@ -782,8 +980,10 @@ fn build_outcome(
 /// # Errors
 /// Returns `Err` (never panics) on any setup/physics/codec failure, if a
 /// player is not grounded at the end (centre height more than 0.06 m
-/// from [`REST_Y`]), if `max_divergence > 0.5` m, or if any client
-/// applied fewer than 50 snapshots.
+/// from [`REST_Y`]), if `max_divergence > 0.5` m, if any client
+/// applied fewer than 50 snapshots, or if the snapshot byte
+/// counters break the size-choice invariant (`sent <= baseline`)
+/// or never beat the full baseline at all.
 pub fn run_simulation() -> Result<SimOutcome, String> {
     let (mut physics, mut ecs, players) = build_server_world()?;
     let (mut clients, mut servers) = build_endpoints();
@@ -791,6 +991,7 @@ pub fn run_simulation() -> Result<SimOutcome, String> {
     // Newest input seen / last consumed input tick, per client.
     let mut latest_input: Vec<Option<InputPacket>> = vec![None; CLIENT_COUNT];
     let mut consumed_tick: Vec<Option<u32>> = vec![None; CLIENT_COUNT];
+    let mut snapshot_counters = SnapshotByteCounters::default();
 
     // --- Main fixed-step loop (600 ticks @ 60 Hz). ---
     for tick in 0..TOTAL_STEPS {
@@ -829,7 +1030,7 @@ pub fn run_simulation() -> Result<SimOutcome, String> {
 
         // Clients pump first: flushes due inputs into the server queues
         // and receives snapshots the servers flushed on earlier ticks.
-        pump_clients(&mut clients, &players, now_ms, tick)?;
+        pump_clients(&mut clients, &players, now_ms, tick);
 
         // Servers drain inputs (newest tick per client wins); this also
         // flushes due snapshots into the client queues.
@@ -843,29 +1044,42 @@ pub fn run_simulation() -> Result<SimOutcome, String> {
         physics.sync_to_ecs(&mut ecs);
         ecs.advance_tick();
 
-        // Broadcast a full snapshot every SNAPSHOT_INTERVAL_TICKS ticks.
+        // Broadcast a delta/full snapshot every SNAPSHOT_INTERVAL_TICKS
+        // ticks (forced fulls on broadcast indices divisible by
+        // FORCED_FULL_BROADCAST_INTERVAL; see encode_broadcast_payload).
         if tick % SNAPSHOT_INTERVAL_TICKS == 0 {
-            broadcast_snapshot(&ecs, &players, &mut servers, tick)?;
+            broadcast_snapshot(
+                &ecs,
+                &players,
+                &mut servers,
+                tick,
+                tick / SNAPSHOT_INTERVAL_TICKS,
+                &mut snapshot_counters,
+            )?;
         }
 
         // Clients pump again: receive snapshots flushed by the server
         // drains above (due at this tick's virtual time).
-        pump_clients(&mut clients, &players, now_ms, tick)?;
+        pump_clients(&mut clients, &players, now_ms, tick);
     }
 
-    settle_drain(&mut clients, &mut servers, &players)?;
+    settle_drain(&mut clients, &mut servers, &players);
 
-    build_outcome(&ecs, &players, &clients)
+    build_outcome(&ecs, &players, &clients, &snapshot_counters)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ClientSim, InputPacket, InterpolationBuffers, REST_Y, TOTAL_STEPS, apply_snapshot,
-        decode_input_packet, encode_input_packet, reconcile_predicted, rendered_position,
+        ClientSim, FORCED_FULL_BROADCAST_INTERVAL, InputPacket, InterpolationBuffers, REST_Y,
+        SNAPSHOT_INTERVAL_TICKS, TOTAL_STEPS, apply_snapshot, decode_input_packet,
+        encode_broadcast_payload, encode_input_packet, reconcile_predicted, rendered_position,
         run_simulation, scripted_axis,
     };
-    use dabi_net::{EntitySnapshot, Snapshot};
+    use dabi_net::{
+        EntitySnapshot, NetError, SNAPSHOT_KIND_DELTA, SNAPSHOT_KIND_FULL, Snapshot,
+        decode_snapshot_any, encode_snapshot_any, snapshot_kind_of,
+    };
 
     fn bits(position: [f32; 3]) -> [u32; 3] {
         position.map(f32::to_bits)
@@ -1050,6 +1264,143 @@ mod tests {
         assert_eq!(rendered_position(&buffers, 90), [0.0, 0.0, 0.0]);
     }
 
+    /// Eight-entity arena snapshot: ids 1..=8, entity `i` at
+    /// `x = base_i + offset` (offset 0 = unchanged, 1 = all moved).
+    fn arena_snapshot(tick: u32, offset: f32) -> Snapshot {
+        let ids = [1u64, 2, 3, 4, 5, 6, 7, 8];
+        let bases = [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        Snapshot {
+            tick,
+            entities: ids
+                .iter()
+                .zip(bases)
+                .map(|(&id, base)| EntitySnapshot {
+                    entity: id,
+                    translation: [base + offset, 0.0, 0.0],
+                    rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                    scale: [1.0, 1.0, 1.0],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn broadcast_encoding_empty_delta_and_forced_full_cadence() {
+        let baseline = arena_snapshot(0, 0.0);
+        let full = arena_snapshot(6, 0.0); // identical entities, newer tick
+
+        // Unchanged entities: empty delta wins (kind byte + 16B header).
+        let delta = encode_broadcast_payload(&full, Some(&baseline), 9).expect("encode delta");
+        assert_eq!(snapshot_kind_of(&delta.payload), Some(SNAPSHOT_KIND_DELTA));
+        assert_eq!(delta.payload.len(), 17);
+        assert_eq!(delta.full_len, 393); // 1 kind byte + 8 + 8 * 48
+        let decoded = decode_snapshot_any(&delta.payload, Some(&baseline)).expect("decode delta");
+        assert_eq!(decoded.tick, 6);
+        assert_eq!(decoded.entities, full.entities);
+
+        // Forced full on the interval boundary (and at index 0), even
+        // though the empty delta would be far smaller.
+        for index in [0, FORCED_FULL_BROADCAST_INTERVAL] {
+            let forced =
+                encode_broadcast_payload(&full, Some(&baseline), index).expect("encode forced");
+            assert_eq!(
+                snapshot_kind_of(&forced.payload),
+                Some(SNAPSHOT_KIND_FULL),
+                "broadcast {index} must be a forced full"
+            );
+            assert_eq!(forced.payload.len(), 393);
+        }
+
+        // No baseline always encodes full; a baseline tick that is not
+        // strictly older also encodes full (no delta error).
+        let no_baseline = encode_broadcast_payload(&full, None, 9).expect("encode no baseline");
+        assert_eq!(
+            snapshot_kind_of(&no_baseline.payload),
+            Some(SNAPSHOT_KIND_FULL)
+        );
+        let same_tick = arena_snapshot(6, 0.0);
+        let stale_baseline =
+            encode_broadcast_payload(&full, Some(&same_tick), 9).expect("encode same-tick");
+        assert_eq!(
+            snapshot_kind_of(&stale_baseline.payload),
+            Some(SNAPSHOT_KIND_FULL)
+        );
+    }
+
+    #[test]
+    fn broadcast_encoding_all_changed_chooses_full() {
+        // All 8 entities moved: delta would be 1 + 16 + 8*48 = 401
+        // bytes, larger than the 393-byte full, so size choice
+        // must fall back to a full payload.
+        let baseline = arena_snapshot(0, 0.0);
+        let full = arena_snapshot(6, 1.0);
+        let encoded = encode_broadcast_payload(&full, Some(&baseline), 9).expect("encode");
+        assert_eq!(snapshot_kind_of(&encoded.payload), Some(SNAPSHOT_KIND_FULL));
+        assert_eq!(encoded.payload.len(), 393);
+        assert_eq!(encoded.full_len, 393);
+        assert_eq!(
+            encoded.payload,
+            encode_snapshot_any(&full, None).expect("full any")
+        );
+    }
+
+    #[test]
+    fn delta_loss_drops_until_forced_full_recovers() {
+        // Stateless arena sequence over broadcasts 0..=10 with
+        // unchanged entities: broadcast 0 is a forced full, 1..=9 are
+        // empty deltas, 10 is the next forced full. Losing broadcast
+        // 1 (the first delta) leaves the client baseline at broadcast
+        // 0, so every later delta mismatches (dropped, baseline
+        // untouched) until the forced full at broadcast 10 decodes
+        // regardless of the stale baseline.
+        let mut server_baseline: Option<Snapshot> = None;
+        let mut client_baseline: Option<Snapshot> = None;
+        let mut decode_errors: usize = 0;
+        for broadcast in 0..=FORCED_FULL_BROADCAST_INTERVAL {
+            let tick = broadcast * SNAPSHOT_INTERVAL_TICKS;
+            let full = arena_snapshot(tick, 0.0);
+            let encoded = encode_broadcast_payload(&full, server_baseline.as_ref(), broadcast)
+                .expect("encode broadcast");
+            let expect_full = broadcast % FORCED_FULL_BROADCAST_INTERVAL == 0 || broadcast == 0;
+            assert_eq!(
+                snapshot_kind_of(&encoded.payload),
+                Some(if expect_full {
+                    SNAPSHOT_KIND_FULL
+                } else {
+                    SNAPSHOT_KIND_DELTA
+                }),
+                "broadcast {broadcast} kind"
+            );
+            if broadcast != 1 {
+                // Broadcast 1 is lost in transit: never decoded.
+                match decode_snapshot_any(&encoded.payload, client_baseline.as_ref()) {
+                    Ok(decoded) => {
+                        assert_eq!(decoded.entities, full.entities, "broadcast {broadcast}");
+                        client_baseline = Some(decoded);
+                    }
+                    Err(error) => {
+                        decode_errors += 1;
+                        assert!(
+                            matches!(error, NetError::InvalidSnapshot("baseline mismatch")),
+                            "broadcast {broadcast} error {error:?}"
+                        );
+                        assert!(
+                            broadcast > 1 && broadcast < FORCED_FULL_BROADCAST_INTERVAL,
+                            "broadcast {broadcast} must not fail decode"
+                        );
+                    }
+                }
+            }
+            server_baseline = Some(full);
+        }
+        // Broadcasts 2..=9 dropped at decode; broadcast 10 recovered.
+        assert_eq!(decode_errors, 8);
+        assert_eq!(
+            client_baseline.map(|snap| snap.tick),
+            Some(FORCED_FULL_BROADCAST_INTERVAL * SNAPSHOT_INTERVAL_TICKS)
+        );
+    }
+
     #[test]
     fn simulation_outcome_grounded_converged_and_well_received() {
         let outcome = run_simulation().expect("sim run succeeds");
@@ -1082,6 +1433,41 @@ mod tests {
             outcome.max_divergence
         );
         assert!(outcome.max_divergence.is_finite() && outcome.max_divergence >= 0.0);
+        // Delta adoption byte accounting: never worse than the
+        // kind-prefixed full baseline (size choice), and strictly
+        // below 90% of it thanks to the idle phase. Measured on
+        // this host: 271712 / 314400 ≈ 0.864 — not below 0.8,
+        // because idle broadcasts are not empty deltas: from tick
+        // ~450 translations stop changing, but 3 of 8 balls keep
+        // rolling in place (rotation-only changes every snapshot;
+        // the physics facade has no angular-velocity/damping API
+        // for the arena to stop them), so each idle delta carries
+        // 3 changed records (161 B vs the 393 B full). The entire
+        // saving is those 23 non-forced idle delta broadcasts per
+        // client: 8 * 23 * (393 - 161) = 42688 bytes.
+        assert!(outcome.snapshot_bytes_sent > 0, "no snapshot bytes sent");
+        assert!(outcome.full_bytes_baseline > 0, "empty full baseline");
+        assert!(
+            outcome.snapshot_bytes_sent <= outcome.full_bytes_baseline,
+            "snapshot_bytes_sent {} exceeds full_bytes_baseline {}",
+            outcome.snapshot_bytes_sent,
+            outcome.full_bytes_baseline
+        );
+        assert!(
+            outcome.snapshot_bytes_sent.saturating_mul(10)
+                < outcome.full_bytes_baseline.saturating_mul(9),
+            "delta not winning enough: sent {} baseline {}",
+            outcome.snapshot_bytes_sent,
+            outcome.full_bytes_baseline
+        );
+        // Recovery from loss is exercised: at least one delta
+        // baseline mismatch was dropped and counted (the >= 90
+        // applied-snapshots band above proves recovery stayed
+        // bounded by the forced-full interval).
+        assert!(
+            outcome.decode_errors > 0,
+            "expected delta-loss decode errors to be exercised"
+        );
         // max_divergence is exactly the max |client - server| distance.
         let mut recomputed: f32 = 0.0;
         for (client_pos, server_pos) in outcome.client_final.iter().zip(outcome.server_final.iter())
@@ -1104,6 +1490,9 @@ mod tests {
             second.max_divergence.to_bits()
         );
         assert_eq!(first.steps, second.steps);
+        assert_eq!(first.snapshot_bytes_sent, second.snapshot_bytes_sent);
+        assert_eq!(first.full_bytes_baseline, second.full_bytes_baseline);
+        assert_eq!(first.decode_errors, second.decode_errors);
         for (index, (a, b)) in first
             .server_final
             .iter()

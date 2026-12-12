@@ -11,8 +11,12 @@
 //!   for mono voices in a stereo mixer (center pan is unity-gain by
 //!   convention, so the default path stays bit-identical to plain
 //!   summing). Voices whose sample-rate/channels differ from the mixer
-//!   are skipped (no resampling; mono→stereo upmix excepted). EQ,
-//!   reverb/compression, and spatial/HRTF remain deferred per ADR-0011.
+//!   are skipped (no resampling; mono→stereo upmix excepted). Per-bus
+//!   level metering ([`BusMeter`]) accumulates each bus's own summed
+//!   output (peak + RMS of per-frame max-channel magnitude over rendered
+//!   frames) during rendering without altering the mix; the master meter
+//!   is bus 0 only, not the total mix. EQ, reverb/compression, and
+//!   spatial/HRTF remain deferred per ADR-0011.
 //! - [`ring`] — lock-free SPSC f32 ring ([`SampleRing`]) behind the
 //!   realtime callback contract: no locks, allocation, or panics in
 //!   `push_slice`/`pop_slice`.
@@ -36,7 +40,7 @@ pub mod ring;
 pub mod sink;
 
 pub use decode::{AudioError, MAX_CHANNELS, MAX_PCM_FRAMES, PcmData, decode_audio, decode_wav};
-pub use mixer::{BusId, Mixer, Voice, VoiceId};
+pub use mixer::{BusId, BusMeter, Mixer, Voice, VoiceId};
 pub use ring::SampleRing;
 pub use sink::{AudioSink, NullSink};
 #[cfg(feature = "cpal")]

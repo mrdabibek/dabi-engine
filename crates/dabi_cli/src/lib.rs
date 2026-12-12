@@ -35,8 +35,12 @@
 //! pack for inspectability. The runtime loads such packs back through
 //! `dabi_runtime::load_scene_from_pak`. With `--bundle`, the located
 //! `dabi_runtime` binary is also copied next to the pack (see
-//! [`locate_runtime_binary`]); this v1 bundle copies the runtime
-//! binary as built (debug or release) and is **not** a stripped
+//! [`locate_runtime_binary`]); with `--build-release` too, the
+//! runtime is first built in release mode
+//! ([`build_runtime_release`]) unless an explicit `--runtime-bin`
+//! or `$DABI_RUNTIME_BIN` pins a binary (precedence documented on
+//! [`run_export_opts`]). This v1 bundle copies the runtime binary
+//! as built (debug or release) and is **not** a stripped
 //! release-player build yet — stripping editor/AI/importers and
 //! signing per master spec section 11 are future work.
 
@@ -55,7 +59,7 @@ pub const USAGE: &str = "\
 Usage: dabi doctor [--json] [--strict] [--project <path>]
        dabi inspect <path> [--json]
        dabi new <dir>
-       dabi export <project> [--target desktop|mobile] [--out <dir>] [--bundle] [--runtime-bin <path>]
+       dabi export <project> [--target desktop|mobile] [--out <dir>] [--bundle [--build-release]] [--runtime-bin <path>]
        dabi run <scene> [--runtime-bin <path>]
        dabi --help
        dabi --version
@@ -98,8 +102,15 @@ Options (export):
   --bundle           Also copy the located dabi_runtime player
                      binary next to the pack (as built; not a
                      stripped release player yet; no signing)
+  --build-release    With --bundle, build dabi_runtime in release
+                     mode first (cargo build -p dabi_runtime
+                     --release in the Dabi workspace; cargo must be
+                     on PATH or $CARGO set). Skipped when
+                     --runtime-bin or $DABI_RUNTIME_BIN pins a
+                     binary (those win). Ignored without --bundle.
   --runtime-bin <p>  Runtime binary to copy with --bundle
-                     (default: $DABI_RUNTIME_BIN, then
+                     (default: $DABI_RUNTIME_BIN, then a
+                     --build-release build when requested, then
                      <workspace>/target/release/dabi_runtime, then
                      <workspace>/target/debug/dabi_runtime)
 
@@ -1428,6 +1439,63 @@ pub fn locate_runtime_binary(
     })
 }
 
+/// Release-profile runtime binary path under `workspace_root`:
+/// `<root>/target/release/dabi_runtime` (`.exe` on Windows).
+fn runtime_release_binary_path(workspace_root: &Path) -> PathBuf {
+    if cfg!(windows) {
+        workspace_root.join("target/release/dabi_runtime.exe")
+    } else {
+        workspace_root
+            .join("target/release")
+            .join(RUNTIME_BINARY_NAME)
+    }
+}
+
+/// Builds the `dabi_runtime` player in release mode in
+/// `workspace_root` and returns the built binary path.
+///
+/// Runs `<cargo> build -p dabi_runtime --release` with
+/// `workspace_root` as the working directory, where `<cargo>` is
+/// `$CARGO` when set (non-empty), else `cargo` from `$PATH`. The
+/// child inherits this process's stdin/stdout/stderr, so cargo's
+/// progress (and any errors) stay visible. This writes into the
+/// workspace's shared `target/` directory and so contends for
+/// cargo's target lock with any parallel cargo builds.
+///
+/// # Errors
+///
+/// `Err("failed to run cargo: <error>")` when the spawn itself
+/// fails (e.g. cargo is not on `PATH`), or
+/// `Err("cargo build -p dabi_runtime --release failed with exit
+/// code <code>")` when cargo exits non-successfully (`<code>` is
+/// `None` when the child was killed by a signal).
+pub fn build_runtime_release(workspace_root: &Path) -> Result<PathBuf, String> {
+    let cargo = std::env::var_os("CARGO")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| OsString::from("cargo"));
+    let status = Command::new(&cargo)
+        .args(["build", "-p", "dabi_runtime", "--release"])
+        .current_dir(workspace_root)
+        .status()
+        .map_err(|error| format!("failed to run cargo: {error}"))?;
+    if !status.success() {
+        return Err(format!(
+            "cargo build -p dabi_runtime --release failed with exit code {:?}",
+            status.code()
+        ));
+    }
+    Ok(runtime_release_binary_path(workspace_root))
+}
+
+/// Workspace root to build the runtime in for `--build-release`:
+/// the root found from the project directory first ([`find_workspace_root`]
+/// on `project_dir`), else the root found from `cwd` (the `dabi run`
+/// hint-derivation order). Pure given the filesystem, so tests inject
+/// both roots hermetically.
+fn resolve_build_workspace_root(project_dir: &Path, cwd: &Path) -> Option<PathBuf> {
+    find_workspace_root(project_dir).or_else(|| find_workspace_root(cwd))
+}
+
 /// Maps a child [`ExitStatus`] to an exit code: the child's code, or
 /// `-1` when it has none (killed by a signal on Unix). Callers that
 /// must produce a process exit code map `-1` to `1` (see `dabi run`
@@ -1509,22 +1577,65 @@ pub fn run_scene(
     Ok(exit_code_of(status))
 }
 
-/// Locates the bundle runtime source when `bundle` is true (see
-/// [`locate_runtime_binary`]); `None` when not bundling. The
-/// workspace hint comes from [`find_workspace_root`] on
-/// `project_dir`.
+/// Locates the bundle runtime source when `bundle` is true; `None`
+/// when not bundling (`build_release` is then ignored entirely and
+/// `build_fn` is never called).
+///
+/// Precedence (documented on [`run_export_opts`]): an explicit
+/// `runtime_bin` or an injected `env_bin` (`$DABI_RUNTIME_BIN`,
+/// resolved by the caller) pins the binary — the must-exist rules
+/// of [`locate_runtime_binary_with`] apply and `build_fn` is **not**
+/// called. Otherwise, when `build_release` is set, the workspace
+/// root is resolved with [`resolve_build_workspace_root`] from
+/// `project_dir`/`cwd`, `build_fn` builds the release runtime
+/// there, and the returned path is validated (`is_file`) and used
+/// directly (build beats the workspace candidates). Otherwise the
+/// usual candidate locate runs with the hint from
+/// [`find_workspace_root`] on `project_dir`.
+///
+/// This runs before any cooking/writing in the export, so every
+/// failure here (including a builder error) writes nothing.
 fn locate_bundle_source(
     bundle: bool,
+    build_release: bool,
     runtime_bin: Option<&Path>,
+    env_bin: Option<&Path>,
     project_dir: &Path,
+    cwd: &Path,
+    build_fn: &dyn Fn(&Path) -> Result<PathBuf, String>,
 ) -> Result<Option<PathBuf>, String> {
     if !bundle {
         return Ok(None);
     }
+    if runtime_bin.is_some() || env_bin.is_some() {
+        let workspace_hint = find_workspace_root(project_dir);
+        let candidates = runtime_binary_candidates(workspace_hint.as_deref());
+        return Ok(Some(locate_runtime_binary_with(
+            runtime_bin,
+            env_bin,
+            &candidates,
+            Path::is_file,
+        )?));
+    }
+    if build_release {
+        let workspace_root = resolve_build_workspace_root(project_dir, cwd)
+            .ok_or_else(|| "cannot locate workspace root to build runtime".to_owned())?;
+        let built = build_fn(&workspace_root)?;
+        if !built.is_file() {
+            return Err(format!(
+                "runtime binary not found: built binary {} does not exist",
+                built.display()
+            ));
+        }
+        return Ok(Some(built));
+    }
     let workspace_hint = find_workspace_root(project_dir);
-    Ok(Some(locate_runtime_binary(
-        runtime_bin,
-        workspace_hint.as_deref(),
+    let candidates = runtime_binary_candidates(workspace_hint.as_deref());
+    Ok(Some(locate_runtime_binary_with(
+        None,
+        None,
+        &candidates,
+        Path::is_file,
     )?))
 }
 
@@ -1553,6 +1664,26 @@ fn copy_runtime_binary_to_bundle(source: &Path, out_dir: &Path) -> Result<(PathB
         )?;
     }
     Ok((dest, copied))
+}
+
+/// Options for [`run_export_opts`]: whether to copy the runtime
+/// binary next to the pack (`bundle`), whether to build that
+/// binary in release mode first (`build_release`), and an explicit
+/// runtime binary pin (`runtime_bin`, `--runtime-bin`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExportOptions {
+    /// Also copy the located/built `dabi_runtime` binary next to
+    /// the pack.
+    pub bundle: bool,
+    /// With `bundle`, build `dabi_runtime` in release mode before
+    /// bundling (see [`build_runtime_release`]) unless `runtime_bin`
+    /// or `$DABI_RUNTIME_BIN` pins a binary. Ignored without
+    /// `bundle` (the flag still parses; documented no-op).
+    pub build_release: bool,
+    /// Explicit runtime binary to copy with `bundle`, or `None` to
+    /// locate/build per the precedence on [`run_export_opts`].
+    /// Only consulted when `bundle` is true.
+    pub runtime_bin: Option<PathBuf>,
 }
 
 /// Summary of one [`run_export`] bundle.
@@ -1603,7 +1734,10 @@ pub fn render_export_human(summary: &ExportSummary) -> String {
 }
 
 /// Exports the project in `project_dir` into a cooked `.dabipak`
-/// bundle and returns its [`ExportSummary`].
+/// bundle and returns its [`ExportSummary`]. This convenience form
+/// delegates to [`run_export_opts`] with `build_release: false`;
+/// use that (or `--build-release`) for the release-build step
+/// described below.
 ///
 /// Steps:
 /// - The manifest is loaded with the canonical
@@ -1642,24 +1776,35 @@ pub fn render_export_human(summary: &ExportSummary) -> String {
 ///   `<project_dir>/dist` and is created when missing. The exact
 ///   manifest-entry bytes are also written as plaintext
 ///   `<out_dir>/export.json` for inspectability.
-/// - With `bundle = true`, the runtime binary is located with
-///   [`locate_runtime_binary`] **before** any texture cooking or
-///   writing (workspace hint: [`find_workspace_root`] from
-///   `project_dir` — a root containing `Cargo.toml` plus
-///   `crates/dabi_cli`, or the `crates/dabi_editor` doctor marker),
-///   so a locate failure writes nothing (no partial dist). After
-///   the pack and `export.json` are written, the located binary is
-///   copied to `<out_dir>/dabi_runtime` (`.exe` on Windows) and,
-///   on Unix, marked executable (`0o755`); the summary records
-///   `bundle_binary`/`bundle_bytes`. `runtime_bin` is only consulted
-///   when `bundle` is true.
+/// - With `bundle = true`, the runtime binary is resolved
+///   **before** any texture cooking or writing, so a resolve
+///   failure writes nothing (no partial dist). Precedence:
+///   explicit `runtime_bin` (`--runtime-bin`), then
+///   `$DABI_RUNTIME_BIN`, then — only when `build_release` is set
+///   (`--build-release`) — a release build via
+///   [`build_runtime_release`] in the workspace root resolved by
+///   [`resolve_build_workspace_root`] (project ancestors first,
+///   then the cwd; neither found is
+///   `Err("cannot locate workspace root to build runtime")`), then
+///   the workspace candidates of [`locate_runtime_binary`]
+///   (release before debug; hint from [`find_workspace_root`] on
+///   `project_dir`). After the pack and `export.json` are written,
+///   the resolved binary is copied to `<out_dir>/dabi_runtime`
+///   (`.exe` on Windows) and, on Unix, marked executable (`0o755`);
+///   the summary records `bundle_binary`/`bundle_bytes`.
+///   `build_release` without `bundle` is ignored (documented
+///   no-op); `runtime_bin` is only consulted when `bundle` is true.
 ///
-/// Limitations (v1, documented): `--bundle` copies the located
+/// Limitations (v1, documented): `--bundle` copies the resolved
 /// runtime binary **as built** (whichever debug/release build the
-/// locate step finds) — it is **not** a stripped release-player
-/// build yet: stripping editor/AI/external importers and dev tools
-/// from the release player (master spec section 11) and signing
-/// are future work, and no signing is performed here. The pack is
+/// resolve step finds or `--build-release` just built) — it is
+/// **not** a stripped release-player build yet: stripping
+/// editor/AI/external importers and dev tools from the release
+/// player (master spec section 11) and signing are future work,
+/// and no signing is performed here. `--build-release` needs cargo
+/// on `PATH` (or `$CARGO`) and writes into the workspace's shared
+/// `target/` directory, contending for cargo's target lock with
+/// parallel cargo builds. The pack is
 /// a plain v1 bundle (checksums detect corruption, do not
 /// authenticate); external textures and external audio block the
 /// export (above); the runtime finds the scene by scanning entries
@@ -1679,6 +1824,66 @@ pub fn run_export(
     bundle: bool,
     runtime_bin: Option<&Path>,
 ) -> Result<ExportSummary, String> {
+    run_export_opts(
+        project_dir,
+        target,
+        out,
+        &ExportOptions {
+            bundle,
+            build_release: false,
+            runtime_bin: runtime_bin.map(Path::to_path_buf),
+        },
+    )
+}
+
+/// Exports with [`ExportOptions`] (see [`run_export`] for the full
+/// step/error contract): bundles per `opts.bundle`, builds the
+/// runtime in release mode first only when `opts.bundle &&
+/// opts.build_release` and neither `opts.runtime_bin` nor
+/// `$DABI_RUNTIME_BIN` pins a binary (precedence: explicit > env >
+/// build-release > workspace candidates), using the real
+/// [`build_runtime_release`].
+///
+/// # Errors
+///
+/// As [`run_export`], plus the [`build_runtime_release`] error when
+/// a `--build-release` build runs and fails.
+pub fn run_export_opts(
+    project_dir: &Path,
+    target: ExportTarget,
+    out: Option<&Path>,
+    opts: &ExportOptions,
+) -> Result<ExportSummary, String> {
+    let env_bin = non_empty_var("DABI_RUNTIME_BIN");
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    run_export_core(
+        project_dir,
+        target,
+        out,
+        opts,
+        env_bin.as_deref(),
+        &cwd,
+        &build_runtime_release,
+    )
+}
+
+/// Core export with injected environment/build seams for hermetic
+/// tests: `env_bin` is the already-resolved `$DABI_RUNTIME_BIN`
+/// pin, `cwd` is the build-root fallback search start, and
+/// `build_fn` builds the release runtime in a workspace root
+/// (production passes [`build_runtime_release`]; tests pass a stub
+/// that records calls and writes a fake binary, so no real cargo
+/// build runs). The body is [`run_export_opts`]'s.
+#[allow(clippy::too_many_lines)] // export pipeline reads top-to-bottom in one place
+fn run_export_core(
+    project_dir: &Path,
+    target: ExportTarget,
+    out: Option<&Path>,
+    opts: &ExportOptions,
+    env_bin: Option<&Path>,
+    cwd: &Path,
+    build_fn: &dyn Fn(&Path) -> Result<PathBuf, String>,
+) -> Result<ExportSummary, String> {
     let (manifest, start_path) =
         dabi_scene::load_project_manifest(project_dir).map_err(|error| {
             format!(
@@ -1689,11 +1894,17 @@ pub fn run_export(
     let scene = dabi_scene::load_scene(&start_path)
         .map_err(|error| format!("load {}: {error}", start_path.display()))?;
 
-    // Bundle: locate the runtime binary BEFORE cooking or writing
-    // anything, so a missing binary fails fast with no partial
-    // dist (no out dir, no pak). The copy itself happens after the
-    // pak write below.
-    let bundle_source = locate_bundle_source(bundle, runtime_bin, project_dir)?;
+    // Bundle: resolve/build the runtime BEFORE cooking/writing
+    // so failures fail fast with no partial dist. Copy below.
+    let bundle_source = locate_bundle_source(
+        opts.bundle,
+        opts.build_release,
+        opts.runtime_bin.as_deref(),
+        env_bin,
+        project_dir,
+        cwd,
+        build_fn,
+    )?;
 
     let cook_target = target.cook_target();
     let settings = export_cook_settings(target);
@@ -1826,7 +2037,7 @@ pub enum CliCommand {
         /// Target project directory.
         dir: PathBuf,
     },
-    /// `dabi export <project> [--target desktop|mobile] [--out <dir>] [--bundle] [--runtime-bin <path>]`.
+    /// `dabi export <project> [--target desktop|mobile] [--out <dir>] [--bundle [--build-release]] [--runtime-bin <path>]`.
     Export {
         /// Project directory to export.
         project: PathBuf,
@@ -1836,10 +2047,16 @@ pub enum CliCommand {
         out: Option<PathBuf>,
         /// Also copy the located runtime binary next to the pack.
         bundle: bool,
+        /// With `--bundle`, build `dabi_runtime` in release mode
+        /// first unless `--runtime-bin`/`$DABI_RUNTIME_BIN` pins a
+        /// binary (see [`run_export_opts`]). Parses without
+        /// `--bundle` but is then ignored (documented no-op).
+        build_release: bool,
         /// Explicit runtime binary to copy with `--bundle`, or
-        /// `None` to locate via `$DABI_RUNTIME_BIN`/workspace
-        /// candidates (see [`locate_runtime_binary`]). Only
-        /// consulted when `bundle` is true.
+        /// `None` to locate/build via `$DABI_RUNTIME_BIN`,
+        /// `--build-release`, then workspace candidates (see
+        /// [`run_export_opts`]). Only consulted when `bundle` is
+        /// true.
         runtime_bin: Option<PathBuf>,
     },
     /// `dabi run <scene> [--runtime-bin <path>]`.
@@ -1913,7 +2130,8 @@ impl std::error::Error for UsageError {}
 /// `--json` and `--help`/`-h`; `new` accepts one positional `<dir>`
 /// plus `--help`/`-h`; `export` accepts one positional `<project>`
 /// plus `--target desktop|mobile` (default desktop), `--out <dir>`,
-/// `--bundle`, and `--runtime-bin <path>` (space or `=` forms for
+/// `--bundle`, `--build-release` (parses without `--bundle`, then
+/// ignored), and `--runtime-bin <path>` (space or `=` forms for
 /// the value flags) and `--help`/`-h`; `run` accepts one positional
 /// `<scene>` plus `--runtime-bin <path>` (space or `=` form) and
 /// `--help`/`-h`. Anything else is a [`UsageError`]. Duplicate
@@ -2008,7 +2226,9 @@ fn parse_new_args(args: &[String]) -> Result<CliCommand, UsageError> {
 
 /// Parses the arguments after the `export` subcommand: one
 /// positional `<project>` (required) plus `--target desktop|mobile`
-/// (default desktop), `--out <dir>`, `--bundle`, and
+/// (default desktop), `--out <dir>`, `--bundle`, `--build-release`
+/// (a boolean flag; parses without `--bundle` and is then ignored
+/// by `run_export_opts`, documented there), and
 /// `--runtime-bin <path>`, in space or `=` form (for the value
 /// flags), before or after the positional. Duplicate flags: last
 /// wins (matching the existing `--target`/`--out` handling).
@@ -2017,6 +2237,7 @@ fn parse_export_args(args: &[String]) -> Result<CliCommand, UsageError> {
     let mut target = ExportTarget::Desktop;
     let mut out: Option<PathBuf> = None;
     let mut bundle = false;
+    let mut build_release = false;
     let mut runtime_bin: Option<PathBuf> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -2034,6 +2255,7 @@ fn parse_export_args(args: &[String]) -> Result<CliCommand, UsageError> {
                 out = Some(PathBuf::from(value));
             }
             "--bundle" => bundle = true,
+            "--build-release" => build_release = true,
             "--runtime-bin" => {
                 let value = iter
                     .next()
@@ -2064,6 +2286,7 @@ fn parse_export_args(args: &[String]) -> Result<CliCommand, UsageError> {
         target,
         out,
         bundle,
+        build_release,
         runtime_bin,
     })
 }
@@ -2350,6 +2573,7 @@ mod tests {
             target,
             out: out.map(PathBuf::from),
             bundle: false,
+            build_release: false,
             runtime_bin: None,
         }
     }
@@ -2360,6 +2584,23 @@ mod tests {
             target: ExportTarget::Desktop,
             out: None,
             bundle,
+            build_release: false,
+            runtime_bin: runtime_bin.map(PathBuf::from),
+        }
+    }
+
+    fn export_build_release(
+        project: &str,
+        bundle: bool,
+        build_release: bool,
+        runtime_bin: Option<&str>,
+    ) -> CliCommand {
+        CliCommand::Export {
+            project: PathBuf::from(project),
+            target: ExportTarget::Desktop,
+            out: None,
+            bundle,
+            build_release,
             runtime_bin: runtime_bin.map(PathBuf::from),
         }
     }
@@ -2481,6 +2722,66 @@ mod tests {
         assert_eq!(
             parse_args(&strings(&["export", "my-game", "--runtime-bin"])),
             Err(UsageError::MissingFlagValue("--runtime-bin"))
+        );
+    }
+
+    #[test]
+    fn parse_export_build_release_flag_forms_and_no_bundle_noop() {
+        // --bundle --build-release, flag before/after the positional.
+        assert_eq!(
+            parse_args(&strings(&[
+                "export",
+                "my-game",
+                "--bundle",
+                "--build-release"
+            ])),
+            Ok(export_build_release("my-game", true, true, None))
+        );
+        assert_eq!(
+            parse_args(&strings(&[
+                "export",
+                "--build-release",
+                "--bundle",
+                "my-game"
+            ])),
+            Ok(export_build_release("my-game", true, true, None))
+        );
+        // --build-release without --bundle parses (documented no-op:
+        // run_export_opts ignores it when bundle is false).
+        assert_eq!(
+            parse_args(&strings(&["export", "my-game", "--build-release"])),
+            Ok(export_build_release("my-game", false, true, None))
+        );
+        // Absent flag defaults to false; duplicates stay true.
+        assert_eq!(
+            parse_args(&strings(&["export", "my-game", "--bundle"])),
+            Ok(export_build_release("my-game", true, false, None))
+        );
+        assert_eq!(
+            parse_args(&strings(&[
+                "export",
+                "my-game",
+                "--bundle",
+                "--build-release",
+                "--build-release"
+            ])),
+            Ok(export_build_release("my-game", true, true, None))
+        );
+        // Combined with --runtime-bin (explicit still wins at run time).
+        assert_eq!(
+            parse_args(&strings(&[
+                "export",
+                "my-game",
+                "--bundle",
+                "--build-release",
+                "--runtime-bin=/opt/dabi/dabi_runtime"
+            ])),
+            Ok(export_build_release(
+                "my-game",
+                true,
+                true,
+                Some("/opt/dabi/dabi_runtime")
+            ))
         );
     }
 
@@ -2846,6 +3147,358 @@ mod tests {
             !bare_only.iter().any(|candidate| candidate.is_absolute()),
             "{bare_only:?}"
         );
+    }
+
+    // -- Export --build-release core (stub builder, no real cargo) --
+
+    /// Fake-workspace root (`Cargo.toml` + `crates/dabi_cli` marker)
+    /// with a `run_new` project inside it: `(ws_root, project_dir)`.
+    /// Explicitly a test fixture — the stub builder below stands in
+    /// for the real cargo build (no real cargo runs in these tests).
+    fn fake_workspace_project(tag: &str) -> (PathBuf, PathBuf) {
+        let root = temp_dir(tag);
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").expect("ws manifest");
+        std::fs::create_dir_all(root.join("crates/dabi_cli")).expect("cli marker");
+        let project = root.join("game");
+        run_new(&project).expect("scaffold project in fake workspace");
+        (root, project)
+    }
+
+    /// Stub `build_fn`: records call count + workspace roots seen,
+    /// writes `fake_bytes` at the expected release binary path, and
+    /// returns that path.
+    fn recording_build_stub(
+        calls: std::sync::Arc<AtomicU64>,
+        seen_roots: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
+        fake_bytes: &'static [u8],
+    ) -> impl Fn(&Path) -> Result<PathBuf, String> {
+        move |root: &Path| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            seen_roots
+                .lock()
+                .expect("seen roots lock")
+                .push(root.to_path_buf());
+            let built = runtime_release_binary_path(root);
+            std::fs::create_dir_all(built.parent().expect("release path has parent"))
+                .expect("stub release dir");
+            std::fs::write(&built, fake_bytes).expect("stub binary writes");
+            Ok(built)
+        }
+    }
+
+    #[test]
+    fn resolve_build_workspace_root_prefers_project_then_cwd() {
+        let ws_project = temp_dir("build_root_preferred");
+        std::fs::write(ws_project.join("Cargo.toml"), "[workspace]\n").expect("manifest 1");
+        std::fs::create_dir_all(ws_project.join("crates/dabi_cli")).expect("cli marker 1");
+        let ws_cwd = temp_dir("build_root_cwd");
+        std::fs::write(ws_cwd.join("Cargo.toml"), "[workspace]\n").expect("manifest 2");
+        std::fs::create_dir_all(ws_cwd.join("crates/dabi_cli")).expect("cli marker 2");
+        let proj_nested = ws_project.join("deep/game");
+        std::fs::create_dir_all(&proj_nested).expect("nested project dir");
+        let cwd_nested = ws_cwd.join("deep");
+        std::fs::create_dir_all(&cwd_nested).expect("nested cwd dir");
+        // Project ancestors win over the cwd fallback.
+        assert_eq!(
+            resolve_build_workspace_root(&proj_nested, &cwd_nested),
+            Some(ws_project.clone())
+        );
+        // Project outside any workspace: cwd fallback applies.
+        let outside = temp_dir("build_root_outside");
+        assert_eq!(
+            resolve_build_workspace_root(&outside, &cwd_nested),
+            Some(ws_cwd.clone())
+        );
+        // Neither side in a workspace: None.
+        let outside_cwd = temp_dir("build_root_outside_cwd");
+        assert_eq!(resolve_build_workspace_root(&outside, &outside_cwd), None);
+        let _ = std::fs::remove_dir_all(&ws_project);
+        let _ = std::fs::remove_dir_all(&ws_cwd);
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&outside_cwd);
+    }
+
+    #[test]
+    fn export_core_explicit_runtime_bin_beats_build_release() {
+        let (ws, project) = fake_workspace_project("core_explicit_beats_build");
+        let explicit_bytes: &[u8] = b"EXPLICIT-PINNED-RUNTIME";
+        let explicit = ws.join("pinned_runtime");
+        std::fs::write(&explicit, explicit_bytes).expect("explicit fake runtime");
+        let calls = std::sync::Arc::new(AtomicU64::new(0));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stub = recording_build_stub(
+            std::sync::Arc::clone(&calls),
+            std::sync::Arc::clone(&seen),
+            b"STUB-SHOULD-NOT-BE-BUILT",
+        );
+        let out = ws.join("dist_explicit");
+        let opts = ExportOptions {
+            bundle: true,
+            build_release: true,
+            runtime_bin: Some(explicit.clone()),
+        };
+        let summary = run_export_core(
+            &project,
+            ExportTarget::Desktop,
+            Some(&out),
+            &opts,
+            None,
+            &ws,
+            &stub,
+        )
+        .expect("explicit-pinned bundle export");
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "builder must not run");
+        assert!(seen.lock().expect("seen lock").is_empty());
+        let bundled = out.join(bundled_runtime_binary_name());
+        assert_eq!(summary.bundle_binary, Some(bundled.clone()));
+        assert_eq!(
+            std::fs::read(&bundled).expect("bundled explicit reads"),
+            explicit_bytes,
+            "explicit binary must be copied, not a build"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn export_core_env_bin_beats_build_release() {
+        let (ws, project) = fake_workspace_project("core_env_beats_build");
+        let env_bytes: &[u8] = b"ENV-PINNED-RUNTIME";
+        let env_fake = ws.join("env_runtime");
+        std::fs::write(&env_fake, env_bytes).expect("env fake runtime");
+        let calls = std::sync::Arc::new(AtomicU64::new(0));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stub = recording_build_stub(
+            std::sync::Arc::clone(&calls),
+            std::sync::Arc::clone(&seen),
+            b"STUB-SHOULD-NOT-BE-BUILT",
+        );
+        let out = ws.join("dist_env");
+        let opts = ExportOptions {
+            bundle: true,
+            build_release: true,
+            runtime_bin: None,
+        };
+        let summary = run_export_core(
+            &project,
+            ExportTarget::Desktop,
+            Some(&out),
+            &opts,
+            Some(&env_fake),
+            &ws,
+            &stub,
+        )
+        .expect("env-pinned bundle export");
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "builder must not run");
+        assert!(seen.lock().expect("seen lock").is_empty());
+        let bundled = out.join(bundled_runtime_binary_name());
+        assert_eq!(summary.bundle_binary, Some(bundled.clone()));
+        assert_eq!(
+            std::fs::read(&bundled).expect("bundled env reads"),
+            env_bytes,
+            "env-pinned binary must be copied, not a build"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn export_core_env_bin_missing_beats_build_release() {
+        let (ws, project) = fake_workspace_project("core_env_missing_build");
+        let missing_env = ws.join("no-such-env-runtime");
+        let calls = std::sync::Arc::new(AtomicU64::new(0));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stub = recording_build_stub(
+            std::sync::Arc::clone(&calls),
+            std::sync::Arc::clone(&seen),
+            b"STUB-SHOULD-NOT-BE-BUILT",
+        );
+        let out = ws.join("dist_env_missing");
+        let opts = ExportOptions {
+            bundle: true,
+            build_release: true,
+            runtime_bin: None,
+        };
+        let error = run_export_core(
+            &project,
+            ExportTarget::Desktop,
+            Some(&out),
+            &opts,
+            Some(&missing_env),
+            &ws,
+            &stub,
+        )
+        .expect_err("missing env pin must err before any build");
+        assert!(error.contains("DABI_RUNTIME_BIN"), "{error}");
+        assert!(
+            error.contains(&missing_env.display().to_string()),
+            "{error}"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "builder must not run");
+        assert!(!out.exists(), "nothing may be written on env-pin failure");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn export_core_build_release_runs_builder_and_copies_stub_bytes() {
+        let (ws, project) = fake_workspace_project("core_build_runs");
+        let stub_bytes: &[u8] = b"STUB-RELEASE-RUNTIME-BYTES";
+        let calls = std::sync::Arc::new(AtomicU64::new(0));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stub = recording_build_stub(
+            std::sync::Arc::clone(&calls),
+            std::sync::Arc::clone(&seen),
+            stub_bytes,
+        );
+        // Cwd outside the fake workspace: project ancestors must win.
+        let plain_cwd = temp_dir("core_build_plain_cwd");
+        let out = ws.join("dist_build");
+        let opts = ExportOptions {
+            bundle: true,
+            build_release: true,
+            runtime_bin: None,
+        };
+        let summary = run_export_core(
+            &project,
+            ExportTarget::Desktop,
+            Some(&out),
+            &opts,
+            None,
+            &plain_cwd,
+            &stub,
+        )
+        .expect("build-release bundle export with stub builder");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "builder runs once");
+        assert_eq!(
+            *seen.lock().expect("seen lock"),
+            vec![ws.clone()],
+            "builder must receive the fake workspace root"
+        );
+        let built = runtime_release_binary_path(&ws);
+        assert_eq!(
+            std::fs::read(&built).expect("stub built binary reads"),
+            stub_bytes
+        );
+        let bundled = out.join(bundled_runtime_binary_name());
+        assert_eq!(summary.bundle_binary, Some(bundled.clone()));
+        assert_eq!(
+            summary.bundle_bytes,
+            u64::try_from(stub_bytes.len()).expect("stub length fits u64")
+        );
+        assert_eq!(
+            std::fs::read(&bundled).expect("bundled stub reads"),
+            stub_bytes,
+            "bundle must copy the stub-built binary bytes"
+        );
+        assert!(out.join("assets.dabipak").is_file());
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&plain_cwd);
+    }
+
+    #[test]
+    fn export_core_build_release_failure_writes_nothing() {
+        let (ws, project) = fake_workspace_project("core_build_fails");
+        let calls = std::sync::Arc::new(AtomicU64::new(0));
+        let failing_calls = std::sync::Arc::clone(&calls);
+        let stub = move |_root: &Path| -> Result<PathBuf, String> {
+            failing_calls.fetch_add(1, Ordering::Relaxed);
+            Err("stub cargo build exploded".to_owned())
+        };
+        let out = ws.join("dist_buildfail");
+        let opts = ExportOptions {
+            bundle: true,
+            build_release: true,
+            runtime_bin: None,
+        };
+        let error = run_export_core(
+            &project,
+            ExportTarget::Desktop,
+            Some(&out),
+            &opts,
+            None,
+            &ws,
+            &stub,
+        )
+        .expect_err("builder failure must propagate");
+        assert_eq!(error, "stub cargo build exploded");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(
+            !out.join("assets.dabipak").exists(),
+            "no pak may be written when the build fails"
+        );
+        assert!(
+            !out.join("export.json").exists(),
+            "no export.json may be written when the build fails"
+        );
+        assert!(!out.exists(), "out dir must not be created (fail fast)");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn export_core_build_release_no_workspace_root_errs_before_builder() {
+        let base = temp_dir("core_build_no_root");
+        let project = base.join("game");
+        run_new(&project).expect("scaffold plain project");
+        let plain_cwd = temp_dir("core_build_no_root_cwd");
+        let calls = std::sync::Arc::new(AtomicU64::new(0));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stub = recording_build_stub(
+            std::sync::Arc::clone(&calls),
+            std::sync::Arc::clone(&seen),
+            b"STUB-SHOULD-NOT-BE-BUILT",
+        );
+        let out = base.join("dist_noroot");
+        let opts = ExportOptions {
+            bundle: true,
+            build_release: true,
+            runtime_bin: None,
+        };
+        let error = run_export_core(
+            &project,
+            ExportTarget::Desktop,
+            Some(&out),
+            &opts,
+            None,
+            &plain_cwd,
+            &stub,
+        )
+        .expect_err("build-release outside any workspace must err");
+        assert_eq!(error, "cannot locate workspace root to build runtime");
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "builder must not run");
+        assert!(!out.exists(), "nothing may be written without a build root");
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&plain_cwd);
+    }
+
+    #[test]
+    fn export_core_build_release_ignored_without_bundle() {
+        let (ws, project) = fake_workspace_project("core_build_no_bundle");
+        let calls = std::sync::Arc::new(AtomicU64::new(0));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stub = recording_build_stub(
+            std::sync::Arc::clone(&calls),
+            std::sync::Arc::clone(&seen),
+            b"STUB-SHOULD-NOT-BE-BUILT",
+        );
+        let out = ws.join("dist_nobundle");
+        let opts = ExportOptions {
+            bundle: false,
+            build_release: true,
+            runtime_bin: None,
+        };
+        let summary = run_export_core(
+            &project,
+            ExportTarget::Desktop,
+            Some(&out),
+            &opts,
+            None,
+            &ws,
+            &stub,
+        )
+        .expect("non-bundle export ignores build_release");
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "builder must not run");
+        assert_eq!(summary.bundle_binary, None);
+        assert_eq!(summary.bundle_bytes, 0);
+        assert!(out.join("assets.dabipak").is_file());
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     // -- Exit-code logic (synthetic reports) --

@@ -255,3 +255,18 @@ heightfield collider + editor terrain preview, and reflection foundation
 design (`dabi_reflect` Tier-1) — parallel candidates next. GPU ASTC upload
 remains blocked (no ARM device; emulator translation only). Windowed runtime
 still needs user-desktop confirmation.
+
+## 2026-08 (joint gate) — reflect + heightfield + arena delta adoption + CLI run
+- Status: mixed (reflect/heightfield/arena VERIFIED scoped; full gate below = VERIFIED).
+- VERIFIED FULL GATE (lead-run): cargo fmt --check OK; clippy --workspace
+  --all-targets -D warnings clean; cargo test --workspace = 1264 passed, 0
+  failed; cargo check --workspace --locked OK; wasm32 runtime check OK.
+- dabi_reflect crate (17 tests): runtime type registry (TypeInfo/TypeDef,
+  field registration, value enum) — Tier-1 crate existence VERIFIED.
+- dabi_physics heightfield collider (tests/heightfield.rs) VERIFIED.
+- samples/arena_mp adopts delta snapshots (max_divergence 0.023163 m delta
+  mode, bit-deterministic re-run) VERIFIED.
+- CLI run/release paths improved (crates/dabi_cli changes) — included in
+  the 1264-test gate above.
+- Next: editor reflect integration, gizmo scale handle, iOS/macOS probes,
+  multiplayer server binary, AI retrieval, runtime terrain proof.

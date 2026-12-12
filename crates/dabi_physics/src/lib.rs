@@ -129,12 +129,66 @@
 //! toggles, rewiring, or joint-impulse queries in v1 — those arrive
 //! as their own slices, not as placeholder API.
 //!
-//! # Limitations (slice 1 + character + joints slices)
+//! # Heightfield terrain collider (static v1)
+//!
+//! [`PhysicsWorld::spawn_heightfield`] creates a **static** body
+//! carrying one heightfield collider from a [`HeightfieldDesc`] raw
+//! grid. It is a separate entry point rather than a
+//! [`ColliderShape`] variant by design: a variant would put a heap
+//! `Vec` of unbounded size inside `BodyDesc` (currently `Copy`, like
+//! every other description in this facade), forcing every body
+//! description to clone a terrain grid; a dedicated spawn keeps
+//! `spawn_body` shapes small and makes the static-only scope
+//! explicit in the API name. Rapier can attach a heightfield to a
+//! dynamic body, but that is not exposed in v1 — no dynamic or
+//! kinematic heightfield bodies, no heightfield queries
+//! (raycasts/height samples against the field are a later slice).
+//!
+//! Orientation and scale semantics below are pinned to the Rapier
+//! 0.36.1 / parry3d 0.31.1 registry sources (`ColliderBuilder::
+//! heightfield(heights: Array2<Real>, scale: Vector)` in
+//! `rapier3d-0.36.1/src/geometry/collider.rs`, `HeightField::new`
+//! doc comment and `triangles_at`/`x_at`/`z_at` in
+//! `parry3d-0.31.1/src/shape/heightfield3.rs`):
+//!
+//! | Facade input | Parry grid index | Body-local world axis |
+//! |---|---|---|
+//! | `row` (`0..rows`, index `row*cols+col`) | `i` | `z = (row/(rows-1) - 0.5) * scale[2]` |
+//! | `col` (`0..cols`) | `j` | `x = (col/(cols-1) - 0.5) * scale[0]` |
+//! | `heights[row*cols+col]` | `heights[(i, j)]` | `y = heights[...] * scale[1]` |
+//!
+//! So `rows` is the grid count along **Z** and `cols` along **X** —
+//! the same convention as the `dabi_render` terrain mesh
+//! (`crates/dabi_render/src/terrain.rs`: vertex `(col, row)` at
+//! `x = (col/resolution - 0.5)*size`, `z = (row/resolution - 0.5)*size`,
+//! `y = height_at(x, z)`), so a caller filling
+//! `heights[row*cols+col] = height_at(x_col, z_row)` with
+//! `cols = rows = resolution + 1`, `scale = [size, 1, size]`, and
+//! identity pose gets a collider whose grid vertices coincide with
+//! the mesh vertices (cell interiors are triangulated by each side
+//! independently — Parry's default diagonal differs from the
+//! terrain mesh diagonal, so the surfaces can differ *inside* a
+//! cell for non-planar cells). `dabi_physics` deliberately does not
+//! depend on `dabi_render` (both are Tier 3): this facade takes the
+//! raw grid plus scale/pose parameters only. The full world point
+//! is `position + rotation * local` (rotation normalized at spawn,
+//! exactly like [`BodyDesc::rotation_xyzw`]). `scale[0]`/`scale[2]`
+//! are the *total* local width/depth (`±0.5 * scale` extents; cell
+//! size is `scale[0]/(cols-1)` by `scale[2]/(rows-1)`), while
+//! `scale[1]` multiplies every height value (Parry scales the
+//! assembled vertex `(x, y, z)` componentwise by `scale`). Triangle
+//! count is `(rows-1)*(cols-1)*2`: resolution is a direct
+//! triangle/contact cost knob, with no LOD or chunking in v1.
+//! `tests/heightfield.rs` pins this mapping behaviourally with
+//! asymmetric ramps along X and along Z separately.
+//!
+//! # Limitations (slice 1 + character + joints + heightfield slices)
 //!
 //! No vehicles, sensors/events, queries, 2D world, debug
 //! rendering, or snapshot/serialization yet — each arrives as its own
 //! slice with its own probe (ADR-0009). `spawn_body` still cannot
 //! create kinematic bodies; kinematics exist only for characters.
+//! Heightfields are static-only (see the heightfield section).
 //! One collider per body; `BodyId`s are sequential and never reused
 //! within a world. Third-party licenses (Apache-2.0 chain pulled by
 //! Rapier) are recorded in `NOTICE.md` next to this crate's manifest.
@@ -143,7 +197,7 @@
 
 use rapier3d::control::{CharacterLength, KinematicCharacterController};
 use rapier3d::prelude::{
-    CCDSolver, ColliderBuilder, ColliderSet, DefaultBroadPhase, FixedJointBuilder,
+    Array2, CCDSolver, ColliderBuilder, ColliderSet, DefaultBroadPhase, FixedJointBuilder,
     ImpulseJointHandle, ImpulseJointSet, IntegrationParameters, IslandManager, MultibodyJointSet,
     NarrowPhase, PhysicsPipeline, Pose, QueryFilter, RigidBody, RigidBodyBuilder, RigidBodyHandle,
     RigidBodySet, Rotation, SoftBodySet, SphericalJointBuilder, Vector,
@@ -186,6 +240,10 @@ pub enum BodyKind {
 }
 
 /// Collider shape owned by a body (exactly one per body in slice 1).
+///
+/// Heightfield terrain is deliberately *not* a variant here — see
+/// the crate-level heightfield section and
+/// [`PhysicsWorld::spawn_heightfield`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ColliderShape {
     /// Axis-aligned box described by positive half-extents along each
@@ -252,6 +310,59 @@ impl Default for BodyDesc {
             ccd: false,
             gravity_scale: 1.0,
             linear_velocity: [0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// Description of a static heightfield terrain body to spawn with
+/// [`PhysicsWorld::spawn_heightfield`] (crate-level heightfield
+/// section gives the full orientation/scale table).
+///
+/// The grid arrives as raw values because `dabi_physics` must not
+/// depend on `dabi_render` (both are Tier 3); a caller sampling the
+/// terrain mesh heights fills `heights[row*cols+col]` exactly as
+/// documented there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeightfieldDesc {
+    /// Grid heights in row-major order: `heights.len() == rows*cols`
+    /// and element `(row, col)` lives at `heights[row*cols+col]`.
+    /// Every value must be finite. Values are *pre-scale* Y
+    /// coordinates: the collider surface height at a grid vertex is
+    /// `heights[...] * scale[1]` in body-local space.
+    pub heights: Vec<f32>,
+    /// Grid points along **Z**: row `0` sits at local
+    /// `z = -scale[2]/2`, the last row at `+scale[2]/2`. Must be
+    /// `>= 2` (Parry asserts at least 2 rows/columns).
+    pub rows: usize,
+    /// Grid points along **X**: column `0` sits at local
+    /// `x = -scale[0]/2`, the last column at `+scale[0]/2`. Must be
+    /// `>= 2`.
+    pub cols: usize,
+    /// `[total width along X, height multiplier, total depth
+    /// along Z]` in meters; every component must be finite and
+    /// `> 0`. Total extents (not per-cell size): cell size along X
+    /// is `scale[0] / (cols - 1)`, along Z `scale[2] / (rows - 1)`.
+    pub scale: [f32; 3],
+    /// World-space position (body origin, the grid centre) in meters.
+    pub position: [f32; 3],
+    /// Orientation as a quaternion in `x, y, z, w` order. It need not
+    /// be unit length — `spawn_heightfield` normalizes it — but it must be
+    /// finite and non-zero.
+    pub rotation_xyzw: [f32; 4],
+}
+
+impl Default for HeightfieldDesc {
+    /// A flat 2x2 grid at the origin: heights all `0`, `rows = cols = 2`,
+    /// `scale = [1, 1, 1]`, identity rotation. Valid by construction
+    /// (passes `spawn_heightfield` validation as-is).
+    fn default() -> Self {
+        Self {
+            heights: vec![0.0, 0.0, 0.0, 0.0],
+            rows: 2,
+            cols: 2,
+            scale: [1.0, 1.0, 1.0],
+            position: [0.0, 0.0, 0.0],
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
         }
     }
 }
@@ -618,6 +729,64 @@ impl PhysicsWorld {
             handle,
             ccd: effective_ccd,
         }));
+        Ok(id)
+    }
+
+    /// Spawn a static heightfield terrain body (plus its single
+    /// heightfield collider) from `desc` — see the crate-level
+    /// heightfield section for the orientation/scale table, the
+    /// static-only v1 scope, and why this is not a [`ColliderShape`]
+    /// variant. The returned [`BodyId`] is an ordinary body id:
+    /// [`PhysicsWorld::body_position`],
+    /// [`PhysicsWorld::set_body_position`], despawn, and
+    /// [`PhysicsWorld::sync_to_ecs`] (as a [`PhysicsBody`]
+    /// component) all work for it unchanged.
+    ///
+    /// The grid is converted internally to Parry's `Array2` with
+    /// `Array2::from_fn(rows, cols, |row, col| heights[row*cols+col])`
+    /// (row advances along Z, column along X — verified against the
+    /// parry3d 0.31.1 sources cited in the crate docs), so no
+    /// transpose is applied: the facade mapping *is* Parry's native
+    /// `(i, j) = (z, x)` indexing.
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::InvalidDesc`] if `rows` or `cols` is `< 2`,
+    /// if `rows * cols` overflows `usize` or differs from
+    /// `heights.len()`, if any height is non-finite, if any `scale`
+    /// component is non-finite or `<= 0`, or if any position /
+    /// quaternion component is non-finite or the quaternion is zero.
+    /// Nothing is spawned on error.
+    pub fn spawn_heightfield(&mut self, desc: &HeightfieldDesc) -> Result<BodyId, PhysicsError> {
+        let quat = validate_heightfield_desc(desc)?;
+        // Reserve the id before mutating Rapier state so the
+        // (practically unreachable) id-space overflow cannot leak a
+        // half-spawned body (mirrors `spawn_body`).
+        let raw_id = u32::try_from(self.entries.len())
+            .map_err(|_| PhysicsError::InvalidDesc("body id space exhausted"))?;
+        let id = BodyId(raw_id);
+
+        let builder = RigidBodyBuilder::fixed().pose(Pose::from_parts(
+            Vector::new(desc.position[0], desc.position[1], desc.position[2]),
+            Rotation::from_xyzw(quat[0], quat[1], quat[2], quat[3]),
+        ));
+        let handle = self.bodies.insert(builder.build());
+        // Parry's native indexing is (row i -> z, col j -> x); the
+        // row-major facade grid maps onto it directly (see docs).
+        // `validate_heightfield_desc` has already checked
+        // `rows * cols == heights.len()` with checked arithmetic.
+        let heights = Array2::from_fn(desc.rows, desc.cols, |row, col| {
+            desc.heights[row * desc.cols + col]
+        });
+        let collider = ColliderBuilder::heightfield(
+            heights,
+            Vector::new(desc.scale[0], desc.scale[1], desc.scale[2]),
+        );
+        self.colliders
+            .insert_with_parent(collider, handle, &mut self.bodies);
+
+        self.live_count = self.live_count.saturating_add(1);
+        self.entries.push(Some(BodyEntry { handle, ccd: false }));
         Ok(id)
     }
 
@@ -1177,6 +1346,46 @@ fn normalized_quat(rotation_xyzw: [f32; 4]) -> Result<[f32; 4], PhysicsError> {
         scaled[2] / norm,
         scaled[3] / norm,
     ])
+}
+
+/// Validate a [`HeightfieldDesc`], returning its normalized quaternion.
+fn validate_heightfield_desc(desc: &HeightfieldDesc) -> Result<[f32; 4], PhysicsError> {
+    if desc.rows < 2 || desc.cols < 2 {
+        return Err(PhysicsError::InvalidDesc(
+            "heightfield rows and cols must each be >= 2",
+        ));
+    }
+    let expected_len = desc
+        .rows
+        .checked_mul(desc.cols)
+        .ok_or(PhysicsError::InvalidDesc(
+            "heightfield rows * cols overflows usize and cannot match heights length",
+        ))?;
+    if desc.heights.len() != expected_len {
+        return Err(PhysicsError::InvalidDesc(
+            "heightfield heights length must equal rows * cols",
+        ));
+    }
+    if !desc.heights.iter().all(|height| height.is_finite()) {
+        return Err(PhysicsError::InvalidDesc(
+            "heightfield heights must all be finite",
+        ));
+    }
+    if !desc
+        .scale
+        .iter()
+        .all(|component| component.is_finite() && *component > 0.0)
+    {
+        return Err(PhysicsError::InvalidDesc(
+            "heightfield scale components must be finite and > 0",
+        ));
+    }
+    if !desc.position.iter().all(|component| component.is_finite()) {
+        return Err(PhysicsError::InvalidDesc(
+            "heightfield position components must be finite",
+        ));
+    }
+    normalized_quat(desc.rotation_xyzw)
 }
 
 /// Validate a [`CharacterDesc`], returning its normalized quaternion.
