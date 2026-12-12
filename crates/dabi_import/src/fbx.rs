@@ -104,7 +104,7 @@ const MAX_EMBEDDED_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
 /// * Textures (ADR-0005): embedded textures are copied out of
 ///   `Texture.content` (a `Blob` dereferencing to `[u8]`) while the
 ///   `SceneRoot` lives, capped per texture at
-///   [`MAX_EMBEDDED_TEXTURE_BYTES`]; width/height stay `None` (ufbx
+///   `MAX_EMBEDDED_TEXTURE_BYTES`; width/height stay `None` (ufbx
 ///   exposes no dims) and `color_space` is `Unknown` (FBX does not label
 ///   maps). The MIME type is sniffed from the PNG/JPEG magic prefix, or
 ///   left `None`. File textures without embedded content are recorded
@@ -1114,7 +1114,7 @@ fn convert_materials(
 /// Converts scene textures (ADR-0005), returning the canonical textures
 /// plus, per scene texture, its canonical index (`None` when skipped).
 /// Embedded content is copied out of `Texture.content` while the scene
-/// root lives, capped at [`MAX_EMBEDDED_TEXTURE_BYTES`] per texture.
+/// root lives, capped at `MAX_EMBEDDED_TEXTURE_BYTES` per texture.
 /// File textures without content become `External` path records (never
 /// read, one aggregated diagnostic); anything else without content or a
 /// path is skipped with an aggregated diagnostic.

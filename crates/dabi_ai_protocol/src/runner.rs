@@ -1,17 +1,17 @@
 //! Generic multi-turn host loop ([`AiRunner`], spec §10.5): drives
-//! one [`AiProvider`](super::AiProvider) and one [`ToolExecutor`]
+//! one [`AiProvider`] and one [`ToolExecutor`]
 //! back and forth until the model stops proposing tools, a budget
 //! gate trips, or the run is cancelled. This module is the reusable
 //! host loop with no editor coupling: the host supplies the
 //! provider, the executor closure/object that actually runs tools,
 //! and the [`RunnerLimits`]; approval comes either from an
-//! [`ApprovalPolicy`](super::ApprovalPolicy) ([`AiRunner::run`]) or
+//! [`ApprovalPolicy`] ([`AiRunner::run`]) or
 //! from a [`ProposalApprover`] callback
 //! ([`AiRunner::run_with_approver`]).
 //!
 //! # Event ownership
 //!
-//! The provider emits [`AiEvent::ToolProposed`](super::AiEvent::ToolProposed)
+//! The provider emits [`AiEvent::ToolProposed`]
 //! for each call it returns (provider v1 emits only that variant).
 //! The runner collects those calls during `provider.run` **and
 //! forwards each `ToolProposed` to the host sink exactly once, at
@@ -31,9 +31,9 @@
 //! [`AiRunner::run`] keeps the legacy policy-only entry point: it
 //! delegates to [`AiRunner::run_with_approver`] with a
 //! [`PolicyApprover`] built from the supplied
-//! [`ApprovalPolicy`](super::ApprovalPolicy), whose decisions are
+//! [`ApprovalPolicy`], whose decisions are
 //! exactly the policy flags via
-//! [`ToolProposal::auto_approve`](super::ToolProposal::auto_approve)
+//! [`ToolProposal::auto_approve`]
 //! (auto-approved risks approve, everything else rejects) — the
 //! pre-approver semantics are preserved exactly.
 //! [`AiRunner::run_with_approver`] instead consults the caller's
@@ -45,13 +45,13 @@
 //!
 //! An [`ApprovalDecision::Approve`] decision approves the proposal
 //! through the explicit human path
-//! ([`ToolProposal::approve`](super::ToolProposal::approve), which
+//! ([`ToolProposal::approve`], which
 //! allows any risk from the staged state), emits
-//! [`AiEvent::ToolApproved`](super::AiEvent::ToolApproved), and
+//! [`AiEvent::ToolApproved`], and
 //! executes it via the executor.
 //! An [`ApprovalDecision::Reject`] decision rejects the proposal:
 //! the executor is not called,
-//! [`AiEvent::ToolRejected`](super::AiEvent::ToolRejected) is
+//! [`AiEvent::ToolRejected`] is
 //! emitted, and a tool result
 //! `{ok: false, output: {"error": "approval required"}}` is fed
 //! back to the model as a tool message so it can adapt. Rejection
@@ -61,7 +61,7 @@
 //! # Staging bookkeeping
 //!
 //! Each validated call is run through the
-//! [`ToolProposal`](super::ToolProposal) state machine
+//! [`ToolProposal`] state machine
 //! (propose → stage → approve/reject → execute/fail) and the
 //! corresponding events. This `stage()` step is pure bookkeeping:
 //! the generic loop owns no journal, so proposals are constructed
@@ -75,13 +75,13 @@
 //! # Executor outcomes
 //!
 //! - `Ok(result)` with `result.call_id` matching the call (checked
-//!   by [`ToolProposal::mark_executed`](super::ToolProposal::mark_executed)):
+//!   by [`ToolProposal::mark_executed`]):
 //!   the proposal is marked executed — including when `result.ok`
 //!   is `false`, which is an in-band tool failure, not a runner
 //!   failure — `ToolExecuted` is emitted, and the result JSON is
 //!   fed back as a tool message.
 //! - `Ok(result)` with a mismatched `call_id`: the executor broke
-//!   its contract; [`ProtocolError::CallIdMismatch`](super::ProtocolError::CallIdMismatch)
+//!   its contract; [`ProtocolError::CallIdMismatch`]
 //!   propagates and aborts the run.
 //! - `Err(ProtocolError::Cancelled)`: the whole run stops with
 //!   [`RunnerOutcome::Cancelled`].
@@ -148,7 +148,7 @@
 //! carrying the result JSON.
 //!
 //! **v1 limitation:** the provider trait returns only a
-//! [`UsageReport`](super::UsageReport); proposed calls arrive as
+//! [`UsageReport`]; proposed calls arrive as
 //! events and the provider's raw assistant message (including any
 //! real `tool_calls` structure OpenAI-style APIs expect echoed
 //! before tool results) is discarded by the adapter. The
@@ -170,10 +170,10 @@
 //! [`AiRunner::set_retrieval`]), the runner injects local keyword
 //! retrieval context **once per run**, before the first provider
 //! round: the latest user message in `req.messages` becomes the
-//! query, [`Retriever::context_for`](super::Retriever::context_for)
+//! query, [`Retriever::context_for`]
 //! is called with the configured `top_k`, and — only when the
 //! context is non-empty — its system message
-//! ([`RetrievalContext::to_chat_message`](super::RetrievalContext::to_chat_message))
+//! ([`RetrievalContext::to_chat_message`])
 //! is inserted at position 0 of `req.messages`. The message then
 //! stays in the (mutated, host-consumed) request for later rounds
 //! like any other message; it is never re-inserted, so a
@@ -185,7 +185,7 @@
 //! embeddings, no stemming — see the `retrieval` module docs); the
 //! query is the *latest* user message only; injection happens at
 //! most once per run. Retrieval is infallible per the current
-//! `Retriever` API (a missing root is a [`Retriever::build`](super::Retriever::build)
+//! `Retriever` API (a missing root is a [`Retriever::build`]
 //! error, before any run exists), so it never fails a run and no
 //! event is emitted for it. The injected message is an ordinary
 //! message in round 1's request: it does not bypass any budget —
@@ -234,9 +234,9 @@ impl Default for RunnerLimits {
 /// Opt-in retrieved-context configuration for an [`AiRunner`]:
 /// the shared [`Retriever`] index and how many hits the
 /// once-per-run injection may include. Shared via
-/// [`Arc`](std::sync::Arc) so cloning the runner (or holding one
+/// [`Arc`] so cloning the runner (or holding one
 /// index for several runners) stays cheap — the same sharing
-/// pattern as [`CancellationToken`](super::CancellationToken) —
+/// pattern as [`CancellationToken`] —
 /// and `Retriever` is plain `Send + Sync` data, so an
 /// `AiRunner` carrying one keeps its `Send`/`Sync` bounds.
 ///
@@ -285,7 +285,7 @@ pub enum RunnerOutcome {
         reason: String,
     },
     /// Cancellation was requested via the
-    /// [`CancellationToken`](super::CancellationToken) (checked at
+    /// [`CancellationToken`] (checked at
     /// each iteration top) or reported by the provider/executor as
     /// [`ProtocolError::Cancelled`]. Nothing extra is emitted.
     Cancelled,
@@ -313,7 +313,7 @@ pub trait ToolExecutor {
 pub enum ApprovalDecision {
     /// Approve the proposal and execute it. Approval goes through
     /// the explicit path
-    /// ([`ToolProposal::approve`](super::ToolProposal::approve)),
+    /// ([`ToolProposal::approve`]),
     /// which allows any risk from the staged state.
     Approve,
     /// Reject the proposal: the executor is never called and a
@@ -338,7 +338,7 @@ pub trait ProposalApprover {
 
 /// [`ProposalApprover`] backed by an [`ApprovalPolicy`]: proposals
 /// the policy auto-approves
-/// ([`ToolProposal::auto_approve`](super::ToolProposal::auto_approve))
+/// ([`ToolProposal::auto_approve`])
 /// are approved, everything else is rejected. This is the approver
 /// [`AiRunner::run`] delegates to, preserving the legacy
 /// policy-only semantics exactly.

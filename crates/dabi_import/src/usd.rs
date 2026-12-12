@@ -3,10 +3,11 @@
 //! Hand-written tokenizer + recursive-descent parser (std only, no new
 //! dependencies, no filesystem access): the caller supplies the text (or,
 //! for [`import_usd`], the raw bytes to sniff). See [`import_usda`] for the
-//! supported subset and the explicit v1 non-goals (binary USD, materials,
+//! supported subset and the explicit v1 non-goals (binary USD, shading
+//! networks beyond one `UsdPreviewSurface` per material,
 //! references/variants/payloads, skinning, animation).
 
-use dabi_asset_types::{CanonicalScene, MeshData, NodeData, compute_bounds};
+use dabi_asset_types::{CanonicalScene, MaterialData, MeshData, NodeData, compute_bounds};
 
 use crate::{ImportError, ImportOutcome, ImportReport};
 
@@ -60,28 +61,72 @@ pub const USD_SCENE_NAME: &str = "usd_import";
 ///   [`MeshData::uvs`] empty (the OBJ policy). A nested `GeomSubset` prim
 ///   inside a `Mesh` is skipped with the other unsupported-prim
 ///   diagnostic.
-/// * Skipped prims: `Camera`, `Material` (and their nested `Shader`
-///   prims), lights, and every other prim type are skipped as whole
-///   subtrees, counted into one aggregate diagnostic naming the types.
-///   `rel material:binding = ...` is likewise parsed and ignored
-///   (counted into one diagnostic): v1 imports **no materials**, so every
-///   mesh gets `material: None` and the scene's `materials` list stays
-///   empty — the same fallback the GLB/OBJ importers use for a mesh with
-///   no material association.
+/// * Materials: each `def Material` containing a `Shader` whose
+///   `info:id` is `"UsdPreviewSurface"` becomes one [`MaterialData`]
+///   named after the material prim, in document order — whether or
+///   not any mesh binds it (mirroring the GLB importer, which imports
+///   its whole `materials` array). The **first** such shader in the
+///   material wins when there are several. Field mapping mirrors the
+///   GLB importer over [`MaterialData`]'s fields: `inputs:diffuseColor`
+///   (float3) -> `base_color_factor` RGB (opaque white when absent),
+///   `inputs:opacity` -> its A (default `1.0`), `inputs:metallic` ->
+///   `metallic_factor` (default `0.0`), `inputs:roughness` ->
+///   `roughness_factor` (default `1.0`) — the `UsdPreviewSurface`
+///   defaults, which coincide with the canonical `MaterialData`
+///   defaults; `base_color_texture` stays `None`. Every other shader
+///   input (`inputs:diffuseColorTexture`, emissive/normal maps, the
+///   numerous `inputs:*` of real USD files, `*.connect` lines, output
+///   declarations) is parsed and ignored in v1 — no texture is
+///   imported. A `Material` with **no** `UsdPreviewSurface` shader
+///   creates no entry, is counted in the skipped-prims diagnostic,
+///   and bindings to it resolve to `None` (see below). `outputs:*.connect`
+///   attribute lines on the `Material` prim itself are likewise ignored.
+/// * Binding: `rel material:binding = </Path>` on a `Mesh` or any
+///   ancestor `Xform`/`Scope` applies to the mesh, inherited down the
+///   prim tree until overridden — the nearest binding opinion wins,
+///   a mesh's own binding beating its ancestors'. Resolution is
+///   deferred until the whole layer is parsed, so textual order
+///   within a prim body (binding before/after nested prims) and
+///   forward references (binding before the material's `def`) do not
+///   matter. Multiple targets (`</A>, </B>`): the first wins.
+///   Purpose variants (`material:binding:preview`, etc.) are accepted:
+///   a plain `material:binding` on the same prim is preferred when
+///   present, otherwise the first suffixed binding found wins.
+///   Targets resolve by exact prim path first, then by material prim
+///   name (the target's last path component). An unresolved or
+///   non-`UsdPreviewSurface` target leaves `material: None` plus one
+///   diagnostic per distinct target path naming that path. A
+///   malformed target (not a `<path>`, or an empty `<>`) is a hard
+///   error, like other malformed known constructs. `Material` prims
+///   create no scene node (like GLB materials, they are not nodes).
+/// * Skipped prims: `Camera`, lights, non-`UsdPreviewSurface`
+///   `Material` prims (above), top-level `Shader` prims, and every
+///   other prim type are skipped as whole subtrees, counted into one
+///   aggregate diagnostic naming the types. A mesh with no surviving
+///   binding gets `material: None` — the same fallback the GLB/OBJ
+///   importers use for a mesh with no material association.
 /// * Ignorable attributes: `visibility` and `purpose` (any value) on
 ///   `Xform`/`Scope`/`Mesh` prims are parsed and ignored.
 ///
 /// # Explicit non-goals (v1)
 ///
 /// Binary USD (`.usd`/`.usdc` crates — see [`import_usd`] for the honest
-/// typed error), materials and shading networks, references, payloads,
-/// variants, inherits/specializes, `over`/`class` prim specifiers,
-/// animation, skinning, and subdivision surfaces. Unknown constructs
-/// inside an `Xform`/`Scope`/`Mesh` prim (unknown attributes,
-/// relationships other than `material:binding`, the construct keywords
-/// `references`/`payload`/`variantSets`/…, nested prims inside a `Mesh`
-/// other than `GeomSubset`) are hard [`ImportError::InvalidUsd`] errors
-/// carrying the 1-based line number — they are never silently dropped.
+/// typed error), shading networks beyond a single `UsdPreviewSurface`
+/// shader per material (texture inputs, graph connections,
+/// non-preview shader types), references, payloads, variants,
+/// inherits/specializes, `over`/`class` prim specifiers, animation,
+/// skinning, and subdivision surfaces. Unknown constructs inside an
+/// `Xform`/`Scope`/`Mesh` prim (unknown attributes, relationships
+/// other than `material:binding`/`material:binding:<purpose>`, the
+/// construct keywords `references`/`payload`/`variantSets`/…, nested
+/// prims inside a `Mesh` other than `GeomSubset`) are hard
+/// [`ImportError::InvalidUsd`] errors carrying the 1-based line
+/// number — they are never silently dropped. Inside a `Shader` prim
+/// the policy is deliberately the opposite for `inputs:*`: unknown
+/// shader inputs are parsed and ignored (real USD carries dozens),
+/// while known consumed inputs (`diffuseColor`/`metallic`/
+/// `roughness`/`opacity`/`info:id`) with malformed values are hard
+/// errors.
 /// Numbers may be int/float, negative, or exponent forms; arrays and
 /// tuples may span multiple lines.
 ///
@@ -104,6 +149,7 @@ pub fn import_usda(text: &str) -> Result<ImportOutcome, ImportError> {
     let eof_line = text.matches('\n').count() + 1;
     let mut parser = Parser::new(tokens, eof_line);
     parser.parse_layer()?;
+    parser.resolve_material_bindings();
     parser.finish_diagnostics();
 
     let scene = CanonicalScene {
@@ -111,7 +157,7 @@ pub fn import_usda(text: &str) -> Result<ImportOutcome, ImportError> {
         name: USD_SCENE_NAME.to_owned(),
         nodes: parser.nodes,
         meshes: parser.meshes,
-        materials: Vec::new(),
+        materials: parser.materials,
         textures: Vec::new(),
         animations: Vec::new(),
         skins: Vec::new(),
@@ -492,6 +538,14 @@ fn vec2_value(value: &Value, line: usize, what: &str) -> Result<[f32; 2], Import
         }
     }
     Ok(out)
+}
+
+/// Reads one scalar numeric value (`float inputs:metallic = 0.5`).
+fn scalar_value(value: &Value, line: usize, what: &str) -> Result<f32, ImportError> {
+    match value {
+        Value::Num(text) => num_to_f32(text, line, what),
+        _ => Err(err(line, format!("{what}: expected a numeric value"))),
+    }
 }
 
 /// Reads a `[(x, y, z), ...]` array of 3-vectors.
@@ -1152,6 +1206,110 @@ fn build_uvs(
 }
 
 // ---------------------------------------------------------------------------
+// Material prims (`UsdPreviewSurface`) and `material:binding`
+// ---------------------------------------------------------------------------
+
+/// One parsed `def Material`, in document order: where it lives, what
+/// it is named, and its [`MaterialData`] index when it contained a
+/// `UsdPreviewSurface` shader (`None` otherwise).
+struct MaterialRecord {
+    path: String,
+    name: String,
+    index: Option<usize>,
+}
+
+/// The `UsdPreviewSurface` inputs collected from one `Shader` prim.
+/// Unknown inputs are not stored at all (see the v1 policy on
+/// [`import_usda`]).
+#[derive(Default)]
+struct ShaderParts {
+    info_id: Option<String>,
+    diffuse: Option<[f32; 3]>,
+    metallic: Option<f32>,
+    roughness: Option<f32>,
+    opacity: Option<f32>,
+}
+
+/// One parsed `rel name = value[, value...]` statement.
+struct ParsedRel {
+    name: String,
+    line: usize,
+    values: Vec<Value>,
+}
+
+/// The binding opinions collected from one prim body: a plain
+/// `material:binding` target and the first purpose-suffixed
+/// (`material:binding:<purpose>`) target, when present.
+#[derive(Default)]
+struct BindingParts {
+    plain: Option<String>,
+    purpose: Option<String>,
+}
+
+impl BindingParts {
+    /// The opinion that applies for this prim: plain wins over any
+    /// purpose-suffixed variant, regardless of textual order.
+    fn effective(&self) -> Option<String> {
+        self.plain.clone().or_else(|| self.purpose.clone())
+    }
+}
+
+/// Routes one parsed relationship into a prim's binding opinions.
+/// `material:binding` targets must be non-empty `<path>` values
+/// (the first of a multi-target list wins); any other relationship
+/// is a hard error, as before.
+fn note_binding_rel(parts: &mut BindingParts, rel: &ParsedRel) -> Result<(), ImportError> {
+    let is_plain = rel.name == "material:binding";
+    let is_purpose = rel.name.starts_with("material:binding:");
+    if !is_plain && !is_purpose {
+        return Err(err(
+            rel.line,
+            format!(
+                "unsupported relationship '{}' (only material:binding is imported)",
+                rel.name
+            ),
+        ));
+    }
+    let mut first: Option<String> = None;
+    for value in &rel.values {
+        match value {
+            Value::Path(path) if !path.is_empty() => {
+                if first.is_none() {
+                    first = Some(path.clone());
+                }
+            }
+            Value::Path(_) => {
+                return Err(err(
+                    rel.line,
+                    format!("{}: empty '<>' binding target", rel.name),
+                ));
+            }
+            _ => {
+                return Err(err(
+                    rel.line,
+                    format!("{}: expected a '<path>' binding target", rel.name),
+                ));
+            }
+        }
+    }
+    let target = first.ok_or_else(|| {
+        err(
+            rel.line,
+            format!("{}: expected a '<path>' binding target", rel.name),
+        )
+    })?;
+    if is_plain {
+        if parts.plain.is_some() {
+            return Err(err(rel.line, "duplicate 'material:binding' relationship"));
+        }
+        parts.plain = Some(target);
+    } else if parts.purpose.is_none() {
+        parts.purpose = Some(target);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Recursive-descent parser
 // ---------------------------------------------------------------------------
 
@@ -1188,11 +1346,16 @@ struct Parser {
     eof_line: usize,
     nodes: Vec<NodeData>,
     meshes: Vec<MeshData>,
+    /// Imported `UsdPreviewSurface` materials, in document order.
+    materials: Vec<MaterialData>,
+    /// Every `def Material` seen (preview or not), in document order.
+    material_records: Vec<MaterialRecord>,
+    /// Effective `material:binding` opinion per node index, parallel
+    /// to `nodes`; resolved against ancestors after the parse.
+    node_bindings: Vec<Option<String>>,
     diagnostics: Vec<String>,
     /// Skipped prim types with counts, in first-seen order.
     skipped: Vec<(String, usize)>,
-    /// Ignored `rel material:binding` statements.
-    binding_count: usize,
     saw_prim: bool,
 }
 
@@ -1204,9 +1367,11 @@ impl Parser {
             eof_line,
             nodes: Vec::new(),
             meshes: Vec::new(),
+            materials: Vec::new(),
+            material_records: Vec::new(),
+            node_bindings: Vec::new(),
             diagnostics: Vec::new(),
             skipped: Vec::new(),
-            binding_count: 0,
             saw_prim: false,
         }
     }
@@ -1297,7 +1462,7 @@ impl Parser {
         }
         while !self.at_eof() {
             if self.at_ident("def") {
-                self.parse_prim(None)?;
+                self.parse_prim(None, "")?;
             } else {
                 let found = self
                     .peek()
@@ -1316,9 +1481,16 @@ impl Parser {
 
     /// Parses one prim (`def Type "Name" [(metadata)] { body }`) and,
     /// for `Xform`/`Scope`/`Mesh`, registers its node under `parent`
-    /// (when given). Other prim types are skipped as whole subtrees.
-    /// Returns the new node index, or `None` for a skipped prim.
-    fn parse_prim(&mut self, parent: Option<usize>) -> Result<Option<usize>, ImportError> {
+    /// (when given). `parent_path` is the enclosing prim's USD path
+    /// (empty at the root) so `Material` prims record their full path
+    /// for binding resolution. `Material` prims create no node; other
+    /// prim types are skipped as whole subtrees. Returns the new node
+    /// index, or `None` for a material/skipped prim.
+    fn parse_prim(
+        &mut self,
+        parent: Option<usize>,
+        parent_path: &str,
+    ) -> Result<Option<usize>, ImportError> {
         let (keyword, def_line) = self.expect_ident("prim specifier 'def'")?;
         if keyword != "def" {
             return Err(err(def_line, format!("expected 'def', found '{keyword}'")));
@@ -1330,9 +1502,20 @@ impl Parser {
         }
         self.expect_sym('{', &format!("'{{' opening prim '{name}' body"))?;
         self.saw_prim = true;
+        let prim_path = if parent_path.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("{parent_path}/{name}")
+        };
         match ty.as_str() {
-            "Xform" | "Scope" => Ok(Some(self.parse_group_prim(&name, parent)?)),
-            "Mesh" => Ok(Some(self.parse_mesh_prim(&name, def_line, parent)?)),
+            "Xform" | "Scope" => Ok(Some(self.parse_group_prim(&name, &prim_path, parent)?)),
+            "Mesh" => Ok(Some(
+                self.parse_mesh_prim(&name, def_line, &prim_path, parent)?,
+            )),
+            "Material" => {
+                self.parse_material_prim(&name, &prim_path)?;
+                Ok(None)
+            }
             _ => {
                 self.skip_brace_body()?;
                 self.note_skipped(&ty);
@@ -1347,6 +1530,7 @@ impl Parser {
     fn parse_group_prim(
         &mut self,
         name: &str,
+        prim_path: &str,
         parent: Option<usize>,
     ) -> Result<usize, ImportError> {
         let node_index = self.nodes.len();
@@ -1354,10 +1538,12 @@ impl Parser {
             name: name.to_owned(),
             ..NodeData::default()
         });
+        self.node_bindings.push(None);
         if let Some(parent_index) = parent {
             self.nodes[parent_index].children.push(node_index);
         }
         let mut parts = TrsParts::default();
+        let mut binding = BindingParts::default();
         loop {
             if self.at_sym('}') {
                 self.bump();
@@ -1370,17 +1556,19 @@ impl Parser {
                 ));
             }
             if self.at_ident("def") {
-                self.parse_prim(Some(node_index))?;
+                self.parse_prim(Some(node_index), prim_path)?;
                 continue;
             }
             if self.at_ident("rel") {
-                self.parse_relationship()?;
+                let rel = self.parse_relationship()?;
+                note_binding_rel(&mut binding, &rel)?;
                 continue;
             }
             self.reject_unsupported_construct()?;
             let attr = self.parse_attribute()?;
             note_xform_attr(&mut parts, &attr)?;
         }
+        self.node_bindings[node_index] = binding.effective();
         parts.apply_to(&mut self.nodes[node_index])?;
         Ok(node_index)
     }
@@ -1391,6 +1579,7 @@ impl Parser {
         &mut self,
         name: &str,
         def_line: usize,
+        prim_path: &str,
         parent: Option<usize>,
     ) -> Result<usize, ImportError> {
         let node_index = self.nodes.len();
@@ -1398,11 +1587,13 @@ impl Parser {
             name: name.to_owned(),
             ..NodeData::default()
         });
+        self.node_bindings.push(None);
         if let Some(parent_index) = parent {
             self.nodes[parent_index].children.push(node_index);
         }
         let mut parts = MeshParts::default();
         let mut trs = TrsParts::default();
+        let mut binding = BindingParts::default();
         loop {
             if self.at_sym('}') {
                 self.bump();
@@ -1424,7 +1615,7 @@ impl Parser {
                         _ => None,
                     });
                 if nested_ty.as_deref() == Some("GeomSubset") {
-                    self.parse_prim(Some(node_index))?;
+                    self.parse_prim(Some(node_index), prim_path)?;
                     continue;
                 }
                 return Err(err(
@@ -1434,13 +1625,15 @@ impl Parser {
                 ));
             }
             if self.at_ident("rel") {
-                self.parse_relationship()?;
+                let rel = self.parse_relationship()?;
+                note_binding_rel(&mut binding, &rel)?;
                 continue;
             }
             self.reject_unsupported_construct()?;
             let attr = self.parse_attribute()?;
             note_mesh_attr(&mut parts, &mut trs, &attr)?;
         }
+        self.node_bindings[node_index] = binding.effective();
         let mesh = build_mesh(name, def_line, parts, &mut self.diagnostics)?;
         let mesh_index = self.meshes.len();
         self.meshes.push(mesh);
@@ -1449,26 +1642,305 @@ impl Parser {
         Ok(node_index)
     }
 
-    /// Parses `rel name = value`: `material:binding` is counted and
-    /// ignored (v1 imports no materials); any other relationship is a
-    /// hard error.
-    fn parse_relationship(&mut self) -> Result<(), ImportError> {
+    /// Parses a `Material` body up to and including the closing `}`;
+    /// the opening `{` is already consumed. Creates one
+    /// [`MaterialData`] (in document order, bound or not) when the
+    /// material contains a `UsdPreviewSurface` shader; otherwise
+    /// records the material as skipped/non-preview. Creates no node.
+    fn parse_material_prim(&mut self, name: &str, prim_path: &str) -> Result<(), ImportError> {
+        let mut preview: Option<ShaderParts> = None;
+        loop {
+            if self.at_sym('}') {
+                self.bump();
+                break;
+            }
+            if self.at_eof() {
+                return Err(err(
+                    self.eof_line,
+                    format!("truncated USD: Material prim '{name}' body is not closed"),
+                ));
+            }
+            if self.at_ident("def") {
+                let nested_ty = self
+                    .tokens
+                    .get(self.pos + 1)
+                    .and_then(|token| match &token.tok {
+                        Tok::Ident(text) => Some(text.clone()),
+                        _ => None,
+                    });
+                if nested_ty.as_deref() == Some("Shader") {
+                    let shader = self.parse_shader_prim()?;
+                    let is_preview = shader.info_id.as_deref() == Some("UsdPreviewSurface");
+                    if is_preview && preview.is_none() {
+                        preview = Some(shader);
+                    }
+                } else {
+                    self.skip_def_prim()?;
+                }
+                continue;
+            }
+            if self.at_ident("rel") {
+                // Relationships inside a Material are shading-network
+                // wiring in v1: parsed and ignored.
+                self.parse_relationship()?;
+                continue;
+            }
+            self.reject_unsupported_construct()?;
+            // Material-level attributes (`outputs:surface.connect = ...`)
+            // are parsed and ignored in v1.
+            self.parse_attribute()?;
+        }
+        if let Some(shader) = preview {
+            let rgb = shader.diffuse.unwrap_or([1.0, 1.0, 1.0]);
+            let index = self.materials.len();
+            self.materials.push(MaterialData {
+                name: name.to_owned(),
+                base_color_factor: [rgb[0], rgb[1], rgb[2], shader.opacity.unwrap_or(1.0)],
+                base_color_texture: None,
+                metallic_factor: shader.metallic.unwrap_or(0.0),
+                roughness_factor: shader.roughness.unwrap_or(1.0),
+            });
+            self.material_records.push(MaterialRecord {
+                path: prim_path.to_owned(),
+                name: name.to_owned(),
+                index: Some(index),
+            });
+        } else {
+            self.note_skipped("Material");
+            self.material_records.push(MaterialRecord {
+                path: prim_path.to_owned(),
+                name: name.to_owned(),
+                index: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Parses a `Shader` body (the current token is `def`) and returns
+    /// its collected `UsdPreviewSurface` inputs. Unknown `inputs:*`
+    /// and other attributes are parsed and ignored (documented v1
+    /// shading policy); known consumed inputs with malformed values
+    /// and duplicates are hard errors.
+    fn parse_shader_prim(&mut self) -> Result<ShaderParts, ImportError> {
+        let (_keyword, _def_line) = self.expect_ident("prim specifier 'def'")?;
+        let (_ty, _ty_line) = self.expect_ident("prim type after 'def'")?;
+        let (name, _name_line) = self.expect_string("prim name after its type")?;
+        if self.at_sym('(') {
+            self.skip_paren_metadata()?;
+        }
+        self.expect_sym('{', &format!("'{{' opening prim '{name}' body"))?;
+        let mut shader = ShaderParts::default();
+        loop {
+            if self.at_sym('}') {
+                self.bump();
+                break;
+            }
+            if self.at_eof() {
+                return Err(err(
+                    self.eof_line,
+                    format!("truncated USD: Shader prim '{name}' body is not closed"),
+                ));
+            }
+            if self.at_ident("def") {
+                self.skip_def_prim()?;
+                continue;
+            }
+            if self.at_ident("rel") {
+                self.parse_relationship()?;
+                continue;
+            }
+            self.reject_unsupported_construct()?;
+            let attr = self.parse_attribute()?;
+            match attr.name.as_str() {
+                "info:id" => {
+                    if shader.info_id.is_some() {
+                        return Err(err(attr.line, "duplicate 'info:id' attribute"));
+                    }
+                    shader.info_id = Some(match attr.require_value()? {
+                        Value::Str(text) | Value::Ident(text) => text.clone(),
+                        _ => {
+                            return Err(err(
+                                attr.line,
+                                "info:id: expected a string token like \
+                                 \"UsdPreviewSurface\"",
+                            ));
+                        }
+                    });
+                }
+                "inputs:diffuseColor" => {
+                    if shader.diffuse.is_some() {
+                        return Err(err(attr.line, "duplicate 'inputs:diffuseColor' attribute"));
+                    }
+                    shader.diffuse = Some(vec3_value(
+                        attr.require_value()?,
+                        attr.line,
+                        "inputs:diffuseColor",
+                    )?);
+                }
+                "inputs:metallic" => {
+                    if shader.metallic.is_some() {
+                        return Err(err(attr.line, "duplicate 'inputs:metallic' attribute"));
+                    }
+                    shader.metallic = Some(scalar_value(
+                        attr.require_value()?,
+                        attr.line,
+                        "inputs:metallic",
+                    )?);
+                }
+                "inputs:roughness" => {
+                    if shader.roughness.is_some() {
+                        return Err(err(attr.line, "duplicate 'inputs:roughness' attribute"));
+                    }
+                    shader.roughness = Some(scalar_value(
+                        attr.require_value()?,
+                        attr.line,
+                        "inputs:roughness",
+                    )?);
+                }
+                "inputs:opacity" => {
+                    if shader.opacity.is_some() {
+                        return Err(err(attr.line, "duplicate 'inputs:opacity' attribute"));
+                    }
+                    shader.opacity = Some(scalar_value(
+                        attr.require_value()?,
+                        attr.line,
+                        "inputs:opacity",
+                    )?);
+                }
+                // Every other `inputs:*` (textures, emissive, normal
+                // maps, ...), `*.connect` lines, and output
+                // declarations: parsed and ignored in v1.
+                _ => {}
+            }
+        }
+        Ok(shader)
+    }
+
+    /// Parses and skips one nested `def` prim (header plus whole
+    /// `{...}` body), counting its type in the skipped diagnostic.
+    fn skip_def_prim(&mut self) -> Result<(), ImportError> {
+        let (_keyword, _def_line) = self.expect_ident("prim specifier 'def'")?;
+        let (ty, _ty_line) = self.expect_ident("prim type after 'def'")?;
+        let (name, _name_line) = self.expect_string("prim name after its type")?;
+        if self.at_sym('(') {
+            self.skip_paren_metadata()?;
+        }
+        self.expect_sym('{', &format!("'{{' opening prim '{name}' body"))?;
+        self.skip_brace_body()?;
+        self.note_skipped(&ty);
+        Ok(())
+    }
+
+    /// Resolves every mesh's effective binding (its own, else the
+    /// nearest ancestor node's) against the collected `Material`
+    /// records: exact prim path first, then material prim name.
+    /// Unresolved/non-preview targets leave `material: None` with one
+    /// diagnostic per distinct target path.
+    fn resolve_material_bindings(&mut self) {
+        let mut parents: Vec<Option<usize>> = vec![None; self.nodes.len()];
+        for (index, node) in self.nodes.iter().enumerate() {
+            for &child in &node.children {
+                if let Some(slot) = parents.get_mut(child) {
+                    *slot = Some(index);
+                }
+            }
+        }
+        let mut mesh_node: Vec<Option<usize>> = vec![None; self.meshes.len()];
+        for (index, node) in self.nodes.iter().enumerate() {
+            if let Some(mesh_index) = node.mesh
+                && let Some(slot) = mesh_node.get_mut(mesh_index)
+            {
+                *slot = Some(index);
+            }
+        }
+        let mut reported: Vec<String> = Vec::new();
+        for mesh_index in 0..self.meshes.len() {
+            let Some(mut cursor) = mesh_node.get(mesh_index).copied().flatten() else {
+                continue;
+            };
+            let mut chosen: Option<String> = None;
+            loop {
+                if let Some(Some(path)) = self.node_bindings.get(cursor) {
+                    chosen = Some(path.clone());
+                    break;
+                }
+                match parents.get(cursor).copied().flatten() {
+                    Some(parent) => cursor = parent,
+                    None => break,
+                }
+            }
+            let Some(path) = chosen else {
+                continue;
+            };
+            let normalized = if path.starts_with('/') {
+                path
+            } else {
+                format!("/{path}")
+            };
+            // Exact prim-path match first, then name (last component).
+            let mut resolved: Option<Option<usize>> = None;
+            if let Some(record) = self
+                .material_records
+                .iter()
+                .find(|record| record.path == normalized)
+            {
+                resolved = Some(record.index);
+            } else {
+                let last = normalized.rsplit('/').next().unwrap_or(&normalized);
+                if let Some(record) = self
+                    .material_records
+                    .iter()
+                    .find(|record| record.name == last)
+                {
+                    resolved = Some(record.index);
+                }
+            }
+            let mesh_name = self.meshes[mesh_index].name.clone();
+            match resolved {
+                Some(Some(material_index)) => {
+                    self.meshes[mesh_index].material = Some(material_index);
+                }
+                Some(None) => {
+                    if !reported.contains(&normalized) {
+                        reported.push(normalized.clone());
+                        self.diagnostics.push(format!(
+                            "mesh '{mesh_name}': material binding '<{normalized}>' \
+                             refers to a Material with no UsdPreviewSurface shader; \
+                             material left unset"
+                        ));
+                    }
+                }
+                None => {
+                    if !reported.contains(&normalized) {
+                        reported.push(normalized.clone());
+                        self.diagnostics.push(format!(
+                            "mesh '{mesh_name}': material binding '<{normalized}>' \
+                             does not resolve to a defined Material prim \
+                             (undefined binding); material left unset"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Parses `rel name = value[, value...]` and returns it for the
+    /// caller to route (binding opinions on groups/meshes, ignored
+    /// wiring inside materials/shaders).
+    fn parse_relationship(&mut self) -> Result<ParsedRel, ImportError> {
         self.bump();
         let (name, name_line) = self.expect_ident("relationship name after 'rel'")?;
         self.expect_sym('=', &format!("'=' after relationship '{name}'"))?;
-        self.parse_value()?;
-        if name == "material:binding" {
-            self.binding_count += 1;
-            Ok(())
-        } else {
-            Err(err(
-                name_line,
-                format!(
-                    "unsupported relationship '{name}' (only material:binding is \
-                     skipped in v1)"
-                ),
-            ))
+        let mut values = vec![self.parse_value()?];
+        while self.at_sym(',') {
+            self.bump();
+            values.push(self.parse_value()?);
         }
+        Ok(ParsedRel {
+            name,
+            line: name_line,
+            values,
+        })
     }
 
     /// Errors when the next body item starts with an out-of-scope
@@ -1636,16 +2108,10 @@ impl Parser {
         }
     }
 
-    /// Appends the aggregate diagnostics (ignored material bindings,
-    /// skipped prim types) after the per-mesh diagnostics.
+    /// Appends the aggregate skipped-prim-types diagnostic after the
+    /// per-mesh diagnostics (unresolved-binding diagnostics are
+    /// emitted by [`Parser::resolve_material_bindings`]).
     fn finish_diagnostics(&mut self) {
-        if self.binding_count > 0 {
-            self.diagnostics.push(format!(
-                "USD material bindings ignored in v1 ({} binding(s)); \
-                 meshes have no material",
-                self.binding_count
-            ));
-        }
         if !self.skipped.is_empty() {
             let parts: Vec<String> = self
                 .skipped

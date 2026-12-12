@@ -9,7 +9,7 @@
 //!
 //! - Provider networking is **feature-gated**: the default build
 //!   ships only the [`AiProvider`] trait contract. With the
-//!   `provider-ureq` feature, [`OpenAiCompatibleProvider`] (spec
+//!   `provider-ureq` feature, `OpenAiCompatibleProvider` (spec
 //!   §10.1/§10.6, Phase 7) POSTs to an OpenAI-compatible
 //!   `/chat/completions` endpoint (cloud or local such as Ollama via
 //!   its OpenAI-compatible `/v1`) and emits
@@ -1383,7 +1383,7 @@ pub mod retrieval;
 pub use retrieval::{Hit, RetrievalContext, RetrieveError, Retriever};
 
 /// Provider contract (spec §10.1). The shipped implementation is
-/// [`OpenAiCompatibleProvider`] behind the `provider-ureq` feature.
+/// `OpenAiCompatibleProvider` behind the `provider-ureq` feature.
 /// Every adapter must honor the user's [`ModelConfig::local_only`]
 /// (no silent local→cloud fallback), poll the
 /// [`CancellationToken`], and emit [`AiEvent`]s in causal order

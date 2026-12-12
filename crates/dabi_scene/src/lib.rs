@@ -54,8 +54,13 @@ use std::path::{Component, Path, PathBuf};
 use dabi_asset_types::{CanonicalScene, PrefabData, PrefabOverride, PrefabOverrideValue};
 use dabi_scene_types::{
     MAX_PROJECT_MANIFEST_BYTES, PREFAB_FORMAT_VERSION, PROJECT_FORMAT_VERSION, PrefabFile,
-    ProjectManifest, SceneFile, SceneFormatError,
+    ProjectManifest, SceneFormatError,
 };
+/// The `.dabiscene` envelope type and its persisted terrain spec,
+/// re-exported so envelope-aware callers (the editor's terrain
+/// authoring) can name them through this crate — the canonical
+/// `save_scene` / `load_scene` pair below stays scene-only.
+pub use dabi_scene_types::{SceneFile, TerrainSpec};
 
 /// Errors from scene save/load.
 #[derive(Debug, thiserror::Error)]
@@ -111,7 +116,39 @@ pub enum SceneError {
 /// expected for this schema, which contains only plain data).
 pub fn scene_to_json(scene: &CanonicalScene) -> Result<String, SceneError> {
     let file = SceneFile::new(scene.clone());
-    serde_json::to_string_pretty(&file).map_err(|err| SceneError::InvalidJson(err.to_string()))
+    scene_file_to_json(&file)
+}
+
+/// Serializes an envelope `file` (scene plus optional terrain spec)
+/// to deterministic pretty JSON; the envelope-aware counterpart of
+/// [`scene_to_json`]. A `None` terrain spec serializes without the
+/// `terrain` key (byte-identical to pre-terrain files); `Some(spec)`
+/// emits the key after `scene`.
+///
+/// # Errors
+///
+/// Returns [`SceneError::InvalidJson`] if serialization fails (not
+/// expected for this schema, which contains only plain data).
+pub fn scene_file_to_json(file: &SceneFile) -> Result<String, SceneError> {
+    serde_json::to_string_pretty(file).map_err(|err| SceneError::InvalidJson(err.to_string()))
+}
+
+/// Parses a [`SceneFile`] envelope from `text` and returns it whole
+/// (scene plus optional terrain spec); the envelope-aware counterpart
+/// of [`scene_from_json`]. A legacy v1 text without the additive
+/// `terrain` key loads with `terrain: None`.
+///
+/// # Errors
+///
+/// - [`SceneError::InvalidJson`] if `text` is not JSON for a `SceneFile`.
+/// - [`SceneError::Format`] with
+///   [`SceneFormatError::UnsupportedVersion`] if the envelope's
+///   `format_version` is not the current version.
+pub fn scene_file_from_json(text: &str) -> Result<SceneFile, SceneError> {
+    let file: SceneFile =
+        serde_json::from_str(text).map_err(|err| SceneError::InvalidJson(err.to_string()))?;
+    file.validate()?;
+    Ok(file)
 }
 
 /// Parses a [`SceneFile`] envelope from `text` and returns its scene.
@@ -123,10 +160,7 @@ pub fn scene_to_json(scene: &CanonicalScene) -> Result<String, SceneError> {
 ///   [`SceneFormatError::UnsupportedVersion`] if the envelope's
 ///   `format_version` is not the current version.
 pub fn scene_from_json(text: &str) -> Result<CanonicalScene, SceneError> {
-    let file: SceneFile =
-        serde_json::from_str(text).map_err(|err| SceneError::InvalidJson(err.to_string()))?;
-    file.validate()?;
-    Ok(file.scene)
+    Ok(scene_file_from_json(text)?.scene)
 }
 
 /// Atomically saves `scene` to `path` as a `.dabiscene` JSON file.
@@ -144,13 +178,33 @@ pub fn scene_from_json(text: &str) -> Result<CanonicalScene, SceneError> {
 /// - [`SceneError::Io`] if creating/writing/syncing the temp file or the
 ///   rename fails (e.g. the parent directory does not exist).
 pub fn save_scene(path: &Path, scene: &CanonicalScene) -> Result<(), SceneError> {
+    // Envelope-blind convenience: wraps the scene with no terrain
+    // spec — the file carries no `terrain` key. Callers holding an
+    // envelope (with a spec) must use [`save_scene_file`] instead,
+    // or resaving silently drops the spec.
+    save_scene_file(path, &SceneFile::new(scene.clone()))
+}
+
+/// Atomically saves the envelope `file` to `path` as a `.dabiscene`
+/// JSON file — the envelope-aware counterpart of [`save_scene`],
+/// preserving `file.terrain` when present. Same atomicity contract
+/// as [`save_scene`] (serialize fully first, sibling temp file,
+/// `sync_all`, rename; see the crate docs).
+///
+/// # Errors
+///
+/// - [`SceneError::InvalidJson`] if serialization fails (nothing is
+///   written in that case).
+/// - [`SceneError::Io`] if creating/writing/syncing the temp file or the
+///   rename fails (e.g. the parent directory does not exist).
+pub fn save_scene_file(path: &Path, file: &SceneFile) -> Result<(), SceneError> {
     // Serialize fully first: a serialization error writes nothing.
-    let bytes = scene_to_json(scene)?.into_bytes();
+    let bytes = scene_file_to_json(file)?.into_bytes();
     write_atomic_bytes(path, &bytes)
 }
 
 /// Write `bytes` to `path` atomically (the shared core of
-/// [`save_scene`] / [`save_prefab`]): sibling `<path>.tmp`, `sync_all`,
+/// [`save_scene`] / [`save_scene_file`] / [`save_prefab`]): sibling `<path>.tmp`, `sync_all`,
 /// rename over the destination; temp cleaned up best-effort on any
 /// error with an existing destination left untouched. See the crate
 /// docs for the POSIX/Windows caveat.
@@ -195,8 +249,25 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), SceneError> {
 ///   a scene envelope.
 /// - [`SceneError::Format`] if the `format_version` is unsupported.
 pub fn load_scene(path: &Path) -> Result<CanonicalScene, SceneError> {
+    Ok(load_scene_file_envelope(path)?.scene)
+}
+
+/// Loads a scene envelope previously written by [`save_scene_file`],
+/// returning it whole (scene plus optional terrain spec); the
+/// envelope-aware counterpart of [`load_scene`]. A legacy file
+/// without the additive `terrain` key loads with `terrain: None`.
+///
+/// # Errors
+///
+/// - [`SceneError::Io`] if the file cannot be read (missing file,
+///   permission, invalid UTF-8 — `read_to_string` reports the latter as
+///   an I/O error).
+/// - [`SceneError::InvalidJson`] if the contents are not valid JSON for
+///   a scene envelope.
+/// - [`SceneError::Format`] if the `format_version` is unsupported.
+pub fn load_scene_file_envelope(path: &Path) -> Result<SceneFile, SceneError> {
     let text = std::fs::read_to_string(path)?;
-    scene_from_json(&text)
+    scene_file_from_json(&text)
 }
 
 /// Serializes `prefab` to deterministic pretty JSON (the
@@ -1103,5 +1174,130 @@ mod tests {
         }];
         assert!(instantiate_prefab(&mut scene2, &prefab, &bad).is_err());
         assert_eq!(scene2, CanonicalScene::default());
+    }
+
+    /// Distinctive non-default spec: every field pinned, including
+    /// seed extremes and a non-dyadic color component.
+    fn sample_terrain_spec() -> TerrainSpec {
+        TerrainSpec {
+            size: 14.5,
+            resolution: 128,
+            seed: 0xDEAD_BEEF,
+            octaves: 7,
+            base_height: -2.25,
+            amplitude: 3.5,
+            base_color: [0.125, 0.25, 0.375, 0.9],
+        }
+    }
+
+    fn envelope_scene() -> CanonicalScene {
+        CanonicalScene {
+            name: "envelope_fixture".to_owned(),
+            nodes: vec![dabi_asset_types::NodeData {
+                name: "root".to_owned(),
+                ..dabi_asset_types::NodeData::default()
+            }],
+            ..CanonicalScene::default()
+        }
+    }
+
+    #[test]
+    fn scene_file_envelope_terrain_roundtrip_preserves_every_field() {
+        let dir = TempDir::new("envelope_terrain");
+        let spec = sample_terrain_spec();
+        let mut file = SceneFile::new(envelope_scene());
+        file.terrain = Some(spec);
+        let path = dir.path.join("with_terrain.dabiscene");
+
+        save_scene_file(&path, &file).expect("save envelope with terrain");
+        let raw = std::fs::read_to_string(&path).expect("read saved envelope");
+        assert!(raw.contains("\"terrain\""), "terrain key present: {raw}");
+
+        let back = load_scene_file_envelope(&path).expect("load envelope back");
+        assert_eq!(back, file);
+        let loaded = back.terrain.expect("terrain spec preserved");
+        // Bit-for-bit on every field, not just `==` on the struct.
+        assert_eq!(loaded.size.to_bits(), spec.size.to_bits());
+        assert_eq!(loaded.resolution, spec.resolution);
+        assert_eq!(loaded.seed, spec.seed);
+        assert_eq!(loaded.octaves, spec.octaves);
+        assert_eq!(loaded.base_height.to_bits(), spec.base_height.to_bits());
+        assert_eq!(loaded.amplitude.to_bits(), spec.amplitude.to_bits());
+        for (got, want) in loaded.base_color.iter().zip(spec.base_color) {
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+        // The scene-only loader still reads the same file's scene.
+        assert_eq!(load_scene(&path).expect("scene-only load"), file.scene);
+        assert_eq!(
+            scene_file_from_json(&scene_file_to_json(&file).expect("to json")).expect("from json"),
+            file
+        );
+    }
+
+    #[test]
+    fn scene_file_envelope_without_terrain_omits_key_and_loads_none() {
+        let dir = TempDir::new("envelope_plain");
+        let file = SceneFile::new(envelope_scene());
+        assert_eq!(file.terrain, None);
+        let path = dir.path.join("plain.dabiscene");
+
+        save_scene_file(&path, &file).expect("save envelope without terrain");
+        let raw = std::fs::read_to_string(&path).expect("read saved envelope");
+        assert!(
+            !raw.contains("\"terrain\""),
+            "terrain-less file must not serialize the key: {raw}"
+        );
+        let back = load_scene_file_envelope(&path).expect("load envelope back");
+        assert_eq!(back, file);
+        assert_eq!(back.terrain, None);
+
+        // The envelope-blind save_scene writes the same terrain-less
+        // shape (its documented backward-compatible behavior).
+        let legacy_path = dir.path.join("plain_legacy.dabiscene");
+        save_scene(&legacy_path, &envelope_scene()).expect("save via save_scene");
+        let raw_legacy = std::fs::read_to_string(&legacy_path).expect("read legacy save");
+        assert!(
+            !raw_legacy.contains("\"terrain\""),
+            "save_scene must not serialize a terrain key: {raw_legacy}"
+        );
+        assert_eq!(
+            load_scene_file_envelope(&legacy_path)
+                .expect("legacy save loads as envelope")
+                .terrain,
+            None
+        );
+    }
+
+    #[test]
+    fn legacy_envelope_without_terrain_key_loads_none() {
+        let dir = TempDir::new("envelope_legacy");
+        // Hand-written pre-terrain v1 fixture (no `terrain` key).
+        let legacy = r#"{"format_version":1,"scene":{"name":"legacy","nodes":[],"meshes":[{"name":"m","positions":[[0.0,0.0,0.0]],"normals":[[0.0,0.0,1.0]],"indices":[0],"bounds_min":[0.0,0.0,0.0],"bounds_max":[0.0,0.0,0.0]}],"materials":[]}}"#;
+        let path = dir.path.join("legacy.dabiscene");
+        std::fs::write(&path, legacy).expect("write legacy fixture");
+
+        let back = load_scene_file_envelope(&path).expect("legacy envelope must load");
+        assert_eq!(back.format_version, 1);
+        assert_eq!(back.terrain, None);
+        assert_eq!(back.scene.name, "legacy");
+        assert_eq!(back.scene.meshes.len(), 1);
+    }
+
+    #[test]
+    fn scene_file_envelope_rejects_unsupported_version() {
+        let dir = TempDir::new("envelope_version");
+        let text = scene_file_to_json(&SceneFile::new(envelope_scene())).expect("to json");
+        let tampered = text.replace("\"format_version\": 1", "\"format_version\": 999");
+        let path = dir.path.join("future.dabiscene");
+        std::fs::write(&path, &tampered).expect("write tampered envelope");
+
+        let err = load_scene_file_envelope(&path).expect_err("version 999 must be Err");
+        assert!(
+            matches!(
+                err,
+                SceneError::Format(SceneFormatError::UnsupportedVersion(999))
+            ),
+            "expected UnsupportedVersion(999), got {err:?}"
+        );
     }
 }

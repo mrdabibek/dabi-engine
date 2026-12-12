@@ -64,7 +64,7 @@
 //!   same merge re-basing as UVs (a merged primitive without them fills
 //!   `[0, 0, 0, 0]` indices/weights plus one aggregate diagnostic, and both
 //!   arrays stay empty when no usable primitive has `JOINTS_0`). See
-//!   [`read_primitive_skinning`] for component/normalization rules.
+//!   `read_primitive_skinning` for component/normalization rules.
 //! * Nodes: name, TRS (with glTF defaults), mesh, skin, children. A node
 //!   `matrix` is not imported (diagnostic; TRS fields are used instead).
 //!   Node `skin` indices are validated against the parsed skin table
@@ -97,7 +97,7 @@
 //!   safety validation as buffers ([`ImportError::UnsupportedImageUri`]
 //!   on violation). `textures[i].source` selects the image;
 //!   `color_space` is always `SRgb` for these glTF-sourced textures (see
-//!   [`parse_textures`]). Sampler state is dropped with ONE aggregate
+//!   `parse_textures`). Sampler state is dropped with ONE aggregate
 //!   diagnostic when any `textures[].sampler` is present.
 //! * Animations (ADR-0005): `animations[]` are parsed into
 //!   `CanonicalScene::animations` (glTF-shaped channels/samplers) after
@@ -108,7 +108,7 @@
 //!   weights) with counts equal to the time count (`3×` for
 //!   `CUBICSPLINE`, stored verbatim as in/value/out triples and not
 //!   evaluated). All declared samplers are stored, even unreferenced
-//!   ones (see [`parse_animations`] for the output-typing rules).
+//!   ones (see `parse_animations` for the output-typing rules).
 //!   Unknown interpolation/path strings, sampler or node indices out of
 //!   bounds, count mismatches, non-finite values, and zero-length
 //!   rotation keyframes are hard [`ImportError::InvalidAccessor`]
@@ -125,7 +125,7 @@
 //!   referencing skin's joint count. Inverse bind matrices are stored
 //!   verbatim in glTF `MAT4` accessor order (column-major; absent accessor
 //!   yields an identity matrix per joint, per glTF §5.28.1). Skinning is
-//!   recorded, not executed. See [`parse_skins`] for the full rules.
+//!   recorded, not executed. See `parse_skins` for the full rules.
 //! * `cameras`, `lights`, and primitive morph `targets`, when present,
 //!   are reported as diagnostics and not imported in Phase 1/2 (never
 //!   silently dropped; spec §6.3).
@@ -212,8 +212,10 @@
 //! `normals` and `primvars:st`), fan-triangulated like OBJ. Binary USD
 //! (`.usd`/`.usdc` crates), materials/bindings, references, variants,
 //! payloads, skinning, and animation are explicit v1 non-goals (typed
-//! errors or aggregate diagnostics, never silent drops). See the
-//! [`import_usda`] documentation for the exact rules; failures are
+//! errors or aggregate diagnostics, never silent drops).
+//! `UsdPreviewSurface` materials bound via inherited `material:binding`
+//! are imported as canonical materials; other shading networks are not.
+//! See the [`import_usda`] documentation for the exact rules; failures are
 //! [`ImportError::InvalidUsd`].
 //!
 //! # WAV import (audio slice, ADR-0011)
@@ -1138,17 +1140,17 @@ fn note_extensions_used(root: &Map<String, Value>, diagnostics: &mut Vec<String>
 /// `cameras` and `lights`.
 ///
 /// `skins` is NOT noted here anymore: since the Phase 2 skin slice it is
-/// imported by [`parse_skins`] (the former `skins are not imported in
+/// imported by `parse_skins` (the former `skins are not imported in
 /// Phase 1` diagnostic is gone; skin problems are now reported
 /// specifically there — hard errors for malformed data, and node/mesh
 /// joint-range validation in [`validate_skinned_mesh_joints`]).
 /// `animations` is NOT noted here anymore: since the Phase 2 animation
-/// slice it is imported by [`parse_animations`] (the former
+/// slice it is imported by `parse_animations` (the former
 /// `animations are not imported in Phase 1` diagnostic is gone;
 /// animation problems are now reported specifically there — hard
 /// errors for malformed data, diagnostics for skipped channels).
 /// `textures`/`images` are NOT noted here either: since the Phase 2
-/// texture slice they are imported by [`parse_textures`] (diagnostic
+/// texture slice they are imported by `parse_textures` (diagnostic
 /// changes vs. Phase 1: the former per-source `images are not imported`
 /// / `external images not imported` diagnostics and the `textures are
 /// not imported in Phase 1` diagnostic are gone; texture problems are
@@ -2338,7 +2340,7 @@ fn read_primitive_uvs(
 }
 
 /// The paired `JOINTS_0`/`WEIGHTS_0` values of one primitive, both
-/// parallel to its positions (see [`read_primitive_skinning`]).
+/// parallel to its positions (see `read_primitive_skinning`).
 struct PrimitiveSkinning {
     joint_indices: Vec<[u16; 4]>,
     joint_weights: Vec<[f32; 4]>,
@@ -2416,7 +2418,7 @@ struct PrimitiveGeometry {
     uvs: Option<Vec<[f32; 2]>>,
     /// `JOINTS_0` values parallel to `positions`, or `None` when the
     /// primitive has no skinning attributes (see
-    /// [`read_primitive_skinning`]; always paired with `joint_weights`).
+    /// `read_primitive_skinning`; always paired with `joint_weights`).
     joint_indices: Option<Vec<[u16; 4]>>,
     /// `WEIGHTS_0` values parallel to `positions`, or `None` together
     /// with `joint_indices`.
@@ -2892,7 +2894,7 @@ fn parse_skins(
     Ok(out)
 }
 
-/// Parses one `skins[i]` entry; see [`parse_skins`] for the rules.
+/// Parses one `skins[i]` entry; see `parse_skins` for the rules.
 fn parse_one_skin(
     root: &Map<String, Value>,
     buffers: &BufferSet<'_>,
@@ -3316,7 +3318,7 @@ fn parse_animations(
     Ok(out)
 }
 
-/// Parses one `animations[i]` entry; see [`parse_animations`] for rules.
+/// Parses one `animations[i]` entry; see `parse_animations` for rules.
 fn parse_one_animation(
     root: &Map<String, Value>,
     buffers: &BufferSet<'_>,
@@ -3486,7 +3488,7 @@ fn parse_anim_interpolation(value: Option<&Value>) -> Result<Interpolation, Impo
 }
 
 /// Parses the raw `channels[]` of one clip, emitting the
-/// missing-target/node skip diagnostics (see [`parse_animations`]).
+/// missing-target/node skip diagnostics (see `parse_animations`).
 fn parse_raw_anim_channels(
     clip_obj: &Map<String, Value>,
     clip_index: usize,
@@ -3597,7 +3599,7 @@ fn anim_path_name(path: AnimPath) -> &'static str {
     }
 }
 
-/// Reads one sampler's times and outputs; see [`parse_animations`]
+/// Reads one sampler's times and outputs; see `parse_animations`
 /// for the typing and counting rules.
 #[allow(clippy::too_many_arguments)]
 fn read_anim_sampler(
@@ -3676,7 +3678,7 @@ fn read_anim_times(
 }
 
 /// Types an unreferenced sampler's output by accessor type (see
-/// [`parse_animations`]): `SCALAR`→weights, `VEC4`→rotation,
+/// `parse_animations`): `SCALAR`→weights, `VEC4`→rotation,
 /// `VEC3`→translation.
 fn infer_anim_output_path(
     root: &Map<String, Value>,

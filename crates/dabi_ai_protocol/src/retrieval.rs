@@ -6,13 +6,13 @@
 //! # How a host consumes this
 //!
 //! This module is an additive context source, not a rewiring of
-//! [`AiRunner`](crate::AiRunner) or the provider network path. A
+//! [`AiRunner`] or the provider network path. A
 //! host builds a [`Retriever`] once for a repository root, calls
 //! [`Retriever::retrieve`] (or
 //! [`Retriever::context_for`]) for a query, and inserts the
 //! result into the run it is about to start — most directly by
 //! pushing [`RetrievalContext::to_chat_message`] (a system
-//! [`ChatMessage`](crate::ChatMessage)) onto
+//! [`ChatMessage`]) onto
 //! [`AiRunRequest::messages`](crate::AiRunRequest::messages),
 //! which is exactly the message list the provider request builder
 //! serializes. A later slice may have the runner do that

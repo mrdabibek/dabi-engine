@@ -350,3 +350,52 @@ still needs user-desktop confirmation.
 - Next: editor terrain authoring + dabi_scene envelope-aware save,
   persistent editor recents/settings, windowed visual sign-off on user
   desktop, real ARM device test, cargo doc link fixes (pre-existing).
+
+## 2026-08 (joint gate) — terrain authoring, editor settings, doc hygiene, vehicle sample, USD materials, audio occlusion, steer-sign fix
+- Status: VERIFIED (full gate below, lead-run) except workspace
+  `cargo doc -D warnings` (59 diagnostics remain in editor/scene/
+  runtime/samples doc comments — owned follow-up next round).
+- VERIFIED FULL GATE (lead-run): cargo fmt --all -- --check OK; clippy
+  --workspace --all-targets --locked -D warnings clean; cargo test
+  --workspace --locked = 1413 passed, 0 failed (was 1364); cargo check
+  --workspace --locked OK; wasm32 runtime check OK.
+- dabi_scene envelope API: save_scene_file/load_scene_file_envelope (+
+  json helpers); save_scene delegates (terrain=None, byte-identical).
+  Editor terrain authoring: TerrainSpec state, Add/Remove + sliders,
+  save button writes envelope, open_scene_envelope pair for host path.
+  Limits (honest): not undo-journaled, other load paths leave spec
+  untouched (documented stale-spec hazard), base_color not UI-editable.
+- Editor settings persistence: settings.json (serde_json already a dep),
+  XDG_CONFIG_HOME > HOME/.config > temp fallback; atomic tmp+rename
+  save; load fail-soft + normalized; record_recent on successful hub
+  open only. Hermetic test heuristic in default_settings_path (cargo
+  test exes get temp path) — remove once legacy hub tests migrate to
+  new_with_settings_path.
+- Doc hygiene: 51+ diagnostics fixed in ai_protocol/import/input/cli/
+  render/net/script/physics doc comments (real links corrected where
+  possible, private/feature-gated targets demoted to text — no allows).
+  cargo doc passes per-package for those incl. ai_protocol +/- ureq.
+  Remaining 59: dabi_editor 23, dabi_runtime 20, dabi_scene 9,
+  samples 7 (listed in the doc-fix agent report; next round).
+- samples/vehicle_drive: heightfield course via real dabi_input wiring,
+  DRIVE_OK final (-28.1511, 0.9535, -12.6932), 0.0003 m to target,
+  max 13.24 m/s, heading 1.7022 rad, upright, no airborne. 5 tests.
+- STEER SIGN FIX (lead, probe-verified): facade steer=+1 actually yawed
+  RIGHT (forward.x=+0.077 @20 ticks); the vehicle slice's end-state
+  measurement had misread a >180deg rotation. Removed the facade
+  negation (now +1 = left as documented), corrected the physics test
+  comment, removed the sample's compensating negation + flipped its
+  pinned input-mapping assertion. Probe file deleted after verification.
+- USD materials: UsdPreviewSurface diffuse/opacity/metallic/roughness ->
+  MaterialData (GLB-mirrored defaults), material:binding with ancestor
+  inheritance + purpose fallback, deferred resolution (forward refs
+  work), non-preview skipped, unresolved -> per-target diagnostic.
+  `dabi inspect` probe: materials=1. 12 new tests (usda total 28).
+- Audio occlusion: new PhysicsWorld::raycast (only public query in the
+  facade — mirrors vehicle QueryFilter pattern); runtime multiplies
+  spatial gain by OCCLUDED_GAIN=0.25 when a hit lands >0.5 m short of
+  the emitter (0.05 m numerical guard); old update_spatial delegates
+  with None (bit-identical). Measured 0.5714 -> 0.1429 through a wall.
+- Next round: doc-fix-2 (editor/scene/runtime/samples), web pak terrain
+  verify, net session token, editor script attach (PIE), sprite anim
+  clips, runtime draw-list bench.

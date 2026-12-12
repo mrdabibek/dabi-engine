@@ -285,9 +285,12 @@
 //!   the manifest fields. **Project hub (v1):** with no scene
 //!   loaded and no project opened, the Viewport tab shows a hub
 //!   panel instead of the unavailable label — a recent-projects
-//!   list (in-memory only, this session: most-recent-first,
-//!   deduped, capped at [`RECENT_PROJECTS_CAP`]; the editor has no
-//!   settings persistence in v1, so restarts forget recents), an
+//!   list (persisted across restarts in the editor settings file
+//!   — [`settings::EditorSettings`] JSON at the location resolved
+//!   by [`settings::default_settings_path`]; most-recent-first,
+//!   deduped, capped at [`RECENT_PROJECTS_CAP`]; successful hub
+//!   opens save best-effort, so a save failure never blocks the
+//!   open), an
 //!   "Open project…" path field + button that opens a project
 //!   directory through the same [`resolve_start_scene`] load path
 //!   as the binary's `--project` flag, and a disabled "Create
@@ -472,7 +475,16 @@ use dabi_math::{EulerRot, Mat4, Quat, Transform3, Vec3, Vec4};
 use dabi_reflect::{
     RefValue, ReflectError, TypeInfo, TypeRegistry, ValueKind, field as reflect_field,
 };
+/// The persisted terrain spec (the `.dabiscene` envelope's `terrain`
+/// field), re-exported from `dabi_scene` so hosts/tests name the one
+/// type [`EditorState::terrain_spec`] holds without a second path.
+pub use dabi_scene::TerrainSpec;
 use serde::{Deserialize, Serialize};
+
+/// Editor settings persistence (hub recents): file format, path
+/// resolution, and atomic save — see the module docs.
+pub mod settings;
+pub use settings::{EditorSettings, default_settings_path, settings_path_from};
 
 // Animation sampling/pose/skin-matrix math lives in `dabi_anim`
 // (Tier 3); the editor consumes it and re-exports the moved names so
@@ -631,6 +643,29 @@ pub struct EditorState {
     /// [`Self::load_error`] instead (see
     /// [`apply_save_prefab_action`]).
     pub prefab_status: Option<String>,
+    /// Persisted terrain specification of the scene envelope
+    /// (`Some` = the scene carries generated terrain; `None` = no
+    /// terrain). **State-only in v1:** add/remove/edit of this spec
+    /// (the Inspector Terrain section, [`add_terrain`] /
+    /// [`remove_terrain`] / [`set_terrain_spec`]) is deliberately
+    /// **not** undo-journaled — undo/redo never touches it, so a
+    /// terrain add cannot be undone and must not be expected to.
+    ///
+    /// Wiring (documented v1 limits): the Inspector "Save scene"
+    /// action ([`apply_save_action`]) writes this spec into the
+    /// `.dabiscene` envelope via `dabi_scene::save_scene_file`, and
+    /// the envelope open pair ([`open_scene_envelope`] +
+    /// [`apply_open_scene_envelope`]) is the load path that restores
+    /// it into state. **Other load paths leave it untouched** — the
+    /// Assets-tab click, host initial `--model` loads, and project
+    /// hub opens all go through [`load_scene_file`] +
+    /// [`try_replace_model`], which know only the canonical scene;
+    /// after such a load this spec still describes the previous
+    /// scene until a save/open-envelope path replaces it (a stale
+    /// spec carried into a save is the documented v1 hazard of this
+    /// split — hosts that care should open scenes through the
+    /// envelope pair).
+    pub terrain_spec: Option<TerrainSpec>,
     /// Node selected in the Hierarchy tab (index into the loaded
     /// scene's `nodes`), shown/edited in the Inspector. `None` until
     /// the user clicks a hierarchy row. The scene itself is **not**
@@ -826,12 +861,14 @@ pub struct EditorState {
     pub profiler: ProfilerState,
     /// Project-hub recents: project directories opened through
     /// the hub ([`try_open_project`]), most-recent-first, deduped,
-    /// capped at [`RECENT_PROJECTS_CAP`] (see [`push_recent`]).
-    /// **In-memory only (v1 limit):** the editor has no settings
-    /// persistence mechanism, so this list is forgotten on
-    /// restart. Starts empty; host-seeded `--project`/`--model`
-    /// loads are not recorded here (they still hide the hub via
-    /// [`hub_has_project`]).
+    /// capped at [`RECENT_PROJECTS_CAP`] (see [`push_recent`] /
+    /// [`record_recent`]). Persisted across restarts: seeded from
+    /// [`EditorSettings`] at [`Self::settings_path`] by
+    /// [`Self::new`] / [`Self::new_with_settings_path`] and saved
+    /// best-effort by [`record_recent`] on every successful hub
+    /// open (a save failure never breaks the open). Host-seeded
+    /// `--project`/`--model` loads are not recorded here (they
+    /// still hide the hub via [`hub_has_project`]).
     pub recent_projects: Vec<PathBuf>,
     /// Project directory of the last successful hub open
     /// ([`try_open_project`]); `None` until one succeeds. There
@@ -845,6 +882,12 @@ pub struct EditorState {
     /// init; the hub button trims it and opens it through
     /// [`try_open_project`].
     pub hub_project_dir_text: String,
+    /// Settings file hub recents persist to (seeded at
+    /// construction from [`EditorSettings::load`], saved
+    /// best-effort by [`record_recent`]). Production location is
+    /// [`settings::default_settings_path`]; tests point it at a
+    /// temp path via [`Self::new_with_settings_path`].
+    pub settings_path: PathBuf,
 }
 
 /// Animation playback transport state. Pure data (seconds + indices);
@@ -1109,10 +1152,25 @@ fn clamped_component(component: f32) -> f32 {
 }
 
 impl EditorState {
-    /// Fresh state: platform default clear color, no frames yet,
-    /// adapter info shown, default orbit angles, no load error.
+    /// Fresh state with production settings wiring: hub recents
+    /// are loaded from [`settings::default_settings_path`] (see
+    /// [`Self::new_with_settings_path`]). Platform default clear
+    /// color, no frames yet, adapter info shown, default orbit
+    /// angles, no load error.
     #[must_use]
     pub fn new() -> Self {
+        Self::new_with_settings_path(settings::default_settings_path())
+    }
+
+    /// Fresh state backed by the settings file at `settings_path`:
+    /// hub recents ([`Self::recent_projects`]) seed from
+    /// [`EditorSettings::load`] (missing/corrupt file → empty,
+    /// never fails) and later [`record_recent`] calls persist
+    /// back to the same path. Tests pass an explicit temp path
+    /// here so they never touch the developer's real config.
+    #[must_use]
+    pub fn new_with_settings_path(settings_path: PathBuf) -> Self {
+        let loaded_settings = EditorSettings::load(&settings_path);
         Self {
             clear_color: DEFAULT_CLEAR_COLOR,
             frame_count: 0,
@@ -1125,6 +1183,7 @@ impl EditorState {
             last_saved_path: None,
             save_error: None,
             prefab_status: None,
+            terrain_spec: None,
             selected_node: None,
             asset_dir_text: String::new(),
             asset_entries: Vec::new(),
@@ -1150,9 +1209,10 @@ impl EditorState {
             script_run_request: None,
             ai: AiPanelState::new(),
             profiler: ProfilerState::new(),
-            recent_projects: Vec::new(),
+            recent_projects: loaded_settings.recent_projects,
             current_project_dir: None,
             hub_project_dir_text: String::new(),
+            settings_path,
         }
     }
 
@@ -6450,8 +6510,9 @@ pub const HUB_CREATE_PROJECT_HINT: &str =
 /// [`RECENT_PROJECTS_CAP`]. An empty path is ignored (the hub's
 /// text field submits nothing for blank input; this is the
 /// same guard for direct callers). Pure list logic — the
-/// hub's in-memory recents store is exactly this `Vec`
-/// (see [`EditorState::recent_projects`]).
+/// hub's recents store is exactly this `Vec`
+/// (see [`EditorState::recent_projects`]), persisted
+/// best-effort by [`record_recent`].
 pub fn push_recent(list: &mut Vec<PathBuf>, path: PathBuf) {
     if path.as_os_str().is_empty() {
         return;
@@ -6459,6 +6520,27 @@ pub fn push_recent(list: &mut Vec<PathBuf>, path: PathBuf) {
     list.retain(|existing| existing != &path);
     list.insert(0, path);
     list.truncate(RECENT_PROJECTS_CAP);
+}
+
+/// Record `path` as a hub recent on `state` and persist the
+/// updated list to [`EditorState::settings_path`] (the single
+/// record+persist path [`try_open_project`] uses on success):
+/// [`push_recent`] updates the in-memory list, then the list is
+/// saved via [`EditorSettings::save`]. The save is best-effort —
+/// a failure (unwritable config dir, …) is silently ignored,
+/// following this crate's library style (no `eprintln!` outside
+/// tests), and never breaks the open that recorded the recent.
+/// An empty path records and saves nothing (same guard as
+/// [`push_recent`]).
+pub fn record_recent(state: &mut EditorState, path: PathBuf) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    push_recent(&mut state.recent_projects, path);
+    let settings = EditorSettings {
+        recent_projects: state.recent_projects.clone(),
+    };
+    let _ = settings.save(&state.settings_path);
 }
 
 /// Whether the project hub should be the Viewport tab's main
@@ -6510,11 +6592,14 @@ pub fn recent_project_label(path: &Path) -> String {
 /// bump, [`EditorState::load_error`] surfacing — shown red by
 /// the hub and the Assets tab) matches every other load.
 /// On success only: [`EditorState::current_project_dir`] is
-/// set and `project_dir` is pushed to
-/// [`EditorState::recent_projects`] via [`push_recent`]
-/// (a failed open — missing manifest, missing/mesh-less start
-/// scene, … — leaves both untouched and the previous scene in
-/// place, exactly like a failed Assets-tab load). The exact
+/// set and `project_dir` is recorded in
+/// [`EditorState::recent_projects`] via [`record_recent`]
+/// (which also persists the list to
+/// [`EditorState::settings_path`], best-effort — a save failure
+/// never breaks the open). A failed open — missing manifest,
+/// missing/mesh-less start scene, … — leaves both untouched,
+/// nothing persisted, and the previous scene in place, exactly
+/// like a failed Assets-tab load. The exact
 /// logic the hub's Open button and recent-entry clicks run,
 /// factored out for headless tests.
 pub fn try_open_project(state: &mut EditorState, document: &mut SceneDocument, project_dir: &Path) {
@@ -6524,7 +6609,7 @@ pub fn try_open_project(state: &mut EditorState, document: &mut SceneDocument, p
     // successful execute; a load or execute failure sets it.
     if state.load_error.is_none() && document.loaded.is_some() {
         state.current_project_dir = Some(project_dir.to_path_buf());
-        push_recent(&mut state.recent_projects, project_dir.to_path_buf());
+        record_recent(state, project_dir.to_path_buf());
     }
 }
 
@@ -6557,28 +6642,59 @@ pub fn scene_save_path_for(model_path: &Path) -> PathBuf {
     }
 }
 
-/// Save `loaded`'s canonical scene to `path` as a `.dabiscene` file.
+/// Save `loaded`'s canonical scene to `path` as a `.dabiscene` file,
+/// with **no** terrain spec in the envelope.
 ///
-/// Delegates to [`dabi_scene::save_scene`], whose save is atomic:
-/// the scene is fully serialized first, written and synced to a
-/// sibling `<path>.tmp`, then renamed over `path` — an existing
-/// destination is replaced wholesale and left untouched on any error
-/// (POSIX rename; see `dabi_scene` crate docs for the Windows caveat).
-/// The scene's additive serde fields (skins, textures, animations)
-/// round-trip through the envelope, so a Fox save/load preserves its
-/// 1 skin and clips (pinned by the tests below).
+/// Delegates to [`save_loaded_scene_with_terrain`] with `None`
+/// (equivalently `dabi_scene::save_scene_file` over a terrain-less
+/// envelope; byte-identical to the historical `dabi_scene::save_scene`
+/// output): the save is atomic — the scene is fully serialized
+/// first, written and synced to a sibling `<path>.tmp`, then renamed
+/// over `path`, so an existing destination is replaced wholesale
+/// and left untouched on any error (POSIX rename; see `dabi_scene`
+/// crate docs for the Windows caveat). The scene's additive serde
+/// fields (skins, textures, animations) round-trip through the
+/// envelope, so a Fox save/load preserves its 1 skin and clips
+/// (pinned by the tests below).
 ///
 /// Only the scene is written: `loaded.mesh_index`/`base_color` are
 /// viewport derivations the loader recomputes on load. Errors are the
-/// `dabi_scene` error's `Display` text.
+/// `dabi_scene` error's `Display` text. Callers holding a terrain
+/// spec must use [`save_loaded_scene_with_terrain`] (the Inspector
+/// save action does), or the spec is silently dropped.
 pub fn save_loaded_scene(loaded: &LoadedScene, path: &Path) -> Result<(), String> {
-    dabi_scene::save_scene(path, &loaded.scene).map_err(|error| error.to_string())
+    save_loaded_scene_with_terrain(loaded, path, None)
+}
+
+/// Save `loaded`'s canonical scene plus the envelope `terrain` spec
+/// to `path` as a `.dabiscene` file: the terrain-aware counterpart
+/// of [`save_loaded_scene`], delegating to
+/// `dabi_scene::save_scene_file` (same atomic contract).
+///
+/// The spec is run through [`clamped_terrain_spec`] before writing,
+/// so the envelope on disk always satisfies the terrain generation
+/// ranges (a cap/repair, never a silent field drop: `Some` stays
+/// `Some`, `None` writes no `terrain` key). Errors are the
+/// `dabi_scene` error's `Display` text.
+pub fn save_loaded_scene_with_terrain(
+    loaded: &LoadedScene,
+    path: &Path,
+    terrain: Option<TerrainSpec>,
+) -> Result<(), String> {
+    let mut file = dabi_scene::SceneFile::new(loaded.scene.clone());
+    file.terrain = terrain.map(clamped_terrain_spec);
+    dabi_scene::save_scene_file(path, &file).map_err(|error| error.to_string())
 }
 
 /// Perform one Inspector "Save scene" action against `loaded`:
 /// derive the sibling target with [`scene_save_path_for`] from
-/// `loaded.source_path`, save with [`save_loaded_scene`], and record
-/// the outcome in `state`. When `loaded.source_path` is itself a
+/// `loaded.source_path`, save with
+/// [`save_loaded_scene_with_terrain`] carrying
+/// `state.terrain_spec` into the envelope (so a terrain authored in
+/// the Inspector Terrain section, or restored by
+/// [`apply_open_scene_envelope`], survives the save; a `None` spec
+/// writes the historical terrain-less envelope), and record the
+/// outcome in `state`. When `loaded.source_path` is itself a
 /// `.dabiscene` (loaded via [`load_scene_file`]), the derived
 /// target is that same path, so the save atomically overwrites the
 /// scene's own file in place; a GLB source saves to its new sibling
@@ -6600,7 +6716,7 @@ pub fn save_loaded_scene(loaded: &LoadedScene, path: &Path) -> Result<(), String
 /// itself is egui behavior).
 pub fn apply_save_action(state: &mut EditorState, loaded: &LoadedScene) -> Result<PathBuf, String> {
     let target = scene_save_path_for(&loaded.source_path);
-    match save_loaded_scene(loaded, &target) {
+    match save_loaded_scene_with_terrain(loaded, &target, state.terrain_spec) {
         Ok(()) => {
             state.last_saved_path = Some(target.clone());
             state.save_error = None;
@@ -6611,6 +6727,226 @@ pub fn apply_save_action(state: &mut EditorState, loaded: &LoadedScene) -> Resul
             Err(error)
         }
     }
+}
+
+/// Repair value written by [`sanitize_terrain_spec`] when a spec's
+/// `size` is not finite-positive: the smallest size the Inspector
+/// Terrain sliders offer. (A finite positive size below this is
+/// *valid* per terrain generation and is preserved untouched — this
+/// is a repair for invalid values only, not a minimum clamp.)
+pub const MIN_TERRAIN_SIZE_REPAIR: f32 = 1.0;
+
+/// Clamp/repair `spec` in place so it satisfies the terrain
+/// generation ranges (`dabi_render`'s terrain validation: finite
+/// `size > 0`, `resolution` in `1..=512`
+/// ([`dabi_render::MAX_TERRAIN_RESOLUTION`]), `octaves` in `1..=8`
+/// ([`dabi_render::MAX_TERRAIN_OCTAVES`]), finite `base_height` with
+/// finite `base_height ± amplitude`, finite `amplitude >= 0`; `seed`
+/// accepts any `u32`):
+///
+/// - `size`: non-finite or `<= 0.0` → [`MIN_TERRAIN_SIZE_REPAIR`];
+///   any other finite positive value is kept (no upper clamp —
+///   generation validates the same way; the Inspector slider bounds
+///   interactive edits to `1.0..=1000.0`).
+/// - `resolution` / `octaves`: clamped into their generation ranges.
+/// - `seed`: untouched (every `u32` is a valid, distinct seed).
+/// - `amplitude`: non-finite or negative → `0.0`.
+/// - `base_height`: non-finite → `0.0`; if `base_height ± amplitude`
+///   would then be non-finite (overflow), `base_height` → `0.0`,
+///   after which the extremes are finite because `amplitude` itself
+///   is finite by then.
+/// - `base_color`: non-finite components → `0.0` (range otherwise
+///   untouched: generation imposes no color range, and `NaN` must
+///   never reach JSON/`f32` math downstream).
+///
+/// Pure function over the spec; the Inspector Terrain sliders call
+/// it after every edit frame, and [`set_terrain_spec`] /
+/// [`save_loaded_scene_with_terrain`] apply it on their paths.
+pub fn sanitize_terrain_spec(spec: &mut TerrainSpec) {
+    if !spec.size.is_finite() || spec.size <= 0.0 {
+        spec.size = MIN_TERRAIN_SIZE_REPAIR;
+    }
+    spec.resolution = spec
+        .resolution
+        .clamp(1, dabi_render::MAX_TERRAIN_RESOLUTION);
+    spec.octaves = spec.octaves.clamp(1, dabi_render::MAX_TERRAIN_OCTAVES);
+    if !spec.amplitude.is_finite() || spec.amplitude < 0.0 {
+        spec.amplitude = 0.0;
+    }
+    if !spec.base_height.is_finite() {
+        spec.base_height = 0.0;
+    }
+    if !(spec.base_height + spec.amplitude).is_finite()
+        || !(spec.base_height - spec.amplitude).is_finite()
+    {
+        spec.base_height = 0.0;
+    }
+    for component in &mut spec.base_color {
+        if !component.is_finite() {
+            *component = 0.0;
+        }
+    }
+}
+
+/// [`sanitize_terrain_spec`] as a pure value-to-value function:
+/// returns the clamped/repaired copy of `spec`.
+#[must_use]
+pub fn clamped_terrain_spec(mut spec: TerrainSpec) -> TerrainSpec {
+    sanitize_terrain_spec(&mut spec);
+    spec
+}
+
+/// "Add terrain" (Inspector Terrain section): set
+/// `state.terrain_spec` to `Some(TerrainSpec::default())` (the
+/// render-terrain defaults; sanitizing a default is a no-op),
+/// replacing any existing spec. State-only v1: **not**
+/// undo-journaled — Undo never removes an added terrain (see the
+/// [`EditorState::terrain_spec`] field docs).
+pub fn add_terrain(state: &mut EditorState) {
+    state.terrain_spec = Some(clamped_terrain_spec(TerrainSpec::default()));
+}
+
+/// "Remove terrain" (Inspector Terrain section): clear
+/// `state.terrain_spec` to `None` (the next envelope save writes no
+/// `terrain` key). State-only v1: **not** undo-journaled.
+pub fn remove_terrain(state: &mut EditorState) {
+    state.terrain_spec = None;
+}
+
+/// Replace `state.terrain_spec` with `Some(spec)` after
+/// [`clamped_terrain_spec`]: the programmatic edit entry point
+/// (hosts/tests); the Inspector sliders mutate the stored spec and
+/// re-sanitize per frame instead. State-only v1: **not**
+/// undo-journaled.
+pub fn set_terrain_spec(state: &mut EditorState, spec: TerrainSpec) {
+    state.terrain_spec = Some(clamped_terrain_spec(spec));
+}
+
+/// Load a scene file *with its envelope terrain spec*: the
+/// envelope-aware counterpart of [`load_scene_file`] for callers
+/// (hosts / a future load button) that want the spec restored into
+/// [`EditorState::terrain_spec`] via [`apply_open_scene_envelope`].
+///
+/// Dispatch mirrors [`load_scene_file`] (case-insensitive):
+/// - `dabiscene` → `dabi_scene::load_scene_file_envelope`, errors as
+///   `load <path>: …`; the returned spec is the envelope's `terrain`
+///   (`None` for legacy terrain-less files).
+/// - `glb` → [`load_scene`] with spec `None` (GLB has no envelope).
+/// - anything else → the same `Err("unsupported scene file
+///   extension: …")` as [`load_scene_file`], before filesystem access.
+///
+/// Both paths funnel through the same `loaded_from_canonical` rule
+/// (mesh-less scenes error `"no meshes"`, exactly as
+/// [`load_scene_file`]).
+pub fn open_scene_envelope(path: &Path) -> Result<(LoadedScene, Option<TerrainSpec>), String> {
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if extension.eq_ignore_ascii_case("glb") {
+        Ok((load_scene(path)?, None))
+    } else if extension.eq_ignore_ascii_case("dabiscene") {
+        let file = dabi_scene::load_scene_file_envelope(path)
+            .map_err(|error| format!("load {}: {error}", path.display()))?;
+        let terrain = file.terrain;
+        Ok((
+            loaded_from_canonical(file.scene, path.to_path_buf())?,
+            terrain,
+        ))
+    } else {
+        let shown = if extension.is_empty() {
+            "<none>"
+        } else {
+            extension
+        };
+        Err(format!(
+            "unsupported scene file extension: {shown} for {}",
+            path.display()
+        ))
+    }
+}
+
+/// Apply an [`open_scene_envelope`] result: the load pair of the
+/// Inspector save action ([`apply_save_action`]). On success the
+/// scene replaces the document slot through exactly
+/// [`try_replace_model`]'s journal transaction + bookkeeping, and —
+/// only when that replacement actually applied (detected by the
+/// documented `model_generation` bump) — `state.terrain_spec`
+/// becomes the envelope's spec (`Some` or `None`, so opening a
+/// terrain-less envelope clears any previous spec). On any error
+/// only `load_error` is set (via [`try_replace_model`]'s error
+/// branch) and `terrain_spec` is left untouched, mirroring the old
+/// scene being retained.
+///
+/// Note the v1 scope: the Inspector has no load button today, so
+/// this pair is the wiring hosts/future buttons use; the existing
+/// Assets-tab and initial/project loads keep going through
+/// [`load_scene_file`] + [`try_replace_model`] and leave
+/// `terrain_spec` untouched (see the field docs).
+pub fn apply_open_scene_envelope(
+    state: &mut EditorState,
+    doc: &mut SceneDocument,
+    result: Result<(LoadedScene, Option<TerrainSpec>), String>,
+) {
+    match result {
+        Ok((loaded, terrain)) => {
+            let generation_before = state.model_generation;
+            try_replace_model(state, doc, Ok(loaded));
+            if state.model_generation != generation_before {
+                state.terrain_spec = terrain;
+            }
+        }
+        Err(error) => try_replace_model(state, doc, Err(error)),
+    }
+}
+
+/// Draw the Inspector "Terrain" authoring section (called from the
+/// Inspector tab right below the save-scene section): an
+/// "Add terrain" button when `state.terrain_spec` is `None`, else
+/// direct sliders/drag for `size` / `resolution` / `seed` /
+/// `octaves` / `base_height` / `amplitude` over
+/// [`EditorState::terrain_spec`] (re-sanitized by
+/// [`sanitize_terrain_spec`] after each frame's edits, so the
+/// generation ranges always hold) plus a "Remove terrain" button.
+///
+/// Honest v1 limits (also on the field docs): edits here are
+/// state-only — **not undo-journaled** and not reflected into the
+/// loaded scene's meshes/materials (the spec only reaches disk
+/// through the envelope on save, and reaches the runtime terrain
+/// only when a runtime loads that envelope). `base_color` is not
+/// edited here (preserved verbatim from load/default through
+/// saves); reflect-registry rows for the spec are follow-up work.
+fn draw_terrain_authoring_section(ui: &mut egui::Ui, state: &mut EditorState) {
+    ui.label("Terrain");
+    if state.terrain_spec.is_none() {
+        if ui.button("Add terrain").clicked() {
+            add_terrain(state);
+        }
+        return;
+    }
+    let mut remove_clicked = false;
+    if let Some(spec) = &mut state.terrain_spec {
+        ui.add(egui::Slider::new(&mut spec.size, 1.0..=1000.0).text("terrain size"));
+        ui.add(
+            egui::Slider::new(
+                &mut spec.resolution,
+                1..=dabi_render::MAX_TERRAIN_RESOLUTION,
+            )
+            .text("terrain resolution"),
+        );
+        ui.add(egui::DragValue::new(&mut spec.seed).prefix("terrain seed "));
+        ui.add(
+            egui::Slider::new(&mut spec.octaves, 1..=dabi_render::MAX_TERRAIN_OCTAVES)
+                .text("terrain octaves"),
+        );
+        ui.add(
+            egui::Slider::new(&mut spec.base_height, -100.0..=100.0).text("terrain base height"),
+        );
+        ui.add(egui::Slider::new(&mut spec.amplitude, 0.0..=100.0).text("terrain amplitude"));
+        sanitize_terrain_spec(spec);
+        remove_clicked = ui.button("Remove terrain").clicked();
+    }
+    if remove_clicked {
+        remove_terrain(state);
+    }
+    ui.label("terrain edits are not undo-journaled in v1");
 }
 
 /// Pre-order DFS worker for [`extract_prefab`]: records visit
@@ -10466,6 +10802,10 @@ impl EditorViewer<'_> {
                 ui.label(status.as_str());
             }
         }
+        // Terrain authoring section (envelope spec on state; its
+        // save half is the "Save scene" action above, its load half
+        // is `apply_open_scene_envelope`).
+        draw_terrain_authoring_section(ui, &mut *self.state);
         ui.separator();
         // Disjoint field split: the selected-node section edits the
         // loaded scene while journaling into `state` — the two

@@ -69,7 +69,7 @@
 //! - `dabi.despawn(id) -> boolean` — `false` when stale/dead.
 //! - `dabi.is_alive(id) -> boolean`.
 //! - `dabi.set_translation(id, x, y, z) -> boolean` — inserts-or-replaces
-//!   the entity's [`Transform3`] translation, preserving any existing
+//!   the entity's [`Transform3`](dabi_math::Transform3) translation, preserving any existing
 //!   rotation/scale (identity rotation / unit scale for a fresh
 //!   component); `false` when the entity is stale/dead.
 //! - `dabi.get_translation(id) -> {x, y, z} | nil` — `nil` when stale

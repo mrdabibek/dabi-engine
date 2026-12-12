@@ -8,7 +8,7 @@
 //!   reliable lane ─▶ sim (delay/loss, virtual clock) ─▶ std UDP socket
 //! ```
 //!
-//! * [`codec`] — 20-byte versioned envelope (magic/version/kind/session/
+//! * `codec` — 20-byte versioned envelope (magic/version/kind/session/
 //!   seq/ack/ack-bits), bounded total decoder, wrapping seq arithmetic and
 //!   the [`AckTracker`] window. Header `seq` has a separate space per
 //!   [`PacketKind`]; header ack fields always refer to the reliable space.

@@ -62,7 +62,11 @@
 //!   ([`update_spatial`], [`spatial_pan_gain`]): a camera-relative
 //!   pan (applied through the mixer, which honours it only for a
 //!   mono voice in a stereo mixer) plus a distance gain staged by
-//!   scaling the rendered chunk at this runtime layer. Running the
+//!   scaling the rendered chunk at this runtime layer; when the
+//!   scene also has physics bodies, that gain is binary-occluded
+//!   (×[`OCCLUDED_GAIN`]) when a collider blocks the listener →
+//!   source ray ([`update_spatial_occluded`] — pan unaffected in
+//!   v1). Running the
 //!   windowed player on a scene with audio therefore starts real
 //!   audible playback — that is the intended product behaviour. The
 //!   headless smoke never opens a sink: it renders 0.5 s offline
@@ -1014,7 +1018,136 @@ pub fn update_spatial(
     listener_right: [f32; 3],
     source_pos: [f32; 3],
 ) {
+    // The no-world path: occlusion defaults to the identity factor
+    // (see [`update_spatial_occluded`]), so this stays exactly the
+    // pre-occlusion behaviour for callers without a physics world.
+    update_spatial_occluded(audio, listener_pos, listener_right, source_pos, None);
+}
+
+/// Gain factor applied when a physics raycast finds the listener →
+/// source path blocked (see [`occlusion_gain`]): `0.25` ≈ −12 dB —
+/// clearly muffled, still audible behind the blocker. Binary
+/// occlusion is deliberate v1 (a blocker either blocks or it does
+/// not); graded occlusion by blocker/openness is a follow-up.
+pub const OCCLUDED_GAIN: f32 = 0.25;
+
+/// Emitter-end margin of [`occlusion_gain`], in meters: a hit less
+/// than this far short of the source distance is treated as the
+/// source's own supporting geometry (emitters are transform points
+/// that typically sit on or inside the mesh/node they are attached
+/// to), not as a blocker. `0.5` m covers ordinary node/mesh bounds
+/// without letting a genuinely intermediate wall through.
+pub const OCCLUSION_EMITTER_EPSILON: f32 = 0.5;
+
+/// Minimum hit distance, in meters, that [`occlusion_gain`]
+/// treats as a real blocker. Hits closer than this are numerical
+/// noise (a ray starting inside/against a collider can report
+/// ~`0`), so they never occlude. Deliberately tiny: a wall `0.3` m
+/// from the listener is real geometry and *does* occlude (pinned
+/// by a test in `tests/audio_occlusion.rs`).
+pub const OCCLUSION_MIN_HIT_DISTANCE: f32 = 0.05;
+
+/// Pure binary-occlusion factor for one listener → source ray:
+/// `OCCLUDED_GAIN` when the ray is blocked, `1.0` otherwise.
+///
+/// - `hit_distance` is the distance to the closest collider hit
+///   along the ray ([`None`] = clear path → `1.0`).
+/// - A hit occludes only when it lies strictly between the
+///   start-inside guard and the emitter margin:
+///   `OCCLUSION_MIN_HIT_DISTANCE <= hit < source_distance -
+///   OCCLUSION_EMITTER_EPSILON`. A hit at or beyond the emitter
+///   (within the epsilon margin, e.g. the emitter's own supporting
+///   geometry) does not occlude.
+/// - Non-finite `hit_distance`/`source_distance` → `1.0`: no
+///   occlusion decision is possible. (Non-finite geometry is
+///   already silenced by [`spatial_pan_gain`]'s `(0.0, 0.0)`
+///   guard; this factor only ever scales a finite gain further.)
+#[must_use]
+pub fn occlusion_gain(hit_distance: Option<f32>, source_distance: f32) -> f32 {
+    let Some(hit) = hit_distance else {
+        return 1.0;
+    };
+    if !hit.is_finite() || !source_distance.is_finite() {
+        return 1.0;
+    }
+    if hit < OCCLUSION_MIN_HIT_DISTANCE {
+        return 1.0;
+    }
+    if hit < source_distance - OCCLUSION_EMITTER_EPSILON {
+        OCCLUDED_GAIN
+    } else {
+        1.0
+    }
+}
+
+/// [`spatial_pan_gain`] plus binary physics occlusion: when
+/// `world` is `Some`, a ray from the listener to the source is cast
+/// through `dabi_physics` and the distance gain is multiplied by
+/// [`occlusion_gain`] for the closest hit. The pan is returned
+/// unchanged — occlusion affects loudness only in v1 (no pan
+/// shift, no low-pass muffling; graded occlusion is a follow-up).
+///
+/// Degraded paths never break audio: `world == None` (no physics
+/// world / pure-audio callers), a coincident or non-finite source
+/// (already handled by [`spatial_pan_gain`]), a raycast miss, and a
+/// raycast error all return the plain [`spatial_pan_gain`] result
+/// bit-for-bit.
+///
+/// Emitters have no physics body in the runtime audio model (the
+/// source is a transform point — see `spatial_source_pos`), so no
+/// emitter self-exclusion is needed; the listener is the orbit
+/// camera and likewise owns no body. The ray is cast with no
+/// excluded body. A ray starting inside a collider can report a
+/// ~`0` hit, which [`occlusion_gain`]'s minimum-distance guard
+/// ignores.
+#[must_use]
+pub fn spatial_pan_gain_occluded(
+    listener_pos: [f32; 3],
+    listener_right: [f32; 3],
+    source_pos: [f32; 3],
+    world: Option<&dabi_physics::PhysicsWorld>,
+) -> (f32, f32) {
     let (pan, gain) = spatial_pan_gain(listener_pos, listener_right, source_pos);
+    let Some(world) = world else {
+        return (pan, gain);
+    };
+    if !listener_pos
+        .iter()
+        .chain(source_pos.iter())
+        .all(|v| v.is_finite())
+    {
+        return (pan, gain);
+    }
+    let to_source = Vec3::from(source_pos) - Vec3::from(listener_pos);
+    let dist = to_source.length();
+    if !dist.is_finite() || dist < 1e-6 {
+        return (pan, gain);
+    }
+    let dir = (to_source / dist).to_array();
+    match world.raycast(listener_pos, dir, dist, None) {
+        Ok(Some(hit)) => (pan, gain * occlusion_gain(Some(hit.distance), dist)),
+        // Miss or query failure: occlusion is an enhancement on
+        // top of the distance gain, never a reason to silence or
+        // corrupt the mix — degrade to the unoccluded gain.
+        Ok(None) | Err(_) => (pan, gain),
+    }
+}
+
+/// [`update_spatial`] with physics occlusion: compute
+/// `(pan, gain)` with [`spatial_pan_gain_occluded`] (pass `None`
+/// for exactly the [`update_spatial`] behaviour), store them on
+/// `audio`, and push the pan into the mixer as usual. The stored
+/// `spatial_gain` therefore already includes the occlusion factor
+/// when a world is supplied; [`render_audio_chunk`]'s post-scale
+/// applies the combined gain unchanged.
+pub fn update_spatial_occluded(
+    audio: &mut RuntimeAudio,
+    listener_pos: [f32; 3],
+    listener_right: [f32; 3],
+    source_pos: [f32; 3],
+    world: Option<&dabi_physics::PhysicsWorld>,
+) {
+    let (pan, gain) = spatial_pan_gain_occluded(listener_pos, listener_right, source_pos, world);
     audio.spatial_pan = pan;
     audio.spatial_gain = gain;
     apply_spatial_pan(audio);
@@ -1657,6 +1790,12 @@ fn player_callbacks(
             // fits) and source (the primary mesh node's posed
             // world this frame), then push the chunk (the post-mix
             // gain staging happens inside `render_audio_chunk`).
+            // When the scene has physics bodies, the distance gain
+            // is additionally binary-occluded (×[`OCCLUDED_GAIN`])
+            // when a collider blocks the listener → source ray
+            // (physics stepped above this frame, so the query
+            // broad-phase is current); body-less scenes pass `None`
+            // and keep the plain [`update_spatial`] behaviour.
             if let Some(audio_state) = audio.as_mut()
                 && let Some(source_pos) = spatial_source_pos(loaded, &draws)
             {
@@ -1665,7 +1804,14 @@ fn player_callbacks(
                     orbit.yaw,
                     orbit.pitch,
                 );
-                update_spatial(audio_state, listener_pos, listener_right, source_pos);
+                let physics_world = physics.as_ref().map(|rp| &rp.physics);
+                update_spatial_occluded(
+                    audio_state,
+                    listener_pos,
+                    listener_right,
+                    source_pos,
+                    physics_world,
+                );
             }
             push_audio_chunk(audio, sink.as_mut(), audio_scratch, dt);
             let mut encoder = ctx

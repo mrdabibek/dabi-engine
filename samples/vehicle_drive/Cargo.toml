@@ -1,0 +1,16 @@
+[package]
+name = "vehicle_drive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi sample (Tier 6 app): deterministic headless vehicle drive over rolling terrain"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_input = { path = "../../crates/dabi_input" }
+dabi_math = { path = "../../crates/dabi_math" }
+dabi_physics = { path = "../../crates/dabi_physics" }

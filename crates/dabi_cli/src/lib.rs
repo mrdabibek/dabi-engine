@@ -248,7 +248,7 @@ impl DoctorReport {
 
 /// Runs every prerequisite check, in report order, and collects the
 /// [`DoctorReport`]. `project` is the optional `--project` value; see
-/// [`project_check`].
+/// `project_check`.
 #[must_use]
 pub fn run_doctor(project: Option<&Path>) -> DoctorReport {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1759,7 +1759,7 @@ fn derive_run_workspace_hint(scene: &Path) -> Option<PathBuf> {
 /// [`runtime_binary_candidates`] for the effective workspace hint,
 /// with `is_file` as the existence check. The effective hint is
 /// `workspace_hint` when given; otherwise it is derived by
-/// [`derive_run_workspace_hint`] (ancestors of the scene's canonical
+/// `derive_run_workspace_hint` (ancestors of the scene's canonical
 /// parent, then the cwd). An explicit binary bypasses the
 /// candidates entirely.
 ///
@@ -1767,7 +1767,7 @@ fn derive_run_workspace_hint(scene: &Path) -> Option<PathBuf> {
 /// positional scene-path contract; no `--headless-smoke`, `--clip`,
 /// or other args are forwarded in v1) and inherits this process's
 /// stdin/stdout/stderr. Its exit code is returned via
-/// [`exit_code_of`]: `-1` when the child was killed by a signal and
+/// `exit_code_of`: `-1` when the child was killed by a signal and
 /// has no code (`dabi run` maps that to process exit `1`).
 ///
 /// # Errors
@@ -1809,7 +1809,7 @@ pub fn run_scene(
 /// resolved by the caller) pins the binary — the must-exist rules
 /// of [`locate_runtime_binary_with`] apply and `build_fn` is **not**
 /// called. Otherwise, when `build_release` is set, the workspace
-/// root is resolved with [`resolve_build_workspace_root`] from
+/// root is resolved with `resolve_build_workspace_root` from
 /// `project_dir`/`cwd`, `build_fn` builds the release runtime
 /// there, and the returned path is validated (`is_file`) and used
 /// directly (build beats the workspace candidates). Otherwise the
@@ -1968,7 +1968,7 @@ pub fn render_export_human(summary: &ExportSummary) -> String {
 ///   version/traversal guards) and the start scene with
 ///   `dabi_scene::load_scene`.
 /// - Each texture is cooked with `dabi_cook::cook_texture` under
-///   [`export_cook_settings`] (Desktop → BC7, Mobile → ASTC 4x4)
+///   `export_cook_settings` (Desktop → BC7, Mobile → ASTC 4x4)
 ///   and keyed by `dabi_cook::cook_key`. An **external** texture
 ///   is an error (`external texture not cookable: <path>
 ///   (texture <index>)`) — export v1 bundles embedded bytes only
@@ -1985,14 +1985,14 @@ pub fn render_export_human(summary: &ExportSummary) -> String {
 ///   - scene: `CookKey::compute(scene_json_bytes, "dabi_export",
 ///     "1", settings_string, 1, target)` where `scene_json_bytes`
 ///     is the `dabi_scene::scene_to_json` output and
-///     `settings_string` is [`export_scene_settings_string`];
+///     `settings_string` is `export_scene_settings_string`;
 ///   - one texture entry per cooked texture (its `cook_key`);
 ///   - one audio entry per passthrough clip (key above);
 ///   - manifest: `export.json` pretty JSON
 ///     `{"project", "target", "scene_key", "textures":
 ///     [{"key", "source_index", "bytes"}], "audios":
 ///     [{"key", "source_index", "bytes"}], "format_version": 1}`,
-///     keyed by [`export_manifest_key`].
+///     keyed by `export_manifest_key`.
 /// - `build_pack` + `write_pack_file` publish
 ///   `<out_dir>/assets.dabipak` (the pack sorts entries by key, so
 ///   the bundle bytes are deterministic). `out_dir` defaults to
@@ -2006,7 +2006,7 @@ pub fn render_export_human(summary: &ExportSummary) -> String {
 ///   `$DABI_RUNTIME_BIN`, then — only when `build_release` is set
 ///   (`--build-release`) — a release build via
 ///   [`build_runtime_release`] in the workspace root resolved by
-///   [`resolve_build_workspace_root`] (project ancestors first,
+///   `resolve_build_workspace_root` (project ancestors first,
 ///   then the cwd; neither found is
 ///   `Err("cannot locate workspace root to build runtime")`), then
 ///   the workspace candidates of [`locate_runtime_binary`]

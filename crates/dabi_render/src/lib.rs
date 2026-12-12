@@ -14,7 +14,7 @@
 //! work.
 //!
 //! GPU skinning slice: a second, coexisting pipeline
-//! ([`SKINNED_WGSL`] / [`create_skinned_pipeline_from`]) whose vertex
+//! (`SKINNED_WGSL` / `create_skinned_pipeline_from`) whose vertex
 //! stage blends up to four joint matrices per vertex
 //! (`Σ wᵢ · skin_matrices[jᵢ]`, weights used verbatim) from a
 //! read-only storage buffer bound at `@group(0) @binding(1)` — a
@@ -26,7 +26,7 @@
 //! are byte-identical); skinned draws go through [`draw_mesh_skinned`]
 //! / [`OffscreenRenderer::render_mesh_skinned`] /
 //! [`OffscreenRenderer::render_skinned_texture`], with their own
-//! magenta fallback ([`SKINNED_FALLBACK_WGSL`]) whose vertex inputs
+//! magenta fallback (`SKINNED_FALLBACK_WGSL`) whose vertex inputs
 //! match the skinned buffers. Verified against the local `wgpu`
 //! 30.0.2 registry sources: `BufferBindingType::Storage { read_only }`
 //! (`wgpu-types/src/binding.rs`), runtime-sized storage arrays
@@ -120,7 +120,7 @@
 //! error scope does *not* carry detailed shader-creation errors, so
 //! compilation info is authoritative for `WGSL` errors; the scope
 //! channel catches pipeline-descriptor validation instead. If the
-//! candidate source has errors, [`build_pipeline_with_fallback`]
+//! candidate source has errors, `build_pipeline_with_fallback`
 //! rebuilds the pipeline from `FALLBACK_WGSL` (opaque magenta) —
 //! magenta is used only when no valid variant exists for that
 //! pipeline creation. **Limitation:** this slice proves
@@ -420,7 +420,7 @@ const VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayou
 pub const MAX_JOINTS: usize = 256;
 
 /// Interleaved position+normal+joints+weights vertex for the skinned
-/// pipeline; matches `@location(0..3)` in [`SKINNED_WGSL`] and
+/// pipeline; matches `@location(0..3)` in `SKINNED_WGSL` and
 /// [`SKINNED_VERTEX_LAYOUT`] below (stride 56, joints at 24, weights
 /// at 40). `joints` are validated indices into the caller's
 /// joint-matrix slice; `weights` are used verbatim (not renormalized).
@@ -490,7 +490,7 @@ const UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(80) {
 /// when a source omits them) falls back to `+Z` instead of normalizing a
 /// zero vector. The source is validated by `compile_shader_checked`
 /// when the pipeline is created (shared by [`OffscreenRenderer::new`]
-/// and [`draw_mesh`] via [`build_pipeline_with_fallback`]); on any
+/// and [`draw_mesh`] via `build_pipeline_with_fallback`); on any
 /// error diagnostic the magenta [`FALLBACK_WGSL`] pipeline is used
 /// instead and the diagnostics are stored on the renderer.
 const SHADER_WGSL: &str = r"
@@ -623,7 +623,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 ";
 
 /// Magenta fallback for the skinned pipeline: same vertex inputs as
-/// [`SKINNED_WGSL`] (position+normal+joints+weights, so it can be fed
+/// `SKINNED_WGSL` (position+normal+joints+weights, so it can be fed
 /// the skinned vertex buffers) and the same `@group(0)` bindings
 /// (the storage buffer is declared but ignored — the `MVP` applies
 /// to the unskinned position); the fragment stage outputs opaque
@@ -701,7 +701,7 @@ const SPRITE_UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(96) {
 /// decodes on sample and an `Rgba8UnormSrgb` target re-encodes, so a
 /// `0.5` tint factor lands at sRGB `~0.735`, not byte `0.5`).
 /// Validated by `compile_shader_checked` via
-/// [`create_sprite_pipeline_from`]; on error the magenta
+/// `create_sprite_pipeline_from`; on error the magenta
 /// [`SPRITE_FALLBACK_WGSL`] pipeline is used instead.
 pub const SPRITE_WGSL: &str = r"
 struct Uniforms {
@@ -980,7 +980,7 @@ const PBR_UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(336) {
 /// world normal = upper 3x3 of `normal_matrix` (the caller supplies
 /// the inverse-transpose), world position via `model`, clip
 /// position via `mvp`. Bindings: `@group(0) @binding(0)` uniforms
-/// ([`PbrUniforms`]), `@binding(1)` sampled texture, `@binding(2)`
+/// (`PbrUniforms`), `@binding(1)` sampled texture, `@binding(2)`
 /// filtering sampler, `@binding(3)` the environment texture
 /// (64x32 `Rgba16Float` equirect gradient, see
 /// `build_env_gradient_bytes`), `@binding(4)` its filtering
@@ -1428,7 +1428,7 @@ struct ShadowMap {
     sampler: wgpu::Sampler,
 }
 
-/// Creates the [`ShadowMap`] on `device`: a
+/// Creates the `ShadowMap` on `device`: a
 /// [`SHADOW_MAP_SIZE`]² `Depth32Float` texture usable as both
 /// the depth attachment of the shadow pass and a depth
 /// texture binding of the colour pass.
@@ -1651,7 +1651,7 @@ struct EnvMap {
     sampler: wgpu::Sampler,
 }
 
-/// Creates the [`EnvMap`] on `device`/`queue`: encodes the
+/// Creates the `EnvMap` on `device`/`queue`: encodes the
 /// gradient bytes with [`f32_to_f16_bits`] and uploads them as a
 /// single-mip `Rgba16Float` texture (`64*8 = 512` bytes per row,
 /// no copy-alignment padding needed for `write_texture`).
@@ -1761,7 +1761,7 @@ fn validate_mesh(mesh: &MeshData) -> Result<(), RenderError> {
     Ok(())
 }
 
-/// Validates `mesh` (via [`validate_mesh`]) and interleaves
+/// Validates `mesh` (via `validate_mesh`) and interleaves
 /// positions+normals for upload.
 ///
 /// Empty `normals` means "unknown": every vertex gets a `+Z` normal
@@ -1783,8 +1783,8 @@ fn build_vertices(mesh: &MeshData) -> Result<Vec<Vertex>, RenderError> {
 }
 
 /// Validates the mesh-side skinning data of `mesh` (shared by
-/// [`validate_skinned_mesh`] and [`build_skinned_vertices`]): the
-/// mesh must pass [`validate_mesh`], carry skinning data
+/// `validate_skinned_mesh` and [`build_skinned_vertices`]): the
+/// mesh must pass `validate_mesh`, carry skinning data
 /// (`joint_indices` non-empty, i.e. `mesh.has_skinning()`), have
 /// `joint_indices`/`joint_weights` parallel to `positions`, and have
 /// only finite weight components.
@@ -1924,7 +1924,7 @@ fn validate_pbr_material(material: &PbrMaterial<'_>) -> Result<(f32, f32, f32), 
 }
 
 /// Validates one [`PbrMeshDraw`] before anything is recorded:
-/// [`validate_mesh`], [`validate_pbr_uvs`], the material
+/// `validate_mesh`, [`validate_pbr_uvs`], the material
 /// ([`validate_pbr_material`]), and finiteness of the three
 /// matrices and the camera position (mirroring the skinned path's
 /// finite-joint-matrix rejection).
@@ -1943,7 +1943,7 @@ fn validate_pbr_draw(draw: &PbrMeshDraw<'_>) -> Result<(), RenderError> {
     Ok(())
 }
 
-/// Validates `mesh` (via [`validate_mesh`] + [`validate_pbr_uvs`])
+/// Validates `mesh` (via `validate_mesh` + [`validate_pbr_uvs`])
 /// and interleaves position+normal+uv for the PBR pipeline upload.
 /// Normal fallback matches [`build_vertices`] (empty `normals` →
 /// `+Z` per vertex). A mesh without UVs feeds `[0.0, 0.0]` UVs:
@@ -1970,7 +1970,7 @@ fn build_pbr_vertices(mesh: &MeshData) -> Result<Vec<PbrVertex>, RenderError> {
     Ok(vertices)
 }
 
-/// Builds the [`PbrUniforms`] block for a validated `draw` from its
+/// Builds the `PbrUniforms` block for a validated `draw` from its
 /// clamped `(metallic, roughness)`, validated `exposure`
 /// (`params.w`), and the renderer's current `env_intensity`
 /// (`env_params.x`; validated by
@@ -2030,11 +2030,11 @@ struct DrawData {
 /// The shared lambert-lite pipeline plus its uniform bind-group layout.
 ///
 /// Single source of truth for both draw paths: the offscreen renderer
-/// builds one of these for [`TARGET_FORMAT`] at construction, while
+/// builds one of these for `TARGET_FORMAT` at construction, while
 /// [`draw_mesh`] builds one per call for the caller's target `format`
 /// (offscreen `Rgba8UnormSrgb` or a surface format). Both use the one
 /// embedded [`SHADER_WGSL`] (or [`FALLBACK_WGSL`] on validation
-/// failure) and the one [`Uniforms`] layout.
+/// failure) and the one `Uniforms` layout.
 struct MeshPipeline {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -2307,8 +2307,8 @@ pub(crate) fn build_pipeline_with_fallback(
 }
 
 /// Builds the skinned pipeline for `wgsl`, substituting the magenta
-/// [`SKINNED_FALLBACK_WGSL`] pipeline when the candidate fails
-/// validation. Same contract as [`build_pipeline_with_fallback`],
+/// `SKINNED_FALLBACK_WGSL` pipeline when the candidate fails
+/// validation. Same contract as `build_pipeline_with_fallback`,
 /// except the fallback declares the same skinned vertex inputs and
 /// storage binding (ignored by its vertex stage), so it can be fed
 /// the skinned buffers/bind groups without a layout mismatch.
@@ -2441,7 +2441,7 @@ pub(crate) fn create_sprite_pipeline_from(
 
 /// Builds the sprite pipeline for `wgsl`, substituting the magenta
 /// [`SPRITE_FALLBACK_WGSL`] pipeline when the candidate fails
-/// validation. Same contract as [`build_pipeline_with_fallback`],
+/// validation. Same contract as `build_pipeline_with_fallback`,
 /// except the fallback declares the same shader-generated quad and
 /// texture/sampler bindings (declared but unused), so it can be fed
 /// the sprite bind groups without a layout mismatch. `pub(crate)`
@@ -2550,9 +2550,9 @@ fn pbr_bind_group_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
 /// [`PBR_UNIFORM_BUFFER_SIZE`] bytes, `@binding(1)` sampled float
 /// texture filterable, `@binding(2)` filtering sampler, `@binding(3)`
 /// the `Rgba16Float` environment texture filterable (core-filterable,
-/// see [`EnvMap`]), `@binding(4)` its filtering sampler, `@binding(5)`
+/// see `EnvMap`), `@binding(4)` its filtering sampler, `@binding(5)`
 /// the `Depth32Float` shadow texture (sample type `Depth`, see
-/// [`ShadowMap`]), `@binding(6)` its comparison sampler; textures
+/// `ShadowMap`), `@binding(6)` its comparison sampler; textures
 /// and samplers fragment-only), and the 32-byte
 /// [`PBR_VERTEX_LAYOUT`].
 /// Blending is `REPLACE`, like the mesh pipelines (PBR v1 draws are
@@ -2632,7 +2632,7 @@ pub(crate) fn create_pbr_pipeline_from(
 
 /// Builds the PBR pipeline for `wgsl`, substituting the magenta
 /// [`PBR_FALLBACK_WGSL`] pipeline when the candidate fails
-/// validation. Same contract as [`build_pipeline_with_fallback`],
+/// validation. Same contract as `build_pipeline_with_fallback`,
 /// except the fallback declares the same position+normal+uv vertex
 /// inputs and the same texture/sampler bindings (kept alive by a
 /// `* 0.0`-weighted sample), so it can be fed the PBR vertex
@@ -2792,7 +2792,7 @@ fn upload_buffer(
 
 /// Uploads vertex/index/uniform buffers and builds the bind group for
 /// one draw. Shared by the offscreen path and [`draw_mesh`]; `vertices`
-/// must already have passed [`validate_mesh`] (via `build_vertices`).
+/// must already have passed `validate_mesh` (via `build_vertices`).
 #[allow(clippy::too_many_arguments)]
 fn prepare_draw(
     device: &wgpu::Device,
@@ -2853,7 +2853,7 @@ fn prepare_draw(
 /// Uploads skinned vertex/index/uniform buffers plus the joint-matrix
 /// storage buffer and builds the two-binding bind group for one
 /// skinned draw. `vertices`/`joint_matrices` must already have passed
-/// [`validate_skinned_mesh`] (via the callers).
+/// `validate_skinned_mesh` (via the callers).
 #[allow(clippy::too_many_arguments)]
 fn prepare_skinned_draw(
     device: &wgpu::Device,
@@ -3293,7 +3293,7 @@ impl OffscreenRenderer {
     /// The pipeline comes from the shared
     /// `build_pipeline_with_fallback` (the same `WGSL`/uniform layout
     /// [`draw_mesh`] uses), specialised to the offscreen
-    /// [`TARGET_FORMAT`]. The embedded `WGSL` is compiled checked
+    /// `TARGET_FORMAT`. The embedded `WGSL` is compiled checked
     /// (error scope + compilation info); if it ever failed validation
     /// the magenta fallback pipeline would be used and observable via
     /// [`shader_fallback_active`](Self::shader_fallback_active) /
@@ -3510,7 +3510,7 @@ impl OffscreenRenderer {
     /// `Σ wᵢ · joint_matrices[jᵢ]` (weights verbatim), uploaded to a
     /// storage buffer every call. Validation (all before any GPU
     /// work): size as in [`Self::render_mesh`], then
-    /// [`validate_skinned_mesh`] — the mesh must carry skinning data,
+    /// `validate_skinned_mesh` — the mesh must carry skinning data,
     /// `joint_matrices` must be non-empty, at most [`MAX_JOINTS`]
     /// entries, all finite, and every referenced joint index must be
     /// `< joint_matrices.len()`.
@@ -3607,7 +3607,7 @@ impl OffscreenRenderer {
     /// Renders `mesh` into a freshly created GPU texture and returns
     /// that texture (no CPU readback).
     ///
-    /// The texture is `Rgba8UnormSrgb` ([`TARGET_FORMAT`]) with
+    /// The texture is `Rgba8UnormSrgb` (`TARGET_FORMAT`) with
     /// `RENDER_ATTACHMENT | TEXTURE_BINDING` usage: the mesh is drawn
     /// into its default view via the shared [`draw_mesh`] path (with
     /// its `Clear(CLEAR_COLOR)` load op), the encoder is submitted on
@@ -3625,7 +3625,7 @@ impl OffscreenRenderer {
     ///   [`Self::new_from_handles`] when the host owns the device.
     /// * Validation beyond [`draw_mesh`]'s mesh validation is the
     ///   size check mirrored from [`Self::render_mesh`]
-    ///   ([`Self::validate_size`]): zero dimensions (and sizes beyond
+    ///   (`Self::validate_size`): zero dimensions (and sizes beyond
     ///   device limits / overflow) return
     ///   [`RenderError::InvalidSize`] before any texture is created.
     /// * Cost note: via [`draw_mesh`], every call recreates the mesh
@@ -4023,7 +4023,7 @@ pub struct SpriteRenderer {
 }
 
 impl SpriteRenderer {
-    /// Creates the renderer for the offscreen [`TARGET_FORMAT`]
+    /// Creates the renderer for the offscreen `TARGET_FORMAT`
     /// (`Rgba8UnormSrgb`) from raw `wgpu` handles (cloned), for
     /// hosts that own a `Device`/`Queue` pair directly. Use
     /// [`Self::new_for_format`] for a window surface format.
@@ -4295,7 +4295,7 @@ impl SpriteRenderer {
 
     /// Renders one sprite offscreen and reads the result back on
     /// the CPU (synchronous convenience over [`Self::draw_sprite`]
-    /// plus the shared [`readback_texture`] tail — the same tail
+    /// plus the shared `readback_texture` tail — the same tail
     /// `render_mesh` uses).
     ///
     /// `width`/`height` are target pixels (validated as in
@@ -4545,9 +4545,9 @@ pub struct PbrMeshDraw<'a> {
 /// paths). An owned 1x1 white [`SpriteTexture`] is bound whenever
 /// a draw has no material texture, so every bind group is valid
 /// whether or not the shader samples a texture for that draw,
-/// and the owned [`EnvMap`] gradient sky is bound on every draw
+/// and the owned `EnvMap` gradient sky is bound on every draw
 /// (scaled by the renderer-global intensity, see
-/// [`Self::set_env_intensity`]). The owned [`ShadowMap`] and
+/// [`Self::set_env_intensity`]). The owned `ShadowMap` and
 /// depth-only shadow pipeline are likewise bound/recorded on
 /// every batch (see [`Self::set_shadows_enabled`]).
 pub struct PbrRenderer {
@@ -4577,7 +4577,7 @@ pub struct PbrRenderer {
 }
 
 impl PbrRenderer {
-    /// Creates the renderer for the offscreen [`TARGET_FORMAT`]
+    /// Creates the renderer for the offscreen `TARGET_FORMAT`
     /// (`Rgba8UnormSrgb`) from raw `wgpu` handles (cloned). Use
     /// [`Self::new_for_format`] for a window surface format.
     #[must_use]
@@ -4595,9 +4595,9 @@ impl PbrRenderer {
     /// observable via [`Self::fallback_active`] /
     /// [`Self::diagnostics`]. Also creates the owned 1x1 white
     /// fallback texture bound for texture-less draws, the
-    /// owned procedural gradient [`EnvMap`] sky (with the default
+    /// owned procedural gradient `EnvMap` sky (with the default
     /// IBL intensity `1.0`, see [`Self::set_env_intensity`]), and
-    /// the owned [`ShadowMap`] + depth-only shadow pipeline
+    /// the owned `ShadowMap` + depth-only shadow pipeline
     /// (shadows default on at intensity `1.0`, see
     /// [`Self::set_shadows_enabled`]; shadow-shader diagnostics
     /// are merged into [`Self::diagnostics`]).
@@ -4857,7 +4857,7 @@ impl PbrRenderer {
     /// batches). An **empty** `draws` slice (or a draw whose mesh
     /// has no indices) still records the clear pass / skips only
     /// that draw. Every draw is validated on the CPU before
-    /// anything is recorded ([`validate_pbr_draw`]: mesh, UVs,
+    /// anything is recorded (`validate_pbr_draw`: mesh, UVs,
     /// material — finite metallic/roughness clamped to `0..=1`,
     /// non-finite rejected; exposure finite and `>= 0.0` required
     /// — and finite matrices/camera), so an invalid draw anywhere
@@ -4923,7 +4923,7 @@ impl PbrRenderer {
     /// Renders a batch of [`PbrMeshDraw`]s offscreen in one pass
     /// and reads the result back on the CPU (synchronous
     /// convenience over [`Self::draw_meshes_pbr`] plus the shared
-    /// [`readback_texture`] tail — the same tail `render_mesh` and
+    /// `readback_texture` tail — the same tail `render_mesh` and
     /// the sprite paths use).
     ///
     /// `width`/`height` are target pixels (validated as in
@@ -4974,7 +4974,7 @@ impl PbrRenderer {
     /// for [`PbrRenderer`], used by hosts that display the result as
     /// an image (the editor viewport texture) instead of reading
     /// pixels back. The texture uses this renderer's
-    /// [`Self::target_format`] (offscreen [`TARGET_FORMAT`] for
+    /// [`Self::target_format`] (offscreen `TARGET_FORMAT` for
     /// [`Self::new`], the surface format for
     /// [`Self::new_for_format`]) with
     /// `RENDER_ATTACHMENT | TEXTURE_BINDING` usage, and the draws go
@@ -5050,8 +5050,8 @@ pub struct MeshDraw<'a> {
 /// This is the surface/offscreen-target counterpart of
 /// [`OffscreenRenderer::render_mesh`]: it uses the same shared
 /// `build_pipeline_with_fallback` pipeline (single embedded `WGSL`,
-/// single [`Uniforms`] layout, checked compilation with magenta
-/// fallback) and the same [`validate_mesh`] validation, but
+/// single `Uniforms` layout, checked compilation with magenta
+/// fallback) and the same `validate_mesh` validation, but
 /// it does not create a target texture, submit, or read back.
 /// Diagnostics/fallback state are not returned by this free
 /// function (the pipeline is already the fallback when needed);
@@ -5167,7 +5167,7 @@ pub fn draw_mesh_with_load(
 /// Uses the coexisting skinned pipeline (see crate docs) built per
 /// call with checked compilation + magenta fallback, and the same
 /// validation as [`OffscreenRenderer::render_mesh_skinned`]
-/// ([`validate_skinned_mesh`]) before recording. The render pass
+/// (`validate_skinned_mesh`) before recording. The render pass
 /// begins with `LoadOp::Clear(CLEAR_COLOR)`; an index-less skinned
 /// mesh records only that clear.
 #[allow(clippy::too_many_arguments)]
@@ -5270,7 +5270,7 @@ pub fn draw_mesh_skinned_with_load(
 /// Does not submit.
 ///
 /// Every draw is validated on the CPU before anything is recorded
-/// ([`validate_mesh`] for plain draws, [`validate_skinned_mesh`] for
+/// (`validate_mesh` for plain draws, `validate_skinned_mesh` for
 /// skinned ones), so an invalid mesh anywhere in the batch returns
 /// `Err` with the encoder untouched. Per-draw pipeline and
 /// vertex/index/uniform buffers are still created per draw (the

@@ -15,11 +15,11 @@
 //! `KeyC`, `KeyD`, `KeyE`, `KeyF`, `KeyR`, `KeyW`, `KeyS`, `Space`,
 //! `Enter`, `Escape`, `ArrowUp`, `ArrowDown`, `ArrowLeft`,
 //! `ArrowRight`, `Tab`, `Backspace`, `Digit1`, `Digit2`, `Digit3`
-//! map to the same-named [`KeyCode`](crate::KeyCode) variants;
+//! map to the same-named [`KeyCode`] variants;
 //! `ShiftLeft`/`ShiftRight` both map to `Shift`,
 //! `ControlLeft`/`ControlRight` to `Ctrl`, and `AltLeft`/`AltRight`
 //! to `Alt` (the abstract modifiers are platform-normalised, per
-//! the [`KeyCode`](crate::KeyCode) docs). `Pressed` becomes
+//! the [`KeyCode`] docs). `Pressed` becomes
 //! [`InputEvent::KeyPressed`], `Released` becomes
 //! [`InputEvent::KeyReleased`]. Key *repeat* events
 //! (`KeyEvent.repeat == true`) also become `KeyPressed` on purpose:
@@ -28,7 +28,7 @@
 //! here would be redundant. Every other physical key — including
 //! the remaining letters/digits, function keys, numpad keys,
 //! `Super*`, and `PhysicalKey::Unidentified` — yields `None`
-//! (the abstract [`KeyCode`](crate::KeyCode) subset cannot name
+//! (the abstract [`KeyCode`] subset cannot name
 //! it; grow the subset deliberately when a slice needs a key).
 //!
 //! Mouse (`MouseInput`): `MouseButton::Left`, `Right`, `Middle`
@@ -38,7 +38,7 @@
 //! `Other(_)` yield `None`.
 //!
 //! Focus: `Focused(false)` becomes [`InputEvent::FocusLost`]
-//! (clears all held controls in [`InputState`], so keys released
+//! (clears all held controls in [`InputState`](crate::InputState), so keys released
 //! while unfocused cannot stick); `Focused(true)` yields `None`.
 //!
 //! Everything else (cursor motion, resize, redraw requests, IME,
@@ -48,11 +48,11 @@
 //!
 //! winit's `KeyEvent` cannot be constructed outside the `winit`
 //! crate (its `platform_specific` field is `pub(crate)`), so the
-//! keyboard path is factored into [`translate_key`] /
-//! [`map_physical_key`] helpers that take the decomposed
+//! keyboard path is factored into `translate_key` /
+//! `map_physical_key` helpers that take the decomposed
 //! `PhysicalKey` + `ElementState` and are unit-tested directly;
 //! the `KeyboardInput` arm of [`translate_window_event`] is a
-//! one-line delegation to [`translate_key`]. Mouse/focus/other
+//! one-line delegation to `translate_key`. Mouse/focus/other
 //! window events are tested through [`translate_window_event`]
 //! itself (`DeviceId::dummy()` exists for exactly this).
 

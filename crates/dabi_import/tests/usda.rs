@@ -374,9 +374,24 @@ def Mesh "Tri"
         &outcome.report.diagnostics,
         "USD prim types skipped in v1 (Camera: 1, Material: 1)"
     ));
+    // Adjusted for the material slice: bindings are no longer ignored
+    // wholesale. This fixture's Material shader id is "PreviewSurface"
+    // (not "UsdPreviewSurface"), so it still creates no entry (above)
+    // and the binding resolves to None with a per-path diagnostic
+    // instead of the old aggregate "bindings ignored" message. The
+    // Camera/Material skipped count and the None/empty outcomes are
+    // unchanged.
     assert!(has_diagnostic(
         &outcome.report.diagnostics,
-        "USD material bindings ignored in v1 (1 binding(s))"
+        "material binding '</World/Mat>'"
+    ));
+    assert!(has_diagnostic(
+        &outcome.report.diagnostics,
+        "no UsdPreviewSurface shader"
+    ));
+    assert!(!has_diagnostic(
+        &outcome.report.diagnostics,
+        "USD material bindings ignored"
     ));
 }
 
@@ -641,4 +656,309 @@ fn truncated_and_garbage_inputs_never_panic() {
         }
         let _ = import_usd(&mutated);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Material slice: `UsdPreviewSurface` + inherited `material:binding`
+// ---------------------------------------------------------------------------
+
+/// Builds a one-shader `UsdPreviewSurface` material `def`.
+fn preview_material(name: &str, shader_attrs: &str) -> String {
+    format!(
+        "def Material \"{name}\" {{ def Shader \"Preview\" {{ \
+         uniform token info:id = \"UsdPreviewSurface\" {shader_attrs} }} }}\n"
+    )
+}
+
+/// Builds a bare triangle mesh `def`; `extra` is inserted before the
+/// geometry attributes (e.g. a `rel material:binding = ...` line).
+fn triangle_mesh(name: &str, extra: &str) -> String {
+    format!(
+        "def Mesh \"{name}\" {{ {extra} \
+         float3[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)] \
+         int[] faceVertexCounts = [3] int[] faceVertexIndices = [0, 1, 2] }}\n"
+    )
+}
+
+#[test]
+fn bound_preview_surface_material_maps_diffuse_opacity_metallic_roughness() {
+    // The mesh binds forward to a material defined after it; the
+    // `outputs:surface.connect` line, a diffuse texture input, and an
+    // emissive input are all parsed and ignored in v1.
+    let usda = r#"#usda 1.0
+def Mesh "Tri"
+{
+    rel material:binding = </Mat>
+    float3[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+}
+def Material "Mat"
+{
+    token outputs:surface.connect = </Mat/Preview.outputs:surface>
+    def Shader "Preview"
+    {
+        uniform token info:id = "UsdPreviewSurface"
+        float3 inputs:diffuseColor = (0.25, 0.5, 0.75)
+        float inputs:metallic = 0.25
+        float inputs:roughness = 0.5
+        float inputs:opacity = 0.8
+        asset inputs:diffuseColorTexture = @textures/tri.png@
+        float3 inputs:emissiveColor = (1, 0, 0)
+    }
+}
+"#;
+    let outcome = import_usda(usda).expect("bound preview material must import");
+    let scene = &outcome.scene;
+    assert_eq!(scene.materials.len(), 1);
+    let material = &scene.materials[0];
+    assert_eq!(material.name, "Mat");
+    assert_eq!(material.base_color_factor, [0.25, 0.5, 0.75, 0.8]);
+    assert_eq!(material.metallic_factor, 0.25);
+    assert_eq!(material.roughness_factor, 0.5);
+    assert_eq!(material.base_color_texture, None);
+    assert_eq!(scene.meshes[0].material, Some(0));
+    assert!(!has_diagnostic(
+        &outcome.report.diagnostics,
+        "USD prim types skipped"
+    ));
+}
+
+#[test]
+fn preview_material_without_diffuse_defaults_to_white_with_opacity_and_pbr_defaults() {
+    let usda = format!(
+        "{}{}",
+        preview_material("Plain", "float inputs:opacity = 0.3"),
+        triangle_mesh("Tri", "rel material:binding = </Plain> ")
+    );
+    let outcome = import_usda(&usda).expect("opacity-only material must import");
+    let scene = &outcome.scene;
+    assert_eq!(scene.materials.len(), 1);
+    assert_eq!(scene.materials[0].name, "Plain");
+    // GLB/canonical default white RGB; opacity still applies.
+    assert_eq!(scene.materials[0].base_color_factor, [1.0, 1.0, 1.0, 0.3]);
+    // UsdPreviewSurface defaults (== canonical MaterialData defaults).
+    assert_eq!(scene.materials[0].metallic_factor, 0.0);
+    assert_eq!(scene.materials[0].roughness_factor, 1.0);
+    assert_eq!(scene.meshes[0].material, Some(0));
+}
+
+#[test]
+fn parent_xform_binding_is_inherited_and_child_binding_overrides() {
+    let usda = format!(
+        "{}{}{}",
+        preview_material("ParentMat", "float3 inputs:diffuseColor = (1, 0, 0)"),
+        preview_material("ChildMat", "float3 inputs:diffuseColor = (0, 1, 0)"),
+        concat!(
+            "def Xform \"Parent\" { rel material:binding = </ParentMat> ",
+            "def Mesh \"Inherited\" { float3[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)] ",
+            "int[] faceVertexCounts = [3] int[] faceVertexIndices = [0, 1, 2] } ",
+            "def Mesh \"Override\" { rel material:binding = </ChildMat> ",
+            "float3[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)] ",
+            "int[] faceVertexCounts = [3] int[] faceVertexIndices = [0, 1, 2] } } ",
+            "def Mesh \"Unbound\" { float3[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)] ",
+            "int[] faceVertexCounts = [3] int[] faceVertexIndices = [0, 1, 2] }\n"
+        )
+    );
+    let outcome = import_usda(&usda).expect("inherited binding must import");
+    let scene = &outcome.scene;
+    assert_eq!(scene.materials.len(), 2);
+    assert_eq!(scene.materials[0].name, "ParentMat");
+    assert_eq!(scene.materials[1].name, "ChildMat");
+    assert_eq!(scene.meshes.len(), 3);
+    assert_eq!(scene.meshes[0].name, "Inherited");
+    assert_eq!(scene.meshes[0].material, Some(0));
+    assert_eq!(scene.meshes[1].name, "Override");
+    assert_eq!(scene.meshes[1].material, Some(1));
+    assert_eq!(scene.meshes[2].name, "Unbound");
+    assert_eq!(scene.meshes[2].material, None);
+    // Materials create no nodes: Parent + 2 children + Unbound.
+    assert_eq!(scene.nodes.len(), 4);
+}
+
+#[test]
+fn parent_binding_written_after_child_still_applies() {
+    // Deferred resolution: even a parent binding textually after the
+    // nested mesh is that prim's opinion in USD and must be inherited.
+    let usda = format!(
+        "{}def Xform \"Late\" {{ {}rel material:binding = </Mat> }}\n",
+        preview_material("Mat", "float3 inputs:diffuseColor = (0, 0, 1)"),
+        triangle_mesh("Child", "")
+    );
+    let outcome = import_usda(&usda).expect("late parent binding must import");
+    assert_eq!(outcome.scene.materials.len(), 1);
+    assert_eq!(outcome.scene.meshes[0].material, Some(0));
+}
+
+#[test]
+fn undefined_binding_leaves_none_with_path_diagnostic() {
+    let usda = triangle_mesh("Tri", "rel material:binding = </World/Nope> ");
+    let outcome = import_usda(&usda).expect("undefined binding must not fail");
+    assert_eq!(outcome.scene.materials.len(), 0);
+    assert_eq!(outcome.scene.meshes[0].material, None);
+    assert!(has_diagnostic(
+        &outcome.report.diagnostics,
+        "material binding '</World/Nope>'"
+    ));
+    assert!(has_diagnostic(
+        &outcome.report.diagnostics,
+        "does not resolve to a defined Material prim"
+    ));
+}
+
+#[test]
+fn non_preview_surface_material_is_skipped_and_binding_is_none() {
+    let usda = format!(
+        "def Material \"Mat\" {{ def Shader \"S\" {{ \
+         uniform token info:id = \"UsdHydraPBR\" \
+         float3 inputs:diffuseColor = (1, 0, 0) }} }}\n{}",
+        triangle_mesh("Tri", "rel material:binding = </Mat> ")
+    );
+    let outcome = import_usda(&usda).expect("non-preview material must import");
+    assert_eq!(outcome.scene.materials.len(), 0);
+    assert_eq!(outcome.scene.meshes[0].material, None);
+    assert!(has_diagnostic(
+        &outcome.report.diagnostics,
+        "USD prim types skipped in v1 (Material: 1)"
+    ));
+    assert!(has_diagnostic(
+        &outcome.report.diagnostics,
+        "material binding '</Mat>'"
+    ));
+    assert!(has_diagnostic(
+        &outcome.report.diagnostics,
+        "no UsdPreviewSurface shader"
+    ));
+}
+
+#[test]
+fn two_materials_keep_document_order_and_shared_binding_shares_index() {
+    let usda = format!(
+        "{}{}{}{}{}",
+        preview_material("MatA", "float3 inputs:diffuseColor = (1, 0, 0)"),
+        preview_material("MatB", "float3 inputs:diffuseColor = (0, 0, 1)"),
+        triangle_mesh("One", "rel material:binding = </MatB> "),
+        triangle_mesh("Two", "rel material:binding = </MatA> "),
+        triangle_mesh("Three", "rel material:binding = </MatB> "),
+    );
+    let outcome = import_usda(&usda).expect("two materials must import");
+    let scene = &outcome.scene;
+    assert_eq!(scene.materials.len(), 2);
+    assert_eq!(scene.materials[0].name, "MatA");
+    assert_eq!(scene.materials[0].base_color_factor, [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(scene.materials[1].name, "MatB");
+    assert_eq!(scene.materials[1].base_color_factor, [0.0, 0.0, 1.0, 1.0]);
+    // Indices follow material document order, not binding order;
+    // One and Three share MatB.
+    assert_eq!(scene.meshes[0].material, Some(1));
+    assert_eq!(scene.meshes[1].material, Some(0));
+    assert_eq!(scene.meshes[2].material, Some(1));
+}
+
+#[test]
+fn unbound_preview_material_is_still_imported() {
+    // Mirrors GLB: the whole materials table imports, bound or not.
+    let usda = format!(
+        "{}{}",
+        preview_material("Unused", "float3 inputs:diffuseColor = (0.5, 0.5, 0.5)"),
+        triangle_mesh("Tri", "")
+    );
+    let outcome = import_usda(&usda).expect("unbound material must import");
+    assert_eq!(outcome.scene.materials.len(), 1);
+    assert_eq!(outcome.scene.materials[0].name, "Unused");
+    assert_eq!(outcome.scene.meshes[0].material, None);
+}
+
+#[test]
+fn purpose_binding_fallback_plain_preference_and_first_target_wins() {
+    let usda = format!(
+        "{}{}{}{}{}",
+        preview_material("MatA", "float3 inputs:diffuseColor = (1, 0, 0)"),
+        preview_material("MatB", "float3 inputs:diffuseColor = (0, 0, 1)"),
+        triangle_mesh("PurposeOnly", "rel material:binding:preview = </MatB> "),
+        triangle_mesh(
+            "PlainWins",
+            "rel material:binding:preview = </MatB> \
+             rel material:binding = </MatA> "
+        ),
+        triangle_mesh("FirstTarget", "rel material:binding = </MatA>, </MatB> "),
+    );
+    let outcome = import_usda(&usda).expect("purpose bindings must import");
+    let scene = &outcome.scene;
+    assert_eq!(scene.materials.len(), 2);
+    assert_eq!(scene.meshes[0].name, "PurposeOnly");
+    assert_eq!(scene.meshes[0].material, Some(1));
+    assert_eq!(scene.meshes[1].name, "PlainWins");
+    assert_eq!(scene.meshes[1].material, Some(0));
+    assert_eq!(scene.meshes[2].name, "FirstTarget");
+    assert_eq!(scene.meshes[2].material, Some(0));
+}
+
+#[test]
+fn nested_material_resolves_by_exact_path() {
+    let usda = r#"#usda 1.0
+def Xform "World"
+{
+    def Xform "Mats"
+    {
+        def Material "Mat"
+        {
+            def Shader "Preview"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                float3 inputs:diffuseColor = (0, 0, 1)
+            }
+        }
+    }
+    def Mesh "Tri"
+    {
+        rel material:binding = </World/Mats/Mat>
+        float3[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+    }
+}
+"#;
+    let outcome = import_usda(usda).expect("nested material binding must import");
+    let scene = &outcome.scene;
+    assert_eq!(scene.materials.len(), 1);
+    assert_eq!(scene.materials[0].name, "Mat");
+    assert_eq!(scene.meshes[0].material, Some(0));
+    // World + Mats + Tri node; the Material prim creates no node.
+    assert_eq!(scene.nodes.len(), 3);
+}
+
+#[test]
+fn binding_resolves_by_material_name_when_path_differs() {
+    // Fallback documented in `import_usda`: exact path first, then
+    // the target's last component matched against material names.
+    let usda = format!(
+        "def Xform \"Elsewhere\" {{ {} }}\n{}",
+        preview_material("Mat", "float3 inputs:diffuseColor = (1, 1, 0)"),
+        triangle_mesh("Tri", "rel material:binding = </World/Mat> ")
+    );
+    let outcome = import_usda(&usda).expect("name fallback must import");
+    assert_eq!(outcome.scene.materials.len(), 1);
+    assert_eq!(outcome.scene.meshes[0].material, Some(0));
+}
+
+#[test]
+fn malformed_binding_targets_are_typed_errors() {
+    // Non-path target: hard error, like other malformed known
+    // constructs in this parser (unresolved *paths* are diagnostics).
+    assert_invalid_usd(
+        &triangle_mesh("Tri", "rel material:binding = 12345 "),
+        Some("expected a '<path>' binding target"),
+    );
+    assert_invalid_usd(
+        &triangle_mesh("Tri", "rel material:binding = <> "),
+        Some("empty '<>' binding target"),
+    );
+    assert_invalid_usd(
+        &triangle_mesh(
+            "Tri",
+            "rel material:binding = </A> rel material:binding = </B> ",
+        ),
+        Some("duplicate 'material:binding'"),
+    );
 }

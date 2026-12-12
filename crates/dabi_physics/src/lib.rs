@@ -6,7 +6,7 @@
 //! `Transform3` components. No `rapier3d`/`parry3d`/`nalgebra`/`glamx`
 //! type appears in any public signature of this crate; the only public
 //! math types are those of `dabi_math` (glam 0.34) inside
-//! [`Transform3`]-based ECS sync, and Rapier's internal glam 0.33 types
+//! [`Transform3`](dabi_math::Transform3)-based ECS sync, and Rapier's internal glam 0.33 types
 //! are converted component-wise (finite `f32` values copied through
 //! arrays), never passed across the boundary.
 //!
@@ -256,8 +256,9 @@
 //!
 //! # Limitations (slice 1 + character + joints + heightfield + vehicle slices)
 //!
-//! No sensors/events, queries, 2D world, debug
-//! rendering, or snapshot/serialization yet — each arrives as its own
+//! No sensors/events, shape/point queries (the single-ray
+//! [`PhysicsWorld::raycast`] query is the one query in v1), 2D world,
+//! debug rendering, or snapshot/serialization yet — each arrives as its own
 //! slice with its own probe (ADR-0009). `spawn_body` still cannot
 //! create kinematic bodies; kinematics exist only for characters.
 //! Heightfields are static-only (see the heightfield section).
@@ -273,8 +274,8 @@ use rapier3d::control::{
 use rapier3d::prelude::{
     Array2, CCDSolver, ColliderBuilder, ColliderSet, DefaultBroadPhase, FixedJointBuilder,
     ImpulseJointHandle, ImpulseJointSet, IntegrationParameters, IslandManager, MultibodyJointSet,
-    NarrowPhase, PhysicsPipeline, Pose, QueryFilter, RigidBody, RigidBodyBuilder, RigidBodyHandle,
-    RigidBodySet, Rotation, SoftBodySet, SphericalJointBuilder, Vector,
+    NarrowPhase, PhysicsPipeline, Pose, QueryFilter, Ray, RigidBody, RigidBodyBuilder,
+    RigidBodyHandle, RigidBodySet, Rotation, SoftBodySet, SphericalJointBuilder, Vector,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -525,6 +526,21 @@ pub struct CharacterMove {
     /// The collision-checked translation actually applied (meters):
     /// the controller's `EffectiveCharacterMovement::translation`.
     pub actual_translation: [f32; 3],
+}
+
+/// Result of one [`PhysicsWorld::raycast`] call: the closest hit
+/// along the ray within the requested maximum distance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RaycastHit {
+    /// World-space hit point in meters
+    /// (`origin + normalized_dir * distance`).
+    pub point: [f32; 3],
+    /// Distance along the ray from the origin to `point`, in
+    /// meters (the direction is normalized internally, so this is
+    /// a true distance regardless of the input direction's length).
+    pub distance: f32,
+    /// Facade id of the body owning the hit collider.
+    pub body: BodyId,
 }
 
 /// Per-character facade record: the validated description plus the
@@ -1257,6 +1273,123 @@ impl PhysicsWorld {
         Ok(state.last_move.is_some_and(|last| last.grounded))
     }
 
+    /// Cast a single ray against every collider in the world and
+    /// return the closest hit within `max_dist` meters, or `None`
+    /// when nothing is hit within range.
+    ///
+    /// `dir` need not be unit length: it is normalized internally,
+    /// so [`RaycastHit::distance`] and `max_dist` are always true
+    /// distances in meters along the ray. `exclude`, when `Some`,
+    /// drops every collider owned by that body from the query (the
+    /// same `QueryFilter::exclude_rigid_body` pattern the vehicle
+    /// wheel raycasts use internally for their chassis); an unknown
+    /// exclude id is an error rather than a silently unfiltered
+    /// cast.
+    ///
+    /// A ray starting inside a collider does not report that
+    /// collider at distance `0` (the cast is not solid): a caller
+    /// that needs its own start-inside guard (audio occlusion does)
+    /// layers it on top of the returned distance.
+    ///
+    /// Like the character and vehicle queries, the broad-phase
+    /// query state reflects the last [`PhysicsWorld::step_fixed`]:
+    /// call it at least once after spawning or teleporting geometry
+    /// before the first cast, or the new geometry may be missed.
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::InvalidDesc`] if any `origin`/`dir`
+    /// component is non-finite, `dir` is zero, or `max_dist` is
+    /// non-finite or negative; [`PhysicsError::UnknownBody`] if
+    /// `exclude` names a body that is not live.
+    pub fn raycast(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        exclude: Option<BodyId>,
+    ) -> Result<Option<RaycastHit>, PhysicsError> {
+        if !origin.iter().all(|component| component.is_finite()) {
+            return Err(PhysicsError::InvalidDesc(
+                "ray origin components must be finite",
+            ));
+        }
+        if !dir.iter().all(|component| component.is_finite()) {
+            return Err(PhysicsError::InvalidDesc(
+                "ray direction components must be finite",
+            ));
+        }
+        if !max_dist.is_finite() || max_dist < 0.0 {
+            return Err(PhysicsError::InvalidDesc(
+                "ray max_dist must be finite and >= 0",
+            ));
+        }
+        // Scale-first normalization: dividing by the largest
+        // component keeps the length finite even for huge (but
+        // finite) direction components, where `x*x + y*y + z*z`
+        // would overflow to infinity.
+        let scale = dir.iter().fold(0.0_f32, |acc, c| acc.max(c.abs()));
+        if scale == 0.0 {
+            return Err(PhysicsError::InvalidDesc("ray direction must be non-zero"));
+        }
+        let scaled = [dir[0] / scale, dir[1] / scale, dir[2] / scale];
+        // `len` is in `[1, sqrt(3)]` here: always finite, non-zero.
+        let len = (scaled[0] * scaled[0] + scaled[1] * scaled[1] + scaled[2] * scaled[2]).sqrt();
+        let unit = [scaled[0] / len, scaled[1] / len, scaled[2] / len];
+
+        let mut filter = QueryFilter::new();
+        if let Some(id) = exclude {
+            filter = filter.exclude_rigid_body(self.entry(id)?.handle);
+        }
+        if max_dist == 0.0 {
+            return Ok(None);
+        }
+
+        let queries = self.broad_phase.as_query_pipeline(
+            self.narrow_phase.query_dispatcher(),
+            &self.bodies,
+            &self.colliders,
+            filter,
+        );
+        let ray = Ray::new(
+            Vector::new(origin[0], origin[1], origin[2]),
+            Vector::new(unit[0], unit[1], unit[2]),
+        );
+        let Some((handle, distance)) = queries.cast_ray(&ray, max_dist, false) else {
+            return Ok(None);
+        };
+        // Every facade collider is inserted with a parent body, so
+        // both lookups below succeed for any hit this facade can
+        // produce; failure means the hit cannot be attributed to a
+        // facade body and is reported as no hit rather than panicking.
+        let Some(parent) = self
+            .colliders
+            .get(handle)
+            .and_then(rapier3d::prelude::Collider::parent)
+        else {
+            return Ok(None);
+        };
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.is_some_and(|entry| entry.handle == parent))
+        else {
+            return Ok(None);
+        };
+        let Some(raw_id) = u32::try_from(index).ok() else {
+            return Ok(None);
+        };
+        Ok(Some(RaycastHit {
+            point: [
+                origin[0] + unit[0] * distance,
+                origin[1] + unit[1] * distance,
+                origin[2] + unit[2] * distance,
+            ],
+            distance,
+            body: BodyId(raw_id),
+        }))
+    }
+
     /// Remove a body and its collider from the world, cascading to
     /// every joint touching it (see the crate-level Joints section).
     /// The id is never reused; later operations on it return
@@ -1697,12 +1830,17 @@ impl PhysicsWorld {
             } else {
                 0.0
             };
-            // Rapier's positive per-wheel steering angle yaws the
-            // front wheels toward local +X (right when facing -Z;
-            // measured: steer +1 with a positive angle turned the
-            // heading from -Z toward +X). Negate so facade steer
-            // +1 is a left turn, matching `VehicleControls::steer`.
-            let steering = -controls.steer * spec.max_steer_angle.to_radians();
+            // Facade steer +1 = left turn (toward local -X when facing
+            // -Z). Lead probe (temporary trace test, 20-tick samples,
+            // throttle 0.8): with the previous negated sign, steer +1
+            // yawed forward.x to +0.077 within 20 ticks (RIGHT) and
+            // rotated clockwise through +X/+Z; the earlier "final
+            // forward" measurement had misread the >180-degree end
+            // state as a left turn. Rapier's positive per-wheel angle
+            // steers toward local -X here, so no negation: steer +1
+            // now yaws forward.x negative immediately (left), the
+            // mirror trace of the old -1 case.
+            let steering = controls.steer * spec.max_steer_angle.to_radians();
 
             // Wheel order is [FL, FR, RL, RR] (spawn order): front
             // wheels (0, 1) steer; rear wheels (2, 3) drive unless

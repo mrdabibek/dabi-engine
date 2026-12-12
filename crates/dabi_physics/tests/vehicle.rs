@@ -199,9 +199,12 @@ fn full_throttle_drives_forward_and_caps_at_max_speed() {
 /// (c) Steering: throttle plus full left steer for 4 s curves the
 /// path — the horizontal heading changes by a substantial angle —
 /// without flipping (chassis up stays up). Measured on this host
-/// after 240 steps at steer `+1`: heading change `1.007` rad,
-/// final forward `[-0.845, 0.037, -0.534]` (turned left, toward
-/// `-X`), chassis up `y = 0.9989`.
+/// after 240 steps at steer `+1`: heading change `1.007` rad
+/// (unsigned short-way angle; the vehicle actually rotates ~307
+/// degrees left in 4 s, so the end forward `[0.845, 0.037, -0.534]`
+/// wraps past +Z), leftward yaw confirmed by early trace
+/// (forward.x < 0 within 20 ticks; see the lead steer-sign probe
+/// that corrected the facade sign), chassis up `y = 0.9989`.
 #[test]
 fn steering_curves_path_without_flipping() {
     let mut world = PhysicsWorld::new();
