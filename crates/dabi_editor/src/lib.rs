@@ -845,6 +845,32 @@ pub struct EditorState {
     /// host (`main.rs`), not here — it is not `Clone` (Lua state +
     /// worker thread).
     pub script_run_request: Option<PathBuf>,
+    /// Per-node Luau script attachments (Inspector "Scripts"
+    /// section): `(node, path)` pairs in attach order, deduped per
+    /// `(node, path)` by [`attach_script`]. Scripts run **only
+    /// during PIE** (see [`PieScriptSession`]).
+    ///
+    /// **Session-only v1 (loud v1 limit):** attachments are editor
+    /// session state and are deliberately **not persisted** into
+    /// the `.dabiscene` envelope (persistence is a follow-up);
+    /// they also carry no journal entries (undo/redo never touches
+    /// them). Node indices belong to the currently loaded scene,
+    /// so after a model replacement stale entries are not
+    /// remapped — PIE start skips out-of-range entries with a
+    /// script error recorded (documented v1 hazard, mirroring the
+    /// [`Self::terrain_spec`] split).
+    pub script_attachments: Vec<ScriptAttachment>,
+    /// Inspector Scripts-section path text field (mirrors
+    /// [`Self::asset_dir_text`]'s text-field pattern); the Attach
+    /// button trims it into [`attach_script`] and clears it on
+    /// success.
+    pub script_attach_text: String,
+    /// Last attach failure text (`"attach failed: …"`), shown red
+    /// in the Inspector Scripts section (mirrors
+    /// [`Self::save_error`]). An invalid attach leaves
+    /// [`Self::script_attachments`] unchanged. Cleared on the next
+    /// successful attach (including a deduped re-attach).
+    pub script_attach_error: Option<String>,
     /// AI tab panel state (Phase 7 ASK mode): prompt draft, status,
     /// capped output lines, running flag, cancellation token, and
     /// the pending spawn request the windowed host consumes after
@@ -1207,6 +1233,9 @@ impl EditorState {
             script_status: None,
             selected_script: None,
             script_run_request: None,
+            script_attachments: Vec::new(),
+            script_attach_text: String::new(),
+            script_attach_error: None,
             ai: AiPanelState::new(),
             profiler: ProfilerState::new(),
             recent_projects: loaded_settings.recent_projects,
@@ -1383,7 +1412,7 @@ pub const VIEWPORT_WORLD_PER_PIXEL_FALLBACK: f32 = 0.01;
 
 /// Camera-plane translation delta for a viewport drag of `dx`/`dy`
 /// egui points at orbit angles `yaw`/`pitch` (YXZ, the same
-/// rotation [`orbit_mvp_bounds`] fits with).
+/// rotation `orbit_mvp_bounds` fits with).
 ///
 /// With `q = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0)`, the
 /// camera-right vector is `q * (1, 0, 0)` and the camera-up vector
@@ -2150,7 +2179,7 @@ fn apply_scale_delta_core(
 ///
 /// Freeze: the first call creating a session freezes
 /// `state.camera_target` to the mesh node's current static
-/// world-bounds centre (see [`static_mesh_fit_centre`]) when it
+/// world-bounds centre (see `static_mesh_fit_centre`) when it
 /// is still `None`, so the drag visibly scales the mesh (see the
 /// shared core's freeze rule). Finishing keeps the target.
 pub fn apply_gizmo_scale_drag(
@@ -2208,7 +2237,7 @@ pub fn apply_gizmo_scale_drag(
 ///
 /// Freeze: the first call creating a session freezes
 /// `state.camera_target` to the mesh node's current static
-/// world-bounds centre (see [`static_mesh_fit_centre`]) when it
+/// world-bounds centre (see `static_mesh_fit_centre`) when it
 /// is still `None`, so the drag visibly moves the mesh (see the
 /// shared core's freeze rule). Finishing keeps the target.
 pub fn apply_viewport_drag(
@@ -2252,15 +2281,15 @@ pub fn apply_viewport_drag(
 ///   normalized pair — the absolute value because `q` and `-q`
 ///   are the same rotation, so a full turn records nothing),
 ///   executes one `editor.set_rotation` transaction (label
-///   `"rotate node"`, built via [`execute_editor_transaction`]
-///   with the same [`SetNodeRotationCommand`] the Inspector
+///   `"rotate node"`, built via `execute_editor_transaction`
+///   with the same `SetNodeRotationCommand` the Inspector
 ///   rotation sliders record through `execute_set_rotation`, so
 ///   undo/redo treats both rotation sources identically).
 /// - **Scale**: iff the node's current scale differs from the
 ///   session's `before_scale` by exact bit pattern, executes one
 ///   `editor.set_scale` transaction (label `"scale node"`, built
-///   via [`execute_editor_transaction`] with the same
-///   [`SetNodeScaleCommand`] the Inspector scale sliders record
+///   via `execute_editor_transaction` with the same
+///   `SetNodeScaleCommand` the Inspector scale sliders record
 ///   through `execute_set_scale`, so undo/redo treats both scale
 ///   sources identically).
 ///
@@ -3061,7 +3090,7 @@ pub struct MeshDraw {
     /// T(-centre)` over the union bounds — see
     /// [`orbit_mvp_bounds_centered`]), WITHOUT this node's
     /// `world`. Identical for every draw in a batch (computed
-    /// once per [`compute_mesh_draws`] call), so
+    /// once per `compute_mesh_draws` call), so
     /// `fit_mvp * world == mvp` holds per draw, and world-space
     /// points (the gizmo origin/tips) project correctly through
     /// `fit_mvp` alone (see [`GizmoContext`] — feeding them the
@@ -3445,7 +3474,7 @@ pub fn viewport_mvp(
 /// camera_target)`, so an animated node stays framed under
 /// auto-fit while a frozen target keeps its offset. (The frozen
 /// target is captured from the *static* pose — see
-/// [`static_mesh_fit_centre`] — which is the pose translation
+/// `static_mesh_fit_centre` — which is the pose translation
 /// edits mutate.) Morph evaluation is deferred; GPU skinning
 /// consumes the same locals via [`skin_matrices`] (see
 /// [`viewport_skin_matrices`]).
@@ -3579,6 +3608,15 @@ pub struct PieWorld {
     pub mesh_entity: dabi_ecs::Entity,
     /// Fixed-step accumulator in seconds (see [`step_pie`]).
     pub accumulator: f32,
+    /// Per-entity Luau script session for this PIE run (see
+    /// [`PieScriptSession`]): `Some` only when the editor had
+    /// attachments at PIE start ([`EditorState::script_attachments`]);
+    /// `None` keeps PIE behaviour bit-identical to the pre-script
+    /// world. Lives in the PIE clone like the physics world, so
+    /// Stop drops it with every scripted transform — script writes
+    /// never touch the canonical scene, the undo journal, or any
+    /// persisted file.
+    pub pie_scripts: Option<PieScriptSession>,
 }
 
 /// Build an isolated PIE world from the loaded scene (v1: the
@@ -3678,6 +3716,7 @@ pub fn build_pie(scene: &CanonicalScene, loaded: &LoadedScene) -> Result<PieWorl
         mesh_node,
         mesh_entity,
         accumulator: 0.0,
+        pie_scripts: None,
     })
 }
 
@@ -3722,6 +3761,18 @@ impl PieWorld {
             self.ecs.advance_tick();
         }
         self.physics.sync_to_ecs(&mut self.ecs);
+        // PIE scripts tick once per fixed physics step actually run
+        // above (scripted time == simulated time; see
+        // [`PieScriptSession`]). No steps ran (sub-step frame dt
+        // retained in the accumulator) means no script calls this
+        // frame — the accumulator keeps the time for the next call.
+        if steps > 0
+            && let Some(session) = self.pie_scripts.as_mut()
+        {
+            for _ in 0..steps {
+                session.tick(dabi_physics::FIXED_DT);
+            }
+        }
     }
 
     /// World matrix of the PIE mesh entity, from its ECS
@@ -3757,7 +3808,7 @@ pub fn pie_mesh_world(pie: &PieWorld) -> Mat4 {
 /// single-mesh [`pie_viewport_mvp_posed`] below delegates to it.)
 ///
 /// - `mvp = orbit_fit(world_bounds(mesh, pie_world)) * pie_world`
-///   (via [`orbit_mvp_bounds`]; fit centre/scale follow the
+///   (via `orbit_mvp_bounds`; fit centre/scale follow the
 ///   simulated bounds, so a falling mesh stays framed). The
 ///   `pie_world` factor at the head of the MVP is the rigid model
 ///   transform the skinning below is composed *under*.
@@ -3830,6 +3881,21 @@ pub fn pie_viewport_mesh_draws(
         Some(clip) => posed_local_matrices(scene, clip, time),
         None => static_locals.clone(),
     };
+    // PIE scripts: a scripted node's local is its current
+    // script-written TRS from the PIE session clone (see
+    // [`PieScriptSession`]); the canonical scene is never written.
+    // A scripted node's clip pose is overridden for that node in
+    // v1 (script TRS wins over the posed local). The physics mesh
+    // node's world override inside `compute_mesh_draws` still
+    // wins for `pie.mesh_node` itself (physics body > script).
+    let mut pose_locals = pose_locals;
+    if let Some(session) = &pie.pie_scripts {
+        for (node_index, trs) in &session.node_trs {
+            if let Some(local) = pose_locals.get_mut(*node_index) {
+                *local = trs.to_local_matrix();
+            }
+        }
+    }
     compute_mesh_draws(
         scene,
         loaded,
@@ -3932,6 +3998,16 @@ pub fn pie_viewport_mvp(
 ///   `camera_target` unchanged: the PIE fit ignores it (it always
 ///   centres the PIE bounds — see [`pie_viewport_mvp_posed`]), and
 ///   the stop branch above decides the post-PIE static centre.
+/// - **PIE scripts:** on a successful start, attached per-node
+///   Luau scripts ([`EditorState::script_attachments`]) are loaded
+///   into a [`PieScriptSession`] inside the new world (load/read
+///   failures skip that script, record the first error, and PIE
+///   still starts). Every call also surfaces the session's first
+///   error into `pie_error` (first-error-wins) and drains its
+///   `dabi.log` lines into [`EditorState::script_log_lines`].
+///   Stop drops the session with the world (script transforms are
+///   discarded with the clone; the canonical scene was never
+///   written).
 /// - Afterwards the invariant `pie_active == pie.is_some()` is
 ///   re-asserted, so an externally dropped world cannot leave the
 ///   UI claiming PIE is running.
@@ -3958,6 +4034,14 @@ pub fn handle_pie_requests(
                 Some(loaded) => match build_pie(&loaded.scene, loaded) {
                     Ok(world) => {
                         *pie = Some(world);
+                        // Load per-node Luau attachments into the
+                        // PIE clone (skips failed scripts with a
+                        // recorded first error; `None` when nothing
+                        // is attached, preserving pre-script PIE).
+                        if let Some(pie_world) = pie.as_mut() {
+                            pie_world.pie_scripts =
+                                PieScriptSession::start(&state.script_attachments, &loaded.scene);
+                        }
                         state.pie_error = None;
                         state.viewport_drag = None;
                         state.color_edit_session = None;
@@ -3973,6 +4057,25 @@ pub fn handle_pie_requests(
                     state.pie_error = Some("no scene loaded".to_owned());
                 }
             }
+        }
+    }
+    // Surface PIE-script outcome into editor state (frame-start
+    // sync; the windowed host calls this once per frame): the
+    // session's first error becomes `pie_error` (first-error-wins —
+    // a start failure already recorded there is never overwritten)
+    // and captured `dabi.log` lines join the script log buffer.
+    if let Some(session) = pie
+        .as_mut()
+        .and_then(|pie_world| pie_world.pie_scripts.as_mut())
+    {
+        if state.pie_error.is_none()
+            && let Some(error) = session.first_error()
+        {
+            state.pie_error = Some(format!("PIE script error: {error}"));
+        }
+        let logs = session.take_logs();
+        if !logs.is_empty() {
+            append_script_logs(state, logs);
         }
     }
     state.pie_active = pie.is_some();
@@ -4063,7 +4166,7 @@ impl LoadedScene {
 /// viewport mesh's (`scene.meshes[mesh_index]`) material
 /// `base_color_factor` when that mesh has a material and the index
 /// is in range, otherwise the cached [`LoadedScene::base_color`]
-/// (resolved at load by [`loaded_from_canonical`]).
+/// (resolved at load by `loaded_from_canonical`).
 ///
 /// This is the E15 material-editing fix: the cached `base_color` is
 /// frozen at load, so editing `scene.materials[m]` in the Inspector
@@ -4092,7 +4195,7 @@ pub fn live_base_color(loaded: &LoadedScene) -> [f32; 4] {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiveMaterialParams {
     /// Linear RGBA base-color factor (see
-    /// [`mesh_draw_base_color`] for the fallback rule).
+    /// `mesh_draw_base_color` for the fallback rule).
     pub base_color_factor: [f32; 4],
     /// Metallic factor from the material, else the canonical
     /// dielectric default `0.0`.
@@ -4109,7 +4212,7 @@ pub struct LiveMaterialParams {
 /// (same two-borrow pattern as [`viewport_mvp`]: `scene` must be
 /// `loaded.scene`).
 ///
-/// Resolution mirrors [`mesh_draw_base_color`] exactly for the
+/// Resolution mirrors `mesh_draw_base_color` exactly for the
 /// colour: the mesh's material factor when `mesh.material` resolves,
 /// else the load-time cached [`LoadedScene::base_color`] for the
 /// primary (`loaded.mesh_index`) mesh and opaque white otherwise.
@@ -4270,7 +4373,7 @@ fn draws_fit_centre(
 /// `dabi_cook::decode_rgba8` decoder, world = each draw's `world`,
 /// normal matrix = `dabi_render::normal_matrix(world)`, and one
 /// camera position from [`orbit_camera_position`] over the union
-/// fit centre ([`draws_fit_centre`] with `camera_target`).
+/// fit centre (`draws_fit_centre` with `camera_target`).
 ///
 /// The closure form exists because `PbrMeshDraw` borrows both the
 /// scene meshes and the per-draw `PbrMaterial`s this helper builds:
@@ -4489,7 +4592,7 @@ pub fn quat_to_euler_degrees(q: [f32; 4]) -> [f32; 3] {
 /// public `x`/`y`/`z`/`w` fields — glam 0.34.3 has no `to_xyzw`.
 ///
 /// Defensive: a non-finite component is treated as `0.0` degrees
-/// (mirroring [`clamped_component`]'s NaN rule) instead of
+/// (mirroring `clamped_component`'s NaN rule) instead of
 /// propagating NaNs into the scene.
 #[must_use]
 pub fn euler_degrees_to_quat(e: [f32; 3]) -> [f32; 4] {
@@ -4834,7 +4937,7 @@ impl DynCommand for InstantiatePrefabCommand {
 /// out of range, or a child index out of range in a malformed
 /// scene) leaves the scene; callers treat that as a documented
 /// no-op for the node write (the stored override entry still
-/// updates — see [`set_prefab_override_in_scene`]).
+/// updates — see `set_prefab_override_in_scene`).
 #[must_use]
 pub fn resolve_prefab_override_target(
     scene: &CanonicalScene,
@@ -5857,7 +5960,7 @@ pub fn finish_scale_edit(state: &mut EditorState, doc: &mut SceneDocument) -> bo
 /// call. Mirror of [`update_translation_edit_session`] (including
 /// the camera-target freeze on session start, since a rotation
 /// moves geometry) with the start/finish tests shared via
-/// [`inspector_edit_started`] / [`inspector_edit_finished`]:
+/// `inspector_edit_started` / `inspector_edit_finished`:
 ///
 /// - No session yet: a session starts when any slider drag-starts
 ///   or changes, capturing `frame_start_quat` — the node's
@@ -6062,7 +6165,7 @@ pub fn finish_override_edit(state: &mut EditorState, doc: &mut SceneDocument) ->
 ///   copy — seeded from the session draft by the draw on later
 ///   frames — so the in-flight value persists between frames
 ///   without touching the stored entry).
-/// - Finished: [`inspector_edit_finished`] (`drag_stopped`,
+/// - Finished: `inspector_edit_finished` (`drag_stopped`,
 ///   `lost_focus`, or a same-frame discrete change). On finish
 ///   the session clears; an entry is recorded iff the draft is the
 ///   same kind as `before.value` and differs by exact bit pattern.
@@ -6481,7 +6584,7 @@ fn load_project_scene(project_dir: &Path) -> Result<(ProjectManifest, LoadedScen
 }
 
 /// Resolve and load the start scene of the project in
-/// `project_dir` (see [`load_project_scene`] for the full
+/// `project_dir` (see `load_project_scene` for the full
 /// contract): manifest discovery/validation, traversal guard on
 /// `start_scene`, then [`load_scene_file`] dispatch on the
 /// resolved path. Only the [`LoadedScene`] is returned; callers
@@ -7482,6 +7585,719 @@ pub fn handle_script_run_request(
     true
 }
 
+/// One per-node Luau script attachment (see
+/// [`EditorState::script_attachments`]): the scene node index the
+/// script drives during PIE plus the `.luau` file to load at PIE
+/// start. Session-only v1 state — never persisted (see the field
+/// docs on [`EditorState::script_attachments`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptAttachment {
+    /// Index into the loaded scene's `nodes` (a plain index; the
+    /// scene itself lives in [`SceneDocument`], not in state).
+    pub node_index: usize,
+    /// Script file path as typed in the Inspector (stored
+    /// verbatim, trimmed by the UI; no canonicalization in v1, so
+    /// `a.luau` and `./a.luau` are distinct attachments).
+    pub path: PathBuf,
+}
+
+/// Attach `path` to `node_index` (Inspector "Scripts" → Attach):
+/// validates the file exists, then records the attachment.
+///
+/// - Missing/non-file path: returns `false`, sets
+///   [`EditorState::script_attach_error`], and changes **no**
+///   attachment state.
+/// - Duplicate `(node_index, path)`: **deduped** — returns `true`
+///   (the desired end state already holds), clears the attach
+///   error, and adds no second entry.
+/// - Success: pushes the attachment (attach order preserved),
+///   clears the attach error, returns `true`.
+///
+/// The node index is intentionally not bounds-checked here (the
+/// pure state fn has no scene); PIE start skips out-of-range
+/// attachments with a recorded script error (see
+/// [`PieScriptSession::start`]). Attachments never journal.
+pub fn attach_script(state: &mut EditorState, node_index: usize, path: &Path) -> bool {
+    if !path.is_file() {
+        state.script_attach_error = Some(format!(
+            "attach failed: no such script file: {}",
+            path.display()
+        ));
+        return false;
+    }
+    if state
+        .script_attachments
+        .iter()
+        .any(|existing| existing.node_index == node_index && existing.path == path)
+    {
+        state.script_attach_error = None;
+        return true;
+    }
+    state.script_attachments.push(ScriptAttachment {
+        node_index,
+        path: path.to_path_buf(),
+    });
+    state.script_attach_error = None;
+    true
+}
+
+/// Remove the `(node_index, path)` attachment, if present
+/// (Inspector "Scripts" → Remove). Returns `true` iff an entry was
+/// removed. Never journals; a running PIE session is unaffected
+/// (its runners were copied at PIE start).
+pub fn remove_script_attachment(state: &mut EditorState, node_index: usize, path: &Path) -> bool {
+    let before = state.script_attachments.len();
+    state
+        .script_attachments
+        .retain(|existing| !(existing.node_index == node_index && existing.path == path));
+    state.script_attachments.len() != before
+}
+
+/// Attachments recorded for `node_index`, in attach order.
+#[must_use]
+pub fn script_attachments_for_node(
+    state: &EditorState,
+    node_index: usize,
+) -> Vec<&ScriptAttachment> {
+    state
+        .script_attachments
+        .iter()
+        .filter(|existing| existing.node_index == node_index)
+        .collect()
+}
+
+/// One node's script-visible transform during PIE: `position` /
+/// `rotation_xyzw` / `scale` mirroring `NodeData`'s TRS exactly
+/// (meters, `(x, y, z, w)` unit quaternion, per-axis scale).
+/// Sanitized at session start (non-finite components fall back to
+/// `0.0` / identity / `1.0`) and on every script write-back
+/// (non-finite or malformed writes disable the writing script —
+/// see [`PieScriptSession`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PieScriptTrs {
+    /// Translation in meters (`NodeData::translation`).
+    pub translation: [f32; 3],
+    /// Rotation quaternion `(x, y, z, w)` (`NodeData::rotation_xyzw`).
+    pub rotation_xyzw: [f32; 4],
+    /// Per-axis scale (`NodeData::scale`).
+    pub scale: [f32; 3],
+}
+
+impl Default for PieScriptTrs {
+    fn default() -> Self {
+        Self {
+            translation: [0.0; 3],
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+        }
+    }
+}
+
+impl PieScriptTrs {
+    /// TRS of `node`, sanitized componentwise (see the type docs).
+    // f64 intermediate for the length computation; the result is
+    // in unit-quaternion range by construction.
+    #[allow(clippy::cast_possible_truncation)]
+    fn from_node(node: &NodeData) -> Self {
+        let finite_or = |value: f32, fallback: f32| {
+            if value.is_finite() { value } else { fallback }
+        };
+        let raw = [
+            finite_or(node.rotation_xyzw[0], 0.0),
+            finite_or(node.rotation_xyzw[1], 0.0),
+            finite_or(node.rotation_xyzw[2], 0.0),
+            finite_or(node.rotation_xyzw[3], 1.0),
+        ];
+        let len = f64::from(raw[0]).mul_add(f64::from(raw[0]), 0.0)
+            + f64::from(raw[1]).mul_add(f64::from(raw[1]), 0.0)
+            + f64::from(raw[2]).mul_add(f64::from(raw[2]), 0.0)
+            + f64::from(raw[3]).mul_add(f64::from(raw[3]), 0.0);
+        let rotation_xyzw = if len > 1e-12 && len.is_finite() {
+            let inv = 1.0 / len.sqrt();
+            [
+                (f64::from(raw[0]) * inv) as f32,
+                (f64::from(raw[1]) * inv) as f32,
+                (f64::from(raw[2]) * inv) as f32,
+                (f64::from(raw[3]) * inv) as f32,
+            ]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
+        Self {
+            translation: [
+                finite_or(node.translation[0], 0.0),
+                finite_or(node.translation[1], 0.0),
+                finite_or(node.translation[2], 0.0),
+            ],
+            rotation_xyzw,
+            scale: [
+                finite_or(node.scale[0], 1.0),
+                finite_or(node.scale[1], 1.0),
+                finite_or(node.scale[2], 1.0),
+            ],
+        }
+    }
+
+    /// Local `T * R * S` matrix (same normalization as the static
+    /// pose path, via [`trs_matrix`]).
+    fn to_local_matrix(self) -> Mat4 {
+        trs_matrix(self.translation, self.rotation_xyzw, self.scale)
+    }
+}
+
+/// Log-line prefix carrying a script tick's read-back TRS (see
+/// [`PieScriptSession`] docs). Reserved: scripts must not emit
+/// lines with this prefix (the session's own line is appended
+/// after the script call, so it wins any spoof attempt — the
+/// *last* matching line is parsed).
+const PIE_TRS_LOG_PREFIX: &str = "DABI_PIE_TRS:";
+
+/// File-stem chunk name for `ScriptHost::run` (mirrors
+/// [`execute_script_request`]'s naming: `hello` for `hello.luau`,
+/// `"script"` when no stem is usable).
+fn script_file_stem(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .map_or_else(|| "script".to_owned(), str::to_owned)
+}
+
+/// Format one finite `f32` as a Luau number literal (exact
+/// `f32 → f64 → decimal → Luau double` round-trip); non-finite
+/// values (unreachable for session TRS, which is sanitized)
+/// degrade to `0`.
+fn luau_number(value: f32) -> String {
+    if value.is_finite() {
+        format!("{}", f64::from(value))
+    } else {
+        "0".to_owned()
+    }
+}
+
+/// Generated wrapper chunk invoking one script callback with a
+/// fresh `entity` table, then logging the read-back TRS on one
+/// `DABI_PIE_TRS:` line (see [`PieScriptSession`] for why the
+/// bridge is shaped this way). The script mutates fields of the
+/// passed table (`entity.position.x`, `entity.rotation.w`,
+/// `entity.scale.y`, … or replaces whole `position`/`rotation`/
+/// `scale` sub-tables); rebinding its own `entity` parameter has
+/// no effect. Any field left missing/non-numeric/non-finite after
+/// the call makes the read-back invalid (the caller disables the
+/// script). `dt` is embedded only for `on_update` calls.
+fn pie_script_call_source(callback_name: &str, trs: &PieScriptTrs, dt: Option<f32>) -> String {
+    let mut source = String::new();
+    source.push_str("__dabi_pie_entity = { position = { x = ");
+    source.push_str(&luau_number(trs.translation[0]));
+    source.push_str(", y = ");
+    source.push_str(&luau_number(trs.translation[1]));
+    source.push_str(", z = ");
+    source.push_str(&luau_number(trs.translation[2]));
+    source.push_str(" }, rotation = { x = ");
+    source.push_str(&luau_number(trs.rotation_xyzw[0]));
+    source.push_str(", y = ");
+    source.push_str(&luau_number(trs.rotation_xyzw[1]));
+    source.push_str(", z = ");
+    source.push_str(&luau_number(trs.rotation_xyzw[2]));
+    source.push_str(", w = ");
+    source.push_str(&luau_number(trs.rotation_xyzw[3]));
+    source.push_str(" }, scale = { x = ");
+    source.push_str(&luau_number(trs.scale[0]));
+    source.push_str(", y = ");
+    source.push_str(&luau_number(trs.scale[1]));
+    source.push_str(", z = ");
+    source.push_str(&luau_number(trs.scale[2]));
+    source.push_str(" } }\nlocal __dabi_pie_fn = ");
+    source.push_str(callback_name);
+    source.push_str("\nif __dabi_pie_fn ~= nil then\n");
+    match dt {
+        Some(dt) => {
+            source.push_str("__dabi_pie_fn(__dabi_pie_entity, ");
+            source.push_str(&luau_number(dt));
+            source.push_str(")\n");
+        }
+        None => source.push_str("__dabi_pie_fn(__dabi_pie_entity)\n"),
+    }
+    source.push_str(
+        "end\n\
+local function __dabi_pie_num(v) if type(v) == \"number\" then return string.format(\"%.17g\", v) end return \"nil\" end\n\
+local function __dabi_pie_field(t, k) if type(t) == \"table\" then return __dabi_pie_num(t[k]) end return \"nil\" end\n\
+local __dabi_pie_p = __dabi_pie_entity.position\n\
+local __dabi_pie_r = __dabi_pie_entity.rotation\n\
+local __dabi_pie_s = __dabi_pie_entity.scale\n\
+dabi.log(\"",
+    );
+    source.push_str(PIE_TRS_LOG_PREFIX);
+    source.push_str(
+        "\" .. __dabi_pie_field(__dabi_pie_p, \"x\") .. \",\" \
+         .. __dabi_pie_field(__dabi_pie_p, \"y\") .. \",\" \
+         .. __dabi_pie_field(__dabi_pie_p, \"z\") .. \",\" \
+         .. __dabi_pie_field(__dabi_pie_r, \"x\") .. \",\" \
+         .. __dabi_pie_field(__dabi_pie_r, \"y\") .. \",\" \
+         .. __dabi_pie_field(__dabi_pie_r, \"z\") .. \",\" \
+         .. __dabi_pie_field(__dabi_pie_r, \"w\") .. \",\" \
+         .. __dabi_pie_field(__dabi_pie_s, \"x\") .. \",\" \
+         .. __dabi_pie_field(__dabi_pie_s, \"y\") .. \",\" \
+         .. __dabi_pie_field(__dabi_pie_s, \"z\"))\n",
+    );
+    source
+}
+
+/// Parse the last `DABI_PIE_TRS:` log line into a sanitized TRS:
+/// exactly 10 comma-separated finite numbers (position xyz,
+/// rotation xyzw, scale xyz; `%.17g` round-trips the Luau double
+/// exactly). Rotation is renormalized; a near-zero/non-finite
+/// quaternion or any non-finite/overflowed component is invalid
+/// (`None` → the caller disables the script).
+// Script numbers are Luau doubles; components are contractually
+// f32 (finite-checked above before each cast).
+#[allow(clippy::cast_possible_truncation)]
+fn parse_pie_script_trs(logs: &[String]) -> Option<PieScriptTrs> {
+    let line = logs
+        .iter()
+        .rev()
+        .find(|entry| entry.starts_with(PIE_TRS_LOG_PREFIX))?;
+    let body = &line[PIE_TRS_LOG_PREFIX.len()..];
+    let mut numbers = [0.0_f64; 10];
+    let mut count = 0_usize;
+    for token in body.split(',') {
+        if count >= numbers.len() {
+            return None;
+        }
+        numbers[count] = token.trim().parse::<f64>().ok()?;
+        count += 1;
+    }
+    if count != numbers.len() || !numbers.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let mut components = [0.0_f32; 10];
+    for (component, number) in components.iter_mut().zip(numbers) {
+        *component = number as f32;
+        if !component.is_finite() {
+            return None;
+        }
+    }
+    let len_sq = numbers[3].mul_add(numbers[3], 0.0)
+        + numbers[4].mul_add(numbers[4], 0.0)
+        + numbers[5].mul_add(numbers[5], 0.0)
+        + numbers[6].mul_add(numbers[6], 0.0);
+    if len_sq <= 1e-24 || !len_sq.is_finite() {
+        return None;
+    }
+    let inv_len = 1.0 / len_sq.sqrt();
+    Some(PieScriptTrs {
+        translation: [components[0], components[1], components[2]],
+        rotation_xyzw: [
+            (numbers[3] * inv_len) as f32,
+            (numbers[4] * inv_len) as f32,
+            (numbers[5] * inv_len) as f32,
+            (numbers[6] * inv_len) as f32,
+        ],
+        scale: [components[7], components[8], components[9]],
+    })
+}
+
+/// Append `new_logs` to a session log buffer, drop-oldest past
+/// [`SCRIPT_LOG_CAP`] (same rule as [`append_script_logs`] for
+/// the Assets panel buffer).
+fn push_capped_script_logs(logs: &mut Vec<String>, new_logs: Vec<String>) {
+    logs.extend(new_logs);
+    let excess = logs.len().saturating_sub(SCRIPT_LOG_CAP);
+    if excess > 0 {
+        logs.drain(..excess);
+    }
+}
+
+/// One attached script's live PIE runner: its node, its file, its
+/// sandboxed host, and its disabled flag. The node's current TRS
+/// is **not** stored here — it lives in the session map so
+/// multiple scripts on one node observe each other's sequential
+/// writes (attachment order within a tick).
+struct PieScriptRunner {
+    node_index: usize,
+    path: PathBuf,
+    host: Option<dabi_script::ScriptHost>,
+    disabled: bool,
+}
+
+/// Outcome of one script callback invocation (see
+/// `pie_script_invoke`).
+enum PieScriptOutcome {
+    /// Callback ran; `trs` is the validated read-back to apply and
+    /// `logs` the script's own `dabi.log` lines (marker stripped).
+    Applied {
+        trs: PieScriptTrs,
+        logs: Vec<String>,
+    },
+    /// Callback failed (runtime error / interrupt / invalid
+    /// write-back): the runner is already disabled and its host
+    /// dropped by the invoke; `error` is ready to record.
+    Failed { logs: Vec<String>, error: String },
+    /// Runner was disabled/hostless before the call (no-op).
+    Skipped,
+}
+
+/// Invoke `callback_name` (`on_start`/`on_update`) on `runner`'s
+/// host with a fresh entity table built from `current`, applying
+/// the script's field mutations on success only. On any failure
+/// the runner is disabled and its host dropped (partial writes
+/// from the failed call are discarded — the session TRS keeps its
+/// pre-call value). Script `dabi.log` lines (minus the read-back
+/// marker) ride along in both outcomes. Never panics across the
+/// FFI boundary: `dabi_script` converts Lua failures (including
+/// sandbox denials, the 100 ms interrupt, and the 64 MiB cap) to
+/// `ScriptError`, which lands here as `Failed`.
+fn pie_script_invoke(
+    runner: &mut PieScriptRunner,
+    callback_name: &str,
+    dt: Option<f32>,
+    current: PieScriptTrs,
+) -> PieScriptOutcome {
+    if runner.disabled {
+        return PieScriptOutcome::Skipped;
+    }
+    let Some(host) = runner.host.as_mut() else {
+        return PieScriptOutcome::Skipped;
+    };
+    let source = pie_script_call_source(callback_name, &current, dt);
+    let chunk_name = script_file_stem(&runner.path);
+    let result = host.run(&chunk_name, &source);
+    let logs = host.take_logs();
+    let script_logs: Vec<String> = logs
+        .iter()
+        .filter(|entry| !entry.starts_with(PIE_TRS_LOG_PREFIX))
+        .cloned()
+        .collect();
+    let fail = |runner: &mut PieScriptRunner, logs: Vec<String>, error: String| {
+        runner.disabled = true;
+        runner.host = None;
+        PieScriptOutcome::Failed { logs, error }
+    };
+    match result {
+        Err(error) => fail(
+            runner,
+            script_logs,
+            format!("script {}: {error}", runner.path.display()),
+        ),
+        Ok(()) => match parse_pie_script_trs(&logs) {
+            Some(trs) => PieScriptOutcome::Applied {
+                trs,
+                logs: script_logs,
+            },
+            None => fail(
+                runner,
+                script_logs,
+                format!(
+                    "script {}: invalid transform written by {callback_name}",
+                    runner.path.display()
+                ),
+            ),
+        },
+    }
+}
+
+/// Per-entity Luau scripts for one PIE session (the script half
+/// of the PIE clone): one sandboxed `dabi_script::ScriptHost`
+/// per attachment, created at PIE start by
+/// [`PieScriptSession::start`] (called from [`handle_pie_requests`]
+/// on a successful start) and ticked from [`PieWorld::step_pie`].
+/// Dropping the `PieWorld` on Stop drops the session and every
+/// host; scripted transforms live only here (and in the PIE
+/// viewport draws built from them), so Stop discards them exactly
+/// like physics poses — the canonical scene document is **never**
+/// written by PIE scripts, journaled, or persisted.
+///
+/// # Host model (per-attachment hosts)
+///
+/// `dabi_script`'s public API is one Lua state per `ScriptHost`
+/// with persistent globals and no per-chunk environment or
+/// named-function call entry point: an `on_update` defined by one
+/// chunk would overwrite another's in a shared host. Each
+/// attachment therefore gets its **own** host (script isolation),
+/// loaded once at PIE start. Callbacks are invoked through the
+/// public `run` API only: a generated wrapper chunk installs a
+/// fresh `entity` table global, calls the script's global
+/// callback, and logs the mutated table back on a
+/// `DABI_PIE_TRS:` line that Rust parses (see
+/// `pie_script_call_source`).
+///
+/// # Script contract
+///
+/// A script chunk may define globals `on_start(entity)` and/or
+/// `on_update(entity, dt)` (`dt` = [`dabi_physics::FIXED_DT`] per
+/// call, once per fixed physics step that actually ran).
+/// `entity` is a plain table mirroring the node's TRS:
+/// `entity.position = {x, y, z}`, `entity.rotation = {x, y, z,
+/// w}` (xyzw), `entity.scale = {x, y, z}` — mutate fields (or
+/// replace a sub-table); rebinding the `entity` parameter does
+/// nothing. Top-level chunk code runs once at load (PIE start), so
+/// load-time errors are contained like callback errors. Scripts
+/// keep the sandbox surface of `dabi_script` (`os`/`io`/… denied;
+/// 100 ms + 64 MiB per call).
+///
+/// # Error containment
+///
+/// The first error (read failure, host setup, load, callback
+/// runtime, interrupt, memory, or invalid write-back) is recorded
+/// once ([`Self::first_error`], surfaced into
+/// `EditorState::pie_error` by [`handle_pie_requests`]); the
+/// offending script is disabled for the rest of the session (its
+/// host is dropped, so a failing script cannot spam errors);
+/// other scripts and PIE physics continue. Ticks that fail apply
+/// no writes (the node's TRS keeps its pre-call value).
+pub struct PieScriptSession {
+    runners: Vec<PieScriptRunner>,
+    /// Current script-written TRS per scripted node, in first-touch
+    /// order (initialized from the scene at PIE start).
+    node_trs: Vec<(usize, PieScriptTrs)>,
+    /// Captured script `dabi.log` lines awaiting the host sync
+    /// into `EditorState::script_log_lines` (capped, drop-oldest).
+    logs: Vec<String>,
+    first_error: Option<String>,
+}
+
+impl PieScriptSession {
+    /// Build a session for `attachments` against `scene`: per
+    /// attachment (in order), bounds-check the node, read the
+    /// file (bounded by [`SCRIPT_SOURCE_MAX_BYTES`]), create its
+    /// host, run its chunk, then call `on_start` (if defined).
+    /// Each failure skips that script (no runner, or a disabled
+    /// runner whose host is already dropped) and records the
+    /// session's first error; later attachments still load.
+    /// Returns `None` iff `attachments` is empty (PIE then behaves
+    /// exactly as before scripts existed). Attachments added or
+    /// removed after PIE start do not affect the live session.
+    #[must_use]
+    pub fn start(attachments: &[ScriptAttachment], scene: &CanonicalScene) -> Option<Self> {
+        if attachments.is_empty() {
+            return None;
+        }
+        let mut session = Self {
+            runners: Vec::new(),
+            node_trs: Vec::new(),
+            logs: Vec::new(),
+            first_error: None,
+        };
+        for attachment in attachments {
+            let Some(node) = scene.nodes.get(attachment.node_index) else {
+                session.record_error(format!(
+                    "script {}: node {} out of range ({} nodes)",
+                    attachment.path.display(),
+                    attachment.node_index,
+                    scene.nodes.len()
+                ));
+                continue;
+            };
+            session.ensure_node_trs(attachment.node_index, PieScriptTrs::from_node(node));
+            let source = match read_script_source(&attachment.path) {
+                Ok(source) => source,
+                Err(error) => {
+                    session.record_error(format!("script {}: {error}", attachment.path.display()));
+                    continue;
+                }
+            };
+            let mut host = match dabi_script::ScriptHost::new() {
+                Ok(host) => host,
+                Err(error) => {
+                    session.record_error(format!(
+                        "script {}: host setup failed: {error}",
+                        attachment.path.display()
+                    ));
+                    continue;
+                }
+            };
+            let chunk_name = script_file_stem(&attachment.path);
+            if let Err(error) = host.run(&chunk_name, &source) {
+                session.record_error(format!("script {}: {error}", attachment.path.display()));
+                continue;
+            }
+            push_capped_script_logs(&mut session.logs, host.take_logs());
+            let mut runner = PieScriptRunner {
+                node_index: attachment.node_index,
+                path: attachment.path.clone(),
+                host: Some(host),
+                disabled: false,
+            };
+            let current = session
+                .trs_for_node(attachment.node_index)
+                .unwrap_or_default();
+            session.apply_outcome(
+                attachment.node_index,
+                pie_script_invoke(&mut runner, "on_start", None, current),
+            );
+            session.runners.push(runner);
+        }
+        Some(session)
+    }
+
+    /// Record `error` as the session's first error (first-wins;
+    /// later errors still disable their script but never replace
+    /// the surfaced text).
+    fn record_error(&mut self, error: String) {
+        if self.first_error.is_none() {
+            self.first_error = Some(error);
+        }
+    }
+
+    /// Ensure the session map carries `node_index` (inserting
+    /// `initial` on first touch; existing entries keep the
+    /// script-evolved TRS).
+    fn ensure_node_trs(&mut self, node_index: usize, initial: PieScriptTrs) {
+        if !self
+            .node_trs
+            .iter()
+            .any(|(index, _trs)| *index == node_index)
+        {
+            self.node_trs.push((node_index, initial));
+        }
+    }
+
+    /// Fold one invoke outcome into the session: stash logs, apply
+    /// TRS on success, record the first error on failure.
+    fn apply_outcome(&mut self, node_index: usize, outcome: PieScriptOutcome) {
+        match outcome {
+            PieScriptOutcome::Applied { trs, logs } => {
+                push_capped_script_logs(&mut self.logs, logs);
+                self.ensure_node_trs(node_index, trs);
+                if let Some((_, stored)) = self
+                    .node_trs
+                    .iter_mut()
+                    .find(|(index, _trs)| *index == node_index)
+                {
+                    *stored = trs;
+                }
+            }
+            PieScriptOutcome::Failed { logs, error } => {
+                push_capped_script_logs(&mut self.logs, logs);
+                self.record_error(error);
+            }
+            PieScriptOutcome::Skipped => {}
+        }
+    }
+
+    /// Call `on_update(entity, dt)` once on every live runner, in
+    /// attachment order (multiple scripts on one node run
+    /// sequentially, each seeing the previous script's writes).
+    /// `dt` is sanitized (non-finite → `0.0`, negative → `0.0`).
+    /// Disabled runners are skipped forever; see the type docs
+    /// for containment semantics.
+    pub fn tick(&mut self, dt: f32) {
+        let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        for index in 0..self.runners.len() {
+            // Split the borrow: take the runner out, invoke with
+            // only the session map/logs/error in play, put it back.
+            let mut runner = std::mem::replace(
+                &mut self.runners[index],
+                PieScriptRunner {
+                    node_index: 0,
+                    path: PathBuf::new(),
+                    host: None,
+                    disabled: true,
+                },
+            );
+            let node_index = runner.node_index;
+            let current = self.trs_for_node(node_index).unwrap_or_default();
+            let outcome = pie_script_invoke(&mut runner, "on_update", Some(dt), current);
+            self.runners[index] = runner;
+            self.apply_outcome(node_index, outcome);
+        }
+    }
+
+    /// Current script-written TRS for `node_index` (`None` when no
+    /// attachment touched that node this PIE session).
+    #[must_use]
+    pub fn trs_for_node(&self, node_index: usize) -> Option<PieScriptTrs> {
+        self.node_trs
+            .iter()
+            .find(|(index, _trs)| *index == node_index)
+            .map(|(_index, trs)| *trs)
+    }
+
+    /// First recorded script error this session (`None` until one
+    /// occurs); surfaced into `EditorState::pie_error` by
+    /// [`handle_pie_requests`].
+    #[must_use]
+    pub fn first_error(&self) -> Option<&str> {
+        self.first_error.as_deref()
+    }
+
+    /// Number of runners still live (not disabled); dropped by
+    /// every failure in this session.
+    #[must_use]
+    pub fn active_runner_count(&self) -> usize {
+        self.runners
+            .iter()
+            .filter(|runner| !runner.disabled && runner.host.is_some())
+            .count()
+    }
+
+    /// Drain captured script `dabi.log` lines (oldest first).
+    pub fn take_logs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.logs)
+    }
+}
+
+/// Inspector "Scripts" subsection for the selected node: path text
+/// field + Attach button, the node's attached scripts with Remove
+/// buttons, the red attach-error label, and the honest v1 hint
+/// (PIE-only, not saved yet). Drawn after
+/// [`draw_selected_node_inspector`] in the Inspector tab, so it
+/// stays visible during PIE (attaching mid-PIE affects only the
+/// next PIE start — the live session holds its own copies).
+fn draw_script_attachments_section(ui: &mut egui::Ui, state: &mut EditorState, node_index: usize) {
+    ui.separator();
+    ui.label("Scripts:");
+    let hint = ui.label(
+        "Scripts run in PIE only and aren't saved in the scene yet \
+         (session-only v1 — attachments won't persist in .dabiscene).",
+    );
+    hint.on_hover_text(
+        "Attached .luau scripts run per node during PIE (Play): \
+         on_start(entity) once at PIE start, then on_update(entity, dt) \
+         once per physics step. entity.position / entity.rotation (xyzw) / \
+         entity.scale mirror the node TRS. PIE script transforms live in \
+         the PIE clone only: Stop discards them — the scene, undo \
+         history, and saved files are never touched.",
+    );
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut state.script_attach_text)
+                .hint_text("script path (.luau)"),
+        );
+        if ui.button("Attach").clicked() {
+            let text = state.script_attach_text.trim().to_owned();
+            if text.is_empty() {
+                state.script_attach_error = Some("attach failed: script path is empty".to_owned());
+            } else if attach_script(state, node_index, Path::new(&text)) {
+                state.script_attach_text.clear();
+            }
+        }
+    });
+    if let Some(error) = &state.script_attach_error {
+        ui.label(
+            egui::RichText::new(format!("Script attach failed: {error}")).color(egui::Color32::RED),
+        );
+    }
+    let positions: Vec<usize> = state
+        .script_attachments
+        .iter()
+        .enumerate()
+        .filter(|(_index, attachment)| attachment.node_index == node_index)
+        .map(|(index, _attachment)| index)
+        .collect();
+    if positions.is_empty() {
+        ui.label("No scripts attached to this node.");
+    }
+    for position in positions {
+        let path = state.script_attachments[position].path.clone();
+        ui.horizontal(|ui| {
+            ui.label(path.display().to_string());
+            if ui.button("Remove").clicked() {
+                let _removed = remove_script_attachment(state, node_index, &path);
+            }
+        });
+    }
+}
+
 /// Default AI endpoint when `DABI_AI_ENDPOINT` is unset: a local
 /// Ollama OpenAI-compatible server (no API key needed).
 pub const AI_DEFAULT_ENDPOINT: &str = "http://127.0.0.1:11434/v1";
@@ -7549,7 +8365,7 @@ fn endpoint_is_loopback(endpoint: &str) -> bool {
 ///   `openai.com`, else [`AI_DEFAULT_LOCAL_MODEL`].
 /// - `api_key_present`: `DABI_AI_API_KEY` set and non-empty after
 ///   trimming (the key value itself is never retained).
-/// - `local_only`: [`endpoint_is_loopback`] on the resolved
+/// - `local_only`: `endpoint_is_loopback` on the resolved
 ///   endpoint.
 #[must_use]
 pub fn ai_env_config(getenv: impl Fn(&str) -> Option<String>) -> AiEnvConfig {
@@ -8752,7 +9568,7 @@ pub fn try_replace_model(
 ///   `load_error` is set.
 ///
 /// Undo truncates every scene vector to its pre-instantiation length
-/// (see [`InstantiatePrefabCommand`]); redo re-instantiates. Pure
+/// (see `InstantiatePrefabCommand`); redo re-instantiates. Pure
 /// logic over document + state, factored out of the tab for headless
 /// tests.
 pub fn try_instantiate_prefab(
@@ -10725,6 +11541,9 @@ impl EditorViewer<'_> {
     /// [`apply_save_action`], last-saved label, red save-error label;
     /// "No scene loaded" with no button when the slot is empty), and
     /// the selected node's editable translation section.
+    // Section bodies live in helpers (terrain, scripts, selected
+    // node); the tab fn itself stays a thin sequencer.
+    #[allow(clippy::too_many_lines)]
     fn draw_inspector_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Dabi Studio — Phase 3 shell");
         // Undo/redo row (top of the Inspector): the buttons call the
@@ -10847,6 +11666,9 @@ impl EditorViewer<'_> {
             None => {
                 ui.label("Select a node in Hierarchy");
             }
+        }
+        if let Some(index) = selected {
+            draw_script_attachments_section(ui, state, index);
         }
         draw_save_prefab_button(ui, state, document);
     }
@@ -11407,7 +12229,7 @@ pub fn run_headless_smoke(model_path: &Path) -> Result<String, String> {
 }
 
 /// Project form of [`run_headless_smoke`]: resolve the project in
-/// `project_dir` via [`load_project_scene`] (manifest discovery,
+/// `project_dir` via `load_project_scene` (manifest discovery,
 /// version and `start_scene` guard, then [`load_scene_file`]
 /// dispatch on the start scene) and smoke that scene, with the
 /// summary's `project=` field set to the manifest `name`

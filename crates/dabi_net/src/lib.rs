@@ -15,7 +15,11 @@
 //! * [`UdpTransport`] — non-blocking std UDP behind the [`Transport`] seam;
 //!   one packet per `poll_recv`, callers drain to `WouldBlock` every tick
 //!   (Probe A: burst-then-read loses most packets to socket buffers even on
-//!   loopback; concurrent drain is lossless).
+//!   loopback; concurrent drain is lossless). Opt-in shared-secret
+//!   admission ([`SessionToken`] expected/client tokens): a gated server
+//!   drops packets from endpoints that have not
+//!   helloed with the expected token, counted in
+//!   [`TransportStats::dropped_not_admitted`]; open by default.
 //! * [`PacketSim`] — seeded xorshift32 delay/jitter/loss decorator on
 //!   simulated time (no wall clock, no sleeps), Phase-8 preset by default
 //!   (75 ms one-way, ±20 ms jitter, 2% loss). Delay+loss apply once per
@@ -36,12 +40,15 @@
 //!   for tests/simulations (paired queues behind the same seam).
 //!
 //! Honest v1 limitations: **plaintext** UDP on trusted networks only — the
-//! session token rejects accidental cross-talk, it is not authentication
-//! or encryption (ADR-0014 Decisions 1/3; QUIC is the recorded future seam
-//! behind [`Transport`]). No congestion control, no fragmentation
-//! (payloads over [`MAX_PAYLOAD`] are rejected loud), no connect handshake
-//! (session token is static per transport), fixed RTO, unbounded-in-principle
-//! unacked/reorder maps bounded only by caller pacing. Real-WAN behaviour
+//! u32 link session id rejects accidental cross-talk, and the opt-in
+//! [`SessionToken`] admission hello is likewise an admission gate only
+//! (plaintext shared secret, checked once at hello, sessions keyed by
+//! endpoint address) — neither is authentication or encryption (ADR-0014
+//! Decisions 1/3; QUIC is the recorded future seam behind [`Transport`]).
+//! No congestion control, no fragmentation
+//! (payloads over [`MAX_PAYLOAD`] are rejected loud), fixed RTO,
+//! unbounded-in-principle unacked/reorder maps bounded only by caller
+//! pacing. Real-WAN behaviour
 //! is NOT VERIFIED; loopback + simulated-time behaviour is test-verified.
 
 #![forbid(unsafe_code)]
@@ -71,7 +78,7 @@ pub use snapshot::{
     is_delta, snapshot_kind_of,
 };
 pub use test_support::FakeTransport;
-pub use transport::{DEFAULT_SESSION, Transport, TransportStats, UdpTransport};
+pub use transport::{DEFAULT_SESSION, SessionToken, Transport, TransportStats, UdpTransport};
 
 #[cfg(test)]
 mod tests {

@@ -14,7 +14,7 @@
 //! # Physics: manual tile AABB (v1, not Rapier)
 //!
 //! Player-vs-tile collision is hand-written in-sample: the player is
-//! an AABB (half extents [`PLAYER_HALF_X`] x [`PLAYER_HALF_Y`], centre
+//! an AABB (half extents `PLAYER_HALF[0]` x `PLAYER_HALF[1]`, centre
 //! [`Player::pos`]) and each solid tile is the unit rect
 //! `[tx, tx+1] x [ty, ty+1]`. Integration is **axis-separated**
 //! (move X, resolve X overlaps, then move Y, resolve Y overlaps), the
@@ -252,7 +252,7 @@ impl Sim {
     ///    crate-level arrow workaround).
     /// 2. If grounded (previous step) and `just_pressed("jump")`,
     ///    `vel.y = JUMP_VELOCITY`.
-    /// 3. `vel.y += GRAVITY * dt`, clamped to [`MAX_FALL_SPEED`].
+    /// 3. `vel.y += GRAVITY * dt`, clamped to `MAX_FALL_SPEED`.
     /// 4. Move X by `vel.x * dt`; if the AABB now strictly overlaps
     ///    any solid tile, push back to the nearest tile face and
     ///    zero `vel.x`.
@@ -453,7 +453,7 @@ fn bot_wants_jump(sim: &Sim) -> bool {
 /// produce bit-identical trajectories (asserted in the tests).
 ///
 /// Script (600 fixed steps): `D` is held from step 0 and the player
-/// runs right; a synthetic bot driver ([`bot_wants_jump`]) presses
+/// runs right; a synthetic bot driver (`bot_wants_jump`) presses
 /// Space for exactly one frame whenever a wall or ledge edge lies
 /// ahead while grounded, hopping up the [`LEVEL_ASCII`] staircase.
 /// Once the goal zone (`x > GOAL_X`) is passed by a 0.5-tile margin,

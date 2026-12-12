@@ -399,3 +399,49 @@ still needs user-desktop confirmation.
 - Next round: doc-fix-2 (editor/scene/runtime/samples), web pak terrain
   verify, net session token, editor script attach (PIE), sprite anim
   clips, runtime draw-list bench.
+
+## 2026-08 (joint gate) — doc hygiene complete, web terrain end-to-end, net token, script attach, sprite anim, runtime bench + O(n2) finding
+- Status: VERIFIED (full gate below, lead-run) INCLUDING workspace
+  `cargo doc -D warnings` (exit 0 — first time fully green).
+- VERIFIED FULL GATE (lead-run): fmt OK; clippy --workspace
+  --all-targets --locked -D warnings clean; cargo test --workspace
+  --locked = 1452 passed, 0 failed (was 1413); check --locked OK;
+  wasm32 check OK; RUSTDOCFLAGSdoc --workspace --no-deps exit 0.
+- Doc-fix-2: remaining 59 diagnostics fixed (51 demoted private links
+  verified by grep, 8 corrected incl. NodeData::prefab_source path;
+  platformer PLAYER_HALF_X/Y rewritten to the real PLAYER_HALF const).
+  No allows added anywhere.
+- Web terrain end-to-end: web agent extended tools/build_web.sh with a
+  terrain phase that FAILED LOUDLY because `dabi export` dropped
+  TerrainSpec (envelope-blind load_scene -> terrain=None). Loader
+  itself proven by handwritten-pak probe (21.64% non-clear). LEAD FIX:
+  run_export_core now loads load_scene_file_envelope and serializes
+  scene_file_to_json; regression unit test
+  export_preserves_terrain_spec_in_packed_scene added. Re-run:
+  build_web.sh --verify ALL PASS (terrain: terrain_present=True,
+  103863 non-clear px 21.64%, pale-green 63852, red 0; WebGL2/
+  SwiftShader backend honestly reported).
+- Net session token: PacketKind::Hello=3 (byte 2 still BadKind),
+  SessionToken XOR-compare + redacted Debug, opt-in gate in
+  UdpTransport::poll_recv (hellos consumed by gate, stats counters,
+  re-hello idempotent/non-revoking documented). Admission-only,
+  plaintext — NOT authentication/encryption (rustdoc states this).
+  13 new tests; arena_mp API compat verified unmodified.
+- Editor script attach: per-entity Luau attachments (session-only,
+  deduped, missing-file rejected), one ScriptHost per attachment,
+  wrapper-chunk entity binding bridge (dabi_script has no injection
+  API) via %.17g TRS log round-trip, PIE ticks at FIXED_DT, errors
+  contained per-script (disable + pie_error), document never mutated
+  (bit-exact restore proven). Measured dx=0.5 over 30 ticks. 9 tests.
+- Sprite anim: SpriteAnimClip/SpriteAnimMode (Once/Loop/PingPong,
+  f64 step math) in dabi_render + runtime headless smoke helper
+  (runtime has no sprite scene path — documented). Pixel proof:
+  t=0 red [255,0,0], t=0.5 green [0,255,0], loop-period identical.
+  11+5 tests.
+- Runtime draws bench (criterion --quick): 100 nodes 140.93 ns/node,
+  1000 -> 732 ns/node, 10000 -> 12.37 us/node (124 ms). FINDING:
+  scene->draws is O(n^2) — dabi_anim::world_from_locals rebuilds
+  parent_map (O(n) alloc) per node. Fix is Round 5 slice #1.
+- Next round: parent_map hoist fix, editor settings-hub test migration
+  (drop hermetic heuristic), script persistence in scene?, USD texture
+  inputs, graded occlusion, arena token wiring (opt-in CLI flag).

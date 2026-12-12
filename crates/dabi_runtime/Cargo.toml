@@ -83,3 +83,10 @@ wasm-bindgen-futures = "=0.4.80"
 # web-time is the drop-in replacement (same =1.1.0 pin winit uses).
 web-time = "=1.1.0"
 web-sys = { version = "=0.3.107", default-features = false, features = ["HtmlCanvasElement", "Document", "Window", "Element", "Location", "Response", "console"] }
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "runtime_draws"
+harness = false

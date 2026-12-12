@@ -46,7 +46,7 @@
 //! hang. The binary exposes `server`/`client` subcommands for this
 //! mode (see `main.rs`); `tests/real_socket.rs` exercises two clients
 //! against a threaded server on an ephemeral port and asserts final
-//! divergence below the same [`MAX_DIVERGENCE`] the headless sim uses.
+//! divergence below the same `MAX_DIVERGENCE` the headless sim uses.
 //! The only nondeterminism vs the virtual run is which server tick
 //! consumes an input (0–2 ticks of loopback/scheduling lag), so
 //! real-socket finals are close to, not bit-identical with, the
@@ -1116,7 +1116,7 @@ pub fn run_simulation() -> Result<SimOutcome, String> {
 /// use it or `UdpTransport` drops every packet as wrong-session.
 pub const REAL_NET_SESSION: u32 = 0x4152_454E;
 /// Accepted final divergence (meters) for real-socket runs: exactly
-/// the headless sim's hard threshold ([`MAX_DIVERGENCE`]), exposed so
+/// the headless sim's hard threshold (`MAX_DIVERGENCE`), exposed so
 /// binaries/tests assert the same number rather than a looser one.
 pub const REAL_MAX_DIVERGENCE_M: f32 = MAX_DIVERGENCE;
 /// Wall-clock tick period for real-socket pacing (1/60 s).

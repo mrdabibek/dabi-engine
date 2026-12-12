@@ -659,3 +659,64 @@ fn binary_export_bundle_build_release_with_explicit_pin_exit0() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Regression (web terrain probe): export must preserve a persisted
+/// `TerrainSpec` in the packed scene payload. Export previously
+/// loaded via the envelope-blind `dabi_scene::load_scene` and
+/// re-serialized with `terrain: None`, so terrain-only scenes
+/// reached the web loader mesh-less ("no meshes" fallback). The
+/// end-to-end gate is `tools/build_web.sh --verify` (terrain phase);
+/// this test pins the writer side directly.
+#[test]
+fn export_preserves_terrain_spec_in_packed_scene() {
+    let base = temp_dir("terrain_export");
+    let project = base.join("game_terrain");
+    run_new(&project).expect("run_new scaffolds");
+
+    let scene_path = project.join("scenes/main.dabiscene");
+    let mut envelope = dabi_scene_types::SceneFile::new(starter_scene());
+    envelope.terrain = Some(dabi_scene_types::TerrainSpec {
+        size: 48.0,
+        resolution: 24,
+        seed: 4242,
+        octaves: 3,
+        base_height: 1.5,
+        amplitude: 2.5,
+        base_color: [0.1, 0.9, 0.3, 0.75],
+    });
+    dabi_scene::save_scene_file(&scene_path, &envelope).expect("terrain scene saves");
+
+    let summary =
+        run_export(&project, ExportTarget::Desktop, None, false, None).expect("desktop export");
+    assert_eq!(summary.entry_count, 2, "scene + manifest entries");
+    let pak_path = project.join("dist").join("assets.dabipak");
+    let bytes = open_pack(&pak_path);
+    let reader = PackReader::open(&bytes).expect("pack opens");
+
+    let manifest_payload = reader
+        .get(&manifest_key("desktop"))
+        .expect("manifest entry reads")
+        .expect("manifest entry present for desktop key");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(manifest_payload).expect("manifest entry parses");
+    let scene_key = CookKey::from_hex(manifest["scene_key"].as_str().expect("scene_key string"))
+        .expect("scene_key parses");
+    let scene_payload = reader
+        .get(&scene_key)
+        .expect("scene entry reads")
+        .expect("scene entry present under manifest scene_key");
+    let raw = String::from_utf8(scene_payload.to_vec()).expect("packed scene is utf8");
+    assert!(
+        raw.contains("\"terrain\""),
+        "packed scene JSON must carry the terrain key: {raw}"
+    );
+    let packed: dabi_scene_types::SceneFile =
+        serde_json::from_slice(scene_payload).expect("packed scene parses as SceneFile");
+    assert_eq!(
+        packed.terrain, envelope.terrain,
+        "terrain spec must survive export into the pak verbatim"
+    );
+    assert_eq!(packed.scene.meshes.len(), 1, "starter mesh still present");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

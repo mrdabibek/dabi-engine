@@ -189,3 +189,61 @@ bindgen CLI version) in the slice, per spec §11.
 - Release artifact size and any WebGPU performance statement require
   release builds on named hardware (spec §12.1) — explicitly out of
   this slice's evidence.
+
+## Addendum (2026-12-12) — Terrain through the web pak path: web loader VERIFIED, `dabi export` writer BLOCKED
+
+Evidence gathered while extending `tools/build_web.sh --verify` with a
+third (terrain-pak) headless phase:
+
+- **Pak/scene addressing (exact):** the page URL is
+  `/?scene=<pak-url>` where `<pak-url>` is a `fetch()` relative URL
+  (e.g. `terrain.dabipak`); `crates/dabi_runtime/src/lib.rs`
+  `scene_url_from_search` (line 730) parses `location.search`,
+  `fetch_pak_scene` (line 2034) fetches the bytes, and
+  `load_scene_from_pak` (line 700) resolves the scene either via the
+  `export.json` manifest entry (`scene_key`) or, for handwritten packs
+  with no manifest entry, by scanning for the first v1 `SceneFile`
+  payload with meshes or a terrain spec.
+- **Web loader expands terrain (VERIFIED against a handwritten pack):**
+  a terrain-only `SceneFile` (empty `scene`, `TerrainSpec` defaults
+  with `base_color [0.4, 0.8, 0.3, 1.0]`) packed as a single-entry
+  scan pack (v1 layout per `crates/dabi_assets/src/pack.rs`) loaded in
+  headless Chromium over HTTP as `?scene=terrain.dabipak`, logged
+  `loaded terrain.dabipak (1 meshes)`, and rendered terrain pixels on
+  the WebGL2/SwiftShader path (the wasm entry logs no adapter string;
+  backend is WebGL2 by the `--use-angle=swiftshader` flags + the ADR
+  probe above — never WebGPU headless on this host). Measured at
+  800x600 screenshot size: clear 78.36%, non-clear 103,863 px
+  (21.64%; native terrain demo 16,137/65,536 = 24.62% at 256x256),
+  pale-green (`g>r+5, g>=b, g>80`) 63,852 px, red 0. Mechanism:
+  `loaded_from_scene_file` (line 3012) expands `file.terrain` via
+  `append_terrain_to_scene` before `finish_loaded`.
+- **`dabi export` drops `TerrainSpec` (BLOCKED, the actual break):**
+  exporting that same terrain-only project with
+  `dabi export --target desktop` produced a pak whose scene payload
+  has `"terrain"` absent and `meshes=0` (verified by unpacking the
+  pak index/payloads, SHA-256 per entry). Cause:
+  `crates/dabi_cli/src/lib.rs` `run_export_core` loads the start
+  scene with `dabi_scene::load_scene` (line 2117, returns only
+  `CanonicalScene`; `crates/dabi_scene/src/lib.rs:251-253` discards
+  `.terrain`) and serializes with `dabi_scene::scene_to_json`
+  (line 2166 in `run_export_core`;
+  `crates/dabi_scene/src/lib.rs:117-120` wraps it in
+  `SceneFile::new`, i.e. `terrain: None`, omitted on write). The
+  exported terrain-only pak then fails the runtime's guided load
+  with `"no meshes"` and the wasm entry falls back to the embedded
+  demo (`crates/dabi_runtime/src/lib.rs:2152-2160`). In the extended
+  `tools/build_web.sh --verify` run (2026-12-12): embedded PASS,
+  pak PASS, terrain FAIL on all 3 attempts (pale-green 0 px,
+  red 101,865 px = embedded fallback, console
+  `failed to load scene: ...: no meshes`), script exit 1.
+- **Required fix (lead follow-up, not done in the tools slice):**
+  `run_export_core` should load the envelope
+  (`dabi_scene::load_scene_file_envelope`,
+  `crates/dabi_scene/src/lib.rs:268`) and serialize the envelope
+  (`dabi_scene::scene_file_to_json`, line 132) so `TerrainSpec`
+  survives into the pack; texture/audio cooking still reads the
+  inner scene. Until then the `build_web.sh` terrain phase FAILS
+  LOUDLY on the preserved-terrain assertion even though the browser
+  loader path is proven — by design, so the gate cannot go green on
+  a handwritten pak while the user-facing export path is broken.

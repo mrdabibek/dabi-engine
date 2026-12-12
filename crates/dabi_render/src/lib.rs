@@ -72,7 +72,13 @@
 //! sampling). Blending is selected per renderer ([`SpriteBlend`]):
 //! the default `Replace` writes tint alpha as-is; the additive
 //! `Alpha` variant (ADR-0012 Decision 5 prerequisite for `dabi_ui`
-//! glyph atlases) alpha-blends, back-compatibly.
+//! glyph atlases) alpha-blends, back-compatibly. Sprite animation
+//! clips (additive, v1) sample such a UV rect by time:
+//! [`SpriteAnimClip`] / [`SpriteAnimMode`] are pure CPU data with
+//! [`SpriteAnimClip::frame_at`] (no per-frame duration weighting and
+//! no frame events — see the type docs for the exact index math);
+//! callers feed the returned rect into [`SpriteDraw::uv_rect`] (or
+//! [`SpriteRenderer::draw_sprite`]) themselves.
 //!
 //! CPU particle slice (additive, v1): [`ParticleSystem`] simulates
 //! [`Particle`]s on the CPU (semi-implicit Euler, exponential drag,
@@ -271,6 +277,12 @@ pub enum RenderError {
     /// length that is not exactly `width * height * 4`).
     #[error("invalid texture: {0}")]
     InvalidTexture(&'static str),
+    /// A sprite animation clip cannot be used: its frame list is
+    /// empty, its frame rate is not positive and finite, or a frame
+    /// UV rectangle has a non-finite component (see
+    /// [`SpriteAnimClip::validate`]).
+    #[error("invalid sprite animation clip: {0}")]
+    InvalidSpriteAnim(&'static str),
 }
 
 /// A tightly packed RGBA8 image produced by
@@ -3967,6 +3979,163 @@ pub struct SpriteDraw<'a> {
     /// UV rectangle `[offset_x, offset_y, size_x, size_y]` in
     /// `0..=1` texture space (atlas sub-rects).
     pub uv_rect: [f32; 4],
+}
+
+/// Playback mode of a [`SpriteAnimClip`] once the sampled step
+/// reaches past the last frame (see [`SpriteAnimClip::frame_at`]
+/// for the exact index math).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpriteAnimMode {
+    /// Play frames `0 .. len`, then hold the last frame forever.
+    #[default]
+    Once,
+    /// Play frames `0 .. len`, then wrap to frame 0 (the step index
+    /// is taken modulo the frame count).
+    Loop,
+    /// Play `0 .. len-1`, then mirror back `len-2 ..= 1`, repeating
+    /// with period `2 * (len - 1)` steps (end frames are not
+    /// duplicated at the turning points). A one-frame clip always
+    /// shows frame 0, as in every mode.
+    PingPong,
+}
+
+/// A sprite animation clip (v1): an ordered list of atlas UV
+/// rectangles sampled by playback time at a constant frame rate.
+///
+/// Each frame is exactly the [`SpriteDraw::uv_rect`] representation:
+/// `[offset_x, offset_y, size_x, size_y]` in `0..=1` texture space
+/// for atlas sub-rects (so the left half of an atlas is
+/// `[0.0, 0.0, 0.5, 1.0]` and the right half `[0.5, 0.0, 0.5, 1.0]`
+/// — offset + size, **not** min/max corners). Feed
+/// [`Self::frame_at`] output straight into [`SpriteDraw::uv_rect`]
+/// or [`SpriteRenderer::draw_sprite`]; this type owns no texture,
+/// renderer, or clock.
+///
+/// Semantics and limits (v1, deliberate): every frame lasts
+/// `1.0 / fps` seconds (no per-frame duration weighting), there are
+/// no frame events/callbacks, and time is an explicit `f32` seconds
+/// parameter (no wall clock, no accumulated state — sampling is a
+/// pure function of `t`, see [`Self::frame_at`]). Build clips
+/// through [`Self::new`] (validating) or set the fields directly
+/// and call [`Self::validate`] before use; unvalidated invalid
+/// clips sample to `None` instead of panicking.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpriteAnimClip {
+    /// Ordered frame UV rectangles, each
+    /// `[offset_x, offset_y, size_x, size_y]` exactly as
+    /// [`SpriteDraw::uv_rect`]. Must be non-empty for runtime use
+    /// ([`Self::validate`]).
+    pub frames: Vec<[f32; 4]>,
+    /// Playback rate in frames per second; must be positive and
+    /// finite ([`Self::validate`]).
+    pub fps: f32,
+    /// What happens once the sampled step passes the last frame.
+    pub mode: SpriteAnimMode,
+}
+
+impl SpriteAnimClip {
+    /// Builds a clip and validates it (see [`Self::validate`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderError::InvalidSpriteAnim`] when `frames` is
+    /// empty, `fps` is not positive and finite, or any frame
+    /// component is non-finite.
+    pub fn new(frames: Vec<[f32; 4]>, fps: f32, mode: SpriteAnimMode) -> Result<Self, RenderError> {
+        let clip = Self { frames, fps, mode };
+        clip.validate()?;
+        Ok(clip)
+    }
+
+    /// Checks this clip is usable for runtime sampling: non-empty
+    /// `frames`, positive finite `fps`, and finite components in
+    /// every frame rect. Finite rect components outside `0..=1`
+    /// (mirroring [`SpriteDraw`] draws, where the sampler clamps)
+    /// and zero/negative sizes are **not** rejected here — like
+    /// `uv_rect` on a draw, they are the caller's atlas choice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderError::InvalidSpriteAnim`] describing the
+    /// first violated rule.
+    pub fn validate(&self) -> Result<(), RenderError> {
+        if self.frames.is_empty() {
+            return Err(RenderError::InvalidSpriteAnim(
+                "sprite animation clip frames must be non-empty",
+            ));
+        }
+        if !self.fps.is_finite() || self.fps <= 0.0 {
+            return Err(RenderError::InvalidSpriteAnim(
+                "sprite animation clip fps must be positive and finite",
+            ));
+        }
+        if self
+            .frames
+            .iter()
+            .any(|frame| frame.iter().any(|c| !c.is_finite()))
+        {
+            return Err(RenderError::InvalidSpriteAnim(
+                "sprite animation clip frame rect components must be finite",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Frame index sampled at playback time `t` seconds, computed
+    /// in `f64` as `step = floor(t * fps)` with `t <= 0.0` clamped
+    /// to step 0, then mapped by mode (`Once`: clamp to the last
+    /// frame; `Loop`: `step % len`; `PingPong`: mirror with period
+    /// `2 * (len - 1)`, turning points not duplicated). One-frame
+    /// clips return `Some(0)` in every mode.
+    ///
+    /// Returns `None` — never panics — when the clip is empty, when
+    /// `fps` is not positive and finite, or when `t` is non-finite
+    /// (`NaN` / `±∞`). Pure and deterministic: the same
+    /// `(clip, t)` always yields the same index.
+    #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss
+    )]
+    pub fn frame_index_at(&self, t: f32) -> Option<usize> {
+        let len = self.frames.len();
+        if len == 0 || !t.is_finite() || !self.fps.is_finite() || self.fps <= 0.0 {
+            return None;
+        }
+        if t <= 0.0 || len == 1 {
+            return Some(0);
+        }
+        // Step counts stay exact in f64 well past any real clip
+        // length: `t` and `fps` are f32, so their product is finite.
+        let step = (f64::from(t) * f64::from(self.fps)).floor();
+        let len_f = len as f64;
+        let index = match self.mode {
+            SpriteAnimMode::Once => step.min(len_f - 1.0),
+            SpriteAnimMode::Loop => step % len_f,
+            SpriteAnimMode::PingPong => {
+                let period = 2.0 * (len_f - 1.0);
+                let pos = step % period;
+                if pos < len_f { pos } else { period - pos }
+            }
+        };
+        // `index` is integral and inside `0..len` by construction
+        // in every mode above, so the truncation/sign casts are
+        // value-preserving here.
+        Some(index as usize)
+    }
+
+    /// UV rectangle (`[offset_x, offset_y, size_x, size_y]`, as in
+    /// [`SpriteDraw::uv_rect`]) of the frame sampled at playback
+    /// time `t` seconds — see [`Self::frame_index_at`] for the
+    /// exact index math and the `None` cases (empty clip, invalid
+    /// `fps`, non-finite `t`).
+    #[must_use]
+    pub fn frame_at(&self, t: f32) -> Option<[f32; 4]> {
+        let index = self.frame_index_at(t)?;
+        self.frames.get(index).copied()
+    }
 }
 
 /// Blend mode for a [`SpriteRenderer`]'s pipeline (ADR-0012

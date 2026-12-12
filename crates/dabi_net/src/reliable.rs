@@ -39,6 +39,9 @@
 //!   drives — v1 limits, recorded honestly.
 //! * Callers drive the loop: `tick(now)` + `poll_deliver(now)` each tick,
 //!   draining the inner socket every tick (Probe A drain rule).
+//! * `PacketKind::Hello` admission packets (see `SessionToken`) are owned
+//!   by the transport layer's gate; this channel ignores them if an inner
+//!   transport surfaces one.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -317,6 +320,15 @@ impl<T: Transport> ReliableChannel<T> {
         header: PacketHeader,
         payload: &[u8],
     ) {
+        if kind == PacketKind::Hello {
+            // Admission hellos are owned by the transport layer:
+            // `UdpTransport` consumes them at its gate and never delivers
+            // them here. If a non-gating inner transport (e.g. the fake
+            // test double) surfaces one, ignore it entirely — it carries
+            // no data and its piggybacked ack fields must not clear
+            // unacked state.
+            return;
+        }
         self.process_ack_from(src, &header);
         match kind {
             PacketKind::Unreliable => {
@@ -370,6 +382,9 @@ impl<T: Transport> ReliableChannel<T> {
                 // a lost ack is repaired by the peer's retransmit).
                 self.send_ack_only(src);
             }
+            // Unreachable: hellos return early above. Kept explicit so a
+            // future refactor cannot silently route hellos into data.
+            PacketKind::Hello => {}
         }
     }
 }

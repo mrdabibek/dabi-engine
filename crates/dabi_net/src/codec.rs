@@ -33,6 +33,11 @@ pub const MAX_PACKET_LEN: usize = HEADER_LEN + MAX_PAYLOAD;
 pub const NO_ACK_SENTINEL: u32 = u32::MAX;
 
 /// Packet kind discriminator, carried in header byte 3.
+///
+/// Wire values are stable. Value 2 is unassigned: decoders reject it as
+/// [`NetError::BadKind`], exactly like any other unknown byte, so old peers
+/// receiving a newer kind fail closed with a typed error instead of acting
+/// on a packet they do not understand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PacketKind {
@@ -40,14 +45,21 @@ pub enum PacketKind {
     Unreliable = 0,
     /// Reliable-ordered lane (see `ReliableChannel`).
     Reliable = 1,
+    /// Session-admission hello (v1, opt-in): the payload is the presented
+    /// session token in **plaintext** — an admission gate only, never
+    /// authentication or encryption (see `SessionToken` in the transport
+    /// module). `UdpTransport` consumes hellos at the admission gate and
+    /// never delivers them to callers; other transports/layers ignore them.
+    Hello = 3,
 }
 
 impl PacketKind {
-    /// Decode a raw kind byte; `None` for any value other than 0 or 1.
+    /// Decode a raw kind byte; `None` for any value other than 0, 1, or 3.
     pub fn from_u8(value: u8) -> Option<Self> {
         match value {
             0 => Some(Self::Unreliable),
             1 => Some(Self::Reliable),
+            3 => Some(Self::Hello),
             _ => None,
         }
     }
@@ -61,8 +73,12 @@ impl PacketKind {
 /// Decoded envelope header fields (all integers little-endian on the wire).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PacketHeader {
-    /// Session token. Assigned per transport (`UdpTransport::with_session`);
-    /// mismatched-session packets are dropped and counted by the transport.
+    /// Per-link session id (u32). Assigned per transport
+    /// (`UdpTransport::with_session`); mismatched-session packets are
+    /// dropped and counted by the transport. Despite the legacy name this
+    /// is distinct from the shared-secret admission `SessionToken` (see the
+    /// transport module): the u32 only rejects accidental cross-talk
+    /// between unrelated links, it carries no admission secret.
     pub session: u32,
     /// Per-kind sequence number: unreliable seq space or reliable seq space
     /// depending on [`PacketKind`].
@@ -97,9 +113,16 @@ pub enum NetError {
     /// Schema version byte was not [`PROTOCOL_VERSION`].
     #[error("unsupported protocol version {0}")]
     UnsupportedVersion(u8),
-    /// Kind byte was neither 0 (unreliable) nor 1 (reliable).
+    /// Kind byte was neither 0 (unreliable), 1 (reliable), nor 3 (hello).
+    /// Older peers apply this to the hello byte too: unknown kinds are a
+    /// typed decode error, never a panic and never acted upon.
     #[error("bad packet kind {0}")]
     BadKind(u8),
+    /// A session token handed to transport construction was empty. Empty
+    /// secrets are rejected so a tokenless (empty-payload) hello can never
+    /// accidentally match a configured gate.
+    #[error("session token must not be empty")]
+    EmptySessionToken,
     /// Underlying socket I/O failure.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

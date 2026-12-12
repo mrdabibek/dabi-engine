@@ -32,7 +32,7 @@
 //!   mesh renders through `dabi_render::PbrRenderer` with live
 //!   per-mesh material params (`base_color_factor` + metallic /
 //!   roughness + cached embedded base-color texture, decoded via
-//!   the local [`decode_rgba8`] — see its docs for why this crate
+//!   the local `decode_rgba8` — see its docs for why this crate
 //!   does not depend on `dabi_cook`); if **any** drawn mesh carries
 //!   skinning data the whole frame keeps the lambert(-lite) /
 //!   GPU-skinned path (skinned PBR is deferred — see [`use_pbr`]).
@@ -101,7 +101,7 @@
 //! Android entry (Phase 6 slice, `cfg(target_os = "android")` only):
 //! the crate also builds as a `cdylib` (`libdabi_runtime.so`, see
 //! `Cargo.toml`) exporting `android_main`, which loads the embedded
-//! boot-smoke scene ([`embedded_demo_scene`]: the repo's
+//! boot-smoke scene (`embedded_demo_scene`: the repo's
 //! `fixtures/glb/Box.glb` compiled in via `include_bytes!` — a
 //! clearly-labelled smoke scene, since v1 packages no assets into
 //! the APK) and runs the *same* draw/events closures through
@@ -316,7 +316,7 @@ pub fn load_scene_any(path: &Path) -> Result<LoadedRuntimeScene, String> {
 /// embedded content can use identical semantics — mesh index 0,
 /// material-derived base color, `"no meshes"` on a mesh-less scene —
 /// without a file on disk. The Android boot-smoke entry embeds the
-/// demo GLB bytes this way ([`embedded_demo_scene`]).
+/// demo GLB bytes this way (`embedded_demo_scene`).
 ///
 /// Errors are strings: `import <source_hint>: …` for GLB import
 /// failures, exactly `"no meshes"` when the scene has no mesh.
@@ -544,7 +544,7 @@ pub fn parse_export_manifest(bytes: &[u8]) -> Result<ExportManifest, String> {
 /// Finds and parses the `export.json` manifest entry of an open
 /// pack, trying both targets in order (`"desktop"`, then
 /// `"mobile"`; the key mirrors `dabi_cli`'s
-/// `export_manifest_key` — see [`export_manifest_key`]).
+/// `export_manifest_key` — see `export_manifest_key`).
 ///
 /// - Neither target's entry present → `Ok(None)` (the caller
 ///   may fall back to scanning a plain handwritten pack).
@@ -632,12 +632,12 @@ fn load_scene_from_pak_scan(
 /// wrong-version scene payload) is an `Err` — there is **no**
 /// scan fallback past a broken manifest, so a corrupt export
 /// cannot silently load the wrong scene. The scan fallback
-/// ([`load_scene_from_pak_scan`]) runs only when neither target
+/// (`load_scene_from_pak_scan`) runs only when neither target
 /// has a manifest entry, keeping plain handwritten packs
 /// working exactly as before.
 ///
 /// The winning scene finishes through the shared
-/// [`finish_loaded`] rule (mesh index 0, material base color),
+/// `finish_loaded` rule (mesh index 0, material base color),
 /// exactly like [`load_scene_any`]'s other paths.
 ///
 /// # Errors
@@ -717,7 +717,7 @@ pub fn load_scene_from_pak(bytes: &[u8]) -> Result<LoadedRuntimeScene, String> {
 /// - Pairs are split on `&` (empty pairs skipped) and each pair
 ///   on its first `=`; a pair without `=` has an empty value.
 /// - Keys and values are both percent-decoded (see
-///   [`percent_decode_query_component`]); the key must decode to
+///   `percent_decode_query_component`); the key must decode to
 ///   exactly `scene` (case-sensitive).
 /// - The first `scene` pair wins (like
 ///   `URLSearchParams.get`); later duplicates are ignored.
@@ -994,7 +994,7 @@ fn apply_spatial_pan(audio: &mut RuntimeAudio) {
 /// Spatialize `audio`'s single looping voice for this frame:
 /// compute `(pan, gain)` with [`spatial_pan_gain`], store them on
 /// `audio` (`spatial_pan` / `spatial_gain`), and push the pan into
-/// the mixer where its pan law applies (see [`apply_spatial_pan`]).
+/// the mixer where its pan law applies (see `apply_spatial_pan`).
 ///
 /// The gain is *not* pushed into the mixer — `dabi_audio` has no
 /// voice-gain setter — it is staged at this runtime layer:
@@ -2433,7 +2433,7 @@ pub struct LiveMaterialParams {
 /// Resolve [`LiveMaterialParams`] for `mesh_index` live from `scene`
 /// (`scene` must be `loaded.scene`).
 ///
-/// Colour mirrors [`mesh_draw_base_color`] exactly: the mesh
+/// Colour mirrors `mesh_draw_base_color` exactly: the mesh
 /// material's factor when it resolves, else `loaded.base_color` for
 /// the primary mesh and opaque white otherwise. Metallic/roughness
 /// come from the same material when it resolves, else the canonical
@@ -2505,7 +2505,7 @@ pub fn use_pbr(scene: &CanonicalScene, draws: &[MeshDraw]) -> bool {
 /// [`update_spatial`]) hears from, factored out of
 /// [`orbit_camera_position`] so the camera maths lives in exactly
 /// one place. `2.4` matches the view-translation distance in
-/// [`orbit_mvp_bounds`]; the fit scale is not divided back out
+/// `orbit_mvp_bounds`; the fit scale is not divided back out
 /// (documented v1 simplification, same as the editor: specular view
 /// vectors are approximate for very large/small models). Pure;
 /// unit-tested (`yaw = pitch = 0` → position `centre + (0, 0, 2.4)`,
@@ -2523,7 +2523,7 @@ pub fn orbit_camera(listener_centre: [f32; 3], yaw: f32, pitch: f32) -> ([f32; 3
 /// copy of the editor's helper (this crate must not depend on
 /// `dabi_editor`), delegating to [`orbit_camera`] so both share one
 /// rotation. `2.4` matches the view-translation distance in
-/// [`orbit_mvp_bounds`]; the fit scale is not divided back out
+/// `orbit_mvp_bounds`; the fit scale is not divided back out
 /// (documented v1 simplification, same as the editor: specular view
 /// vectors are approximate for very large/small models). Pure;
 /// unit-tested (`yaw = pitch = 0` → `centre + (0, 0, 2.4)`).
@@ -2591,7 +2591,7 @@ fn decode_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 /// [`TextureSource::Embedded`] bytes (external textures are never
 /// fetched: `None`, uncached); `decode` maps encoded bytes to
 /// `(width, height, rgba8)` (production wiring passes the local
-/// [`decode_rgba8`]), then uploads via
+/// `decode_rgba8`), then uploads via
 /// `SpriteTexture::from_rgba8`. Failures are cached as `Err(..)` and
 /// yield `None` (factor-only fallback). An out-of-range index yields
 /// `None` without caching.
@@ -2654,11 +2654,11 @@ fn draws_union_centre(scene: &CanonicalScene, draws: &[MeshDraw]) -> [f32; 3] {
 /// it to `render` (the shared conversion for the windowed draw and
 /// the headless smoke): live material params per mesh
 /// ([`live_material_params`]), textures resolved through `cache`
-/// via [`texture_for_index`] with the local [`decode_rgba8`]
+/// via [`texture_for_index`] with the local `decode_rgba8`
 /// decoder, world = each draw's `world`,
 /// normal matrix = `dabi_render::normal_matrix(world)`, and one
 /// camera position from [`orbit_camera_position`] over the union
-/// midpoint ([`draws_union_centre`]) at `yaw`/`pitch`.
+/// midpoint (`draws_union_centre`) at `yaw`/`pitch`.
 ///
 /// The closure form exists because `PbrMeshDraw` borrows both the
 /// scene meshes and the per-draw `PbrMaterial`s this helper builds.
@@ -2863,7 +2863,7 @@ fn runtime_mvp_with_pose(
 /// Runtime-player MVP plus GPU skin matrices for one frame
 /// (compatibility wrapper): the playback's active clip
 /// ([`PlaybackState::active_clip`]) posed at `playback.time`
-/// (static pose when the scene has no clips), fitted by [`orbit`]
+/// (static pose when the scene has no clips), fitted by `orbit`
 /// over the union of drawn meshes' world bounds. Delegates to
 /// [`runtime_mesh_draws`] with no physics worlds and returns the
 /// primary mesh's entry — prefer that batch API for new code (it
@@ -2934,7 +2934,7 @@ pub fn runtime_mesh_draws(
 /// Map a persisted [`dabi_scene_types::TerrainSpec`] onto the render
 /// crate's [`dabi_render::TerrainConfig`] (field-for-field; the spec's
 /// `base_color` is *not* part of the config — it becomes the generated
-/// mesh's material factor, see [`append_terrain_to_scene`]).
+/// mesh's material factor, see `append_terrain_to_scene`).
 #[must_use]
 pub fn terrain_config_from_spec(
     spec: &dabi_scene_types::TerrainSpec,
@@ -3029,7 +3029,7 @@ fn loaded_from_scene_file(
 /// When the envelope carries a terrain spec (`terrain: Some(..)`), the
 /// terrain mesh is generated via [`dabi_render::build_terrain_mesh`]
 /// from [`terrain_config_from_spec`] and appended after the scene's
-/// own meshes/materials/nodes (see [`append_terrain_to_scene`]), so
+/// own meshes/materials/nodes (see `append_terrain_to_scene`), so
 /// [`runtime_mesh_draws`] emits its draw through the ordinary
 /// mesh-node path alongside regular scene meshes — the terrain draw's
 /// `mesh_index` is the original scene mesh count and its base color
@@ -3040,7 +3040,7 @@ fn loaded_from_scene_file(
 /// This is the conversion every envelope-consuming load path funnels
 /// through: [`load_scene_any`]'s `.dabiscene` branch and both
 /// `.dabipak` paths parse the envelope and call the shared core
-/// ([`loaded_from_scene_file`]); this public wrapper additionally
+/// (`loaded_from_scene_file`); this public wrapper additionally
 /// validates the envelope version for direct callers. (Note
 /// `dabi_scene::load_scene` cannot serve here: it returns only the
 /// `CanonicalScene`, dropping the envelope's terrain spec.)
@@ -3064,7 +3064,7 @@ pub fn load_scene_from_scene_file(
 /// mesh generated by [`dabi_render::build_terrain_mesh`] from
 /// `config`, bound to one material (factor `[0.4, 0.8, 0.3, 1.0]`,
 /// canonical metallic/roughness defaults), and carried by one scene
-/// node — via the same [`append_terrain_to_scene`] helper the
+/// node — via the same `append_terrain_to_scene` helper the
 /// persisted-spec path ([`load_scene_from_scene_file`]) uses, so an
 /// in-memory demo and a spec-loaded scene build terrain identically.
 /// (The spec itself lives on the `SceneFile` envelope, not on
@@ -3073,7 +3073,7 @@ pub fn load_scene_from_scene_file(
 /// therefore emits the terrain draw through the same mesh-node path
 /// as any imported mesh — no terrain special-casing in the draw list.
 ///
-/// Finishing goes through the shared [`finish_loaded`] rule, so
+/// Finishing goes through the shared `finish_loaded` rule, so
 /// `mesh_index` is 0 and the base color resolves from the terrain
 /// material; `source_path` is the synthetic `"<terrain-demo>"`.
 ///
@@ -3155,6 +3155,135 @@ pub fn run_terrain_demo_headless_smoke(
         viewport_nonclear,
         adapter_name
     ))
+}
+
+/// Width in pixels of the procedural atlas used by
+/// [`run_sprite_anim_headless_smoke`] / [`sprite_anim_demo_clip`]:
+/// the left half is solid red, the right half solid green.
+pub const SPRITE_ANIM_DEMO_WIDTH: u32 = 4;
+
+/// Height in pixels of the procedural sprite-animation demo atlas
+/// (see [`SPRITE_ANIM_DEMO_WIDTH`]).
+pub const SPRITE_ANIM_DEMO_HEIGHT: u32 = 2;
+
+/// Offscreen target size (square) drawn by
+/// [`run_sprite_anim_headless_smoke`]; the identity-MVP quad covers
+/// the centre half, so its centre pixel is `(SIZE/2, SIZE/2)`.
+const SPRITE_ANIM_SMOKE_SIZE: u32 = 64;
+
+/// Procedural RGBA8 bytes for the sprite-animation demo atlas:
+/// `SPRITE_ANIM_DEMO_WIDTH x SPRITE_ANIM_DEMO_HEIGHT`, left half
+/// `[255, 0, 0, 255]`, right half `[0, 255, 0, 255]`, every row
+/// identical. The two halves are sampled by the two frames of
+/// [`sprite_anim_demo_clip`], so frame 0 is red and frame 1 green.
+#[must_use]
+pub fn sprite_anim_demo_rgba8() -> Vec<u8> {
+    let mut rgba =
+        Vec::with_capacity((SPRITE_ANIM_DEMO_WIDTH * SPRITE_ANIM_DEMO_HEIGHT * 4) as usize);
+    for _y in 0..SPRITE_ANIM_DEMO_HEIGHT {
+        for x in 0..SPRITE_ANIM_DEMO_WIDTH {
+            if x < SPRITE_ANIM_DEMO_WIDTH / 2 {
+                rgba.extend_from_slice(&[255, 0, 0, 255]);
+            } else {
+                rgba.extend_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+    }
+    rgba
+}
+
+/// The two-frame demo clip over [`sprite_anim_demo_rgba8`]: frame 0
+/// is the left (red) atlas half `[0.0, 0.0, 0.5, 1.0]`, frame 1 the
+/// right (green) half `[0.5, 0.0, 0.5, 1.0]` (offset + size, the
+/// [`dabi_render::SpriteDraw::uv_rect`] representation), at 2 fps
+/// looping (frame period 0.5 s, loop period 1.0 s).
+#[must_use]
+pub fn sprite_anim_demo_clip() -> dabi_render::SpriteAnimClip {
+    dabi_render::SpriteAnimClip {
+        frames: vec![[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 0.5, 1.0]],
+        fps: 2.0,
+        mode: dabi_render::SpriteAnimMode::Loop,
+    }
+}
+
+/// UV rect sampled from `clip` at playback time `t` seconds — a
+/// thin pure delegate to [`dabi_render::SpriteAnimClip::frame_at`]
+/// (see its docs for the index math and `None` cases). Runtime
+/// hosts pass an explicit `t` (a deterministic clock in tests);
+/// this helper owns no clock.
+#[must_use]
+pub fn sprite_anim_frame_at(clip: &dabi_render::SpriteAnimClip, t: f32) -> Option<[f32; 4]> {
+    clip.frame_at(t)
+}
+
+/// One sampled frame drawn by [`run_sprite_anim_headless_smoke`]:
+/// the CPU readback plus which clip frame produced it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpriteAnimHeadlessFrame {
+    /// Offscreen readback (`SPRITE_ANIM_SMOKE_SIZE` square).
+    pub image: dabi_render::RenderedImage,
+    /// UV rect actually drawn (the `clip.frame_at(t)` output).
+    pub uv_rect: [f32; 4],
+    /// Index of the frame actually drawn.
+    pub frame_index: usize,
+}
+
+/// Headless offscreen proof that a sprite animation clip samples
+/// by time: validates `clip`, draws **one** sprite quad (identity
+/// MVP, white tint) sampling `clip.frame_at(t)` from the
+/// procedural two-half atlas ([`sprite_anim_demo_rgba8`]) through
+/// the ordinary [`dabi_render::SpriteRenderer`] path on a real
+/// headless GPU device, and returns the readback with the sampled
+/// frame index/rect.
+///
+/// The runtime has no sprite entity/scene path yet (its scenes are
+/// mesh-based [`CanonicalScene`]s; sprites today exist only as
+/// material textures), so this is deliberately the smallest honest
+/// wiring: a caller with an explicit `t` gets pixels that change
+/// when `t` crosses a frame boundary. Carrying clips in the scene
+/// format is a documented follow-up, not done here.
+///
+/// Errors are strings prefixed with the failing stage:
+/// `sprite-anim: …` (invalid clip, or `t` samples no frame — empty
+/// frames / invalid fps / non-finite `t`), `device: …` (no headless
+/// adapter), `sprite-anim render: …`.
+pub fn run_sprite_anim_headless_smoke(
+    clip: &dabi_render::SpriteAnimClip,
+    t: f32,
+) -> Result<SpriteAnimHeadlessFrame, String> {
+    clip.validate()
+        .map_err(|error| format!("sprite-anim: {error}"))?;
+    let frame_index = clip
+        .frame_index_at(t)
+        .ok_or("sprite-anim: clip samples no frame at t (empty/invalid fps/non-finite t)")?;
+    let uv_rect = sprite_anim_frame_at(clip, t)
+        .ok_or("sprite-anim: clip samples no frame at t (empty/invalid fps/non-finite t)")?;
+    let gpu = pollster::block_on(dabi_platform::request_headless_device())
+        .map_err(|error| format!("device: {error}"))?;
+    let texture = dabi_render::SpriteTexture::from_rgba8(
+        gpu.device(),
+        gpu.queue(),
+        SPRITE_ANIM_DEMO_WIDTH,
+        SPRITE_ANIM_DEMO_HEIGHT,
+        &sprite_anim_demo_rgba8(),
+    )
+    .map_err(|error| format!("sprite-anim render: {error}"))?;
+    let renderer = dabi_render::SpriteRenderer::new(gpu.device(), gpu.queue());
+    let image = renderer
+        .render_sprite(
+            &texture,
+            Mat4::IDENTITY,
+            [1.0, 1.0, 1.0, 1.0],
+            uv_rect,
+            SPRITE_ANIM_SMOKE_SIZE,
+            SPRITE_ANIM_SMOKE_SIZE,
+        )
+        .map_err(|error| format!("sprite-anim render: {error}"))?;
+    Ok(SpriteAnimHeadlessFrame {
+        image,
+        uv_rect,
+        frame_index,
+    })
 }
 
 /// The runtime player's default keyboard map: context `"runtime"`

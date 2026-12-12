@@ -313,7 +313,7 @@ pub struct SimCore {
 impl SimCore {
     /// Build the world: static ground (top `y = -1`), three static
     /// crates (off the driven path), and the capsule character at
-    /// [`PLAYER_SPAWN`]. Steps the physics world once so the
+    /// `PLAYER_SPAWN`. Steps the physics world once so the
     /// character queries have a built broad/narrow phase before
     /// the first `move_character` (the facade's documented
     /// requirement).

@@ -1134,6 +1134,7 @@ dependencies = [
 name = "dabi_runtime"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "dabi_anim",
  "dabi_asset_types",
  "dabi_assets",

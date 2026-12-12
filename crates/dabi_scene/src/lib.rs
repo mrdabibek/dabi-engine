@@ -2,7 +2,7 @@
 //! save/load of versioned `.dabiscene` files (Phase 1 slice).
 //!
 //! The on-disk form is pretty JSON of a
-//! [`SceneFile`](dabi_scene_types::SceneFile) envelope
+//! [`SceneFile`] envelope
 //! (`format_version` + canonical scene). Serialization is deterministic:
 //! the schema (see `dabi_scene_types`) contains no hash maps and every
 //! struct field / vector order is fixed by construction, so saving the
@@ -27,10 +27,10 @@
 //! Phase 1 limitations (documented, later phases per spec §5): JSON pretty
 //! text is the only authoring form (no cooked `.dabiscene.bin`), there are
 //! no backups/`.bak` files and no format migrations — a version mismatch
-//! is a hard [`SceneFormatError`](dabi_scene_types::SceneFormatError).
+//! is a hard [`SceneFormatError`].
 //!
 //! Project manifests: [`load_project_manifest`] is the canonical
-//! `.dabiproject` reader (the [`ProjectManifest`](dabi_scene_types::ProjectManifest)
+//! `.dabiproject` reader (the [`ProjectManifest`]
 //! type lives in `dabi_scene_types`). Its discovery/validation
 //! semantics deliberately mirror the editor's E11
 //! `dabi_editor::load_project_manifest` exactly (single
@@ -79,7 +79,7 @@ pub enum SceneError {
     #[error("invalid scene JSON: {0}")]
     InvalidJson(String),
     /// A prefab file's `format_version` is not
-    /// [`PREFAB_FORMAT_VERSION`](dabi_scene_types::PREFAB_FORMAT_VERSION);
+    /// [`PREFAB_FORMAT_VERSION`];
     /// the payload is the actual version found (prefab slice v1: hard
     /// error, no migrations — the prefab analogue of the scene
     /// envelope's version rejection).
@@ -290,7 +290,7 @@ pub fn prefab_to_json(prefab: &PrefabData) -> Result<String, SceneError> {
 ///   `PrefabFile`.
 /// - [`SceneError::UnsupportedPrefabVersion`] carrying the actual
 ///   version if `format_version` is not
-///   [`PREFAB_FORMAT_VERSION`](dabi_scene_types::PREFAB_FORMAT_VERSION).
+///   [`PREFAB_FORMAT_VERSION`].
 pub fn prefab_from_json(text: &str) -> Result<PrefabData, SceneError> {
     let file: PrefabFile =
         serde_json::from_str(text).map_err(|err| SceneError::InvalidJson(err.to_string()))?;
@@ -441,7 +441,7 @@ fn validate_prefab_template(
 
 /// Instantiate `prefab` into `scene`, appending clones of the whole
 /// template with every index remapped, and registering an owned copy
-/// of the prefab in `scene.prefabs` (so [`NodeData::prefab_source`]
+/// of the prefab in `scene.prefabs` (so [`dabi_asset_types::NodeData::prefab_source`]
 /// indices stay stable). Returns the new scene index of the template's
 /// first root.
 ///
@@ -641,7 +641,7 @@ fn project_start_scene_path(project_dir: &Path, start_scene: &str) -> Result<Pat
 ///   - more than one → `multiple .dabiproject manifests in <dir>: a, b`
 ///     with the bare file names sorted ascending, joined by `", "`.
 /// - The manifest is read bounded by
-///   [`MAX_PROJECT_MANIFEST_BYTES`](dabi_scene_types::MAX_PROJECT_MANIFEST_BYTES)
+///   [`MAX_PROJECT_MANIFEST_BYTES`]
 ///   (16 MiB): a file larger than the cap is rejected before
 ///   parsing with `"project manifest <path> exceeds <cap>-byte
 ///   limit …"`. I/O failures reading the directory or the file
@@ -650,11 +650,11 @@ fn project_start_scene_path(project_dir: &Path, start_scene: &str) -> Result<Pat
 /// - JSON that does not parse as a [`ProjectManifest`] fails as
 ///   `"parse <path>: …"`.
 /// - `format_version` other than
-///   [`PROJECT_FORMAT_VERSION`](dabi_scene_types::PROJECT_FORMAT_VERSION)
+///   [`PROJECT_FORMAT_VERSION`]
 ///   fails as exactly
 ///   `"unsupported project format_version N (expected 1)"`.
 /// - `start_scene` is validated by the documented strict guard
-///   in [`project_start_scene_path`] (non-empty, relative, no
+///   in `project_start_scene_path` (non-empty, relative, no
 ///   `..` component), failing as `"invalid start_scene …"`; the
 ///   version check runs before the guard.
 ///

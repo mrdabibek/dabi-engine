@@ -2114,8 +2114,14 @@ fn run_export_core(
                 project_dir.display()
             )
         })?;
-    let scene = dabi_scene::load_scene(&start_path)
+    // Load the ENVELOPE (not just the canonical scene) so a persisted
+    // TerrainSpec survives export into the pak instead of being
+    // dropped by the envelope-blind load_scene (web terrain probe:
+    // export previously serialized terrain=None, web loader then saw
+    // a mesh-less scene and fell back to the embedded demo).
+    let scene_file = dabi_scene::load_scene_file_envelope(&start_path)
         .map_err(|error| format!("load {}: {error}", start_path.display()))?;
+    let scene = scene_file.scene.clone();
 
     // Bundle: resolve/build the runtime BEFORE cooking/writing
     // so failures fail fast with no partial dist. Copy below.
@@ -2163,7 +2169,7 @@ fn run_export_core(
     } = export_audio_passthrough_entries(&scene, target)?;
     entries.extend(audio_entries);
 
-    let scene_json = dabi_scene::scene_to_json(&scene)
+    let scene_json = dabi_scene::scene_file_to_json(&scene_file)
         .map_err(|error| format!("serialize start scene {}: {error}", start_path.display()))?;
     let settings_string = export_scene_settings_string(target, settings);
     let scene_key = dabi_assets::CookKey::compute(
