@@ -14,6 +14,12 @@
 //! slice — there are no migrations and no unknown-field preservation yet.
 //! Both are later-phase work per spec §5.
 //!
+//! Additive fields within v1 follow the established `CanonicalScene`
+//! pattern (ADR-0005 and later slices: `#[serde(default)]`, no version
+//! bump): the envelope's optional [`TerrainSpec`] lives on [`SceneFile`]
+//! (not on `CanonicalScene`) and is absent/`None` in files written before
+//! terrain persistence existed.
+//!
 //! This crate is also the canonical home of the `.dabiproject`
 //! project-manifest contract ([`ProjectManifest`]): the manifest
 //! `dabi new` writes and the editor / export tooling read. The
@@ -81,10 +87,68 @@ pub struct ProjectManifest {
     pub start_scene: String,
 }
 
+/// Persisted procedural-terrain specification: the plain-data mirror of
+/// the render crate's terrain configuration needed to regenerate an
+/// identical terrain mesh, plus the base color of the material bound to
+/// the generated mesh.
+///
+/// The heightfield fields (`size`, `resolution`, `seed`, `octaves`,
+/// `base_height`, `amplitude`) mirror `dabi_render::TerrainConfig`
+/// field-for-field. This crate stays dependency-free of the render
+/// crate (Tier 2), so the spec is plain serde data with no conversion
+/// here: consumers map it onto their terrain mesh builder. No values
+/// are validated at this layer (like `TerrainConfig` itself, which is
+/// a data bag) — generation validates them (finite/`> 0` size,
+/// `resolution`/`octaves` ranges, finite non-negative `amplitude`,
+/// finite `base_height ± amplitude`) and errors on invalid specs.
+///
+/// `base_color` is the linear RGBA base-color factor of the material
+/// created for the generated terrain mesh (the material's
+/// `base_color_factor` once bound; the JSON alias `base_color_factor`
+/// is accepted on read for symmetry with `MaterialData`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TerrainSpec {
+    /// World width/depth of the square terrain in meters.
+    pub size: f32,
+    /// Segments per side (`resolution + 1` vertices per side).
+    pub resolution: u32,
+    /// Noise seed salt (any `u32`; `0` is a valid, distinct seed).
+    pub seed: u32,
+    /// Value-noise octaves.
+    pub octaves: u32,
+    /// Center height in meters.
+    pub base_height: f32,
+    /// Half-range of heights around `base_height` (`0.0` = flat).
+    pub amplitude: f32,
+    /// Linear RGBA base-color factor for the generated terrain mesh's
+    /// material.
+    #[serde(alias = "base_color_factor")]
+    pub base_color: [f32; 4],
+}
+
+impl Default for TerrainSpec {
+    /// Mirrors the render terrain defaults (`size = 32`,
+    /// `resolution = 32`, `seed = 1`, `octaves = 4`, `base_height = 0`,
+    /// `amplitude = 4`) with the terrain-demo material color
+    /// `[0.4, 0.8, 0.3, 1.0]`.
+    fn default() -> Self {
+        Self {
+            size: 32.0,
+            resolution: 32,
+            seed: 1,
+            octaves: 4,
+            base_height: 0.0,
+            amplitude: 4.0,
+            base_color: [0.4, 0.8, 0.3, 1.0],
+        }
+    }
+}
+
 /// A versioned scene file: the `.dabiscene` envelope (spec §5).
 ///
-/// Serializes as JSON with `format_version` first, then `scene`. The field
-/// order is fixed by the struct definition, which is one half of the
+/// Serializes as JSON with `format_version` first, then `scene`, then
+/// `terrain` (only when present; see the field docs). The field order
+/// is fixed by the struct definition, which is one half of the
 /// determinism argument (the other half is that the schema contains no
 /// hash maps, so no iteration order can leak into the output).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -93,15 +157,28 @@ pub struct SceneFile {
     pub format_version: u32,
     /// The persisted canonical scene.
     pub scene: CanonicalScene,
+    /// Persisted procedural-terrain specification, if the scene carries
+    /// generated terrain (`None` in every file written before terrain
+    /// persistence existed).
+    ///
+    /// Additive within format v1, following the established
+    /// `CanonicalScene` pattern (ADR-0005: additive `#[serde(default)]`
+    /// fields, old binaries silently drop the field): legacy files
+    /// without the key load as `None`, and `None` is skipped on write
+    /// so terrain-less scenes serialize byte-identically to before.
+    /// No format-version bump accompanies this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrain: Option<TerrainSpec>,
 }
 
 impl SceneFile {
     /// Wraps `scene` in an envelope stamped with
-    /// [`SCENE_FORMAT_VERSION`].
+    /// [`SCENE_FORMAT_VERSION`] and no terrain specification.
     pub fn new(scene: CanonicalScene) -> Self {
         Self {
             format_version: SCENE_FORMAT_VERSION,
             scene,
+            terrain: None,
         }
     }
 
@@ -182,6 +259,7 @@ mod tests {
             let file = SceneFile {
                 format_version: actual,
                 scene: CanonicalScene::default(),
+                terrain: None,
             };
             let err = file
                 .validate()
@@ -208,6 +286,7 @@ mod tests {
                 name: "manual".to_string(),
                 ..CanonicalScene::default()
             },
+            terrain: None,
         };
         assert_eq!(file.validate(), Ok(()));
     }
@@ -258,6 +337,113 @@ mod tests {
         );
         let back: PrefabFile = serde_json::from_str(&text).expect("prefab parses back");
         assert_eq!(back, file);
+    }
+
+    fn sample_terrain_spec() -> TerrainSpec {
+        TerrainSpec {
+            size: 14.0,
+            resolution: 32,
+            seed: 4,
+            octaves: 4,
+            base_height: 0.5,
+            amplitude: 1.5,
+            base_color: [0.2, 0.6, 0.9, 1.0],
+        }
+    }
+
+    #[test]
+    fn terrain_spec_default_matches_terrain_and_demo_defaults() {
+        let spec = TerrainSpec::default();
+        assert_eq!(spec.size.to_bits(), 32.0_f32.to_bits());
+        assert_eq!(spec.resolution, 32);
+        assert_eq!(spec.seed, 1);
+        assert_eq!(spec.octaves, 4);
+        assert_eq!(spec.base_height.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(spec.amplitude.to_bits(), 4.0_f32.to_bits());
+        assert_eq!(spec.base_color, [0.4, 0.8, 0.3, 1.0]);
+    }
+
+    #[test]
+    fn scene_file_without_terrain_omits_key_and_roundtrips() {
+        let file = SceneFile::new(CanonicalScene {
+            name: "plain".to_string(),
+            ..CanonicalScene::default()
+        });
+        assert_eq!(file.terrain, None);
+        let text = serde_json::to_string_pretty(&file).expect("scene file serializes");
+        assert!(
+            !text.contains("\"terrain\""),
+            "terrain-less files must not serialize the key: {text}"
+        );
+        let back: SceneFile = serde_json::from_str(&text).expect("scene file parses back");
+        assert_eq!(back, file);
+        assert_eq!(back.terrain, None);
+    }
+
+    #[test]
+    fn scene_file_with_terrain_roundtrips_through_json() {
+        let spec = sample_terrain_spec();
+        let mut file = SceneFile::new(CanonicalScene {
+            name: "with_terrain".to_string(),
+            ..CanonicalScene::default()
+        });
+        file.terrain = Some(spec);
+        assert_eq!(file.validate(), Ok(()));
+        let text = serde_json::to_string_pretty(&file).expect("scene file serializes");
+        assert!(text.contains("\"terrain\""), "terrain key present: {text}");
+        // Field order: format_version, scene, terrain (declaration order).
+        assert!(
+            text.find("\"scene\"").expect("scene field")
+                < text.find("\"terrain\"").expect("terrain field"),
+            "scene must precede terrain: {text}"
+        );
+        let back: SceneFile = serde_json::from_str(&text).expect("scene file parses back");
+        assert_eq!(back, file);
+        assert_eq!(back.terrain, Some(spec));
+    }
+
+    #[test]
+    fn legacy_scene_file_json_without_terrain_loads_none() {
+        // Hand-written pre-terrain v1 envelope: the exact current
+        // SceneFile/CanonicalScene/MeshData shape minus the `terrain`
+        // key (every other additive field already defaults). Must load
+        // within the same format version (no bump) with terrain None.
+        let legacy = r#"{"format_version":1,"scene":{"name":"legacy","nodes":[],"meshes":[{"name":"m","positions":[[0.0,0.0,0.0]],"normals":[[0.0,0.0,1.0]],"indices":[0],"bounds_min":[0.0,0.0,0.0],"bounds_max":[0.0,0.0,0.0]}],"materials":[]}}"#;
+        let file: SceneFile = serde_json::from_str(legacy).expect("legacy scene file must load");
+        assert_eq!(file.format_version, SCENE_FORMAT_VERSION);
+        assert_eq!(file.validate(), Ok(()));
+        assert_eq!(file.terrain, None);
+        assert_eq!(file.scene.name, "legacy");
+        assert_eq!(file.scene.meshes.len(), 1);
+        assert_eq!(file.scene.meshes[0].name, "m");
+        // Re-serializing the legacy load omits the key again (the
+        // pre-terrain byte shape is preserved).
+        let text = serde_json::to_string(&file).expect("legacy scene re-serializes");
+        assert!(
+            !text.contains("\"terrain\""),
+            "re-serialized legacy file must omit terrain: {text}"
+        );
+    }
+
+    #[test]
+    fn scene_file_with_explicit_null_terrain_loads_none() {
+        let text = r#"{"format_version":1,"scene":{"name":"legacy","nodes":[],"meshes":[],"materials":[]},"terrain":null}"#;
+        let file: SceneFile = serde_json::from_str(text).expect("null terrain must load");
+        assert_eq!(file.terrain, None);
+    }
+
+    #[test]
+    fn terrain_spec_accepts_base_color_factor_alias() {
+        let spec: TerrainSpec = serde_json::from_str(
+            r#"{"size":8.0,"resolution":4,"seed":7,"octaves":2,"base_height":0.0,"amplitude":1.0,"base_color_factor":[0.1,0.2,0.3,1.0]}"#,
+        )
+        .expect("alias key must parse");
+        assert_eq!(spec.base_color, [0.1, 0.2, 0.3, 1.0]);
+        let text = serde_json::to_string(&spec).expect("spec serializes");
+        assert!(
+            text.contains("\"base_color\":"),
+            "canonical key is base_color: {text}"
+        );
     }
 
     #[test]

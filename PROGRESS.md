@@ -307,3 +307,46 @@ still needs user-desktop confirmation.
 - Next: editor project hub + reflect-driven component add, terrain scene
   format field, runner retrieval auto-injection, windowed visual sign-off
   on user desktop, real ARM device test when hardware is available.
+
+## 2026-08 (joint gate) — editor hub, terrain format field, AI runner retrieval, vehicle, USD importer, benches
+- Status: VERIFIED (full gate below, lead-run). 6 parallel agents, each
+  scoped-verified by the lead before this gate.
+- VERIFIED FULL GATE (lead-run): cargo fmt --all -- --check OK; clippy
+  --workspace --all-targets --locked -D warnings clean; cargo test
+  --workspace --locked = 1364 passed, 0 failed (was 1310); cargo check
+  --workspace --locked OK; wasm32-unknown-unknown runtime check OK.
+- Editor project hub: shown iff no project loaded; recents in-memory
+  (dedupe/most-recent-first/cap 8, missing paths marked, retry-on-click);
+  Open-project text field reuses the --project load path exactly;
+  Create button honestly disabled ("use dabi new"). 9 new tests VERIFIED.
+  Deferred: persistent recents, in-editor create wiring, close-project.
+- TerrainSpec persisted on SceneFile (additive #[serde(default,
+  skip_serializing_if=None)] within format v1, ADR-0005 pattern);
+  legacy .dabiscene without the key loads None and re-serializes without
+  it. Runtime expands spec -> mesh node on .dabiscene and .dabipak paths
+  (load_scene_from_scene_file); terrain-only scenes now load there.
+  Limit: dabi_scene::save_scene(&CanonicalScene) still drops the spec
+  (envelope-blind) — editor/save-path follow-up.
+- AiRunner retrieval injection: RetrievalConfig { Arc<Retriever>, top_k },
+  opt-in, default None; injects one system message at position 0 before
+  round 1 (latest user message as query, insert-once semantics, never
+  duplicated); existing runner_loop tests unmodified. 6 new tests.
+- Vehicle: rapier3d 0.36.1 DOES ship DynamicRayCastVehicleController
+  (src/control/ray_cast_vehicle_controller.rs) — used via facade
+  (VehicleSpec/VehicleControls, spawn_vehicle/set_vehicle_controls/
+  vehicle_position/...). Measured: settle y=1.0366, 5 s full throttle
+  -60.55 m @ 19.4 m/s, steer heading +1.007 rad no flip, brake to
+  0.00003 m/s, parked drift exactly 0.0, bit-deterministic. 9 new tests.
+- USD ASCII importer (dabi_import::usd): hand-written std-only parser for
+  the .usda subset (Xform/Scope/Mesh, translate/rotateXYZ/scale,
+  points/counts/indices fan-triangulated, optional vertex normals +
+  primvars:st incl. indexed; Camera/Material subtrees skipped; binary
+  USD -> typed error). 16 new tests; cube probe: 8 verts/12 tris via
+  `dabi inspect` (lead wired "usda" dispatch in run_inspect).
+- Benches: criterion 0.8.2 (workspace pin reused) snapshot_codec
+  (encode 261 ns / decode 440 ns / delta ~1.1-1.8 us, 32 entities,
+  --quick) + retrieval (build ~13-34 ms noisy, query 47 us-5.7 ms,
+  200 docs, --quick estimates). Cargo.lock: +criterion edges only.
+- Next: editor terrain authoring + dabi_scene envelope-aware save,
+  persistent editor recents/settings, windowed visual sign-off on user
+  desktop, real ARM device test, cargo doc link fixes (pre-existing).

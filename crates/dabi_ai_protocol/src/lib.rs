@@ -37,12 +37,13 @@
 //!   `docs/research/*.md`, and symbol-ish lines of
 //!   `crates/*/src/**/*.rs`, returning ranked snippets as
 //!   [`RetrievalContext`]. **No embeddings** and no semantic
-//!   search — exact lowercase tokens only. A host includes the
-//!   context in a run by pushing
+//!   search — exact lowercase tokens only. A host may either push
 //!   [`RetrievalContext::to_chat_message`] onto
-//!   [`AiRunRequest::messages`]; the runner/provider network
-//!   path is unchanged in this slice (the runner does not yet
-//!   insert retrieved context itself).
+//!   [`AiRunRequest::messages`] itself, or opt in to runner-side
+//!   injection ([`RetrievalConfig`], off by default): the runner
+//!   then inserts the context for the latest user message as a
+//!   system message at the start of the first provider round's
+//!   request, at most once per run (see the `runner` module docs).
 //! - Catalog input/output schemas are hand-authored and minimal
 //!   (object with `properties` + `required` per spec §10.4). They are
 //!   real JSON Schemas a host can display and validate against later;
@@ -1359,10 +1360,11 @@ pub use provider::OpenAiCompatibleProvider;
 /// semantics, and the v1 assistant-echo limitation.
 pub mod runner;
 
-/// [`runner::AiRunner`], re-exported at the crate root.
+/// [`runner::AiRunner`] and friends, re-exported at the crate
+/// root.
 pub use runner::{
-    AiRunner, ApprovalDecision, PolicyApprover, ProposalApprover, RunnerLimits, RunnerOutcome,
-    ToolExecutor,
+    AiRunner, ApprovalDecision, PolicyApprover, ProposalApprover, RetrievalConfig, RunnerLimits,
+    RunnerOutcome, ToolExecutor,
 };
 
 /// Local keyword retrieval over the repository for AI context

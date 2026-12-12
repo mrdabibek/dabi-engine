@@ -15,7 +15,9 @@
 //!   viewport texture id (Alt+drag instead translates the mesh node
 //!   in the camera plane, feeding the undo journal — see
 //!   [`apply_viewport_drag`] / [`finish_viewport_drag`]), otherwise
-//!   an "unavailable" label, world-axis gizmo-lite drag handles
+//!   the project hub when nothing is loaded (see the hub bullet
+//!   under "Explicitly deferred" below) or an "unavailable"
+//!   label, world-axis gizmo-lite drag handles
 //!   overlaid at the mesh-node origin when the host supplies a
 //!   [`GizmoContext`] (see [`project_to_screen`] for the documented
 //!   orientation assumption; a plain axis drag translates along
@@ -280,7 +282,21 @@
 //!   still non-recursive — only top-level entries of the seeded
 //!   directory are shown), and to the project root when the
 //!   manifest cannot be read. There are no project settings beyond
-//!   the manifest fields and no recent-projects list in v1.
+//!   the manifest fields. **Project hub (v1):** with no scene
+//!   loaded and no project opened, the Viewport tab shows a hub
+//!   panel instead of the unavailable label — a recent-projects
+//!   list (in-memory only, this session: most-recent-first,
+//!   deduped, capped at [`RECENT_PROJECTS_CAP`]; the editor has no
+//!   settings persistence in v1, so restarts forget recents), an
+//!   "Open project…" path field + button that opens a project
+//!   directory through the same [`resolve_start_scene`] load path
+//!   as the binary's `--project` flag, and a disabled "Create
+//!   project" button (its tooltip points at `dabi new`: the
+//!   editor does not depend on `dabi_cli`, so there is no
+//!   in-editor create path in v1). Recents track hub-initiated
+//!   opens only; host-seeded `--project`/`--model` loads hide the
+//!   hub but are not recorded as recents (no close-project path
+//!   exists in v1 either).
 //! - **Save scene (v1 limits)**: the Inspector save always targets the
 //!   sibling `<stem>.dabiscene` of the loaded model (no Save-As
 //!   dialog), overwriting it atomically via `dabi_scene::save_scene`.
@@ -808,6 +824,27 @@ pub struct EditorState {
     /// headless smoke path never records (no loop), so a fresh
     /// state's Profiler tab shows the empty state.
     pub profiler: ProfilerState,
+    /// Project-hub recents: project directories opened through
+    /// the hub ([`try_open_project`]), most-recent-first, deduped,
+    /// capped at [`RECENT_PROJECTS_CAP`] (see [`push_recent`]).
+    /// **In-memory only (v1 limit):** the editor has no settings
+    /// persistence mechanism, so this list is forgotten on
+    /// restart. Starts empty; host-seeded `--project`/`--model`
+    /// loads are not recorded here (they still hide the hub via
+    /// [`hub_has_project`]).
+    pub recent_projects: Vec<PathBuf>,
+    /// Project directory of the last successful hub open
+    /// ([`try_open_project`]); `None` until one succeeds. There
+    /// is no close-project path in v1, so once set it stays set
+    /// for the session (the hub also hides whenever any scene is
+    /// loaded — see [`hub_has_project`]).
+    pub current_project_dir: Option<PathBuf>,
+    /// Project-directory text field of the hub's "Open project…"
+    /// row (mirrors [`Self::asset_dir_text`]'s text-field pattern;
+    /// the editor has no file-dialog dependency in v1). Empty at
+    /// init; the hub button trims it and opens it through
+    /// [`try_open_project`].
+    pub hub_project_dir_text: String,
 }
 
 /// Animation playback transport state. Pure data (seconds + indices);
@@ -1113,6 +1150,9 @@ impl EditorState {
             script_run_request: None,
             ai: AiPanelState::new(),
             profiler: ProfilerState::new(),
+            recent_projects: Vec::new(),
+            current_project_dir: None,
+            hub_project_dir_text: String::new(),
         }
     }
 
@@ -6391,6 +6431,103 @@ pub fn resolve_start_scene(project_dir: &Path) -> Result<LoadedScene, String> {
     Ok(load_project_scene(project_dir)?.1)
 }
 
+/// Maximum retained entries in [`EditorState::recent_projects`]
+/// (the project hub's recent-projects list, v1).
+pub const RECENT_PROJECTS_CAP: usize = 8;
+
+/// Tooltip/hint for the hub's disabled "Create project" button.
+/// Honest v1 wiring: the editor does not depend on `dabi_cli`
+/// (where `run_new` lives), so there is no in-editor create
+/// path; the button is disabled and points at the CLI instead
+/// of faking a create flow.
+pub const HUB_CREATE_PROJECT_HINT: &str =
+    "use `dabi new <dir>` in a terminal — no in-editor create path in v1";
+
+/// Record `path` as the most recent project in `list`
+/// (most-recent-first): any existing equal entry is removed
+/// first (dedupe by `PathBuf` equality), the new entry goes to
+/// the front, and the list truncates to
+/// [`RECENT_PROJECTS_CAP`]. An empty path is ignored (the hub's
+/// text field submits nothing for blank input; this is the
+/// same guard for direct callers). Pure list logic — the
+/// hub's in-memory recents store is exactly this `Vec`
+/// (see [`EditorState::recent_projects`]).
+pub fn push_recent(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    list.retain(|existing| existing != &path);
+    list.insert(0, path);
+    list.truncate(RECENT_PROJECTS_CAP);
+}
+
+/// Whether the project hub should be the Viewport tab's main
+/// content: iff no project/scene is loaded (`has_project` is
+/// [`hub_has_project`]'s answer). Factored out so the
+/// visible/hidden rule is unit-testable without egui.
+#[must_use]
+pub const fn hub_should_show(has_project: bool) -> bool {
+    !has_project
+}
+
+/// Whether a project (or any scene) counts as loaded for hub
+/// visibility: a successful hub open recorded
+/// [`EditorState::current_project_dir`], **or** any scene sits
+/// in the document slot (host-seeded `--project`/`--model`
+/// loads and Assets-tab scene loads included — the hub is the
+/// start screen for the nothing-loaded state, so any loaded
+/// scene hides it).
+#[must_use]
+pub fn hub_has_project(state: &EditorState, document: &SceneDocument) -> bool {
+    state.current_project_dir.is_some() || document.loaded.is_some()
+}
+
+/// Whether a recent-project path no longer exists on disk
+/// (checked at draw/label time; the hub keeps such entries
+/// clickable-to-retry — see [`recent_project_label`]).
+#[must_use]
+pub fn recent_project_is_missing(path: &Path) -> bool {
+    !path.exists()
+}
+
+/// Hub list label for a recent project: the path as typed/
+/// recorded, plus a `" (missing)"` suffix when
+/// [`recent_project_is_missing`] holds at label time.
+#[must_use]
+pub fn recent_project_label(path: &Path) -> String {
+    if recent_project_is_missing(path) {
+        format!("{} (missing)", path.display())
+    } else {
+        path.display().to_string()
+    }
+}
+
+/// Open the project in `project_dir` through the hub: load its
+/// start scene via [`resolve_start_scene`] (the same manifest +
+/// [`load_scene_file`] path as the binary's `--project` flag)
+/// and replace the document through [`try_replace_model`], so
+/// success/failure bookkeeping (journal entry, generation
+/// bump, [`EditorState::load_error`] surfacing — shown red by
+/// the hub and the Assets tab) matches every other load.
+/// On success only: [`EditorState::current_project_dir`] is
+/// set and `project_dir` is pushed to
+/// [`EditorState::recent_projects`] via [`push_recent`]
+/// (a failed open — missing manifest, missing/mesh-less start
+/// scene, … — leaves both untouched and the previous scene in
+/// place, exactly like a failed Assets-tab load). The exact
+/// logic the hub's Open button and recent-entry clicks run,
+/// factored out for headless tests.
+pub fn try_open_project(state: &mut EditorState, document: &mut SceneDocument, project_dir: &Path) {
+    let result = resolve_start_scene(project_dir);
+    try_replace_model(state, document, result);
+    // `try_replace_model` clears `load_error` only on a
+    // successful execute; a load or execute failure sets it.
+    if state.load_error.is_none() && document.loaded.is_some() {
+        state.current_project_dir = Some(project_dir.to_path_buf());
+        push_recent(&mut state.recent_projects, project_dir.to_path_buf());
+    }
+}
+
 /// Sibling `.dabiscene` path for a model file: the same directory and
 /// file stem as `model_path`, with the extension replaced by
 /// `dabiscene` (e.g. `fixtures/glb/Box.glb` → `fixtures/glb/Box.dabiscene`).
@@ -10045,6 +10182,64 @@ fn draw_viewport_image(
     }
 }
 
+/// Draw the project hub: the Viewport tab's content while
+/// nothing is loaded ([`hub_should_show`]). Shows the load
+/// error (same red treatment as the Viewport/Assets tabs —
+/// [`try_open_project`] failures land in
+/// [`EditorState::load_error`]), the recent-projects list
+/// (click attempts that project through [`try_open_project`],
+/// missing paths keep their `"(missing)"` label and stay
+/// clickable-to-retry via [`recent_project_label`]), the
+/// "Open project…" text field + button (the Assets tab's
+/// directory-text pattern; no file dialog in v1), and the
+/// disabled "Create project" button with
+/// [`HUB_CREATE_PROJECT_HINT`] (no in-editor create path in
+/// v1 — honest, not faked).
+fn draw_hub_panel(ui: &mut egui::Ui, state: &mut EditorState, document: &mut SceneDocument) {
+    ui.heading("Dabi Studio");
+    ui.label("No project is open.");
+    if let Some(error) = &state.load_error {
+        ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
+    }
+    ui.separator();
+    ui.label("Recent projects");
+    if state.recent_projects.is_empty() {
+        ui.label("No recent projects yet — recents are kept for this session only.");
+    } else {
+        // Clicked path copied out first: the load below needs
+        // `&mut state` while the entries borrow it (same
+        // pattern as the Assets tab's clicked-scene copy-out).
+        let mut clicked: Option<PathBuf> = None;
+        for path in &state.recent_projects {
+            if ui
+                .selectable_label(false, recent_project_label(path))
+                .clicked()
+            {
+                clicked = Some(path.clone());
+            }
+        }
+        if let Some(path) = clicked {
+            try_open_project(state, document, &path);
+        }
+    }
+    ui.separator();
+    ui.label("Open project");
+    ui.add(
+        egui::TextEdit::singleline(&mut state.hub_project_dir_text)
+            .hint_text("project directory containing a .dabiproject manifest"),
+    );
+    let open_text = state.hub_project_dir_text.trim().to_owned();
+    if ui.button("Open project…").clicked() && !open_text.is_empty() {
+        try_open_project(state, document, Path::new(&open_text));
+    }
+    // Disabled in v1 (see `HUB_CREATE_PROJECT_HINT`): creating a
+    // project is `dabi_cli::run_new`'s job and the editor does
+    // not depend on `dabi_cli`.
+    ui.add_enabled(false, egui::Button::new("Create project"))
+        .on_hover_text(HUB_CREATE_PROJECT_HINT);
+    ui.label("Tip: `dabi new <dir>` creates a project in a terminal.");
+}
+
 /// Draw the Inspector's "Save selected node as prefab" button:
 /// enabled only with a selection in a loaded scene; the outcome
 /// lands in [`EditorState::prefab_status`] (shown in the save
@@ -10110,6 +10305,16 @@ impl EditorViewer<'_> {
             state.rotation_edit_session = None;
             state.scale_edit_session = None;
             state.override_edit_session = None;
+        }
+        // Project hub: with no project/scene loaded the main
+        // area is the start screen (recents + open-by-path +
+        // disabled create) instead of the empty viewport. Any
+        // loaded scene (host seed, Assets load, hub open) hides
+        // it — see `hub_has_project` / `hub_should_show`.
+        if hub_should_show(hub_has_project(state, document)) {
+            draw_hub_panel(ui, state, document);
+            finish_active_viewport_drag(state, document);
+            return;
         }
         if let Some(error) = &state.load_error {
             ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));

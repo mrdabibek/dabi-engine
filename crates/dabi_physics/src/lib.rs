@@ -182,9 +182,81 @@
 //! `tests/heightfield.rs` pins this mapping behaviourally with
 //! asymmetric ramps along X and along Z separately.
 //!
-//! # Limitations (slice 1 + character + joints + heightfield slices)
+//! # Vehicles (raycast v1)
 //!
-//! No vehicles, sensors/events, queries, 2D world, debug
+//! [`PhysicsWorld::spawn_vehicle`] creates a **dynamic** chassis body
+//! (one cuboid collider whose density yields the spec's mass) driven
+//! by Rapier 0.36.1's `DynamicRayCastVehicleController` — a Bullet
+//! `btRaycastVehicle` port shipped in the vendored crate
+//! (`src/control/ray_cast_vehicle_controller.rs`, probe-verified
+//! against the local registry sources; no hand-rolled raycasts).
+//! Four wheels (FL/FR/RL/RR in [`VehicleSpec::wheel_offsets`] order)
+//! cast rays along the chassis-local `-Y` suspension direction; the
+//! controller applies suspension, tire friction, engine, brake, and
+//! steering impulses to the chassis each step.
+//!
+//! Axis convention (engine-wide): local `-Z` is the vehicle's
+//! forward, `+Y` up, `+X` to the right. Internally the axles are
+//! chassis-local `+X`, so each wheel's rolling direction (surface
+//! normal × axle) is `-Z` at identity rotation — matching engine
+//! forward with a *positive* per-wheel `engine_force` (verified
+//! against upstream `tests/issue_925_wheel_rotation.rs`). Rapier's
+//! `index_forward_axis` cannot express `-Z`, so this facade computes
+//! forward speed itself (`linvel · (rotation * (0, 0, -1))`) for the
+//! max-speed engine-force cut and never exposes the controller's
+//! signed speed field.
+//!
+//! Controls are held per vehicle (`set_vehicle_controls`): throttle
+//! `-1..=1` drives the rear wheels (all four with
+//! [`VehicleSpec::all_wheel_drive`]) with the engine force tapered
+//! to zero as forward speed approaches
+//! [`VehicleSpec::max_speed`]; steer `-1..=1` (±1 = full lock, `+1`
+//! = left) sets both front wheels' steering angle to
+//! `steer * max_steer_angle`; brake `0..=1` zeroes the engine force
+//! and applies [`VehicleSpec::brake_force`] (per-wheel force,
+//! converted to Rapier's per-step impulse cap internally) on all
+//! wheels. Non-finite control values are rejected; out-of-range
+//! finite values are clamped (analog-input friendly).
+//!
+//! Integration mirrors upstream's loop: inside
+//! [`PhysicsWorld::step_fixed`], before the pipeline step, each live
+//! vehicle's controller is updated with
+//! `broad_phase.as_query_pipeline_mut(.., QueryFilter::exclude_rigid_body(chassis))`
+//! (the chassis's own collider must not be raycast-hit by its own
+//! wheels) at [`FIXED_DT`], applying its impulses to the chassis
+//! body; the pipeline step then integrates contacts and motion.
+//! Consequence, same as upstream's first-step behaviour: the query
+//! broad-phase reflects the previous step, so a vehicle spawned this
+//! frame does not suspension-respond until the next
+//! `step_fixed` — spawn it slightly above its rest height and settle
+//! for a few steps, exactly like the character controller's
+//! documented "step once after spawning" caveat. Vehicles iterate
+//! in spawn order (append-only id table), keeping fixed-step
+//! determinism intact. Cost is four wheel raycasts per vehicle per
+//! step inside Rapier's controller. The chassis is spawned with
+//! `can_sleep(false)`: it receives impulses every step, and
+//! Rapier's sleeping bodies retain their last `linvel` (measured
+//! stale `vy ~= 0.91` on a settled, parked vehicle), which would
+//! make the facade velocity readout lie.
+//!
+//! The chassis is an ordinary facade body: its [`BodyId`] (from
+//! [`PhysicsWorld::vehicle_body`]) works with
+//! `body_position`/`sync_to_ecs`/`set_body_position` and the
+//! `vehicle_position`/`vehicle_linear_velocity` shortcuts are
+//! exactly those getters on it. [`PhysicsWorld::remove_vehicle`]
+//! despawns the chassis body and the vehicle; conversely
+//! [`PhysicsWorld::despawn_body`] on a chassis id cascades the
+//! vehicle record away (mirroring the joint cascade), after which
+//! vehicle operations return [`PhysicsError::UnknownVehicle`].
+//! V1 limits: exactly four wheels with a shared [`WheelTuning`]
+//! mapping from the spec, `-Y` suspension direction and `+X` axles
+//! fixed (no per-wheel tuning, no handbrake/reverse-gearbox logic —
+//! negative throttle simply drives backwards), and no wheel visual
+//! state exposed.
+//!
+//! # Limitations (slice 1 + character + joints + heightfield + vehicle slices)
+//!
+//! No sensors/events, queries, 2D world, debug
 //! rendering, or snapshot/serialization yet — each arrives as its own
 //! slice with its own probe (ADR-0009). `spawn_body` still cannot
 //! create kinematic bodies; kinematics exist only for characters.
@@ -195,7 +267,9 @@
 
 #![forbid(unsafe_code)]
 
-use rapier3d::control::{CharacterLength, KinematicCharacterController};
+use rapier3d::control::{
+    CharacterLength, DynamicRayCastVehicleController, KinematicCharacterController, WheelTuning,
+};
 use rapier3d::prelude::{
     Array2, CCDSolver, ColliderBuilder, ColliderSet, DefaultBroadPhase, FixedJointBuilder,
     ImpulseJointHandle, ImpulseJointSet, IntegrationParameters, IslandManager, MultibodyJointSet,
@@ -520,6 +594,169 @@ pub struct JointDesc {
     pub collide_connected: bool,
 }
 
+/// Sequential vehicle identifier owned by this facade.
+///
+/// Ids are handed out `0, 1, 2, …` in spawn order and are never reused
+/// within a [`PhysicsWorld`]: a removed vehicle's id stays invalid
+/// forever, so stale ids fail loudly with
+/// [`PhysicsError::UnknownVehicle`] instead of silently aliasing a
+/// newer vehicle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VehicleId(pub u32);
+
+impl fmt::Display for VehicleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "VehicleId({})", self.0)
+    }
+}
+
+/// Per-vehicle driver inputs, set with
+/// [`PhysicsWorld::set_vehicle_controls`] and applied by
+/// [`PhysicsWorld::step_fixed`] (see the crate-level Vehicles
+/// section). All fields are clamped at set time: `throttle` and
+/// `steer` to `-1..=1`, `brake` to `0..=1`; non-finite values are
+/// rejected with [`PhysicsError::InvalidDesc`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VehicleControls {
+    /// Engine input: `+1` full forward, `-1` full reverse.
+    pub throttle: f32,
+    /// Steering input: `+1` full lock left, `-1` full lock right.
+    pub steer: f32,
+    /// Brake input: `0` released, `1` full brake (engine force is
+    /// zeroed while any brake is applied).
+    pub brake: f32,
+}
+
+/// Description of a raycast vehicle to spawn with
+/// [`PhysicsWorld::spawn_vehicle`] (see the crate-level Vehicles
+/// section for the axis convention and control semantics).
+///
+/// All fields are public and the type implements `Default` with a
+/// valid, documented default (an 800 kg car-sized vehicle that
+/// settles on flat ground with the chassis centre about
+/// `suspension_rest_length - g/(4 * suspension_stiffness) +
+/// wheel_radius - wheel_offset_y` above the surface — ≈ 1.03 m for
+/// the defaults), so callers typically write
+/// `VehicleSpec { position: …, ..Default::default() }`.
+/// `spawn_vehicle` validates every numeric field before touching the
+/// simulation and rejects violations with
+/// [`PhysicsError::InvalidDesc`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleSpec {
+    /// World-space position (chassis origin) in meters.
+    pub position: [f32; 3],
+    /// Orientation as a quaternion in `x, y, z, w` order; normalized
+    /// at spawn, must be finite and non-zero. Local `-Z` is forward.
+    pub rotation_xyzw: [f32; 4],
+    /// Chassis cuboid half-extents in meters; every component must
+    /// be finite and `> 0`.
+    pub chassis_half_extents: [f32; 3],
+    /// Total chassis mass in kilograms; must be finite and `> 0`.
+    /// Applied through the chassis collider's density
+    /// (`mass / (8 * hx * hy * hz)`).
+    pub mass: f32,
+    /// Wheel attachment points in chassis-local space (meters), in
+    /// `[FL, FR, RL, RR]` order (front = `-Z`). Every component must
+    /// be finite. The suspension ray starts at the attachment point
+    /// and runs along local `-Y`.
+    pub wheel_offsets: [[f32; 3]; 4],
+    /// Wheel radius in meters; must be finite and `> 0`.
+    pub wheel_radius: f32,
+    /// Suspension spring rest length in meters (ray length at rest,
+    /// excluding the wheel radius); must be finite and `> 0`.
+    pub suspension_rest_length: f32,
+    /// Suspension spring stiffness (Rapier `WheelTuning`
+    /// `suspension_stiffness`; dimensionless in Rapier's formula —
+    /// force per wheel is `stiffness * compression * mass`). Must
+    /// be finite and `> 0`.
+    pub suspension_stiffness: f32,
+    /// Suspension damping while compressing (Rapier
+    /// `suspension_compression`). Must be finite and `>= 0`.
+    pub suspension_compression: f32,
+    /// Suspension damping while extending (Rapier
+    /// `suspension_damping`). Must be finite and `>= 0`.
+    pub suspension_damping: f32,
+    /// Maximum suspension travel in meters either side of the rest
+    /// length (Rapier `max_suspension_travel`). Must be finite and
+    /// `>= 0`.
+    pub max_suspension_travel: f32,
+    /// Per-wheel suspension force cap in newtons (Rapier
+    /// `max_suspension_force`). Must be finite and `> 0`.
+    pub max_suspension_force: f32,
+    /// Tire traction parameter (Rapier `friction_slip`): scales the
+    /// maximum longitudinal/lateral impulse a contacting wheel can
+    /// apply relative to its suspension force. Must be finite and
+    /// `> 0`.
+    pub friction_slip: f32,
+    /// Lateral tire grip multiplier (Rapier
+    /// `side_friction_stiffness`). Must be finite and `>= 0`.
+    pub side_friction_stiffness: f32,
+    /// Engine force per driven wheel at full throttle, in newtons;
+    /// must be finite and `>= 0`. Tapered to zero as forward speed
+    /// approaches `max_speed` (see crate docs).
+    pub engine_force: f32,
+    /// Forward speed cap in meters/second; must be finite and
+    /// `> 0`. Applies in both directions (reverse is capped by the
+    /// same magnitude).
+    pub max_speed: f32,
+    /// Brake force per wheel in newtons at full brake input; must
+    /// be finite and `>= 0`. (Rapier's per-wheel `brake` field is an
+    /// impulse cap; the facade converts with [`FIXED_DT`].)
+    pub brake_force: f32,
+    /// Steering lock in **degrees** (the facade's angle convention,
+    /// matching [`CharacterDesc`] slope angles); full steer input
+    /// steers both front wheels by this angle. Must be finite and
+    /// in `0..=90`.
+    pub max_steer_angle: f32,
+    /// `true`: all four wheels driven; `false` (default):
+    /// rear-wheel drive (rear = `+Z` wheels, indices 2 and 3).
+    pub all_wheel_drive: bool,
+}
+
+impl Default for VehicleSpec {
+    /// An 800 kg vehicle: chassis half-extents `[0.9, 0.3, 1.8]`,
+    /// wheels at `[±0.85, -0.3, ∓1.15]` (FL/FR/RL/RR), wheel radius
+    /// `0.35`, suspension rest length `0.5` with stiffness `20`,
+    /// compression `3.0`, relaxation damping `2.5`, travel `0.35`,
+    /// force cap `6000` N, friction slip `10.5`, side friction
+    /// `1.0`; engine force `3000` N per driven (rear) wheel, max
+    /// speed `25` m/s, brake force `1500` N per wheel, steering
+    /// lock `35` degrees, rear-wheel drive. Valid by construction
+    /// (passes `spawn_vehicle` validation as-is).
+    fn default() -> Self {
+        Self {
+            position: [0.0, 0.0, 0.0],
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            chassis_half_extents: [0.9, 0.3, 1.8],
+            mass: 800.0,
+            wheel_offsets: [
+                [-0.85, -0.3, -1.15],
+                [0.85, -0.3, -1.15],
+                [-0.85, -0.3, 1.15],
+                [0.85, -0.3, 1.15],
+            ],
+            wheel_radius: 0.35,
+            suspension_rest_length: 0.5,
+            suspension_stiffness: 20.0,
+            suspension_compression: 3.0,
+            suspension_damping: 2.5,
+            max_suspension_travel: 0.35,
+            max_suspension_force: 6000.0,
+            friction_slip: 10.5,
+            side_friction_stiffness: 1.0,
+            engine_force: 3000.0,
+            max_speed: 25.0,
+            // 1500 N/wheel ~= 0.75 g total decel for the default
+            // 800 kg chassis. Measured: 5000 N/wheel (~2.5 g) pitches
+            // the vehicle over its front axle under braking
+            // (rear-axle load transfer exceeds the static rear load).
+            brake_force: 1500.0,
+            max_steer_angle: 35.0,
+            all_wheel_drive: false,
+        }
+    }
+}
+
 /// Errors returned by [`PhysicsWorld`] operations.
 #[derive(Debug, thiserror::Error)]
 pub enum PhysicsError {
@@ -548,6 +785,12 @@ pub enum PhysicsError {
     /// the specific problem.
     #[error("invalid joint: {0}")]
     InvalidJoint(&'static str),
+    /// The [`VehicleId`] does not refer to a live vehicle in this
+    /// world (never spawned, already removed, or removed by a
+    /// [`PhysicsWorld::despawn_body`] cascade on its chassis; ids
+    /// are never reused).
+    #[error("unknown vehicle {0}")]
+    UnknownVehicle(VehicleId),
 }
 
 /// ECS component pairing an entity with its facade body.
@@ -579,6 +822,19 @@ struct JointEntry {
     handle: ImpulseJointHandle,
     body_a: BodyId,
     body_b: BodyId,
+}
+
+/// One live-vehicle record: the validated spec, the current driver
+/// inputs, the Rapier vehicle controller (which owns the chassis
+/// handle), and the chassis [`BodyId`] for facade-body access and
+/// the `despawn_body` cascade. Stored in an append-only id table
+/// (mirroring `entries`/`joint_entries`) so `step_fixed` iterates
+/// vehicles in spawn order — deterministic.
+struct VehicleEntry {
+    body: BodyId,
+    spec: VehicleSpec,
+    controls: VehicleControls,
+    controller: DynamicRayCastVehicleController,
 }
 
 /// A physics world: Rapier's distinct components (pipeline, islands,
@@ -617,6 +873,11 @@ pub struct PhysicsWorld {
     /// reused, mirroring `entries`.
     joint_entries: Vec<Option<JointEntry>>,
     live_joint_count: usize,
+    /// Vehicle id table: index is `VehicleId.0`; `None` after
+    /// removal (including chassis-despawn cascades). Append only —
+    /// ids are never reused, mirroring `entries`.
+    vehicle_entries: Vec<Option<VehicleEntry>>,
+    live_vehicle_count: usize,
 }
 
 impl Default for PhysicsWorld {
@@ -671,6 +932,8 @@ impl PhysicsWorld {
             characters: HashMap::new(),
             joint_entries: Vec::new(),
             live_joint_count: 0,
+            vehicle_entries: Vec::new(),
+            live_vehicle_count: 0,
         }
     }
 
@@ -1013,6 +1276,15 @@ impl PhysicsWorld {
         }
         self.live_count = self.live_count.saturating_sub(1);
         self.characters.remove(&id);
+        // Cascade: if this body was a vehicle chassis, its vehicle
+        // record dies with it (mirrors the joint cascade below;
+        // `remove_vehicle` goes through this same path).
+        for slot in &mut self.vehicle_entries {
+            if slot.as_ref().is_some_and(|vehicle| vehicle.body == id) {
+                *slot = None;
+                self.live_vehicle_count = self.live_vehicle_count.saturating_sub(1);
+            }
+        }
         if entry.ccd {
             self.ccd_body_count = self.ccd_body_count.saturating_sub(1);
         }
@@ -1154,6 +1426,326 @@ impl PhysicsWorld {
         self.live_joint_count
     }
 
+    /// Spawn a raycast vehicle from `spec` (see the crate-level
+    /// Vehicles section): a dynamic chassis body with one cuboid
+    /// collider (density derived from `spec.mass`) plus Rapier's
+    /// `DynamicRayCastVehicleController` with four wheels. Returns
+    /// the vehicle's sequential [`VehicleId`]; the chassis is also
+    /// an ordinary body reachable via
+    /// [`PhysicsWorld::vehicle_body`]. Nothing is spawned on error.
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::InvalidDesc`] if any position/quaternion
+    /// component is non-finite, the quaternion is zero, a chassis
+    /// half-extent is non-finite or `<= 0`, `mass`/`wheel_radius`/
+    /// `suspension_rest_length`/`suspension_stiffness`/
+    /// `max_suspension_force`/`friction_slip`/`max_speed` is
+    /// non-finite or `<= 0`, a compression/damping/travel/
+    /// side-friction/engine-force/brake-force value is non-finite
+    /// or `< 0`, `max_steer_angle` (degrees) is non-finite or
+    /// outside `0..=90`, any wheel-offset component is non-finite,
+    /// or the derived collider density is not finite and `> 0`.
+    pub fn spawn_vehicle(&mut self, spec: &VehicleSpec) -> Result<VehicleId, PhysicsError> {
+        let quat = validate_vehicle_spec(spec)?;
+        // Reserve the vehicle id before mutating any state so the
+        // (practically unreachable) id-space overflow cannot leak a
+        // half-spawned vehicle (mirrors `spawn_body`).
+        let raw_vehicle_id = u32::try_from(self.vehicle_entries.len())
+            .map_err(|_| PhysicsError::InvalidDesc("vehicle id space exhausted"))?;
+        let raw_body_id = u32::try_from(self.entries.len())
+            .map_err(|_| PhysicsError::InvalidDesc("body id space exhausted"))?;
+        let vehicle_id = VehicleId(raw_vehicle_id);
+        let body_id = BodyId(raw_body_id);
+
+        // Density from the requested mass (volume = 8*hx*hy*hz);
+        // validated finite and > 0 (extreme specs overflow to a
+        // non-finite density and are rejected here).
+        let half = spec.chassis_half_extents;
+        let volume = 8.0 * half[0] * half[1] * half[2];
+        let density = spec.mass / volume;
+        if !density.is_finite() || density <= 0.0 {
+            return Err(PhysicsError::InvalidDesc(
+                "vehicle mass / chassis volume density must be finite and > 0",
+            ));
+        }
+
+        // `can_sleep(false)`: a vehicle receives suspension/engine
+        // impulses every step, and Rapier's sleeping bodies retain
+        // their last linear velocity in `linvel` (measured stale
+        // `vy ~= 0.91` on a parked vehicle) — the chassis must stay
+        // awake for the facade velocity readout to stay truthful
+        // and for steering/brake impulses to apply immediately.
+        let builder = RigidBodyBuilder::dynamic()
+            .can_sleep(false)
+            .pose(Pose::from_parts(
+                Vector::new(spec.position[0], spec.position[1], spec.position[2]),
+                Rotation::from_xyzw(quat[0], quat[1], quat[2], quat[3]),
+            ));
+        let handle = self.bodies.insert(builder.build());
+        let collider = ColliderBuilder::cuboid(half[0], half[1], half[2]).density(density);
+        self.colliders
+            .insert_with_parent(collider, handle, &mut self.bodies);
+        self.live_count = self.live_count.saturating_add(1);
+        self.entries.push(Some(BodyEntry { handle, ccd: false }));
+
+        let tuning = WheelTuning {
+            suspension_stiffness: spec.suspension_stiffness,
+            suspension_compression: spec.suspension_compression,
+            suspension_damping: spec.suspension_damping,
+            max_suspension_travel: spec.max_suspension_travel,
+            side_friction_stiffness: spec.side_friction_stiffness,
+            friction_slip: spec.friction_slip,
+            max_suspension_force: spec.max_suspension_force,
+        };
+        let mut controller = DynamicRayCastVehicleController::new(handle);
+        // `index_up_axis` keeps Rapier's default (1 = +Y). The
+        // forward axis index only drives the controller's own signed
+        // speed field, which this facade does not expose (it cannot
+        // represent -Z; see crate docs) — set it to Z (2) so the
+        // internal value at least refers to the rolling axis.
+        controller.index_forward_axis = 2;
+        for offset in spec.wheel_offsets {
+            controller.add_wheel(
+                Vector::new(offset[0], offset[1], offset[2]),
+                -Vector::Y,
+                Vector::X,
+                spec.suspension_rest_length,
+                spec.wheel_radius,
+                &tuning,
+            );
+        }
+
+        self.live_vehicle_count = self.live_vehicle_count.saturating_add(1);
+        self.vehicle_entries.push(Some(VehicleEntry {
+            body: body_id,
+            spec: *spec,
+            controls: VehicleControls::default(),
+            controller,
+        }));
+        Ok(vehicle_id)
+    }
+
+    /// Set a vehicle's driver inputs (see [`VehicleControls`] for
+    /// clamping). Inputs persist across steps until changed and are
+    /// applied inside [`PhysicsWorld::step_fixed`].
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::UnknownVehicle`] if `id` is not a live
+    /// vehicle; [`PhysicsError::InvalidDesc`] if any control value
+    /// is non-finite (previous inputs are kept).
+    pub fn set_vehicle_controls(
+        &mut self,
+        id: VehicleId,
+        controls: VehicleControls,
+    ) -> Result<(), PhysicsError> {
+        if !controls.throttle.is_finite()
+            || !controls.steer.is_finite()
+            || !controls.brake.is_finite()
+        {
+            return Err(PhysicsError::InvalidDesc(
+                "vehicle control values must be finite",
+            ));
+        }
+        let entry = self.vehicle_entry_mut(id)?;
+        entry.controls = VehicleControls {
+            throttle: controls.throttle.clamp(-1.0, 1.0),
+            steer: controls.steer.clamp(-1.0, 1.0),
+            brake: controls.brake.clamp(0.0, 1.0),
+        };
+        Ok(())
+    }
+
+    /// The vehicle's currently stored (clamped) driver inputs.
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::UnknownVehicle`] if `id` is not a live vehicle.
+    pub fn vehicle_controls(&self, id: VehicleId) -> Result<VehicleControls, PhysicsError> {
+        Ok(self.vehicle_entry(id)?.controls)
+    }
+
+    /// The [`BodyId`] of a vehicle's chassis body. The chassis is an
+    /// ordinary facade body: `body_position`, `body_rotation_xyzw`,
+    /// `body_linear_velocity`, `set_body_position`,
+    /// `set_linear_velocity`, ECS sync via [`PhysicsBody`], and
+    /// `despawn_body` (which cascades the vehicle record) all work
+    /// on it unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::UnknownVehicle`] if `id` is not a live vehicle.
+    pub fn vehicle_body(&self, id: VehicleId) -> Result<BodyId, PhysicsError> {
+        Ok(self.vehicle_entry(id)?.body)
+    }
+
+    /// Current world-space position `[x, y, z]` (meters) of a
+    /// vehicle's chassis — exactly
+    /// [`PhysicsWorld::body_position`] on [`PhysicsWorld::vehicle_body`].
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::UnknownVehicle`] if `id` is not a live vehicle.
+    pub fn vehicle_position(&self, id: VehicleId) -> Result<[f32; 3], PhysicsError> {
+        let body = self.vehicle_entry(id)?.body;
+        self.body_position(body)
+            .map_err(|_| PhysicsError::UnknownVehicle(id))
+    }
+
+    /// Current linear velocity `[x, y, z]` (meters/second) of a
+    /// vehicle's chassis — exactly
+    /// [`PhysicsWorld::body_linear_velocity`] on
+    /// [`PhysicsWorld::vehicle_body`].
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::UnknownVehicle`] if `id` is not a live vehicle.
+    pub fn vehicle_linear_velocity(&self, id: VehicleId) -> Result<[f32; 3], PhysicsError> {
+        let body = self.vehicle_entry(id)?.body;
+        self.body_linear_velocity(body)
+            .map_err(|_| PhysicsError::UnknownVehicle(id))
+    }
+
+    /// Signed forward speed (meters/second) of a vehicle along its
+    /// chassis-local `-Z` forward axis:
+    /// `linvel · (rotation * (0, 0, -1))`. Positive when driving
+    /// forward. This is the quantity the engine-force taper caps at
+    /// [`VehicleSpec::max_speed`] (see crate docs for why the
+    /// facade computes it itself).
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::UnknownVehicle`] if `id` is not a live vehicle.
+    pub fn vehicle_forward_speed(&self, id: VehicleId) -> Result<f32, PhysicsError> {
+        let body_id = self.vehicle_entry(id)?.body;
+        let body = self.rigid_body(body_id)?;
+        let forward = *body.rotation() * Vector::new(0.0, 0.0, -1.0);
+        Ok(forward.dot(body.linvel()))
+    }
+
+    /// Remove a vehicle and despawn its chassis body. The vehicle
+    /// id is never reused; later vehicle operations on it return
+    /// [`PhysicsError::UnknownVehicle`] and body operations on the
+    /// chassis return [`PhysicsError::UnknownBody`].
+    ///
+    /// # Errors
+    ///
+    /// [`PhysicsError::UnknownVehicle`] if `id` is not a live vehicle
+    /// (including double-remove).
+    pub fn remove_vehicle(&mut self, id: VehicleId) -> Result<(), PhysicsError> {
+        let body = self.vehicle_entry(id)?.body;
+        // `despawn_body` cascades the vehicle record away (and
+        // removes the Rapier body/collider), keeping counts exact.
+        self.despawn_body(body)?;
+        Ok(())
+    }
+
+    /// Number of live vehicles in this world.
+    #[must_use]
+    pub const fn vehicle_count(&self) -> usize {
+        self.live_vehicle_count
+    }
+
+    /// Apply every live vehicle's controls and run its Rapier
+    /// vehicle controller for one [`FIXED_DT`], in spawn order.
+    /// Called by [`PhysicsWorld::step_fixed`] before the pipeline
+    /// step. Per vehicle: compute signed forward speed from the
+    /// chassis body, taper engine force to zero at
+    /// [`VehicleSpec::max_speed`], assign per-wheel
+    /// steering/engine/brake, then `update_vehicle` with a query
+    /// pipeline that excludes the chassis body itself.
+    fn update_vehicles(&mut self) {
+        for entry in self.vehicle_entries.iter_mut().flatten() {
+            let spec = entry.spec;
+            let controls = entry.controls;
+            let chassis = entry.controller.chassis;
+
+            // Signed forward speed along chassis-local -Z (facade
+            // forward; Rapier's index_forward_axis cannot say -Z).
+            let forward_speed = self.bodies.get(chassis).map_or(0.0, |body| {
+                let forward = *body.rotation() * Vector::new(0.0, 0.0, -1.0);
+                forward.dot(body.linvel())
+            });
+
+            // Engine-force taper: full force at standstill, linearly
+            // zero at ±max_speed (sign-aware for reverse).
+            let taper = if controls.throttle >= 0.0 {
+                if forward_speed <= 0.0 || spec.max_speed <= 0.0 {
+                    1.0
+                } else {
+                    (1.0 - forward_speed / spec.max_speed).clamp(0.0, 1.0)
+                }
+            } else if forward_speed >= 0.0 || spec.max_speed <= 0.0 {
+                1.0
+            } else {
+                (1.0 + forward_speed / spec.max_speed).clamp(0.0, 1.0)
+            };
+            // Braking overrides the engine entirely (Rapier also
+            // ignores a wheel's brake while its engine force is
+            // non-zero, so zeroing here is required, not cosmetic).
+            let braking = controls.brake > 0.0;
+            let engine_per_wheel = if braking {
+                0.0
+            } else {
+                controls.throttle * spec.engine_force * taper
+            };
+            // Rapier's per-wheel `brake` is a per-step impulse cap,
+            // not a force: convert the spec's per-wheel brake force.
+            let brake_impulse = if braking {
+                controls.brake * spec.brake_force * FIXED_DT
+            } else {
+                0.0
+            };
+            // Rapier's positive per-wheel steering angle yaws the
+            // front wheels toward local +X (right when facing -Z;
+            // measured: steer +1 with a positive angle turned the
+            // heading from -Z toward +X). Negate so facade steer
+            // +1 is a left turn, matching `VehicleControls::steer`.
+            let steering = -controls.steer * spec.max_steer_angle.to_radians();
+
+            // Wheel order is [FL, FR, RL, RR] (spawn order): front
+            // wheels (0, 1) steer; rear wheels (2, 3) drive unless
+            // all-wheel drive.
+            let wheels = entry.controller.wheels_mut();
+            if wheels.len() == 4 {
+                wheels[0].steering = steering;
+                wheels[1].steering = steering;
+                wheels[2].steering = 0.0;
+                wheels[3].steering = 0.0;
+                for (index, wheel) in wheels.iter_mut().enumerate() {
+                    let driven = spec.all_wheel_drive || index >= 2;
+                    wheel.engine_force = if driven { engine_per_wheel } else { 0.0 };
+                    wheel.brake = brake_impulse;
+                }
+            }
+
+            let queries = self.broad_phase.as_query_pipeline_mut(
+                self.narrow_phase.query_dispatcher(),
+                &mut self.bodies,
+                &mut self.colliders,
+                QueryFilter::new().exclude_rigid_body(chassis),
+            );
+            entry.controller.update_vehicle(FIXED_DT, queries);
+        }
+    }
+
+    fn vehicle_entry(&self, id: VehicleId) -> Result<&VehicleEntry, PhysicsError> {
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        self.vehicle_entries
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(PhysicsError::UnknownVehicle(id))
+    }
+
+    fn vehicle_entry_mut(&mut self, id: VehicleId) -> Result<&mut VehicleEntry, PhysicsError> {
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        self.vehicle_entries
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(PhysicsError::UnknownVehicle(id))
+    }
+
     /// Current world-space position `[x, y, z]` (meters) of a body,
     /// read from the simulation.
     ///
@@ -1249,6 +1841,11 @@ impl PhysicsWorld {
     pub fn step_fixed(&mut self) {
         self.params.dt = FIXED_DT;
         self.params.max_ccd_substeps = usize::from(self.ccd_body_count > 0);
+        // Vehicles first (see crate-level Vehicles section): each
+        // live vehicle's Rapier controller raycasts its wheels and
+        // applies suspension/engine/brake impulses to its chassis,
+        // then the pipeline step below integrates everything.
+        self.update_vehicles();
         let gravity = Vector::new(self.gravity[0], self.gravity[1], self.gravity[2]);
         self.pipeline.step(
             gravity,
@@ -1427,6 +2024,99 @@ fn validate_character_desc(desc: &CharacterDesc) -> Result<[f32; 4], PhysicsErro
     {
         return Err(PhysicsError::InvalidDesc(
             "character snap_to_ground_distance must be finite and >= 0",
+        ));
+    }
+    Ok(quat)
+}
+
+/// Validate a [`VehicleSpec`], returning its normalized quaternion.
+fn validate_vehicle_spec(spec: &VehicleSpec) -> Result<[f32; 4], PhysicsError> {
+    if !spec.position.iter().all(|component| component.is_finite()) {
+        return Err(PhysicsError::InvalidDesc(
+            "vehicle position components must be finite",
+        ));
+    }
+    let quat = normalized_quat(spec.rotation_xyzw)?;
+    if !spec
+        .chassis_half_extents
+        .iter()
+        .all(|component| component.is_finite() && *component > 0.0)
+    {
+        return Err(PhysicsError::InvalidDesc(
+            "vehicle chassis_half_extents must be finite and > 0",
+        ));
+    }
+    for (value, name) in [
+        (spec.mass, "vehicle mass must be finite and > 0"),
+        (
+            spec.wheel_radius,
+            "vehicle wheel_radius must be finite and > 0",
+        ),
+        (
+            spec.suspension_rest_length,
+            "vehicle suspension_rest_length must be finite and > 0",
+        ),
+        (
+            spec.suspension_stiffness,
+            "vehicle suspension_stiffness must be finite and > 0",
+        ),
+        (
+            spec.max_suspension_force,
+            "vehicle max_suspension_force must be finite and > 0",
+        ),
+        (
+            spec.friction_slip,
+            "vehicle friction_slip must be finite and > 0",
+        ),
+        (spec.max_speed, "vehicle max_speed must be finite and > 0"),
+    ] {
+        if !value.is_finite() || value <= 0.0 {
+            return Err(PhysicsError::InvalidDesc(name));
+        }
+    }
+    for (value, name) in [
+        (
+            spec.suspension_compression,
+            "vehicle suspension_compression must be finite and >= 0",
+        ),
+        (
+            spec.suspension_damping,
+            "vehicle suspension_damping must be finite and >= 0",
+        ),
+        (
+            spec.max_suspension_travel,
+            "vehicle max_suspension_travel must be finite and >= 0",
+        ),
+        (
+            spec.side_friction_stiffness,
+            "vehicle side_friction_stiffness must be finite and >= 0",
+        ),
+        (
+            spec.engine_force,
+            "vehicle engine_force must be finite and >= 0",
+        ),
+        (
+            spec.brake_force,
+            "vehicle brake_force must be finite and >= 0",
+        ),
+    ] {
+        if !value.is_finite() || value < 0.0 {
+            return Err(PhysicsError::InvalidDesc(name));
+        }
+    }
+    if !spec.max_steer_angle.is_finite() || !(0.0..=90.0).contains(&spec.max_steer_angle) {
+        return Err(PhysicsError::InvalidDesc(
+            "vehicle max_steer_angle (degrees) must be in 0..=90",
+        ));
+    }
+    if !spec
+        .wheel_offsets
+        .iter()
+        .flatten()
+        .all(|component| component.is_finite())
+    {
+        return Err(PhysicsError::InvalidDesc(
+            "vehicle wheel_offsets components must be finite",
         ));
     }
     Ok(quat)

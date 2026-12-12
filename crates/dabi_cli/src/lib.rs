@@ -1013,7 +1013,7 @@ pub struct InspectSummary {
     /// Inspected path, as displayed (lossy).
     pub path: String,
     /// Lowercased format/extension (`"glb"`, `"gltf"`, `"fbx"`,
-    /// `"obj"`, `"wav"`).
+    /// `"obj"`, `"usda"`, `"wav"`).
     pub format: String,
     /// Number of canonical meshes.
     pub meshes: usize,
@@ -1111,7 +1111,9 @@ pub fn render_inspect_human(summary: &InspectSummary) -> String {
 /// calls `dabi_import::import_glb`; `gltf` calls
 /// `dabi_import::import_gltf(path)`; `fbx` reads bytes and calls
 /// `dabi_import::import_fbx`; `obj` reads the text and calls
-/// `dabi_import::import_obj`; `wav` reads the bytes and calls
+/// `dabi_import::import_obj`; `usda` reads the bytes and calls
+/// `dabi_import::import_usd` (USD ASCII subset; binary USD is rejected
+/// with a typed error); `wav` reads the bytes and calls
 /// `dabi_import::import_wav`, summarizing the single clip
 /// (`format: "wav"`, mesh counts `0`, `audios: 1` plus the header
 /// `audio_*` fields, no diagnostics — header-only validation, see
@@ -1186,6 +1188,13 @@ pub fn run_inspect(path: &Path) -> Result<InspectSummary, String> {
                 None
             };
             dabi_import::import_obj(&obj_text, mtl_text.as_deref())
+        }
+        "usda" => {
+            // USD ASCII (text) only; binary USD/.usdc returns the typed
+            // "unsupported binary USD" importer error (see dabi_import::usd).
+            let bytes = std::fs::read(path)
+                .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+            dabi_import::import_usd(&bytes)
         }
         "" => {
             return Err(format!(

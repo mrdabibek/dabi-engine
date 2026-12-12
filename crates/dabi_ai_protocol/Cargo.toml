@@ -20,3 +20,10 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 ureq = { workspace = true, optional = true, features = ["json"] }
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "retrieval"
+harness = false

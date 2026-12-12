@@ -160,12 +160,46 @@
 //! is provider-agnostic and is proven against the stub providers
 //! in `tests/runner_loop.rs` plus the feature-gated loopback
 //! end-to-end test there.
+//!
+//! # Retrieved context (opt-in, off by default)
+//!
+//! An [`AiRunner`] built without retrieval (the default for
+//! [`AiRunner::new`]) behaves exactly as before: requests are
+//! byte-identical to a run with no retrieval configured. When a
+//! [`RetrievalConfig`] is set (see [`AiRunner::with_retrieval`] /
+//! [`AiRunner::set_retrieval`]), the runner injects local keyword
+//! retrieval context **once per run**, before the first provider
+//! round: the latest user message in `req.messages` becomes the
+//! query, [`Retriever::context_for`](super::Retriever::context_for)
+//! is called with the configured `top_k`, and — only when the
+//! context is non-empty — its system message
+//! ([`RetrievalContext::to_chat_message`](super::RetrievalContext::to_chat_message))
+//! is inserted at position 0 of `req.messages`. The message then
+//! stays in the (mutated, host-consumed) request for later rounds
+//! like any other message; it is never re-inserted, so a
+//! continuation round carries exactly one copy, never a duplicate.
+//! An empty index, a query with no hits, or a request with no user
+//! message injects nothing (never an empty system message).
+//!
+//! Limits: retrieval is keyword-only exact-token matching (no
+//! embeddings, no stemming — see the `retrieval` module docs); the
+//! query is the *latest* user message only; injection happens at
+//! most once per run. Retrieval is infallible per the current
+//! `Retriever` API (a missing root is a [`Retriever::build`](super::Retriever::build)
+//! error, before any run exists), so it never fails a run and no
+//! event is emitted for it. The injected message is an ordinary
+//! message in round 1's request: it does not bypass any budget —
+//! the provider accounts its tokens in the reported usage that
+//! the `max_total_tokens` gate checks, exactly as for any other
+//! prompt text.
+
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use super::{
     AiEvent, AiProvider, AiRunRequest, ApprovalPolicy, CallLimits, CancellationToken, ChatMessage,
-    ChatRole, ProtocolError, ToolCall, ToolCatalog, ToolProposal, ToolResult, ToolSpec,
+    ChatRole, ProtocolError, Retriever, ToolCall, ToolCatalog, ToolProposal, ToolResult, ToolSpec,
     UsageReport, WorldRevision,
 };
 
@@ -194,6 +228,36 @@ impl Default for RunnerLimits {
             max_tool_calls: 32,
             max_total_tokens: 0,
         }
+    }
+}
+
+/// Opt-in retrieved-context configuration for an [`AiRunner`]:
+/// the shared [`Retriever`] index and how many hits the
+/// once-per-run injection may include. Shared via
+/// [`Arc`](std::sync::Arc) so cloning the runner (or holding one
+/// index for several runners) stays cheap — the same sharing
+/// pattern as [`CancellationToken`](super::CancellationToken) —
+/// and `Retriever` is plain `Send + Sync` data, so an
+/// `AiRunner` carrying one keeps its `Send`/`Sync` bounds.
+///
+/// Injection semantics and limits are documented in the module
+/// docs ("Retrieved context").
+#[derive(Clone, Debug)]
+pub struct RetrievalConfig {
+    /// The shared retrieval index to query.
+    pub retriever: Arc<Retriever>,
+    /// Maximum number of ranked hits to include in the injected
+    /// system message (`0` retrieves nothing and therefore
+    /// injects nothing).
+    pub top_k: usize,
+}
+
+impl RetrievalConfig {
+    /// A retrieval configuration over `retriever` returning at
+    /// most `top_k` hits per injection.
+    #[must_use]
+    pub fn new(retriever: Arc<Retriever>, top_k: usize) -> Self {
+        Self { retriever, top_k }
     }
 }
 
@@ -307,17 +371,52 @@ impl ProposalApprover for PolicyApprover {
 /// `AiRunner` owns one catalog and may be reused across runs; the
 /// catalog is re-offered to the provider on every round (see the
 /// module docs).
+///
+/// Retrieved-context injection is **off by default**
+/// ([`AiRunner::new`] sets no [`RetrievalConfig`], and requests
+/// are then identical to a retrieval-less run); enable it with
+/// [`AiRunner::with_retrieval`] or [`AiRunner::set_retrieval`].
 #[derive(Clone, Debug)]
 pub struct AiRunner {
     catalog: ToolCatalog,
+    retrieval: Option<RetrievalConfig>,
 }
 
 impl AiRunner {
-    /// A runner over `catalog`. The runner owns the catalog and
-    /// refreshes `req.tools` from it before every provider round.
+    /// A runner over `catalog`, with retrieved-context injection
+    /// disabled. The runner owns the catalog and refreshes
+    /// `req.tools` from it before every provider round.
     #[must_use]
     pub fn new(catalog: ToolCatalog) -> Self {
-        Self { catalog }
+        Self {
+            catalog,
+            retrieval: None,
+        }
+    }
+
+    /// A runner over `catalog` with retrieved-context injection
+    /// enabled from `retrieval` (see the module docs for the
+    /// inject-once semantics).
+    #[must_use]
+    pub fn with_retrieval(catalog: ToolCatalog, retrieval: RetrievalConfig) -> Self {
+        Self {
+            catalog,
+            retrieval: Some(retrieval),
+        }
+    }
+
+    /// Enable (`Some(config)`) or disable (`None`) retrieved-
+    /// context injection for subsequent runs of this runner.
+    /// Disabling restores the exact retrieval-less behaviour.
+    pub fn set_retrieval(&mut self, retrieval: Option<RetrievalConfig>) {
+        self.retrieval = retrieval;
+    }
+
+    /// The retrieval configuration in force, if injection is
+    /// enabled (`None` by default).
+    #[must_use]
+    pub fn retrieval(&self) -> Option<&RetrievalConfig> {
+        self.retrieval.as_ref()
     }
 
     /// Drive `provider` ⇄ `executor` until completion, budget
@@ -376,6 +475,8 @@ impl AiRunner {
         let mut iterations: usize = 0;
         let mut tool_calls_made: usize = 0;
         let mut accumulated = UsageReport::default();
+        // At-most-once guard for retrieved-context injection.
+        let mut retrieval_attempted = false;
 
         loop {
             // Budget/cancellation gates, in documented order.
@@ -399,6 +500,10 @@ impl AiRunner {
             }
 
             req.tools = self.catalog.list().into_iter().cloned().collect();
+            if !retrieval_attempted {
+                retrieval_attempted = true;
+                self.inject_retrieval_once(&mut req);
+            }
             iterations += 1;
 
             let mut proposed: Vec<ToolCall> = Vec::new();
@@ -442,6 +547,37 @@ impl AiRunner {
                 }
             }
         }
+    }
+
+    /// Inject retrieved context at the START of `req.messages`
+    /// (module docs, "Retrieved context"): query = latest user
+    /// message, at most `top_k` hits, nothing injected when
+    /// retrieval is disabled, the request has no user message, or
+    /// the context is empty. `retrieve`/`context_for` are
+    /// infallible in the current `Retriever` API and there is no
+    /// runner event variant for retrieval, so retrieval can never
+    /// fail or annotate a run here — failure to find anything is
+    /// simply no injection. The caller guarantees this runs at
+    /// most once per run (first provider round only); the inserted
+    /// message then persists in `req.messages` like any other.
+    fn inject_retrieval_once(&self, req: &mut AiRunRequest) {
+        let Some(config) = &self.retrieval else {
+            return;
+        };
+        let Some(query) = req
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == ChatRole::User)
+            .map(|message| message.content.clone())
+        else {
+            return;
+        };
+        let context = config.retriever.context_for(&query, config.top_k);
+        if context.is_empty() {
+            return;
+        }
+        req.messages.insert(0, context.to_chat_message());
     }
 
     /// Stage → approve-or-reject → execute-or-fail for one

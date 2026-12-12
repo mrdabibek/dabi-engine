@@ -914,6 +914,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 name = "dabi_ai_protocol"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "dabi_commands",
  "serde",
  "serde_json",
@@ -1076,6 +1077,7 @@ dependencies = [
 name = "dabi_net"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "thiserror 2.0.21",
 ]
 

@@ -199,7 +199,23 @@
 //! current limitations (no textures/UVs, skins, animation, pivots beyond
 //! what `local_transform` already bakes, or blend shapes yet — all reported
 //! as diagnostics).
-
+//!
+//! # USD import (`.usda` subset slice)
+//!
+//! [`import_usda`] parses text USD (`.usda`) with a hand-written
+//! tokenizer/recursive-descent parser (std only, no filesystem access)
+//! into the same [`CanonicalScene`] / [`ImportReport`] shapes, and
+//! [`import_usd`] is the sniffing byte entry point requiring the
+//! `#usda` text header. Supported: nested `Xform`/`Scope`/`Mesh` prims
+//! with `xformOp:translate`/`rotateXYZ`/`scale` transforms and mesh
+//! `points`/`faceVertexCounts`/`faceVertexIndices` (+ optional vertex
+//! `normals` and `primvars:st`), fan-triangulated like OBJ. Binary USD
+//! (`.usd`/`.usdc` crates), materials/bindings, references, variants,
+//! payloads, skinning, and animation are explicit v1 non-goals (typed
+//! errors or aggregate diagnostics, never silent drops). See the
+//! [`import_usda`] documentation for the exact rules; failures are
+//! [`ImportError::InvalidUsd`].
+//!
 //! # WAV import (audio slice, ADR-0011)
 //!
 //! [`import_wav`] parses a WAV (RIFF/WAVE) buffer's header with a
@@ -217,7 +233,8 @@
 //!
 //! Output follows the Dabi convention (RH, Y-up, `-Z` forward, meters).
 //! glTF uses the same convention, so positions/transforms are copied without
-//! axis conversion in this slice. OBJ coordinates are likewise copied as-is.
+//! axis conversion in this slice. OBJ coordinates are likewise copied as-is,
+//! as are text-USD coordinates/transforms (USD is Y-up right-handed).
 //! FBX coordinates/units are converted by the loader options described in
 //! the FBX section above.
 
@@ -237,6 +254,7 @@ mod audio;
 #[cfg(not(target_family = "wasm"))]
 mod fbx;
 mod obj;
+mod usd;
 
 /// FBX importer stub for the wasm target (ADR-0013 cooked-content
 /// slice): the `ufbx` C sources need a wasm C sysroot this toolchain
@@ -265,6 +283,7 @@ mod fbx {
 pub use audio::import_wav;
 pub use fbx::{FBX_SCENE_NAME, import_fbx};
 pub use obj::{OBJ_SCENE_NAME, import_obj};
+pub use usd::{USD_SCENE_NAME, import_usd, import_usda};
 
 /// Scene name assigned to every GLB import in this Phase 1 slice.
 pub const IMPORTED_SCENE_NAME: &str = "glb_import";
@@ -305,7 +324,7 @@ const IDENTITY_MAT4: [f32; 16] = [
 ];
 
 /// Errors returned by [`import_glb`], [`import_gltf`], [`import_obj`],
-/// [`import_fbx`] and [`import_wav`].
+/// [`import_fbx`], [`import_usda`]/[`import_usd`], and [`import_wav`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ImportError {
     /// The first four bytes are not the GLB magic `glTF`.
@@ -472,6 +491,19 @@ pub enum ImportError {
     /// `&'static str` cannot), mirroring [`InvalidJson`](Self::InvalidJson).
     #[error("invalid WAV file: {0}")]
     InvalidWav(String),
+    /// A text USD (`.usda`) input failed to parse in [`import_usda`] or
+    /// [`import_usd`]: malformed/truncated constructs, out-of-range
+    /// face or primvar indices, count mismatches, unsupported
+    /// constructs (references/variants/payloads, unknown attributes,
+    /// non-`vertex` interpolation, unsupported `xformOp:*`), or binary
+    /// (non-`#usda`) bytes. Parse errors carry a `line N:` prefix in
+    /// the payload; the binary-sniffing messages from [`import_usd`]
+    /// say `unsupported binary USD`. The payload is a dynamic detail
+    /// string (it carries line numbers and offending values, which a
+    /// `&'static str` cannot), mirroring
+    /// [`InvalidJson`](Self::InvalidJson).
+    #[error("invalid USD: {0}")]
+    InvalidUsd(String),
 }
 
 /// Summary of a successful import: final canonical counts plus diagnostics.
@@ -500,7 +532,7 @@ pub struct ImportOutcome {
     /// The normalized canonical scene (scene name `"glb_import"` for GLB
     /// imports, [`GLTF_IMPORTED_SCENE_NAME`] for external glTF imports,
     /// [`OBJ_SCENE_NAME`] for OBJ imports, [`FBX_SCENE_NAME`] for FBX
-    /// imports).
+    /// imports, [`USD_SCENE_NAME`] for USD imports).
     pub scene: CanonicalScene,
     /// Counts and diagnostics describing the import.
     pub report: ImportReport,

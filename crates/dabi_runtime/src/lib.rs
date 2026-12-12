@@ -13,7 +13,9 @@
 //!
 //! What is real in this slice:
 //! - [`load_scene_any`]: `.glb` (via `dabi_import`), `.dabiscene`
-//!   (via `dabi_scene`), and `.dabipak` (via
+//!   (via the `dabi_scene_types::SceneFile` envelope, so a persisted
+//!   terrain spec expands to its generated mesh — see
+//!   [`load_scene_from_scene_file`]), and `.dabipak` (via
 //!   [`load_scene_from_pak_manifest`] / [`load_scene_from_pak`]:
 //!   manifest-guided when an `export.json` entry is present, scan
 //!   fallback otherwise) loading to a [`LoadedRuntimeScene`] — the
@@ -236,8 +238,11 @@ fn finish_loaded(
 /// extension (case-insensitive):
 ///
 /// - `glb` → [`dabi_import::import_glb`] over the file bytes.
-/// - `dabiscene` → `dabi_scene::load_scene` (the canonical
-///   `.dabiscene` load-back of a previously saved scene).
+/// - `dabiscene` → the `dabi_scene_types::SceneFile` envelope parsed
+///   directly (the canonical `.dabiscene` load-back of a previously
+///   saved scene, plus terrain-spec expansion — see
+///   [`load_scene_from_scene_file`]; `dabi_scene::load_scene` returns
+///   only the canonical scene and would drop the spec).
 /// - `dabipak` → [`load_scene_from_pak_manifest`] over the file
 ///   bytes (the `dabi export` bundle: manifest-guided when an
 ///   `export.json` entry is present, scan fallback otherwise;
@@ -265,9 +270,18 @@ pub fn load_scene_any(path: &Path) -> Result<LoadedRuntimeScene, String> {
             std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
         load_scene_from_glb_bytes(&bytes, &path.display().to_string())
     } else if extension.eq_ignore_ascii_case("dabiscene") {
-        let scene = dabi_scene::load_scene(path)
-            .map_err(|error| format!("load {}: {error}", path.display()))?;
-        finish_loaded(scene, path.to_path_buf())
+        // Parse the envelope directly instead of `dabi_scene::load_scene`
+        // (which returns only the `CanonicalScene` and would drop the
+        // persisted terrain spec). The error strings mirror
+        // `dabi_scene`'s `SceneError` displays under the same
+        // `load <path>: …` prefix this branch has always produced.
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("load {}: scene I/O error: {error}", path.display()))?;
+        let file: dabi_scene_types::SceneFile = serde_json::from_str(&text)
+            .map_err(|error| format!("load {}: invalid scene JSON: {error}", path.display()))?;
+        file.validate()
+            .map_err(|error| format!("load {}: scene format error: {error}", path.display()))?;
+        loaded_from_scene_file(file, path.to_path_buf())
     } else if extension.eq_ignore_ascii_case("dabipak") {
         let bytes =
             std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
@@ -562,7 +576,8 @@ pub fn manifest_for_pack(
 /// parses as a [`dabi_scene_types::SceneFile`] with
 /// `format_version == 1`
 /// ([`dabi_scene_types::SCENE_FORMAT_VERSION`]) and a non-empty
-/// `scene.meshes` wins; texture (`KTX2`), manifest, and any
+/// `scene.meshes` (or a terrain spec, which generates a mesh) wins;
+/// texture (`KTX2`), manifest, and any
 /// other payloads simply fail that parse (or its checks) and
 /// are skipped, as are entries whose checksum fails. This is
 /// the legacy path for plain handwritten packs with no
@@ -583,11 +598,11 @@ fn load_scene_from_pak_scan(
             continue;
         };
         if file.format_version != dabi_scene_types::SCENE_FORMAT_VERSION
-            || file.scene.meshes.is_empty()
+            || (file.scene.meshes.is_empty() && file.terrain.is_none())
         {
             continue;
         }
-        return finish_loaded(file.scene, PathBuf::from("<pak>"));
+        return loaded_from_scene_file(file, PathBuf::from("<pak>"));
     }
     Err("no scene entry found in pack".to_owned())
 }
@@ -602,7 +617,8 @@ fn load_scene_from_pak_scan(
 /// parsed strictly ([`parse_export_manifest`]), and its
 /// `scene_key` selects exactly one pack entry, whose payload
 /// must parse as a [`dabi_scene_types::SceneFile`] with
-/// `format_version == 1` and non-empty meshes. This makes
+/// `format_version == 1` and non-empty meshes (or a terrain spec).
+/// This makes
 /// multi-scene packs deterministic (the scan heuristic alone
 /// resolves to the first scene entry in key order).
 ///
@@ -629,7 +645,8 @@ fn load_scene_from_pak_scan(
 /// key, `export manifest scene_key <key> not found in pack`
 /// for a dangling reference, `parse scene entry <key>: …` /
 /// `scene entry <key> has unsupported scene format_version …`
-/// for an invalid guided payload; and, on the scan path only,
+/// for an invalid guided payload; `terrain: …` for an invalid
+/// persisted terrain spec; and, on the scan path only,
 /// exactly `"no scene entry found in pack"`.
 pub fn load_scene_from_pak_manifest(bytes: &[u8]) -> Result<LoadedRuntimeScene, String> {
     let reader =
@@ -656,10 +673,10 @@ pub fn load_scene_from_pak_manifest(bytes: &[u8]) -> Result<LoadedRuntimeScene, 
             manifest.scene_key, file.format_version
         ));
     }
-    if file.scene.meshes.is_empty() {
+    if file.scene.meshes.is_empty() && file.terrain.is_none() {
         return Err("no meshes".to_owned());
     }
-    finish_loaded(file.scene, PathBuf::from("<pak>"))
+    loaded_from_scene_file(file, PathBuf::from("<pak>"))
 }
 
 /// Load a runtime scene from in-memory `.dabipak` `bytes` (no
@@ -2768,17 +2785,147 @@ pub fn runtime_mesh_draws(
     )
 }
 
+/// Map a persisted [`dabi_scene_types::TerrainSpec`] onto the render
+/// crate's [`dabi_render::TerrainConfig`] (field-for-field; the spec's
+/// `base_color` is *not* part of the config — it becomes the generated
+/// mesh's material factor, see [`append_terrain_to_scene`]).
+#[must_use]
+pub fn terrain_config_from_spec(
+    spec: &dabi_scene_types::TerrainSpec,
+) -> dabi_render::TerrainConfig {
+    dabi_render::TerrainConfig {
+        size: spec.size,
+        resolution: spec.resolution,
+        seed: spec.seed,
+        octaves: spec.octaves,
+        base_height: spec.base_height,
+        amplitude: spec.amplitude,
+    }
+}
+
+/// Append the generated terrain mesh for `config` to `scene`: one
+/// mesh (from [`dabi_render::build_terrain_mesh`], named `"terrain"`),
+/// one material (named `"terrain"`, factor `base_color`, canonical
+/// metallic/roughness defaults), and one identity node carrying the
+/// mesh — appended after any existing meshes/materials/nodes, so
+/// terrain coexists with regular scene content and its mesh index is
+/// the pre-append mesh count. Shared by the persisted-spec path
+/// ([`load_scene_from_scene_file`]) and the in-memory demo scene
+/// ([`build_terrain_demo_scene`]) so both build terrain identically.
+///
+/// Returns the appended mesh's index.
+///
+/// Errors are strings: `terrain: …` when `config` is invalid (the
+/// render crate's `InvalidMesh` text). On error `scene` is unchanged
+/// (generation runs before anything is pushed).
+fn append_terrain_to_scene(
+    scene: &mut CanonicalScene,
+    config: &dabi_render::TerrainConfig,
+    base_color: [f32; 4],
+) -> Result<usize, String> {
+    let (positions, normals, indices, uvs) =
+        dabi_render::build_terrain_mesh(config).map_err(|error| format!("terrain: {error}"))?;
+    let (bounds_min, bounds_max) = MeshData::compute_bounds(&positions);
+    let material_index = scene.materials.len();
+    let mesh_index = scene.meshes.len();
+    scene.materials.push(dabi_asset_types::MaterialData {
+        name: "terrain".to_owned(),
+        base_color_factor: base_color,
+        ..dabi_asset_types::MaterialData::default()
+    });
+    scene.meshes.push(MeshData {
+        name: "terrain".to_owned(),
+        positions,
+        normals,
+        indices,
+        bounds_min,
+        bounds_max,
+        uvs,
+        material: Some(material_index),
+        joint_indices: Vec::new(),
+        joint_weights: Vec::new(),
+    });
+    scene.nodes.push(dabi_asset_types::NodeData {
+        name: "terrain".to_owned(),
+        mesh: Some(mesh_index),
+        ..dabi_asset_types::NodeData::default()
+    });
+    Ok(mesh_index)
+}
+
+/// Finish a [`dabi_scene_types::SceneFile`] whose envelope version has
+/// already been validated (the shared core of
+/// [`load_scene_from_scene_file`] and every file/pak load path):
+/// expand the persisted terrain spec, when present, into an appended
+/// mesh+material+node (see [`append_terrain_to_scene`]), then finish
+/// through the shared [`finish_loaded`] rule. `terrain: None` scenes
+/// finish exactly as before.
+///
+/// Errors are strings: `terrain: …` for an invalid terrain spec,
+/// exactly `"no meshes"` when the scene has no mesh and no terrain.
+fn loaded_from_scene_file(
+    file: dabi_scene_types::SceneFile,
+    source_path: PathBuf,
+) -> Result<LoadedRuntimeScene, String> {
+    let dabi_scene_types::SceneFile { scene, terrain, .. } = file;
+    let mut scene = scene;
+    if let Some(spec) = &terrain {
+        let config = terrain_config_from_spec(spec);
+        append_terrain_to_scene(&mut scene, &config, spec.base_color)?;
+    }
+    finish_loaded(scene, source_path)
+}
+
+/// Load a runtime scene from a parsed `.dabiscene`
+/// [`dabi_scene_types::SceneFile`] envelope, tagging the result with
+/// `source_path`.
+///
+/// When the envelope carries a terrain spec (`terrain: Some(..)`), the
+/// terrain mesh is generated via [`dabi_render::build_terrain_mesh`]
+/// from [`terrain_config_from_spec`] and appended after the scene's
+/// own meshes/materials/nodes (see [`append_terrain_to_scene`]), so
+/// [`runtime_mesh_draws`] emits its draw through the ordinary
+/// mesh-node path alongside regular scene meshes — the terrain draw's
+/// `mesh_index` is the original scene mesh count and its base color
+/// is the spec's. A terrain-only scene (no authored meshes) loads
+/// successfully with the terrain as mesh 0. `terrain: None` loads
+/// exactly as the pre-terrain paths did.
+///
+/// This is the conversion every envelope-consuming load path funnels
+/// through: [`load_scene_any`]'s `.dabiscene` branch and both
+/// `.dabipak` paths parse the envelope and call the shared core
+/// ([`loaded_from_scene_file`]); this public wrapper additionally
+/// validates the envelope version for direct callers. (Note
+/// `dabi_scene::load_scene` cannot serve here: it returns only the
+/// `CanonicalScene`, dropping the envelope's terrain spec.)
+///
+/// Errors are strings: the envelope's
+/// [`dabi_scene_types::SceneFormatError`] text for an unsupported
+/// `format_version`, `terrain: …` for an invalid terrain spec, and
+/// exactly `"no meshes"` when the scene has neither meshes nor
+/// terrain.
+pub fn load_scene_from_scene_file(
+    file: dabi_scene_types::SceneFile,
+    source_path: PathBuf,
+) -> Result<LoadedRuntimeScene, String> {
+    file.validate().map_err(|error| error.to_string())?;
+    loaded_from_scene_file(file, source_path)
+}
+
 /// Build the minimal in-memory terrain demo scene for `config`.
 ///
-/// There is deliberately **no** terrain field in `CanonicalScene`
-/// (the canonical scene format is unchanged): terrain is represented
-/// exactly like every other drawable — one mesh generated by
-/// [`dabi_render::build_terrain_mesh`] from `config`, bound to one
-/// material (factor `[0.4, 0.8, 0.3, 1.0]`, canonical
-/// metallic/roughness defaults), and carried by one scene node. The
-/// ordinary draw builder ([`runtime_mesh_draws`]) therefore emits the
-/// terrain draw through the same mesh-node path as any imported mesh
-/// — no terrain special-casing in the draw list.
+/// Terrain is represented exactly like every other drawable — one
+/// mesh generated by [`dabi_render::build_terrain_mesh`] from
+/// `config`, bound to one material (factor `[0.4, 0.8, 0.3, 1.0]`,
+/// canonical metallic/roughness defaults), and carried by one scene
+/// node — via the same [`append_terrain_to_scene`] helper the
+/// persisted-spec path ([`load_scene_from_scene_file`]) uses, so an
+/// in-memory demo and a spec-loaded scene build terrain identically.
+/// (The spec itself lives on the `SceneFile` envelope, not on
+/// `CanonicalScene`; the demo has no envelope, so it takes the config
+/// directly.) The ordinary draw builder ([`runtime_mesh_draws`])
+/// therefore emits the terrain draw through the same mesh-node path
+/// as any imported mesh — no terrain special-casing in the draw list.
 ///
 /// Finishing goes through the shared [`finish_loaded`] rule, so
 /// `mesh_index` is 0 and the base color resolves from the terrain
@@ -2790,38 +2937,11 @@ pub fn runtime_mesh_draws(
 pub fn build_terrain_demo_scene(
     config: &dabi_render::TerrainConfig,
 ) -> Result<LoadedRuntimeScene, String> {
-    let (positions, normals, indices, uvs) =
-        dabi_render::build_terrain_mesh(config).map_err(|error| format!("terrain: {error}"))?;
-    let (bounds_min, bounds_max) = MeshData::compute_bounds(&positions);
-    let mesh = MeshData {
-        name: "terrain".to_owned(),
-        positions,
-        normals,
-        indices,
-        bounds_min,
-        bounds_max,
-        uvs,
-        material: Some(0),
-        joint_indices: Vec::new(),
-        joint_weights: Vec::new(),
-    };
-    let material = dabi_asset_types::MaterialData {
-        name: "terrain".to_owned(),
-        base_color_factor: [0.4, 0.8, 0.3, 1.0],
-        ..dabi_asset_types::MaterialData::default()
-    };
-    let node = dabi_asset_types::NodeData {
-        name: "terrain".to_owned(),
-        mesh: Some(0),
-        ..dabi_asset_types::NodeData::default()
-    };
-    let scene = CanonicalScene {
+    let mut scene = CanonicalScene {
         name: "terrain_demo".to_owned(),
-        nodes: vec![node],
-        meshes: vec![mesh],
-        materials: vec![material],
         ..CanonicalScene::default()
     };
+    append_terrain_to_scene(&mut scene, config, [0.4, 0.8, 0.3, 1.0])?;
     finish_loaded(scene, PathBuf::from("<terrain-demo>"))
 }
 
