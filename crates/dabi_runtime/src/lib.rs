@@ -100,11 +100,13 @@
 //!
 //! Android entry (Phase 6 slice, `cfg(target_os = "android")` only):
 //! the crate also builds as a `cdylib` (`libdabi_runtime.so`, see
-//! `Cargo.toml`) exporting `android_main`, which loads the embedded
-//! boot-smoke scene (`embedded_demo_scene`: the repo's
+//! `Cargo.toml`) exporting `android_main`, which loads a
+//! build-time-embedded cooked pak (`DABI_ANDROID_PAK` env ->
+//! `build.rs`; manifest-guided) when one was provided, else the
+//! embedded boot-smoke scene (`embedded_demo_scene`: the repo's
 //! `fixtures/glb/Box.glb` compiled in via `include_bytes!` — a
-//! clearly-labelled smoke scene, since v1 packages no assets into
-//! the APK) and runs the *same* draw/events closures through
+//! clearly-labelled smoke scene), and runs the *same* draw/events
+//! closures through
 //! `dabi_platform::run_windowed_full_android`, with auto-orbit on
 //! (no keyboard on device) so the cube visibly rotates. Evidence and
 //! limits: `docs/research/android-apk-slice.md`.
@@ -154,8 +156,8 @@ use web_time::Instant;
 #[cfg(test)]
 use dabi_anim::world_from_locals;
 use dabi_anim::{
-    clip_duration, node_local_matrix, node_world_matrix, posed_local_matrices, skin_matrices,
-    world_transforms,
+    clip_duration, node_local_matrix, node_world_matrix, posed_local_matrices,
+    skin_matrices_with_worlds, world_transforms,
 };
 use dabi_asset_types::{
     AnimClip, AudioSource, BodyKindData, CanonicalScene, MeshData, ShapeData, TextureSource,
@@ -2035,11 +2037,49 @@ pub fn run_windowed_loaded_scene(
         .map_err(|error| format!("window: {error}"))
 }
 
+/// Cooked `.dabipak` bytes embedded at build time for Android
+/// (`DABI_ANDROID_PAK` env -> `build.rs` -> `OUT_DIR/android_pak.bin`;
+/// empty when unset). Consumed by `android_main` via
+/// [`android_initial_scene_with`]: a non-empty pak is tried first
+/// (manifest-guided, [`load_scene_from_pak_manifest`]); any failure
+/// falls back to [`embedded_demo_scene`].
+#[cfg(target_os = "android")]
+static ANDROID_PAK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/android_pak.bin"));
+
+/// Pick the initial Android scene: the embedded pak when present
+/// and loadable, otherwise the embedded demo (closure, so host
+/// tests can drive the choice without the `cfg(android)`-only
+/// loader). Returns the scene plus a short origin label for the
+/// `android_main` log line / window title; the fallback label
+/// carries the pak error so a corrupt embed is visible in logcat
+/// instead of silently showing the demo. Compiled only where used:
+/// Android builds (`android_main`) and `cfg(test)` host tests.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn android_initial_scene_with(
+    pak: &[u8],
+    embedded: impl FnOnce() -> Result<LoadedRuntimeScene, String>,
+) -> Result<(LoadedRuntimeScene, String), String> {
+    if pak.is_empty() {
+        return embedded().map(|scene| (scene, "embedded demo".to_owned()));
+    }
+    match load_scene_from_pak_manifest(pak) {
+        Ok(scene) => Ok((scene, "packed scene".to_owned())),
+        Err(error) => embedded().map(|scene| {
+            (
+                scene,
+                format!("embedded demo (packed scene failed: {error})"),
+            )
+        }),
+    }
+}
+
 /// The embedded Android boot-smoke scene: the repo's
 /// `fixtures/glb/Box.glb` compiled into the cdylib and parsed with
 /// the same importer as a file load. Clearly a placeholder for
 /// "APK boots and renders", not shipped game content — v1 packages
 /// no assets into the APK (see `docs/research/android-apk-slice.md`).
+/// Used when no pak was embedded at build time, and as the fallback
+/// when the embedded pak fails to load.
 #[cfg(any(target_os = "android", target_family = "wasm"))]
 pub fn embedded_demo_scene() -> Result<LoadedRuntimeScene, String> {
     load_scene_from_glb_bytes(
@@ -2067,10 +2107,13 @@ pub fn run_android_loaded_scene(
 /// Android entry point invoked by the `android-activity`
 /// NativeActivity glue (winit 0.30.13 `android-native-activity`
 /// backend) on its dedicated `android_main` thread. Loads the
-/// embedded demo scene and runs the player until the activity is
-/// destroyed; a load/run failure is reported on stderr (best-effort
-/// on Android — stdout/stderr are not generally routed to logcat for
-/// NativeActivity apps) and `android_main` then returns.
+/// build-time-embedded packed scene when one was provided
+/// (`DABI_ANDROID_PAK`, see [`android_initial_scene_with`]),
+/// otherwise the embedded demo scene, and runs the player until
+/// the activity is destroyed; a load/run failure is reported on
+/// stderr (best-effort on Android — stdout/stderr are not generally
+/// routed to logcat for NativeActivity apps) and `android_main`
+/// then returns.
 #[cfg(target_os = "android")]
 // SAFETY: exporting the `android_main` symbol is the contract with
 // the android-activity glue linked into this cdylib — it looks the
@@ -2088,21 +2131,24 @@ pub fn run_android_loaded_scene(
 #[allow(improper_ctypes_definitions)]
 #[unsafe(no_mangle)]
 pub extern "C" fn android_main(app: winit::platform::android::activity::AndroidApp) {
-    match embedded_demo_scene() {
-        Ok(loaded) => {
+    match android_initial_scene_with(ANDROID_PAK, embedded_demo_scene) {
+        Ok((loaded, origin)) => {
             eprintln!(
-                "dabi_runtime: android_main embedded demo (meshes={}, source={})",
+                "dabi_runtime: android_main {origin} (meshes={}, source={})",
                 loaded.scene.meshes.len(),
                 loaded.source_path.display()
             );
-            if let Err(error) =
-                run_android_loaded_scene(app, loaded, "Dabi Runtime (embedded Box demo)", 0)
-            {
+            let title = if origin == "packed scene" {
+                "Dabi Runtime (packed scene)"
+            } else {
+                "Dabi Runtime (embedded Box demo)"
+            };
+            if let Err(error) = run_android_loaded_scene(app, loaded, title, 0) {
                 eprintln!("dabi_runtime: android player exited with error: {error}");
             }
         }
         Err(error) => {
-            eprintln!("dabi_runtime: android embedded demo load failed: {error}");
+            eprintln!("dabi_runtime: android scene load failed: {error}");
         }
     }
 }
@@ -2849,7 +2895,8 @@ pub fn with_pbr_mesh_draws<R>(
 ///   entries' world bounds, times each entry's world — so animated
 ///   nodes stay framed under a single camera;
 /// - skin matrices per entry from that node's stored
-///   `NodeData::skin` via [`skin_matrices`] with that node's posed
+///   `NodeData::skin` via [`skin_matrices_with_worlds`] over the
+///   `worlds` resolved once above, normalized by that node's posed
 ///   world (the mesh-node space the matrices are relative to) when
 ///   the mesh carries skinning data, else `None`.
 ///
@@ -2932,7 +2979,7 @@ fn runtime_mesh_draws_with_pose(
                     .and_then(|node| node.skin);
                 node_skin
                     .and_then(|index| scene.skins.get(index))
-                    .map(|skin_data| skin_matrices(scene, skin_data, &locals, posed_world))
+                    .map(|skin_data| skin_matrices_with_worlds(skin_data, &worlds, posed_world))
             } else {
                 None
             };
@@ -3913,6 +3960,43 @@ mod tests {
                 loaded.base_color
             );
         }
+    }
+
+    fn embedded_box() -> Result<LoadedRuntimeScene, String> {
+        load_scene_from_glb_bytes(
+            include_bytes!("../../../fixtures/glb/Box.glb"),
+            "embedded:Box.glb",
+        )
+    }
+
+    #[test]
+    fn android_initial_scene_empty_pak_uses_embedded_demo() {
+        let (loaded, origin) =
+            android_initial_scene_with(&[], embedded_box).expect("embedded demo must load");
+        assert_eq!(origin, "embedded demo");
+        assert_eq!(loaded.source_path, PathBuf::from("embedded:Box.glb"));
+        assert_eq!(loaded.scene.meshes.len(), 1, "Box demo has one mesh");
+    }
+
+    #[test]
+    fn android_initial_scene_valid_pak_wins() {
+        let bytes = test_pack_bytes();
+        let (loaded, origin) =
+            android_initial_scene_with(&bytes, embedded_box).expect("packed scene must load");
+        assert_eq!(origin, "packed scene");
+        assert_eq!(loaded.source_path, PathBuf::from("<pak>"));
+        assert_eq!(loaded.scene.meshes.len(), 1);
+    }
+
+    #[test]
+    fn android_initial_scene_garbage_pak_falls_back_with_diagnostic_label() {
+        let (loaded, origin) = android_initial_scene_with(b"not a pack at all", embedded_box)
+            .expect("embedded fallback must load");
+        assert!(
+            origin.starts_with("embedded demo (packed scene failed:"),
+            "origin label must carry the pak failure: {origin}"
+        );
+        assert_eq!(loaded.source_path, PathBuf::from("embedded:Box.glb"));
     }
 
     #[test]

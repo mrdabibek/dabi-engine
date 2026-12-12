@@ -247,3 +247,119 @@ third (terrain-pak) headless phase:
   LOUDLY on the preserved-terrain assertion even though the browser
   loader path is proven — by design, so the gate cannot go green on
   a handwritten pak while the user-facing export path is broken.
+
+## Addendum (2026-12-12) — Headless WebGPU probe: adapter PRESENT under `--enable-unsafe-webgpu`, runtime render through it NOT verified (black canvas; raw swapchain backing fails)
+
+Evidence gathered by a Chromium capability probe plus real-runtime
+attempts under WebGPU flags on this host (Chromium 158.0.8127.88,
+`/usr/bin/chromium`; probe pages served from loopback, every browser
+run bounded). This supersedes the "headless WebGPU adapter is null"
+wording in the Context section above for the *capability* question
+only — it does not supersede the **render** verdict, which remains
+WebGL2-fallback. (The terrain export break above is also fixed in-tree
+now — `run_export_core` loads the envelope at
+`crates/dabi_cli/src/lib.rs:2122` and serializes it at `:2172` — and the
+accompanying full `tools/build_web.sh --verify` run passed all three
+phases, terrain included, on attempt 1; see the script section below.)
+
+- **Runtime intent (read-only, exact): the wasm runtime DOES attempt
+  WebGPU first — flag experiments are not moot.**
+  `crates/dabi_runtime/src/lib.rs` `wasm_start` (line 2199) →
+  `wasm_main` (line 2222) → `dabi_platform::spawn_windowed_wasm`
+  (line 2280). In `crates/dabi_platform/src/lib.rs`, wasm instance
+  creation is `create_instance` (lines 178–185):
+  `wgpu::util::new_instance_with_webgpu_detection(InstanceDescriptor::new_without_display_handle())`
+  — wgpu 30.0.2's async detection actually requests an adapter through
+  JS and only drops `BROWSER_WEBGPU` when none answers. The wasm setup
+  then creates the canvas surface first and calls `request_adapter`
+  (lines 943–949) with `power_preference: None`,
+  `compatible_surface: Some(&surface)`, `force_fallback_adapter: false`,
+  `apply_limit_buckets: false`; device limits are backend-negotiated
+  (`limits_for_backend`, lines 202–208: GL →
+  `downlevel_webgl2_defaults()`, other backends → `Limits::default()`).
+  The `webgl` feature is enabled target-scoped on wasm
+  (`crates/dabi_platform/Cargo.toml:32-33`), i.e. WebGL2 is the compiled
+  fallback, not the primary request. Caveat: the `backend=` summary
+  logged via `eprintln!` (`dabi_platform` line 694) does **not** surface
+  in the Chromium console on wasm (passing WebGL2 runs lack it too), so
+  the backend actually used headless is inferred from flags plus
+  presence/absence of wgpu-hal's `"No available adapters."` console
+  line — never from a logged backend string.
+- **Capability matrix (probe page: `navigator.gpu.requestAdapter()` +
+  `adapter.info`, `--headless=new --no-sandbox --dump-dom
+  --virtual-time-budget=15000`, 800×600).** `navigator.gpu` exists in
+  every case; only adapter resolution varies:
+
+  | Extra flags | `requestAdapter()` | `adapter.info` |
+  | --- | --- | --- |
+  | (none — default headless) | `null` (+ console `"No available adapters."`) | — |
+  | `--enable-unsafe-webgpu` | present | vendor `google`, architecture `swiftshader`, device/description `null` (masked) |
+  | `--use-angle=vulkan --enable-unsafe-webgpu` | present (3/4 reruns; 1/4 dumps landed `PENDING` before the async resolve) | same masked SwiftShader info |
+  | `--use-angle=swiftshader --enable-unsafe-webgpu` | present (3/3 reruns; first matrix attempt captured no console line) | same masked SwiftShader info |
+  | `--enable-features=Vulkan --enable-unsafe-webgpu` | present | same masked SwiftShader info |
+  | `--use-webgpu-adapter=swiftshader --enable-unsafe-webgpu` | present | same masked SwiftShader info; **no** unknown-flag warning in stderr |
+  | `--enable-webgpu-developer-features --enable-unsafe-webgpu` | present | vendor `google`, architecture `swiftshader`, **device `0xc0de`, description `SwiftShader_Device_(Subzero)`** |
+
+  `maxTextureDimension2D=8192`, subgroup size 4/4 in all present cases.
+  `--enable-unsafe-webgpu` alone is sufficient; the
+  developer-features flag only unmasks device/description. No tried
+  flag produced an unknown-flag warning.
+- **Real runtime under WebGPU flags: FAILS to render (VERIFIED-negative).**
+  Serving the `dist-web` bundle built by `tools/build_web.sh` and
+  loading `/` (embedded demo) headless at 800×600 with the best combo
+  (`--enable-unsafe-webgpu --enable-webgpu-developer-features`), with
+  `--enable-unsafe-webgpu` alone, with `--use-angle=vulkan` added, and
+  with `--use-angle=swiftshader --enable-unsafe-swiftshader` added —
+  2 attempts each — every screenshot is an unrendered canvas: clear
+  0 px (0.00%), red 0 px, non-clear 100%, dominant color black
+  (0,0,0) 439,989 px (the shell's canvas CSS background), console
+  showing only `dabi_runtime wasm: no ?scene= param; loading embedded
+  demo` (notably **without** the `"No available adapters."` line the
+  fallback path emits, consistent with detection now succeeding) and
+  no JS errors. The no-flags control in the same probe rendered the
+  embedded demo normally (clear 156,685 px / 32.64%, red 79,704 px),
+  and the script's pinned WebGL2/SwiftShader run measured clear
+  153,750 px (32.03%), red 100,881 px — WebGPU-flagged runs are not
+  that render. **Never claim WebGPU rendered from adapter presence;
+  pixels + adapter were not both observed.**
+- **Mechanism isolated with a raw WebGPU page (independent of the
+  runtime):** `adapter=present`, `requestDevice()` OK, canvas context
+  OK, preferred format `rgba8unorm` — then `getCurrentTexture()` fails
+  headless on every tried flag set (with/without virtual-time):
+  GPU-process `SharedImage` errors (`Could not find
+  SharedImageBackingFactory … WebGPUSwapBufferProvider_…`,
+  `CreateSharedImage: could not create backing`) and JS
+  `OperationError: A valid external Instance reference no longer
+  exists.`; screenshot shows no clear color. I.e. headless Chromium
+  158 on this host can create a Dawn/SwiftShader WebGPU device but
+  cannot back a WebGPU swapchain for presentation/screenshot. The
+  runtime's exact stall point is not observable from console
+  (`eprintln!` is invisible on wasm, above); a black canvas is
+  consistent with a pre-`spawn_app` stall in `create_precreated_gpu`
+  (`dabi_platform` line 933) and/or a surface configure/present
+  failure — diagnosing which line is pointless until the raw
+  swapchain works.
+- **Decision: stay WebGL2-fallback for all verified rendering.**
+  `tools/build_web.sh` verify phases are unchanged
+  (`--use-angle=swiftshader --enable-unsafe-swiftshader`). The script
+  gains an informational `webgpu_probe` section (best flags above;
+  prints `webgpu_probe: adapter=<present|null|unknown> flags="..."`)
+  that runs after the three render phases, reuses the live server,
+  cleans up its probe page, and **never** affects the exit status.
+  Flip it to a hard gate only when BOTH (a) the probe shows
+  `adapter=present` AND (b) a WebGPU-flagged embedded render passes
+  the same pixel gates as `verify_phase` (backend actually WebGPU,
+  not merely an adapter existing) — the code comment says so.
+- **Follow-ups (no runtime code changed in this slice):** (1) re-run
+  the probe when a Chromium drops whose headless WebGPU swapchain
+  SharedImage backing works (acceptance: the raw clear page
+  screenshots its clear color), then re-attempt the runtime under the
+  same flags; (2) if the canvas is still black then, instrument the
+  wasm adapter path to log the backend summary via the web console
+  (`console.log_1`, as `dabi_runtime` already does for scene loads)
+  instead of `eprintln!`, and localize the stall between
+  `create_precreated_gpu` (line 933) and surface configure (line 699);
+  (3) a named-device WebGPU run (real browser/GPU) remains the gate
+  for any WebGPU execution claim per Decision/Gate above — a future
+  headless SwiftShader render would still not be a perf or
+  capability claim (spec §12.1).

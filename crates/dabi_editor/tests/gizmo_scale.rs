@@ -10,6 +10,7 @@
 //! entry points the Viewport tab's shared cores expose.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dabi_asset_types::{CanonicalScene, MeshData, NodeData};
 use dabi_editor::{
@@ -54,6 +55,25 @@ fn doc_with_scene(loaded: &LoadedScene, scene: &CanonicalScene) -> SceneDocument
 
 fn node_scale(doc: &SceneDocument) -> [f32; 3] {
     doc.loaded.as_ref().expect("doc").scene.nodes[0].scale
+}
+
+/// Fresh state backed by a unique, nonexistent temp settings
+/// path (pid + counter; no directory is created — loading a
+/// missing settings file yields empty recents). Tests must never
+/// read the developer's real config via the production
+/// constructors (both route through the env-derived default
+/// settings path).
+fn test_editor_state() -> EditorState {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    EditorState::new_with_settings_path(
+        std::env::temp_dir()
+            .join(format!(
+                "dabi-editor-gizmo-tests-{}-{n}",
+                std::process::id()
+            ))
+            .join("settings.json"),
+    )
 }
 
 #[test]
@@ -239,7 +259,7 @@ fn gizmo_scale_drag_applies_axis_only_and_records_one_undoable_entry() {
     // undo restores the exact pre-drag scale, redo reapplies.
     let loaded = loaded_with_scale([1.0, 2.0, 3.0]);
     let mut scene = loaded.scene.clone();
-    let mut state = EditorState::new();
+    let mut state = test_editor_state();
     assert!(apply_gizmo_scale_drag(
         &mut state,
         &mut scene,
@@ -303,7 +323,7 @@ fn gizmo_scale_uniform_drag_records_one_entry_and_restores() {
     // factor, one journal entry, exact undo.
     let loaded = loaded_with_scale([1.0, 1.0, 1.0]);
     let mut scene = loaded.scene.clone();
-    let mut state = EditorState::new();
+    let mut state = test_editor_state();
     assert!(apply_gizmo_scale_drag(
         &mut state, &mut scene, &loaded, false, None, 10.0,
     ));
@@ -329,7 +349,7 @@ fn gizmo_scale_net_zero_and_zero_delta_record_nothing() {
     // Zero-delta frame: session exists, scale bit-identical,
     // finish records nothing.
     let mut scene = loaded.scene.clone();
-    let mut state = EditorState::new();
+    let mut state = test_editor_state();
     assert!(apply_gizmo_scale_drag(
         &mut state,
         &mut scene,
@@ -345,7 +365,7 @@ fn gizmo_scale_net_zero_and_zero_delta_record_nothing() {
 
     // Drag out and back to the exact start: net-zero, no entry.
     let mut scene2 = loaded.scene.clone();
-    let mut state2 = EditorState::new();
+    let mut state2 = test_editor_state();
     assert!(apply_gizmo_scale_drag(
         &mut state2,
         &mut scene2,
@@ -374,7 +394,7 @@ fn gizmo_scale_pie_guard_and_mode_locks() {
 
     // PIE guard mirrors translate/rotate: ignored entirely.
     let mut scene = loaded.scene.clone();
-    let mut state = EditorState::new();
+    let mut state = test_editor_state();
     assert!(!apply_gizmo_scale_drag(
         &mut state,
         &mut scene,
@@ -400,7 +420,7 @@ fn gizmo_scale_pie_guard_and_mode_locks() {
     // refuses scale applies, and a scale session refuses
     // Alt+drag applies, each untouched.
     let mut scene_t = loaded.scene.clone();
-    let mut state_t = EditorState::new();
+    let mut state_t = test_editor_state();
     assert!(apply_viewport_drag(
         &mut state_t,
         &mut scene_t,
@@ -422,7 +442,7 @@ fn gizmo_scale_pie_guard_and_mode_locks() {
     assert_eq!(scene_t.nodes[0].scale, [1.0, 2.0, 3.0]);
 
     let mut scene_s = loaded.scene.clone();
-    let mut state_s = EditorState::new();
+    let mut state_s = test_editor_state();
     assert!(apply_gizmo_scale_drag(
         &mut state_s,
         &mut scene_s,
@@ -471,7 +491,7 @@ fn gizmo_scale_drag_clamps_through_the_session_core() {
     // roundtrips back to the exact original.
     let loaded = loaded_with_scale([1.0, 1.0, 1.0]);
     let mut scene = loaded.scene.clone();
-    let mut state = EditorState::new();
+    let mut state = test_editor_state();
     assert!(apply_gizmo_scale_drag(
         &mut state,
         &mut scene,

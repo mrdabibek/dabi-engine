@@ -493,3 +493,57 @@ still needs user-desktop confirmation.
 - Next: static_union_bounds O(n) follow-up, USD texture path safety,
   remaining new() hermeticity migration, windowed visual sign-off
   (user desktop), real ARM device test when available.
+
+## 2026-08 (joint gate) — editor fit O(n), USD path safety, full test hermeticity, skin worlds reuse, WebGPU probe, Android terrain LIVE
+- Status: VERIFIED (full gate below, lead-run, incl. cargo doc).
+- VERIFIED FULL GATE (lead-run): fmt OK; clippy --workspace
+  --all-targets --locked -D warnings clean; cargo test --workspace
+  --locked = 1504 passed, 0 failed (was 1488); check --locked OK;
+  wasm32 check OK; workspace cargo doc -D warnings exit 0. One
+  pre-existing flake observed: dabi_cli
+  run_scene_fake_runtime_records_argv... failed once under parallel
+  load, passes isolated and on re-run (watch at future gates).
+- Editor static_union_bounds: single world_transforms resolution
+  (was per-node node_world_matrix O(n2)); hand-computed midpoint
+  [12,2,1] equivalence test bit-exact; remaining node_world_matrix
+  callers are single-shot (documented).
+- USD texture path safety: OBJ map_kd_path_is_safe predicate reused
+  via pub(crate) (one visibility line in obj.rs); unsafe USD paths
+  (../, absolute, drive, %, ://, backslash) -> no entry + per-material
+  diagnostic; safe paths preserved verbatim incl. ./ segments.
+- Test hermeticity complete: all 86 lib mod-tests + 17 integration
+  EditorState::new()/default() sites migrated to
+  new_with_settings_path temp helpers; grep proofs 0 in tests;
+  double-run + XDG pollution checks pass; real config untouched.
+  (Lead fixed the last 2 sites in static_bounds_equiv.rs.)
+- Skinning: dabi_anim::skin_matrices_with_worlds added (skin_matrices
+  delegates, single implementation); runtime + both editor branches
+  pass per-conversion worlds (O(entries x n) residue gone from draw
+  conversion); 7 bit-exact equivalence tests; Fox/BoxAnimated pixel
+  counts unchanged.
+- WebGPU probe (ADR-0013 addendum + build_web.sh webgpu_probe
+  section): runtime DOES attempt WebGPU first (platform
+  new_instance_with_webgpu_detection); Chromium 158 headless exposes
+  an adapter ONLY with --enable-unsafe-webgpu (google/swiftshader,
+  device 0xc0de with developer-features) but the headless swapchain
+  backing is broken (SharedImageBackingFactory error) -> black
+  canvas on every flag combo. VERIFIED-negative; probe section is
+  informational (never fails script), flip-to-gate condition doc'd.
+  WebGL2 fallback remains the verified render path; full
+  build_web.sh --verify still exit 0.
+- ANDROID TERRAIN LIVE (lead fix after agent found android_main
+  never loaded any pak — unconditionally embedded demo): runtime
+  now embeds an optional pak at build time (DABI_ANDROID_PAK ->
+  build.rs -> include_bytes -> android_initial_scene_with ->
+  load_scene_from_pak_manifest, embedded fallback with error label);
+  verify_android_terrain.sh builds terrain APK via
+  build_android_apk.sh with env set (no zip surgery). End-to-end:
+  logcat "android_main packed scene (meshes=1, source=<pak>)",
+  RTX 3070/Goldfish Vulkan; screenshot 1080x2400 pale-green below
+  status bar 822,909 px, red 0, VERIFY PASS exit 0. Limits:
+  compile-time pak (rebuild to change), emulator x86_64 API37 only,
+  debug-signed, no physical ARM yet.
+- Next: windowed visual sign-off on user desktop (editor/runtime),
+  physical ARM device run when available, remaining polish backlog
+  (skin_matrices worlds for legacy viewport helper, script plugin
+  persistence beyond envelope, QUIC seam decision revisit).

@@ -505,7 +505,7 @@ pub use dabi_anim::{
     clip_duration, find_mesh_node, node_local_matrix, node_world_matrix, posed_local_matrices,
     sample_rotation, sample_scale, sample_translation, sample_weights, skin_matrices, trs_matrix,
 };
-use dabi_anim::{parent_map, world_from_locals, world_transforms};
+use dabi_anim::{parent_map, skin_matrices_with_worlds, world_from_locals, world_transforms};
 
 /// Default viewport orbit yaw (radians), matching the sample fit
 /// rotation's Y angle (`samples/asset_gallery` `fit_mvp`).
@@ -3169,6 +3169,15 @@ fn static_union_bounds(
     scene: &CanonicalScene,
     loaded: &LoadedScene,
 ) -> Option<([f32; 3], [f32; 3])> {
+    // Resolve every node's static world exactly once (linear):
+    // calling `node_world_matrix` per mesh node rebuilds the locals
+    // vec and parent map on every call. `world_transforms` over the
+    // full-length static locals yields the same worlds
+    // `node_world_matrix` computed (`world_from_locals` over
+    // `scene.nodes.iter().map(node_local_matrix)`), so the union
+    // below is unchanged.
+    let static_locals: Vec<Mat4> = scene.nodes.iter().map(node_local_matrix).collect();
+    let worlds = world_transforms(scene, &static_locals);
     let mut union: Option<([f32; 3], [f32; 3])> = None;
     let primary_seen = scene.meshes.get(loaded.mesh_index).is_some()
         && scene
@@ -3190,7 +3199,7 @@ fn static_union_bounds(
     };
     for (node_index, node) in scene.nodes.iter().enumerate() {
         if let Some(mesh_index) = node.mesh {
-            fold(mesh_index, node_world_matrix(scene, node_index));
+            fold(mesh_index, worlds[node_index]);
         }
     }
     if !primary_seen {
@@ -3285,18 +3294,20 @@ fn compute_mesh_draws(
                         matches!(pie_override, Some((pie_node, _)) if Some(pie_node) == node_index);
                     if is_pie_entry && static_worlds.is_some() {
                         // PIE: normalize by the STATIC world of this
-                        // node (E12 composition), pose from the clip.
+                        // node (E12 composition), pose from the clip
+                        // (the `posed_worlds` resolved once above).
                         let static_world = node_index.map_or(Mat4::IDENTITY, |index| {
                             static_worlds
                                 .as_ref()
                                 .and_then(|worlds| worlds.get(index).copied())
                                 .unwrap_or(Mat4::IDENTITY)
                         });
-                        skin_matrices(scene, skin_data, pose_locals, static_world)
+                        skin_matrices_with_worlds(skin_data, &posed_worlds, static_world)
                     } else {
-                        // Per-node correct: skin_matrices expects the
-                        // world of the node carrying this mesh.
-                        skin_matrices(scene, skin_data, pose_locals, world)
+                        // Per-node correct: the skin matrices expect
+                        // the world of the node carrying this mesh as
+                        // their normalization reference.
+                        skin_matrices_with_worlds(skin_data, &posed_worlds, world)
                     }
                 })
             } else {
@@ -12552,16 +12563,33 @@ mod tests {
         AnimOutputs, AnimSampler, Interpolation, MaterialData, TextureData, TextureSource,
     };
 
+    /// Fresh state backed by a unique, nonexistent temp settings
+    /// path (pid + counter; no directory is created — `load` of a
+    /// missing file yields empty recents, and a later `save` would
+    /// create parents). Tests must never read the developer's real
+    /// config via the production constructors (both route through
+    /// the env-derived default settings path).
+    fn test_editor_state() -> EditorState {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        EditorState::new_with_settings_path(
+            std::env::temp_dir()
+                .join(format!("dabi-editor-tests-{}-{n}", std::process::id()))
+                .join("settings.json"),
+        )
+    }
+
     #[test]
     fn new_state_uses_platform_clear_color() {
-        let state = EditorState::new();
+        let state = test_editor_state();
         // Same dark blue as dabi_platform's CLEAR_COLOR (0.05/0.12/0.32).
         assert!((state.clear_color[0] - 0.05).abs() < 1e-6);
         assert!((state.clear_color[1] - 0.12).abs() < 1e-6);
         assert!((state.clear_color[2] - 0.32).abs() < 1e-6);
         assert_eq!(state.frame_count, 0);
         assert!(state.show_adapter_info);
-        assert_eq!(EditorState::default().clear_color, DEFAULT_CLEAR_COLOR);
+        assert_eq!(test_editor_state().clear_color, DEFAULT_CLEAR_COLOR);
         assert_eq!(state.yaw, DEFAULT_YAW);
         assert_eq!(state.yaw, 0.7);
         assert_eq!(state.pitch, DEFAULT_PITCH);
@@ -12616,7 +12644,7 @@ mod tests {
 
     #[test]
     fn editor_state_default_has_initial_dock_state() {
-        for state in [EditorState::new(), EditorState::default()] {
+        for state in [test_editor_state(), test_editor_state()] {
             let tabs: Vec<EditorTab> = state
                 .dock_state
                 .iter_all_tabs()
@@ -12845,7 +12873,7 @@ mod tests {
         }
 
         // Empty state: the "No frame samples yet" label path draws.
-        let mut empty = EditorState::new();
+        let mut empty = test_editor_state();
         empty.dock_state = egui_dock::DockState::new(vec![EditorTab::Profiler]);
         let empty_shapes = shape_count_with(&mut empty);
         assert!(empty_shapes > 0, "empty profiler tab must draw shapes");
@@ -12854,7 +12882,7 @@ mod tests {
         // Pre-filled through the same pure path the host uses:
         // labels + one bar per sample + the target line draw, so
         // the shape count strictly exceeds the empty tab's.
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Profiler]);
         state.profiler.record(0.008);
         state.profiler.stats.push(16.7);
@@ -12877,7 +12905,7 @@ mod tests {
 
     #[test]
     fn apply_orbit_drag_moves_and_clamps_pitch() {
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         apply_orbit_drag(&mut state, 100.0, -50.0);
         assert!((state.yaw - 1.7).abs() < 1e-6, "yaw {}", state.yaw);
         assert!((state.pitch - 0.0).abs() < 1e-6, "pitch {}", state.pitch);
@@ -12901,7 +12929,7 @@ mod tests {
     #[test]
     fn apply_orbit_drag_wraps_yaw_at_pi_boundary() {
         use core::f32::consts::{PI, TAU};
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
 
         // Crossing +PI wraps to the equivalent negative angle.
         state.yaw = 3.0;
@@ -12949,7 +12977,7 @@ mod tests {
     fn default_editor_map_binds_orbit_and_reset_keys() {
         use dabi_input::{InputEvent, KeyCode};
         assert_eq!(
-            EditorState::new().input.active_context_name(),
+            test_editor_state().input.active_context_name(),
             Some("editor")
         );
         // Each action is down via *either* of its two controls.
@@ -12963,7 +12991,7 @@ mod tests {
             (KeyCode::ArrowDown, "orbit_down"),
             (KeyCode::S, "orbit_down"),
         ] {
-            let mut state = EditorState::new();
+            let mut state = test_editor_state();
             state.input.feed(InputEvent::KeyPressed(key));
             assert!(state.input.is_down(action), "{action} via {key:?}");
             assert!(
@@ -12971,7 +12999,7 @@ mod tests {
                 "{action} edge via {key:?}"
             );
         }
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.input.feed(InputEvent::KeyPressed(KeyCode::R));
         assert!(state.input.is_down("reset_view"));
         assert!(state.input.just_pressed("reset_view"));
@@ -12989,7 +13017,7 @@ mod tests {
             state.input.begin_frame();
         }
 
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         assert_eq!((state.yaw, state.pitch), (DEFAULT_YAW, DEFAULT_PITCH));
 
         // ArrowLeft held: -0.03 rad/frame, pitch untouched.
@@ -13036,7 +13064,7 @@ mod tests {
             apply_keyboard_orbit(state);
             state.input.begin_frame();
         }
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.camera_target = Some([9.0, 9.0, 9.0]);
         state.yaw = 1.2;
         state.pitch = -0.3;
@@ -13588,7 +13616,7 @@ mod tests {
         std::fs::write(dir.path.join("b.glb"), b"bb").expect("write b.glb");
         std::fs::write(dir.path.join("a.glb"), b"a").expect("write a.glb");
 
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         assert_eq!(state.asset_entries, Vec::new());
         state.asset_dir_text = dir.path.to_string_lossy().into_owned();
         refresh_assets(&mut state);
@@ -13618,7 +13646,7 @@ mod tests {
         let mut doc = SceneDocument {
             loaded: Some(load_scene(&box_glb_path()).expect("real Box.glb must load")),
         };
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.selected_node = Some(1);
         state.load_error = Some("previous failure".to_owned());
         state.save_error = Some("previous save failure".to_owned());
@@ -13649,7 +13677,7 @@ mod tests {
         let mut doc = SceneDocument {
             loaded: Some(load_scene(&box_glb_path()).expect("real Box.glb must load")),
         };
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.selected_node = Some(1);
 
         try_replace_model(
@@ -13779,7 +13807,7 @@ mod tests {
         loaded.source_path = dir.path.join("Box.glb");
         loaded.scene.nodes[1].translation = [9.0, 9.0, 9.0];
 
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.model_generation = 7;
         state.save_error = Some("stale failure".to_owned());
         // Pre-existing journal entry: saving must not clear it.
@@ -13819,7 +13847,7 @@ mod tests {
         let mut loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
         loaded.source_path = dir.path.join("__missing_dir__").join("Box.glb");
 
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.model_generation = 3;
         state.last_saved_path = Some(PathBuf::from("keep.dabiscene"));
 
@@ -14244,7 +14272,7 @@ mod tests {
         assert_eq!(loaded.scene.nodes[1].translation, [9.0, 9.0, 9.0]);
         loaded.scene.nodes[1].translation = [3.0, 4.0, 5.0];
 
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let target = apply_save_action(&mut state, &loaded).expect("temp-dir save must succeed");
         assert_eq!(target, dabiscene_path);
         assert_eq!(state.last_saved_path, Some(dabiscene_path.clone()));
@@ -14268,7 +14296,7 @@ mod tests {
         std::fs::write(dir.path.join("two.dabiscene"), b"two!").expect("write two.dabiscene");
         std::fs::write(dir.path.join("notes.txt"), b"ignored").expect("write notes.txt");
 
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Assets]);
         state.asset_dir_text = dir.path.to_string_lossy().into_owned();
         refresh_assets(&mut state);
@@ -14350,7 +14378,7 @@ mod tests {
         // input the button does not fire, so the bookkeeping is
         // untouched (click → apply_save_action is covered above).
         let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
         state.last_saved_path = Some(PathBuf::from("/tmp/Box.dabiscene"));
         state.save_error = Some("fake save failure for draw test".to_owned());
@@ -14367,7 +14395,7 @@ mod tests {
 
         // No scene loaded: the save section shows "No scene loaded"
         // instead of the button; the draw still executes.
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
         draw_one_frame(&mut state, &mut None);
         assert_eq!(state.last_saved_path, None);
@@ -14383,7 +14411,7 @@ mod tests {
         std::fs::write(dir.path.join("one.glb"), b"one").expect("write one.glb");
         std::fs::write(dir.path.join("two.glb"), b"two!").expect("write two.glb");
 
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Assets]);
         state.asset_dir_text = dir.path.to_string_lossy().into_owned();
         refresh_assets(&mut state);
@@ -14562,7 +14590,7 @@ mod tests {
             base_color: [1.0, 1.0, 1.0, 1.0],
             source_path: PathBuf::from("synthetic.glb"),
         });
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Hierarchy]);
         draw_one_frame(&mut state, &mut loaded_slot);
         // No click input in this pass: selection untouched.
@@ -14572,7 +14600,7 @@ mod tests {
     #[test]
     fn hierarchy_tab_without_scene_and_inspector_selection_draw() {
         // Hierarchy with no scene: "No scene loaded" label path.
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Hierarchy]);
         draw_one_frame(&mut state, &mut None);
 
@@ -14582,7 +14610,7 @@ mod tests {
         // translation binding leaves the values untouched this frame.
         let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
         loaded_slot.as_mut().expect("just loaded").scene.nodes[1].translation = [0.25, -0.5, 2.0];
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
         state.selected_node = Some(1);
         draw_one_frame(&mut state, &mut loaded_slot);
@@ -14594,14 +14622,14 @@ mod tests {
 
         // Stale selection index: falls back to the select-a-node
         // label instead of panicking.
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
         state.selected_node = Some(99);
         draw_one_frame(&mut state, &mut loaded_slot);
         assert_eq!(state.selected_node, Some(99));
 
         // Inspector with selection but no scene: same fallback label.
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
         state.selected_node = Some(0);
         draw_one_frame(&mut state, &mut None);
@@ -14609,7 +14637,7 @@ mod tests {
         // Real Fox hierarchy (26 nodes incl. the joint chain) draws
         // as the active Hierarchy tab.
         let mut fox_slot = Some(load_scene(&fox_glb_path()).expect("real Fox.glb must load"));
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Hierarchy]);
         draw_one_frame(&mut state, &mut fox_slot);
         assert_eq!(state.selected_node, None);
@@ -14617,7 +14645,7 @@ mod tests {
 
     #[test]
     fn clamp_clear_color_clamps_and_nan_to_zero() {
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.clear_color = [2.0, -1.0, f32::NAN];
         state.clamp_clear_color();
         assert_eq!(state.clear_color, [1.0, 0.0, 0.0]);
@@ -14633,7 +14661,7 @@ mod tests {
 
     #[test]
     fn reset_restores_default_clear_color() {
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.clear_color = [0.9, 0.1, 0.0];
         state.reset_clear_color();
         assert_eq!(state.clear_color, DEFAULT_CLEAR_COLOR);
@@ -14641,7 +14669,7 @@ mod tests {
 
     #[test]
     fn wgpu_clear_color_is_opaque_and_clamped() {
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.clear_color = [2.0, f32::NAN, 0.25];
         let color = state.wgpu_clear_color();
         assert_eq!(
@@ -14663,7 +14691,7 @@ mod tests {
         // Pure UI pass (no device/window): proves draw_editor_ui
         // executes, produces shapes, and clamps out-of-range state.
         let ctx = egui::Context::default();
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.clear_color = [2.0, -1.0, f32::NAN];
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -14712,7 +14740,7 @@ mod tests {
         // texture path is the windowed host (UNVERIFIED) plus the
         // headless mesh render proof below.
         let ctx = egui::Context::default();
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.load_error = Some("fake load error for test".to_owned());
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -14798,7 +14826,7 @@ mod tests {
             loaded: Some(loaded),
         };
         let ctx = egui::Context::default();
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -15305,7 +15333,7 @@ mod tests {
     #[test]
     fn advance_playback_wraps_pauses_and_clamps_clip_index() {
         let scene = scene_with_clip(2.0);
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         // Paused: no-op.
         state.playback.time = 1.9;
         advance_playback(&mut state, &scene, 0.5);
@@ -15353,7 +15381,7 @@ mod tests {
             Some("test")
         );
         // Fresh state defaults: paused at 0 on clip 0.
-        let fresh = EditorState::new();
+        let fresh = test_editor_state();
         assert!(!fresh.playback.playing);
         assert_eq!(fresh.playback.time, 0.0);
         assert_eq!(fresh.playback.clip_index, 0);
@@ -15367,7 +15395,7 @@ mod tests {
         // default in egui's RawInput) during draw_editor_ui.
         let mut loaded_slot =
             Some(load_scene(&box_animated_glb_path()).expect("real BoxAnimated.glb must load"));
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Viewport]);
         state.playback.playing = true;
         draw_one_frame(&mut state, &mut loaded_slot);
@@ -15378,7 +15406,7 @@ mod tests {
         );
 
         // Paused: time untouched by the draw.
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Viewport]);
         state.playback.time = 1.0;
         draw_one_frame(&mut state, &mut loaded_slot);
@@ -16000,7 +16028,7 @@ mod tests {
     #[test]
     fn handle_pie_requests_start_stop_and_no_scene() {
         let loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let mut pie: Option<PieWorld> = None;
 
         // Start: builds from the loaded scene, activates, clears flag.
@@ -16044,7 +16072,7 @@ mod tests {
         // fit ignores it and tracks the simulated bounds); PIE
         // stop clears it so the static view re-centres.
         let loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.camera_target = Some([4.0, 4.0, 4.0]);
         let mut pie: Option<PieWorld> = None;
 
@@ -16079,7 +16107,7 @@ mod tests {
                 mesh(),
             )),
         };
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.pie_active = true;
         state.pie_wants_start = true;
 
@@ -16359,13 +16387,13 @@ mod tests {
         // button) and active (Stop + status); with no click input
         // the request flags stay clear.
         let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Viewport]);
         draw_one_frame(&mut state, &mut loaded_slot);
         assert!(!state.pie_wants_start && !state.pie_wants_stop);
         assert!(!state.pie_active);
 
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Viewport]);
         state.pie_active = true;
         draw_one_frame(&mut state, &mut loaded_slot);
@@ -16374,7 +16402,7 @@ mod tests {
         // Inspector with PIE active: the disabled-slider branch
         // draws and the scene translation is untouched.
         loaded_slot.as_mut().expect("just loaded").scene.nodes[1].translation = [0.25, -0.5, 2.0];
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
         state.pie_active = true;
         state.selected_node = Some(1);
@@ -16509,7 +16537,7 @@ mod tests {
     fn journal_default_limit_evicts_oldest_editor_journal() {
         // The editor journal is bounded at DEFAULT_JOURNAL_LIMIT
         // (50): 51 executed translation edits retain 50.
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         assert_eq!(state.journal.limit(), DEFAULT_JOURNAL_LIMIT);
         let mut doc = SceneDocument {
             loaded: Some(synthetic_loaded([0.0; 3])),
@@ -16574,7 +16602,7 @@ mod tests {
         let mut doc = SceneDocument {
             loaded: Some(load_scene(&box_glb_path()).expect("real Box.glb must load")),
         };
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let fox = load_scene(&fox_glb_path()).expect("real Fox.glb must load");
         try_replace_model(&mut state, &mut doc, Ok(fox));
         assert_eq!(
@@ -16621,7 +16649,7 @@ mod tests {
         // First load into an empty slot: `before` is None, so undo
         // returns to the empty slot and redo reinstalls the scene.
         let mut doc = SceneDocument::default();
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let loaded = synthetic_loaded([0.0; 3]);
         try_replace_model(&mut state, &mut doc, Ok(loaded));
         assert!(doc.loaded.is_some());
@@ -16663,7 +16691,7 @@ mod tests {
         let mut doc = SceneDocument {
             loaded: Some(loaded_with(vec![node([0.0; 3])], mesh())),
         };
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
 
         // Failed replace: scene retained, frozen target retained.
         state.camera_target = Some([1.0, 2.0, 3.0]);
@@ -17147,7 +17175,7 @@ mod tests {
         // synthetic scene and applies/finishes against the clone.
         let loaded = synthetic_loaded([1.0, 2.0, 3.0]);
         let mut scene = loaded.scene.clone();
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.yaw = 0.0;
         state.pitch = 0.0;
         assert_eq!(state.viewport_drag, None);
@@ -17221,7 +17249,7 @@ mod tests {
         // the accumulates test above).
         let loaded = synthetic_loaded([5.0, 0.0, 0.0]);
         let mut scene = loaded.scene.clone();
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.yaw = 0.0;
         state.pitch = 0.0;
         assert_eq!(state.camera_target, None);
@@ -17262,7 +17290,7 @@ mod tests {
         // frozen centre is ~(0, 0, 0).
         let box_loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
         let mut box_scene = box_loaded.scene.clone();
-        let mut box_state = EditorState::new();
+        let mut box_state = test_editor_state();
         box_state.yaw = 0.0;
         box_state.pitch = 0.0;
         assert!(apply_viewport_drag(
@@ -17283,7 +17311,7 @@ mod tests {
     fn apply_viewport_drag_no_change_missing_node_and_pie_guards() {
         let loaded = synthetic_loaded([1.0, 2.0, 3.0]);
         let mut scene = loaded.scene.clone();
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.yaw = 0.0;
         state.pitch = 0.0;
 
@@ -17670,7 +17698,7 @@ mod tests {
         // restores the exact quaternions.
         let loaded = synthetic_loaded([1.0, 2.0, 3.0]);
         let mut scene = loaded.scene.clone();
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let origin = egui::pos2(100.0, 100.0);
         let east = egui::pos2(140.0, 100.0);
         let north = egui::pos2(100.0, 60.0);
@@ -17776,7 +17804,7 @@ mod tests {
 
         // Net-zero rotate (press east, stay east): finish
         // records nothing.
-        let mut state2 = EditorState::new();
+        let mut state2 = test_editor_state();
         let mut scene2 = loaded.scene.clone();
         assert!(apply(&mut state2, &mut scene2, east));
         assert!(apply(&mut state2, &mut scene2, east));
@@ -17794,7 +17822,7 @@ mod tests {
         // session, quaternion untouched, no freeze).
         let loaded = synthetic_loaded([1.0, 2.0, 3.0]);
         let mut scene = loaded.scene.clone();
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let origin = egui::pos2(100.0, 100.0);
         let east = egui::pos2(140.0, 100.0);
         let north = egui::pos2(100.0, 60.0);
@@ -17875,7 +17903,7 @@ mod tests {
         assert_eq!(state.viewport_drag, translate_session);
         assert_eq!(scene.nodes[0].rotation_xyzw, [0.0, 0.0, 0.0, 1.0]);
 
-        let mut state2 = EditorState::new();
+        let mut state2 = test_editor_state();
         let mut scene2 = loaded.scene.clone();
         assert!(apply_rotation_delta_core(
             &mut state2,
@@ -17928,7 +17956,7 @@ mod tests {
         // the session is a gizmo translate session.
         let loaded = synthetic_loaded([1.0, 2.0, 3.0]);
         let mut scene = loaded.scene.clone();
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         assert!(apply_translation_delta_core(
             &mut state,
             &mut scene,
@@ -18194,7 +18222,7 @@ mod tests {
         let gizmo =
             gizmo_context_for_primary_draw(&loaded, &draws).expect("translated primary draw");
         let ctx = egui::Context::default();
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.yaw = 0.0;
         state.pitch = 0.0;
         let mut document = SceneDocument {
@@ -18255,7 +18283,7 @@ mod tests {
             ..gizmo
         };
         let ctx = egui::Context::default();
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let mut document = SceneDocument {
             loaded: Some(loaded),
         };
@@ -18381,7 +18409,7 @@ mod tests {
         let moved_pos = egui::pos2(54.0, 150.0); // +30pt right
         let ctx = egui::Context::default();
         let mut loaded_slot = Some(synthetic_loaded([1.0, 2.0, 3.0]));
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let (yaw0, pitch0) = (state.yaw, state.pitch);
 
         // Layout frame (no input) so dock/image rects exist.
@@ -18507,7 +18535,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let mut loaded_slot = Some(loaded);
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.yaw = 0.0;
         state.pitch = 0.0;
 
@@ -18685,7 +18713,7 @@ mod tests {
         // quaternion is left exactly as it was.
         let ctx = egui::Context::default();
         let mut loaded_slot = Some(synthetic_loaded([1.0, 2.0, 3.0]));
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.pie_active = true;
         state.viewport_drag = Some(ViewportDragSession {
             node: 0,
@@ -18724,7 +18752,7 @@ mod tests {
 
         // (a) PIE discard.
         let mut loaded_slot = Some(synthetic_loaded([1.0, 2.0, 3.0]));
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.pie_active = true;
         state.viewport_drag = Some(ViewportDragSession {
             node: 0,
@@ -18746,7 +18774,7 @@ mod tests {
         );
 
         // (b) Idle (!dragged) finish records one entry.
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.viewport_drag = Some(ViewportDragSession {
             node: 0,
             before: [0.0; 3],
@@ -18782,7 +18810,7 @@ mod tests {
         let mut doc = SceneDocument {
             loaded: Some(synthetic_loaded([1.0, 2.0, 3.0])),
         };
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.model_generation = 7;
         state.selected_node = Some(0);
         record_translation(&mut state.journal, &mut doc, 0, [0.0; 3], [1.0, 2.0, 3.0]);
@@ -18859,7 +18887,7 @@ mod tests {
         // session without touching the journal.
         let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
         loaded_slot.as_mut().expect("just loaded").scene.nodes[1].translation = [1.0, 1.0, 1.0];
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
         state.selected_node = Some(1);
         let mut journal_doc = SceneDocument {
@@ -19095,7 +19123,7 @@ mod tests {
         );
 
         // finish_color_edit on EditorState: records exactly once.
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let mut doc2 = SceneDocument {
             loaded: Some(synthetic_material_loaded([0.9, 0.9, 0.9, 1.0])),
         };
@@ -19370,7 +19398,7 @@ mod tests {
         let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
         let before_color =
             loaded_slot.as_ref().expect("loaded").scene.materials[0].base_color_factor;
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
         state.selected_node = Some(1);
         draw_one_frame(&mut state, &mut loaded_slot);
@@ -19633,7 +19661,7 @@ mod tests {
 
         // finish_rotation_edit on EditorState: records exactly
         // once, and a net-zero session records nothing.
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let mut doc2 = SceneDocument {
             loaded: Some(synthetic_loaded([0.0; 3])),
         };
@@ -19744,7 +19772,7 @@ mod tests {
         assert_eq!(journal.undo_depth(), 2);
 
         // finish_scale_edit on EditorState: exactly once.
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let mut doc2 = SceneDocument {
             loaded: Some(synthetic_loaded([0.0; 3])),
         };
@@ -19769,7 +19797,7 @@ mod tests {
 
     #[test]
     fn rotation_scale_sessions_discarded_on_undo_and_replace() {
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let mut doc = SceneDocument {
             loaded: Some(synthetic_loaded([0.0; 3])),
         };
@@ -19826,7 +19854,7 @@ mod tests {
         let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
         let before_rotation = loaded_slot.as_ref().expect("loaded").scene.nodes[1].rotation_xyzw;
         let before_scale = loaded_slot.as_ref().expect("loaded").scene.nodes[1].scale;
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Inspector]);
         state.selected_node = Some(1);
         draw_one_frame(&mut state, &mut loaded_slot);
@@ -19907,7 +19935,7 @@ mod tests {
         let script = dir.path.join("hello.luau");
         std::fs::write(&script, "dabi.log(\"from editor panel\")\n").expect("write script");
 
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let mut host: Option<dabi_script::ScriptHost> = None;
         execute_script_request(&mut state, &mut host, &script);
         assert!(host.is_some(), "host created lazily on first run");
@@ -19941,7 +19969,7 @@ mod tests {
     #[test]
     fn execute_script_request_missing_syntax_and_oversized_errors() {
         let dir = TempDir::new("script_err");
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let mut host: Option<dabi_script::ScriptHost> = None;
 
         // Missing file: Err status containing "read", host not created.
@@ -19991,7 +20019,7 @@ mod tests {
         let script = dir.path.join("many.luau");
         std::fs::write(&script, "for i = 1, 150 do dabi.log(\"line\" .. i) end\n")
             .expect("write many");
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let mut host: Option<dabi_script::ScriptHost> = None;
         execute_script_request(&mut state, &mut host, &script);
         assert_eq!(state.script_log_lines.len(), SCRIPT_LOG_CAP);
@@ -20014,7 +20042,7 @@ mod tests {
         let script = dir.path.join("hello.luau");
         std::fs::write(&script, "dabi.log(\"hi\")\n").expect("write hello");
 
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Assets]);
         state.asset_dir_text = dir.path.to_string_lossy().into_owned();
         refresh_assets(&mut state);
@@ -20492,7 +20520,7 @@ mod tests {
     fn execute_apply_request_applies_on_live_scene_and_undo_restores() {
         let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
         let before = loaded.scene.nodes[0].translation;
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let mut doc = SceneDocument {
             loaded: Some(loaded),
         };
@@ -20569,7 +20597,7 @@ mod tests {
         let mut live = loaded.clone();
         live.scene.nodes.truncate(1);
         let before = live.scene.nodes[0].translation;
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let mut doc = SceneDocument { loaded: Some(live) };
         let revision_before = state.journal.revision();
         let result = execute_apply_request(
@@ -20618,7 +20646,7 @@ mod tests {
     fn execute_apply_request_undo_undoes_manual_entry_and_reports_empty_journal() {
         let loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
         let before = loaded.scene.nodes[0].translation;
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let mut doc = SceneDocument {
             loaded: Some(loaded),
         };
@@ -20655,7 +20683,7 @@ mod tests {
 
     #[test]
     fn note_ai_apply_applied_appends_formatted_line() {
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         note_ai_apply_applied(
             &mut state,
             "call-7",
@@ -21155,7 +21183,7 @@ mod tests {
 
     #[test]
     fn draw_ai_tab_executes_without_gpu_and_sets_no_spawn_without_click() {
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Ai]);
         state.ai.prompt_draft = "describe the loaded meshes".to_owned();
         let mut loaded_slot = Some(load_scene(&box_glb_path()).expect("real Box.glb must load"));
@@ -21178,7 +21206,7 @@ mod tests {
         // and the spawn flag untouched — a real click is what sets
         // `approval_decision` and clears the card (host-forwarded
         // after the UI pass in `main.rs`).
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.dock_state = egui_dock::DockState::new(vec![EditorTab::Ai]);
         state.ai.prompt_draft = "plan a move".to_owned();
         state.ai.running = true;
@@ -21387,7 +21415,7 @@ mod tests {
 
     #[test]
     fn try_instantiate_prefab_journal_undo_redo_truncates() {
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let mut doc = SceneDocument {
             loaded: Some(load_scene(&box_glb_path()).expect("real Box.glb must load")),
         };
@@ -21424,7 +21452,7 @@ mod tests {
 
     #[test]
     fn try_instantiate_prefab_errors_leave_scene_untouched() {
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let mut doc = SceneDocument {
             loaded: Some(load_scene(&box_glb_path()).expect("real Box.glb must load")),
         };
@@ -21461,7 +21489,7 @@ mod tests {
         let dir = TempDir::new("save_prefab");
         let mut loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
         loaded.source_path = dir.path.join("Box.glb");
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.asset_dir_text = dir.path.to_string_lossy().into_owned();
 
         let target = apply_save_prefab_action(&mut state, &loaded, 0).expect("save prefab");
@@ -21516,7 +21544,7 @@ mod tests {
         let dir = TempDir::new("draw_prefab");
         let prefab_path = dir.path.join("crate.dabiprefab");
         dabi_scene::save_prefab(&prefab_path, &synthetic_prefab()).expect("write prefab");
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         state.asset_dir_text = dir.path.to_string_lossy().into_owned();
         refresh_assets(&mut state);
         assert!(
@@ -21542,7 +21570,7 @@ mod tests {
     /// where the instance root and its `lid` child were appended
     /// after Box's two nodes (root 2, child 3 for the real Box).
     fn instantiated_crate_doc() -> (EditorState, SceneDocument, usize, usize) {
-        let mut state = EditorState::new();
+        let mut state = test_editor_state();
         let mut doc = SceneDocument {
             loaded: Some(load_scene(&box_glb_path()).expect("real Box.glb must load")),
         };

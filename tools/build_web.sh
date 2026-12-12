@@ -326,6 +326,121 @@ PY
     return 1
   }
 
+  # --- WebGPU probe (INFORMATIONAL ONLY, ADR-0013 addendum 2026-12-12) ---
+  # Capability probe (independent of the runtime): loads a tiny page
+  # that resolves navigator.gpu.requestAdapter() and reports adapter
+  # presence + adapter.info via #result/console. Findings on this host
+  # (Chromium 158.0.8127.88): adapter=null under default headless flags,
+  # but PRESENT (SwiftShader: vendor=google architecture=swiftshader,
+  # device=0xc0de description="SwiftShader_Device_(Subzero)" with the
+  # developer-features flag) under --enable-unsafe-webgpu. Presence is
+  # NOT a render claim: the real runtime under those flags produced a
+  # black canvas (0 clear/red px, 2026-12-12 probe), and even a raw
+  # WebGPU canvas clear fails headless (swapchain SharedImage backing:
+  # "OperationError: A valid external Instance reference no longer
+  # exists"). This section therefore NEVER affects the exit status.
+  # Flip to a hard gate ONLY when BOTH (a) this probe shows
+  # adapter=present AND (b) a WebGPU-flagged embedded render phase
+  # passes the same pixel gates as verify_phase above (backend
+  # actually WebGPU, not merely an adapter existing).
+  WEBGPU_PROBE_FLAGS=(--enable-unsafe-webgpu --enable-webgpu-developer-features)
+  webgpu_probe() {
+    local probe_dir="$OUT/webgpu-probe"
+    local dump="$OUT/webgpu-probe-dom.txt"
+    local err_log="$OUT/chromium-webgpu-probe.err"
+    mkdir -p "$probe_dir"
+    cat > "$probe_dir/probe.html" <<'HTML'
+<!doctype html>
+<html><head><meta charset="utf-8"><title>WEBGPU_PROBE_PENDING</title></head>
+<body><pre id="result">WEBGPU_PROBE_PENDING</pre>
+<script>
+(async () => {
+  const parts = [];
+  const finish = () => {
+    const text = "WEBGPU_PROBE_RESULT " + parts.join(" ");
+    console.log(text);
+    document.getElementById("result").textContent = text;
+    document.title = text.slice(0, 200);
+  };
+  try {
+    parts.push("hasNavigatorGpu=" + (!!navigator.gpu));
+    if (!navigator.gpu) {
+      parts.push("adapter=null");
+      finish(); return;
+    }
+    const adapter = await navigator.gpu.requestAdapter();
+    parts.push("adapter=" + (adapter ? "present" : "null"));
+    if (adapter) {
+      let info = null;
+      try {
+        if (adapter.info) info = adapter.info;
+        else if (adapter.requestAdapterInfo) info = await adapter.requestAdapterInfo();
+      } catch (e) { parts.push("adapterInfoError=" + String(e && e.message || e).replace(/\s+/g, "_")); }
+      if (info) {
+        parts.push("adapterInfo=" + JSON.stringify({
+          vendor: info.vendor || null,
+          architecture: info.architecture || null,
+          device: info.device || null,
+          description: info.description || null,
+        }).replace(/\s+/g, "_"));
+      }
+    }
+  } catch (e) {
+    parts.push("adapter=error");
+    parts.push("requestAdapterError=" + String((e && e.name || "") + ":" + (e && e.message || e)).replace(/\s+/g, "_"));
+  }
+  finish();
+})();
+</script>
+</body></html>
+HTML
+    # Bounded run (timeout + virtual-time budget), mirroring the
+    # verify_phase headless invocation style but --dump-dom instead of
+    # --screenshot and the probe flags instead of SwiftShader-WebGL ones.
+    timeout 30 "$CHROMIUM_BIN" --headless=new --enable-logging=stderr --v=0 \
+      --no-sandbox "${WEBGPU_PROBE_FLAGS[@]}" \
+      --dump-dom --virtual-time-budget=15000 --window-size=800,600 \
+      "http://127.0.0.1:$PORT/webgpu-probe/probe.html" >"$dump" 2>"$err_log" || true
+    local parsed adapter info
+    parsed="$(python3 - "$dump" "$err_log" <<'PY' 2>/dev/null || true
+import re, sys
+dump = open(sys.argv[1], errors="replace").read()
+err = open(sys.argv[2], errors="replace").read()
+adapter, info = "unknown", ""
+m = re.search(r'<pre id="result">(.*?)</pre>', dump, re.S)
+text = m.group(1) if m else ""
+if "WEBGPU_PROBE_PENDING" in text and "adapter=" not in text:
+    # dump landed before the async requestAdapter resolved; the
+    # console line in the err log may still carry the result.
+    cm = re.findall(r'WEBGPU_PROBE_RESULT [^\n"]*', err)
+    text = cm[-1] if cm else text
+if "adapter=present" in text or "adapter=present" in err and "WEBGPU_PROBE_RESULT" in err:
+    adapter = "present"
+elif "adapter=null" in text:
+    adapter = "null"
+elif "adapter=error" in text:
+    adapter = "error"
+im = re.search(r'adapterInfo=(\{.*?\})(?:\s|$)', text)
+if im:
+    info = im.group(1)
+print(adapter)
+print(info)
+PY
+)"
+    adapter="$(printf '%s\n' "$parsed" | sed -n '1p')"
+    [ -n "$adapter" ] || adapter="unknown"
+    info="$(printf '%s\n' "$parsed" | sed -n '2p')"
+    echo "build_web: webgpu_probe: adapter=$adapter flags=\"${WEBGPU_PROBE_FLAGS[*]}\""
+    if [ -n "$info" ]; then
+      echo "build_web: webgpu_probe: adapterInfo=$info"
+    fi
+    if grep -qiE "unknown (switch|flag)|unrecognized (switch|flag)" "$err_log" 2>/dev/null; then
+      echo "build_web: webgpu_probe: chromium reported an unknown/unrecognized flag (see $err_log)"
+    fi
+    rm -rf "$probe_dir" "$dump"
+    return 0
+  }
+
   PHASE_FAILURES=0
   verify_phase embedded "/" "$OUT/shot-embedded.png" embedded || PHASE_FAILURES=$((PHASE_FAILURES + 1))
   verify_phase pak "/?scene=scene.dabipak" "$OUT/shot-pak.png" pak || PHASE_FAILURES=$((PHASE_FAILURES + 1))
@@ -334,6 +449,10 @@ PY
     echo "build_web: verify[terrain-pak] FAIL: exported terrain pak carries no TerrainSpec — dabi export drops it (crates/dabi_cli/src/lib.rs:2117 load_scene + :2166 scene_to_json; crates/dabi_scene/src/lib.rs:117-120,251-253). The web loader itself expands TerrainSpec when present (crates/dabi_runtime/src/lib.rs load_scene_from_pak:700 -> loaded_from_scene_file:3012; 2026-12-12 handwritten-pack probe rendered pale-green terrain headless), so the break is in the export writer, not the browser path. BLOCKED follow-up for lead: run_export_core must load the envelope (dabi_scene::load_scene_file_envelope) and serialize it (dabi_scene::scene_file_to_json). See docs/adr/0013-web-target.md addendum." >&2
     PHASE_FAILURES=$((PHASE_FAILURES + 1))
   fi
+  # Probe runs after all three render phases + the terrain-preserved
+  # check, while the server is still up; it is informational only and
+  # never touches PHASE_FAILURES (see webgpu_probe above).
+  webgpu_probe || true
   kill "$SERVER_PID" 2>/dev/null || true
   trap - EXIT
   if [ "$PHASE_FAILURES" -ne 0 ]; then
@@ -341,7 +460,7 @@ PY
     exit 1
   fi
   echo "build_web: all verify phases PASS (embedded + pak fetch + terrain pak)"
-  echo "build_web: backend note: headless runs use --use-angle=swiftshader (WebGL2/SwiftShader per ADR-0013 probe; headless WebGPU adapter is null on this host — no WebGPU claim)"
+  echo "build_web: backend note: headless runs use --use-angle=swiftshader (WebGL2/SwiftShader per ADR-0013 probe; a WebGPU adapter exists headless only under --enable-unsafe-webgpu and the runtime does NOT render through it yet — see webgpu_probe above + ADR-0013 addendum 2026-12-12 — no WebGPU claim)"
   echo "build_web: done"
   exit 0
 fi

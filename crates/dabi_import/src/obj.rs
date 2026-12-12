@@ -294,8 +294,9 @@ fn parse_kd(tokens: &[&str]) -> Option<[f32; 4]> {
 /// Returns true when a `map_Kd` filename is safe to record verbatim as a
 /// relative path: non-empty, no `..` component, not absolute (no leading
 /// `/` and no drive prefix such as `C:`), and containing no backslash,
-/// `%`, or `://` scheme marker.
-fn map_kd_path_is_safe(path: &str) -> bool {
+/// `%`, or `://` scheme marker. Shared with the USD importer, which
+/// applies the same policy to `inputs:diffuseColorTexture` assets.
+pub(crate) fn map_kd_path_is_safe(path: &str) -> bool {
     if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains('%') {
         return false;
     }

@@ -12,6 +12,7 @@ use dabi_asset_types::{
     compute_bounds,
 };
 
+use crate::obj::map_kd_path_is_safe;
 use crate::{ImportError, ImportOutcome, ImportReport};
 
 /// Scene name assigned to every USD import.
@@ -81,11 +82,22 @@ pub const USD_SCENE_NAME: &str = "usd_import";
 ///   reference, in material document order) one [`TextureData`] entry
 ///   mirroring the OBJ `map_Kd` construction: `name` and
 ///   `TextureSource::External`'s `relative_path` are the asset text
-///   verbatim (including any `./`/`../`/subdirectories), `width`/
-///   `height` are `None`, and `color_space` is `Unknown`. Entries are
-///   deduplicated by that exact path string, so materials sharing a
-///   texture share one index; unbound materials still create their
-///   texture entry, like every other `MaterialData` (above). Other
+///   verbatim for *safe* paths (including any `./` segment or
+///   subdirectories; `.` components are allowed, `..` components are
+///   not), `width`/`height` are `None`, and `color_space` is
+///   `Unknown`. Path safety mirrors the OBJ `map_Kd` policy
+///   (`map_kd_path_is_safe` in `obj.rs`, the shared source of truth):
+///   a path is unsafe when it has a `..` component, is absolute (a
+///   leading `/` or a drive prefix such as `C:`), or contains a
+///   backslash, `%`, or `://` scheme marker. An unsafe (non-empty)
+///   path is rejected like an OBJ `map_Kd`: no texture entry is
+///   created, `base_color_texture` stays `None`, and one diagnostic
+///   per referencing material is emitted (unsafe paths never enter
+///   the dedupe table, so two materials referencing the same unsafe
+///   path each diagnose). Entries for safe paths are deduplicated by
+///   that exact path string, so materials sharing a texture share
+///   one index; unbound materials still create their texture entry,
+///   like every other `MaterialData` (above). Other
 ///   texture inputs (`inputs:metallicRoughnessTexture`, normal and
 ///   emissive maps, ...) and every other shader input (the numerous
 ///   `inputs:*` of real USD files, `*.connect` lines — including a
@@ -1367,6 +1379,10 @@ fn note_diffuse_texture_input(
 /// construction (verbatim path as both `name` and
 /// `relative_path`, unknown color space, no dimensions); USD
 /// textures are additionally deduplicated by exact path string.
+/// Callers must apply the shared path-safety predicate
+/// (`map_kd_path_is_safe`) first: unsafe paths are rejected with a
+/// diagnostic and never reach this dedupe/insert, so they cannot
+/// smuggle traversal/absolute/URL paths into `relative_path`.
 fn texture_index_for(textures: &mut Vec<TextureData>, path: &str) -> usize {
     for (index, texture) in textures.iter().enumerate() {
         if let TextureSource::External { relative_path } = &texture.source
@@ -1776,10 +1792,23 @@ impl Parser {
         }
         if let Some(shader) = preview {
             let rgb = shader.diffuse.unwrap_or([1.0, 1.0, 1.0]);
-            let base_color_texture = shader
-                .diffuse_texture
-                .as_deref()
-                .map(|path| texture_index_for(&mut self.textures, path));
+            // Path safety mirrors OBJ `map_Kd` (shared predicate): an
+            // unsafe path binds nothing and is diagnosed once here,
+            // per referencing material; it never enters the texture
+            // dedupe table. (An empty `@@` path already hard-errored
+            // in `note_diffuse_texture_input`, before this point.)
+            let base_color_texture = match shader.diffuse_texture.as_deref() {
+                Some(path) if map_kd_path_is_safe(path) => {
+                    Some(texture_index_for(&mut self.textures, path))
+                }
+                Some(path) => {
+                    self.diagnostics.push(format!(
+                        "material '{name}': diffuseColorTexture path rejected: '{path}'"
+                    ));
+                    None
+                }
+                None => None,
+            };
             let index = self.materials.len();
             self.materials.push(MaterialData {
                 name: name.to_owned(),

@@ -1038,7 +1038,10 @@ fn diffuse_textures_dedupe_by_path_and_order_by_first_material() {
 }
 
 #[test]
-fn diffuse_texture_path_with_dotdot_and_dot_is_preserved_verbatim() {
+fn diffuse_texture_path_with_dotdot_is_rejected() {
+    // Prior behaviour preserved `../shared/./textures/../hero.png`
+    // verbatim; the OBJ `map_Kd` path-safety policy now rejects any
+    // path with a `..` component (see the `import_usda` docs).
     let usda = format!(
         "{}{}",
         preview_material(
@@ -1047,11 +1050,166 @@ fn diffuse_texture_path_with_dotdot_and_dot_is_preserved_verbatim() {
         ),
         triangle_mesh("Tri", "rel material:binding = </Mat> ")
     );
-    let outcome = import_usda(&usda).expect("dotdot texture path must import");
+    let outcome = import_usda(&usda).expect("unsafe texture path must not fail the import");
+    let scene = &outcome.scene;
+    assert_eq!(scene.textures.len(), 0);
+    assert_eq!(scene.materials.len(), 1);
+    assert_eq!(scene.materials[0].base_color_texture, None);
+    // Material/mesh plumbing is otherwise intact.
+    assert_eq!(scene.meshes[0].material, Some(0));
+    assert_eq!(scene.meshes[0].positions.len(), 3);
+    assert!(has_diagnostic(
+        &outcome.report.diagnostics,
+        "material 'Mat': diffuseColorTexture path rejected: \
+         '../shared/./textures/../hero.png'"
+    ));
+}
+
+#[test]
+fn unsafe_diffuse_texture_paths_are_rejected_with_diagnostic() {
+    // Each path exercises one condition of the shared OBJ predicate
+    // (`map_kd_path_is_safe`): `..` component, leading `/`, drive
+    // prefix and/or backslash, `://` scheme marker, `%`.
+    for path in [
+        "../secret.png",
+        "a/../b.png",
+        "/abs/path.png",
+        "C:\\win.png",
+        "C:/win.png",
+        "https://x/y.png",
+        "a%20b.png",
+    ] {
+        let usda = format!(
+            "{}{}",
+            preview_material(
+                "Mat",
+                &format!("asset inputs:diffuseColorTexture = @{path}@")
+            ),
+            triangle_mesh("Tri", "rel material:binding = </Mat> ")
+        );
+        let outcome =
+            import_usda(&usda).unwrap_or_else(|_| panic!("path {path} must not fail the import"));
+        let scene = &outcome.scene;
+        assert_eq!(
+            scene.textures.len(),
+            0,
+            "path {path} must create no texture"
+        );
+        assert_eq!(scene.materials.len(), 1, "path {path}");
+        assert_eq!(
+            scene.materials[0].base_color_texture, None,
+            "path {path} must bind nothing"
+        );
+        assert_eq!(scene.meshes[0].material, Some(0), "path {path}");
+        assert_eq!(scene.meshes[0].positions.len(), 3, "path {path}");
+        let expected = format!("material 'Mat': diffuseColorTexture path rejected: '{path}'");
+        assert!(
+            has_diagnostic(&outcome.report.diagnostics, &expected),
+            "path {path}: expected diagnostic {expected:?}, got {:?}",
+            outcome.report.diagnostics
+        );
+    }
+}
+
+#[test]
+fn safe_diffuse_texture_paths_are_preserved_verbatim() {
+    // `.` segments and subdirectories pass the shared predicate
+    // (only whole `..` components are rejected), as do bare
+    // filenames; safe paths keep the verbatim-preservation policy.
+    for path in [
+        "textures/hero.png",
+        "hero.png",
+        "./hero.png",
+        "textures/./hero.png",
+    ] {
+        let usda = format!(
+            "{}{}",
+            preview_material(
+                "Mat",
+                &format!("asset inputs:diffuseColorTexture = @{path}@")
+            ),
+            triangle_mesh("Tri", "rel material:binding = </Mat> ")
+        );
+        let outcome = import_usda(&usda).expect("safe texture path must import");
+        let scene = &outcome.scene;
+        assert_eq!(scene.textures.len(), 1, "path {path}");
+        assert_external_texture(&scene.textures[0], path);
+        assert_eq!(
+            scene.materials[0].base_color_texture,
+            Some(0),
+            "path {path}"
+        );
+        assert!(
+            !has_diagnostic(&outcome.report.diagnostics, "path rejected"),
+            "path {path}: diagnostics {:?}",
+            outcome.report.diagnostics
+        );
+    }
+}
+
+#[test]
+fn mixed_safe_and_unsafe_diffuse_textures_only_safe_links() {
+    let usda = format!(
+        "{}{}{}",
+        preview_material(
+            "SafeMat",
+            "asset inputs:diffuseColorTexture = @textures/hero.png@"
+        ),
+        preview_material(
+            "UnsafeMat",
+            "asset inputs:diffuseColorTexture = @../secret.png@"
+        ),
+        triangle_mesh("Tri", "")
+    );
+    let outcome = import_usda(&usda).expect("mixed safe/unsafe textures must import");
     let scene = &outcome.scene;
     assert_eq!(scene.textures.len(), 1);
-    assert_external_texture(&scene.textures[0], "../shared/./textures/../hero.png");
+    assert_external_texture(&scene.textures[0], "textures/hero.png");
+    assert_eq!(scene.materials.len(), 2);
+    assert_eq!(scene.materials[0].name, "SafeMat");
     assert_eq!(scene.materials[0].base_color_texture, Some(0));
+    assert_eq!(scene.materials[1].name, "UnsafeMat");
+    assert_eq!(scene.materials[1].base_color_texture, None);
+    assert!(has_diagnostic(
+        &outcome.report.diagnostics,
+        "material 'UnsafeMat': diffuseColorTexture path rejected: '../secret.png'"
+    ));
+    assert!(!has_diagnostic(
+        &outcome.report.diagnostics,
+        "material 'SafeMat': diffuseColorTexture path rejected"
+    ));
+}
+
+#[test]
+fn repeated_unsafe_diffuse_texture_diagnoses_once_per_material() {
+    // Unsafe paths never enter the dedupe table, so diagnosis is
+    // per referencing material (matching OBJ's per-`map_Kd`
+    // occurrence), not once per distinct path.
+    let textured =
+        |name: &str| preview_material(name, "asset inputs:diffuseColorTexture = @../secret.png@");
+    let usda = format!(
+        "{}{}{}",
+        textured("MatA"),
+        textured("MatB"),
+        triangle_mesh("Tri", "")
+    );
+    let outcome = import_usda(&usda).expect("repeated unsafe textures must import");
+    let scene = &outcome.scene;
+    assert_eq!(scene.textures.len(), 0);
+    assert_eq!(scene.materials.len(), 2);
+    assert_eq!(scene.materials[0].base_color_texture, None);
+    assert_eq!(scene.materials[1].base_color_texture, None);
+    let rejections = outcome
+        .report
+        .diagnostics
+        .iter()
+        .filter(|entry| entry.contains("diffuseColorTexture path rejected"))
+        .count();
+    assert_eq!(
+        rejections, 2,
+        "diagnostics: {:?}",
+        outcome.report.diagnostics
+    );
 }
 
 #[test]

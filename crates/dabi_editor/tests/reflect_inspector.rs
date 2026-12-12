@@ -6,6 +6,8 @@
 //! logic is factored into `inspector_rows_for_type` +
 //! `inspector_widget_for_kind`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use dabi_asset_types::{MaterialData, NodeData};
 use dabi_editor::{
     EditorState, INSPECTOR_MATERIAL_TYPE, INSPECTOR_NODE_TYPE, InspectorWidgetKind,
@@ -85,9 +87,28 @@ fn register_custom_probe(registry: &mut TypeRegistry) -> Result<(), ReflectError
     )
 }
 
+/// Fresh state backed by a unique, nonexistent temp settings
+/// path (pid + counter; no directory is created — loading a
+/// missing settings file yields empty recents). Tests must never
+/// read the developer's real config via the production
+/// constructors (both route through the env-derived default
+/// settings path).
+fn test_editor_state() -> EditorState {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    EditorState::new_with_settings_path(
+        std::env::temp_dir()
+            .join(format!(
+                "dabi-editor-reflect-tests-{}-{n}",
+                std::process::id()
+            ))
+            .join("settings.json"),
+    )
+}
+
 #[test]
 fn editor_state_registers_node_and_material_types_at_init() {
-    let state = EditorState::new();
+    let state = test_editor_state();
     // `type_names()` is BTreeMap-sorted (registration order is
     // NodeData then MaterialData; sorted order is the reverse).
     assert_eq!(
@@ -218,7 +239,7 @@ fn runtime_custom_registration_adds_inspector_rows() {
     // Same mutation through a live EditorState's registry: the
     // custom rows appear and the built-in NodeData rows are
     // unchanged.
-    let mut state = EditorState::new();
+    let mut state = test_editor_state();
     let node_rows_before = inspector_rows_for_type(&state.reflect_registry, INSPECTOR_NODE_TYPE);
     register_custom_probe(&mut state.reflect_registry)
         .expect("custom probe registration into editor state must succeed");

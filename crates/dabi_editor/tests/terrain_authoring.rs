@@ -47,6 +47,25 @@ fn box_glb_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/glb/Box.glb")
 }
 
+/// Fresh state backed by a unique, nonexistent temp settings
+/// path (pid + counter; no directory is created — loading a
+/// missing settings file yields empty recents). Tests must never
+/// read the developer's real config via the production
+/// constructors (both route through the env-derived default
+/// settings path).
+fn test_editor_state() -> EditorState {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    EditorState::new_with_settings_path(
+        std::env::temp_dir()
+            .join(format!(
+                "dabi-editor-terrain-tests-{}-{n}",
+                std::process::id()
+            ))
+            .join("settings.json"),
+    )
+}
+
 /// Distinctive valid spec (all generation ranges satisfied).
 fn sample_spec() -> TerrainSpec {
     TerrainSpec {
@@ -62,7 +81,7 @@ fn sample_spec() -> TerrainSpec {
 
 #[test]
 fn default_none_add_gives_default_remove_gives_none() {
-    let mut state = EditorState::new();
+    let mut state = test_editor_state();
     assert_eq!(state.terrain_spec, None, "fresh state has no terrain");
 
     add_terrain(&mut state);
@@ -95,7 +114,7 @@ fn editing_clamps_to_terrain_generation_ranges() {
     // (`MAX_TERRAIN_RESOLUTION = 512`, `MAX_TERRAIN_OCTAVES = 8`,
     // finite size > 0, finite amplitude >= 0, finite
     // base_height ± amplitude; any u32 seed).
-    let mut state = EditorState::new();
+    let mut state = test_editor_state();
     set_terrain_spec(
         &mut state,
         TerrainSpec {
@@ -169,7 +188,7 @@ fn inspector_save_writes_terrain_envelope_and_open_restores_it() {
     loaded.source_path = dir.path.join("Box.glb");
     let scene_name = loaded.scene.name.clone();
 
-    let mut state = EditorState::new();
+    let mut state = test_editor_state();
     add_terrain(&mut state);
     set_terrain_spec(&mut state, sample_spec());
     let target = apply_save_action(&mut state, &loaded).expect("temp-dir save must succeed");
@@ -186,7 +205,7 @@ fn inspector_save_writes_terrain_envelope_and_open_restores_it() {
     assert_eq!(scripts, Vec::new(), "no script attachments were saved");
     assert_eq!(opened.scene.name, scene_name);
 
-    let mut fresh = EditorState::new();
+    let mut fresh = test_editor_state();
     let mut doc = SceneDocument::default();
     apply_open_scene_envelope(&mut fresh, &mut doc, Ok((opened, spec, scripts)));
     assert_eq!(
@@ -204,7 +223,7 @@ fn save_without_terrain_writes_no_key_and_open_sets_none() {
     let mut loaded = load_scene(&box_glb_path()).expect("real Box.glb must load");
     loaded.source_path = dir.path.join("Plain.glb");
 
-    let mut state = EditorState::new();
+    let mut state = test_editor_state();
     assert_eq!(state.terrain_spec, None);
     let target = apply_save_action(&mut state, &loaded).expect("temp-dir save must succeed");
     let raw = std::fs::read_to_string(&target).expect("read saved envelope");
@@ -215,7 +234,7 @@ fn save_without_terrain_writes_no_key_and_open_sets_none() {
 
     // Opening that envelope over a state holding a spec clears it
     // to None (the envelope is the truth on this load path).
-    let mut holding = EditorState::new();
+    let mut holding = test_editor_state();
     set_terrain_spec(&mut holding, sample_spec());
     let mut doc = SceneDocument::default();
     apply_open_scene_envelope(&mut holding, &mut doc, open_scene_envelope(&target));
@@ -230,7 +249,7 @@ fn legacy_scene_load_paths_leave_terrain_spec_untouched_documented_v1_limit() {
     // initial loads, hub opens) know only the canonical scene and
     // never touch the envelope spec — only apply_open_scene_envelope
     // installs/clears it.
-    let mut state = EditorState::new();
+    let mut state = test_editor_state();
     set_terrain_spec(&mut state, sample_spec());
     let mut doc = SceneDocument::default();
     try_replace_model(&mut state, &mut doc, load_scene_file(&box_glb_path()));

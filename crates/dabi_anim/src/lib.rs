@@ -13,8 +13,9 @@
 //! non-finite quaternions fall back to the identity rotation, cyclic
 //! or out-of-range hierarchy walks terminate with each distinct
 //! ancestor applied once (out-of-range node: identity), and a
-//! singular mesh-node world in [`skin_matrices`] falls back to the
-//! identity inverse. Morph `Weights` channels are sampled by
+//! singular mesh-node world in [`skin_matrices`] /
+//! [`skin_matrices_with_worlds`] falls back to the identity inverse.
+//! Morph `Weights` channels are sampled by
 //! [`sample_weights`] but not evaluated by [`posed_local_matrices`]
 //! (morph evaluation deferred, as in the editor viewport that this
 //! math was extracted from unchanged).
@@ -646,6 +647,14 @@ pub fn posed_local_matrices(scene: &CanonicalScene, clip: &AnimClip, time: f32) 
 /// well-formed skin, so skinned-at-rest reproduces the unskinned
 /// bind-pose vertices (verified on Fox in the tests below).
 ///
+/// This is the single-shot entry point: it resolves all worlds via
+/// one [`world_transforms`] call and then delegates to
+/// [`skin_matrices_with_worlds`]. Hot loops skinning many mesh
+/// entries of one conversion must instead resolve the worlds once
+/// per conversion and call [`skin_matrices_with_worlds`] per entry,
+/// so the conversion costs one world resolution instead of one per
+/// skinned entry.
+///
 /// Defensive rules (malformed input never panics): a missing/short
 /// `inverse_bind_matrices` entry contributes the identity IBM; an
 /// out-of-range joint node contributes the identity world matrix
@@ -660,8 +669,40 @@ pub fn skin_matrices(
     pose_locals: &[Mat4],
     mesh_node_world: Mat4,
 ) -> Vec<Mat4> {
-    let mesh_inverse = mesh_node_world.try_inverse().unwrap_or(Mat4::IDENTITY);
     let worlds = world_transforms(scene, pose_locals);
+    skin_matrices_with_worlds(skin, &worlds, mesh_node_world)
+}
+
+/// Per-joint skin matrices for `skin` from pre-resolved per-node
+/// world matrices — the hot-path core of [`skin_matrices`]:
+///
+/// `skin_matrix[j] = mesh_node_world⁻¹ · joint_world[j] · IBM[j]`
+///
+/// `worlds` is parallel to the scene's nodes (`worlds[i]` is node
+/// `i`'s world, exactly as [`world_transforms`] returns it for the
+/// pose being skinned), so a conversion loop resolves the worlds
+/// once and reuses them for every skinned entry instead of paying
+/// one [`world_transforms`] per entry. Passing
+/// `world_transforms(scene, pose_locals)` here reproduces
+/// [`skin_matrices`]`(scene, skin, pose_locals, mesh_node_world)`
+/// bit-for-bit (unit-tested). The `scene` argument of
+/// [`skin_matrices`] is not needed here: with the worlds supplied,
+/// nothing else in the computation reads the scene.
+///
+/// Defensive rules (malformed input never panics), identical to
+/// [`skin_matrices`]: a missing/short `inverse_bind_matrices`
+/// entry contributes the identity IBM; a joint node whose index is
+/// out of range for `worlds` (including a short or empty `worlds`
+/// slice) contributes the identity world matrix; a singular
+/// `mesh_node_world` (no inverse) falls back to the identity
+/// inverse.
+#[must_use]
+pub fn skin_matrices_with_worlds(
+    skin: &SkinData,
+    worlds: &[Mat4],
+    mesh_node_world: Mat4,
+) -> Vec<Mat4> {
+    let mesh_inverse = mesh_node_world.try_inverse().unwrap_or(Mat4::IDENTITY);
     skin.joints
         .iter()
         .enumerate()
