@@ -17,8 +17,8 @@
 use std::process::ExitCode;
 
 use dabi_cli::{
-    CliCommand, ExportOptions, USAGE, collect_args, parse_args, project_name_for_dir,
-    render_export_human, render_inspect_human, run_doctor, run_export_opts, run_inspect, run_new,
+    CliCommand, ExportOptions, NewOptions, USAGE, collect_args, parse_args, render_export_human,
+    render_inspect_human, render_new_human, run_doctor, run_export_opts, run_inspect, run_new_opts,
     run_scene,
 };
 
@@ -104,13 +104,9 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(CliCommand::New { dir }) => match run_new(&dir) {
+        Ok(CliCommand::New { dir, terrain }) => match run_new_opts(&dir, &NewOptions { terrain }) {
             Ok(created) => {
-                println!(
-                    "created project {} ({}.dabiproject, scenes/main.dabiscene)",
-                    created.display(),
-                    project_name_for_dir(&created)
-                );
+                println!("{}", render_new_human(&created, terrain));
                 ExitCode::SUCCESS
             }
             Err(error) => {

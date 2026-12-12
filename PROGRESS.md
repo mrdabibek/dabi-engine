@@ -547,3 +547,51 @@ still needs user-desktop confirmation.
   physical ARM device run when available, remaining polish backlog
   (skin_matrices worlds for legacy viewport helper, script plugin
   persistence beyond envelope, QUIC seam decision revisit).
+
+## 2026-08 (joint gate) — world-resolution audit complete, editor bench, PIE vehicle, save slots, dabi new --terrain, plugin/QUIC ADRs
+- Status: VERIFIED (full gate below, lead-run, incl. cargo doc).
+- VERIFIED FULL GATE (lead-run): fmt OK; clippy --workspace
+  --all-targets --locked -D warnings clean; cargo test --workspace
+  --locked = 1530 passed, 0 failed (was 1504); check --locked OK;
+  wasm32 check OK; workspace cargo doc -D warnings exit 0.
+- World-resolution audit: fixed TWO more hot sites — editor
+  viewport_skin_matrices internals (was double O(n) resolution per
+  call; now one world_transforms + skin_matrices_with_worlds,
+  bit-exact equivalence test) and runtime build_runtime_physics
+  (per-body node_world_matrix loop -> worlds hoisted). Remaining
+  production world_from_locals/node_world_matrix/skin_matrices calls
+  are all classified COLD single-shot (per-frame single-node paths
+  noted: viewport_world_per_pixel, main.rs mesh_node_snapshots).
+- Editor bench (criterion --quick): compute_mesh_draws via pub
+  viewport_mesh_worlds — static 84-89 ns/node flat (100/1000/10000),
+  chain 99 ns/node, posed Fox 3.59 us; same band as runtime bench.
+  Bare private core not benchable (documented in bench header).
+- PIE vehicle: spawn/remove in PIE toolbar (VehicleSpec::default()
+  on existing PieWorld ground, top recorded at build), WASD+Space
+  via pure vehicle_controls_from_keys (egui poll, text-focus guard
+  zeroes controls), controls set before step_fixed, chassis drawn
+  as appended MeshDraw (node_index None) with union refit. Measured:
+  spawn [3.5,4.0274,0] settle y 3.5366, W 150 ticks -> z -18.69 m
+  @13.21 m/s, brake -> 0.0000355 m/s; stop bit-exact discard.
+  Limits: WASD orbit overlap v1, not persisted, vehicles not
+  script-attached. 5 tests.
+- Runtime save slots v1 (library-only): RuntimeSaveData v1
+  {scene_source, orbit{yaw,pitch}, clip_index, playhead_secs}
+  (playing deliberately not persisted), strict read (version/
+  finite/negative checks), atomic tmp+rename write (no fsync
+  claim), sanitized slot names [A-Za-z0-9_-]{1,64}, list_saves.
+  Hand-rolled over serde_json::Value (runtime has no serde derive
+  dep — no dep added). 15 tests. CLI save-on-exit = follow-up
+  (needs player_callbacks handle; documented).
+- dabi new --terrain: flag plumbing (idempotent bool, =value is
+  usage error), envelope-aware scaffold write (byte-identical
+  without flag — pinned by test vs save_scene bytes), human line
+  appends terrain note. 4 new CLI tests (121 CLI total).
+- ADRs (PROPOSED, lead decision pending): 0016 plugin ABI —
+  script-first now, wasmtime 51.0.1 (verified online) only as
+  future off-by-default feature w/ triggers; native cdylib loading
+  rejected for third-party. 0017 QUIC — keep custom UDP primary;
+  quinn 0.11.12 behind Transport seam, flip triggers T1-T4 named.
+  All version claims sourced 2026-12-12 in-doc.
+- Next: CLI save-on-exit wiring, orbit/vehicle key split in PIE,
+  windowed visual sign-off (user), physical ARM (user hardware).

@@ -18,10 +18,14 @@
 //! imports an asset through `dabi_import` and summarizes the
 //! canonical result ([`run_inspect`], [`InspectSummary`], rendered by
 //! [`render_inspect_human`] or as JSON). `new` scaffolds a minimal
-//! project directory ([`run_new`]): a `<name>.dabiproject` manifest
+//! project directory ([`run_new`], or [`run_new_opts`] with
+//! `--terrain`): a `<name>.dabiproject` manifest
 //! (v1 shape documented there) plus `scenes/main.dabiscene` holding a
-//! starter cube scene ([`starter_scene`]), written with
-//! `dabi_scene::save_scene`.
+//! starter cube scene ([`starter_scene`]), written envelope-aware
+//! with `dabi_scene::save_scene_file` — with `--terrain` the
+//! envelope carries `dabi_scene_types::TerrainSpec::default()`,
+//! without it `terrain` stays `None` and the bytes are identical to
+//! the pre-terrain `dabi_scene::save_scene` output.
 //!
 //! `export` cooks a project into a `.dabipak` bundle
 //! ([`run_export`]): the manifest's start scene (via the canonical
@@ -58,7 +62,7 @@ use serde::{Deserialize, Serialize};
 pub const USAGE: &str = "\
 Usage: dabi doctor [--json] [--strict] [--project <path>]
        dabi inspect <path> [--json]
-       dabi new <dir>
+       dabi new <dir> [--terrain]
        dabi export <project> [--target desktop|mobile] [--out <dir>] [--bundle [--build-release]] [--runtime-bin <path>]
        dabi run <scene> [--runtime-bin <path>]
        dabi --help
@@ -76,7 +80,8 @@ Commands:
                      (wav header fields), diagnostics
   new <dir>          Create a new Dabi project in <dir> (must not exist
                      or be an empty directory): <name>.dabiproject plus
-                     scenes/main.dabiscene
+                     scenes/main.dabiscene (starter cube; --terrain
+                     adds the default terrain spec to that scene)
   export <project>   Cook the project at <project> into
                      <out>/assets.dabipak plus export.json (default
                      out: <project>/dist)
@@ -93,6 +98,10 @@ Options (doctor):
 
 Options (inspect):
   --json             Machine-readable JSON summary on stdout
+
+Options (new):
+  --terrain          Starter scene also carries the default
+                     terrain spec (TerrainSpec::default())
 
 Options (export):
   --target <t>       Cook target: desktop (BC7 textures, default)
@@ -1236,7 +1245,33 @@ pub fn project_name_for_dir(dir: &Path) -> String {
         .unwrap_or_else(|| "dabi_project".to_owned())
 }
 
+/// Options for [`run_new_opts`]: whether the starter scene also
+/// carries a terrain spec (`--terrain`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewOptions {
+    /// Write the starter scene with
+    /// `terrain = Some(TerrainSpec::default())` (the render-default
+    /// size 32 / resolution 32 / seed 1 / octaves 4 / amplitude 4,
+    /// color `[0.4, 0.8, 0.3, 1.0]`, used verbatim) instead of
+    /// `terrain = None`. The starter meshes are kept as-is either
+    /// way; a runtime loading the scene expands the terrain after
+    /// the scene meshes.
+    pub terrain: bool,
+}
+
 /// Creates a new minimal Dabi project in `dir` and returns `dir`.
+/// Convenience form delegating to [`run_new_opts`] with default
+/// options (no terrain).
+///
+/// # Errors
+///
+/// As [`run_new_opts`].
+pub fn run_new(dir: &Path) -> Result<PathBuf, String> {
+    run_new_opts(dir, &NewOptions::default())
+}
+
+/// Creates a new minimal Dabi project in `dir` (with `opts`) and
+/// returns `dir`.
 ///
 /// * If `dir` exists and is a non-empty directory (or exists and is
 ///   not a directory), this is an error; an existing *empty*
@@ -1249,17 +1284,24 @@ pub fn project_name_for_dir(dir: &Path) -> String {
 ///   (no timestamps; the content is deterministic), serialized from
 ///   the canonical [`dabi_scene_types::ProjectManifest`] struct
 ///   that `dabi_scene::load_project_manifest` (and `run_export`)
-///   read back.
+///   read back. No README is written and the manifest schema is
+///   unchanged by `opts` (there is no description field to extend).
 /// * Creates `scenes/` and writes `scenes/main.dabiscene` with
-///   `dabi_scene::save_scene` for an empty canonical scene named
-///   `"main"`.
+///   `dabi_scene::save_scene_file` for the starter scene
+///   ([`starter_scene`], kept as-is in both modes). With
+///   `opts.terrain` the envelope carries
+///   `terrain = Some(TerrainSpec::default())` verbatim; without it
+///   `terrain` stays `None`. The no-terrain bytes are identical to
+///   the pre-option output: `dabi_scene::save_scene` is itself
+///   `save_scene_file` over `SceneFile::new(scene)`, and a `None`
+///   terrain is skipped during serialization.
 ///
 /// # Errors
 ///
 /// `"target directory exists and is not empty"` when the target is a
 /// non-empty directory; otherwise an `Err` string naming the path
 /// for read/create/write failures.
-pub fn run_new(dir: &Path) -> Result<PathBuf, String> {
+pub fn run_new_opts(dir: &Path, opts: &NewOptions) -> Result<PathBuf, String> {
     if dir.exists() {
         if !dir.is_dir() {
             return Err(format!(
@@ -1298,11 +1340,38 @@ pub fn run_new(dir: &Path) -> Result<PathBuf, String> {
         )
     })?;
     let scene_path = scenes_dir.join("main.dabiscene");
-    let scene = starter_scene();
-    dabi_scene::save_scene(&scene_path, &scene)
+    // Envelope-aware write for both modes: with no terrain this is
+    // exactly what the old envelope-blind `save_scene` did
+    // (`save_scene` is `save_scene_file` over `SceneFile::new`), so
+    // the no-`--terrain` scaffold stays byte-identical; with
+    // `--terrain` the envelope carries the default spec verbatim
+    // alongside the unchanged starter meshes.
+    let mut envelope = dabi_scene_types::SceneFile::new(starter_scene());
+    if opts.terrain {
+        envelope.terrain = Some(dabi_scene_types::TerrainSpec::default());
+    }
+    dabi_scene::save_scene_file(&scene_path, &envelope)
         .map_err(|error| format!("failed to save {}: {error}", scene_path.display()))?;
 
     Ok(dir.to_path_buf())
+}
+
+/// Human-readable one-line summary of a successful `dabi new`
+/// (mirrors the binary's historical line): the created directory,
+/// its manifest, and the starter scene, plus a terrain note when
+/// `terrain` was requested.
+#[must_use]
+pub fn render_new_human(created: &Path, terrain: bool) -> String {
+    let terrain_note = if terrain {
+        ", terrain: default TerrainSpec"
+    } else {
+        ""
+    };
+    format!(
+        "created project {} ({}.dabiproject, scenes/main.dabiscene{terrain_note})",
+        created.display(),
+        project_name_for_dir(created)
+    )
 }
 
 /// Starter scene for `dabi new`: one unit cube mesh + its node, so a fresh
@@ -2261,10 +2330,13 @@ pub enum CliCommand {
         /// Emit the JSON summary instead of the human rendering.
         json: bool,
     },
-    /// `dabi new <dir>`.
+    /// `dabi new <dir> [--terrain]`.
     New {
         /// Target project directory.
         dir: PathBuf,
+        /// Also scaffold the starter scene with the default
+        /// terrain spec (`--terrain`).
+        terrain: bool,
     },
     /// `dabi export <project> [--target desktop|mobile] [--out <dir>] [--bundle [--build-release]] [--runtime-bin <path>]`.
     Export {
@@ -2357,7 +2429,9 @@ impl std::error::Error for UsageError {}
 /// `--strict`, `--project <path>` (or `--project=<path>`), and
 /// `--help`/`-h`; `inspect` accepts one positional `<path>` plus
 /// `--json` and `--help`/`-h`; `new` accepts one positional `<dir>`
-/// plus `--help`/`-h`; `export` accepts one positional `<project>`
+/// plus `--terrain` (a boolean flag, before or after the
+/// positional; repeating it is idempotent, like `--bundle`) and
+/// `--help`/`-h`; `export` accepts one positional `<project>`
 /// plus `--target desktop|mobile` (default desktop), `--out <dir>`,
 /// `--bundle`, `--build-release` (parses without `--bundle`, then
 /// ignored), and `--runtime-bin <path>` (space or `=` forms for
@@ -2436,12 +2510,17 @@ fn parse_inspect_args(args: &[String]) -> Result<CliCommand, UsageError> {
 }
 
 /// Parses the arguments after the `new` subcommand: one positional
-/// `<dir>` (required), no flags other than `--help`/`-h`.
+/// `<dir>` (required) plus `--terrain` (boolean, before or after
+/// the positional; repeating it simply sets it again, mirroring
+/// `--bundle`/`--json` handling) and `--help`/`-h`. No `=` form:
+/// boolean flags elsewhere in this parser take no value.
 fn parse_new_args(args: &[String]) -> Result<CliCommand, UsageError> {
     let mut dir: Option<PathBuf> = None;
+    let mut terrain = false;
     for arg in args {
         match arg.as_str() {
             "--help" | "-h" => return Ok(CliCommand::Help),
+            "--terrain" => terrain = true,
             _ if arg.starts_with('-') && arg.len() > 1 => {
                 return Err(UsageError::UnknownFlag(arg.clone()));
             }
@@ -2450,7 +2529,7 @@ fn parse_new_args(args: &[String]) -> Result<CliCommand, UsageError> {
         }
     }
     let dir = dir.ok_or(UsageError::MissingArgument("<dir>"))?;
-    Ok(CliCommand::New { dir })
+    Ok(CliCommand::New { dir, terrain })
 }
 
 /// Parses the arguments after the `export` subcommand: one
@@ -2598,6 +2677,14 @@ mod tests {
     fn new_project(dir: &str) -> CliCommand {
         CliCommand::New {
             dir: PathBuf::from(dir),
+            terrain: false,
+        }
+    }
+
+    fn new_project_terrain(dir: &str) -> CliCommand {
+        CliCommand::New {
+            dir: PathBuf::from(dir),
+            terrain: true,
         }
     }
 
@@ -2777,6 +2864,31 @@ mod tests {
         assert_eq!(
             parse_args(&strings(&["new", "--help"])),
             Ok(CliCommand::Help)
+        );
+    }
+
+    #[test]
+    fn parse_new_terrain_flag_variants() {
+        // Before or after the positional; repeating the boolean
+        // flag is idempotent (mirrors `--bundle`/`--json`).
+        for args in [
+            &["new", "my-game", "--terrain"][..],
+            &["new", "--terrain", "my-game"][..],
+            &["new", "--terrain", "my-game", "--terrain"][..],
+        ] {
+            assert_eq!(
+                parse_args(&strings(args)),
+                Ok(new_project_terrain("my-game")),
+                "args: {args:?}"
+            );
+        }
+        assert_eq!(
+            parse_args(&strings(&["new", "--terrain"])),
+            Err(UsageError::MissingArgument("<dir>"))
+        );
+        assert_eq!(
+            parse_args(&strings(&["new", "my-game", "--terrain=true"])),
+            Err(UsageError::UnknownFlag("--terrain=true".to_owned()))
         );
     }
 

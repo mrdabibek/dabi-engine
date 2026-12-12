@@ -97,6 +97,17 @@
 //! path is IMPLEMENTED-UNVERIFIED on desktop: it compiles and shares
 //! the headless-verified pieces, but no GUI window was launched
 //! during development/testing.
+//! - Save slots (v1, library API): versioned (`format_version` 1),
+//!   atomic-rename JSON persistence of player progress scalars —
+//!   [`save_data_from_state`] / [`apply_save_data`] convert between
+//!   [`RuntimeSaveData`] and the live [`OrbitState`] /
+//!   [`PlaybackState`], [`write_save`] / [`read_save`] publish and
+//!   load slot files atomically, [`save_path_for`] sanitizes slot
+//!   names, and [`list_saves`] enumerates a slot directory. The
+//!   windowed loop owns its state inside platform closures, so CLI
+//!   save-on-exit wiring is a documented follow-up, not part of v1;
+//!   see the save-slot section docs for the exact payload, limits,
+//!   and atomicity scope.
 //!
 //! Android entry (Phase 6 slice, `cfg(target_os = "android")` only):
 //! the crate also builds as a `cdylib` (`libdabi_runtime.so`, see
@@ -156,8 +167,8 @@ use web_time::Instant;
 #[cfg(test)]
 use dabi_anim::world_from_locals;
 use dabi_anim::{
-    clip_duration, node_local_matrix, node_world_matrix, posed_local_matrices,
-    skin_matrices_with_worlds, world_transforms,
+    clip_duration, node_local_matrix, posed_local_matrices, skin_matrices_with_worlds,
+    world_transforms,
 };
 use dabi_asset_types::{
     AnimClip, AudioSource, BodyKindData, CanonicalScene, MeshData, ShapeData, TextureSource,
@@ -1526,8 +1537,11 @@ impl RuntimePhysics {
 ///   exactly as before physics existed (no ECS/physics state, no
 ///   draw overrides, no busy repaint).
 /// - Otherwise, for each [`dabi_asset_types::BodyDef`] in order:
-///   the node's static world matrix ([`node_world_matrix`]) is
-///   decomposed with glam's `Mat4::to_scale_rotation_translation`
+///   the node's static world matrix (every node's static world
+///   resolved once via `world_transforms` over the static locals,
+///   then indexed per body — bit-identical to the former per-body
+///   `node_world_matrix` calls) is decomposed with glam's
+///   `Mat4::to_scale_rotation_translation`
 ///   (verified via `dabi_math`'s glam 0.34 re-export: returns
 ///   `(scale, rotation, translation)`); a body is spawned at that
 ///   translation/rotation with the authored shape/kind/CCD mapped
@@ -1557,6 +1571,12 @@ pub fn build_runtime_physics(scene: &CanonicalScene) -> Result<Option<RuntimePhy
     let mut physics = dabi_physics::PhysicsWorld::new();
     let mut world = dabi_ecs::World::new();
     let mut bodies: HashMap<usize, (dabi_ecs::Entity, dabi_physics::BodyId)> = HashMap::new();
+    // Resolve every node's static world once (linear); indexing per
+    // body avoids rebuilding the locals vec and parent map on every
+    // `node_world_matrix` call. `world_transforms` over the static
+    // locals yields exactly the worlds `node_world_matrix` computed.
+    let static_locals: Vec<Mat4> = scene.nodes.iter().map(node_local_matrix).collect();
+    let worlds = world_transforms(scene, &static_locals);
     for (index, def) in scene.bodies.iter().enumerate() {
         if scene.nodes.get(def.node).is_none() {
             return Err(format!("body {index} references missing node {}", def.node));
@@ -1588,7 +1608,7 @@ pub fn build_runtime_physics(scene: &CanonicalScene) -> Result<Option<RuntimePhy
             BodyKindData::Static => dabi_physics::BodyKind::Static,
             BodyKindData::Dynamic => dabi_physics::BodyKind::Dynamic,
         };
-        let node_world = node_world_matrix(scene, def.node);
+        let node_world = worlds[def.node];
         let (scale, rotation, translation) = node_world.to_scale_rotation_translation();
         let body_id = physics
             .spawn_body(&dabi_physics::BodyDesc {
@@ -3689,6 +3709,440 @@ pub fn run_headless_smoke(path: &Path) -> Result<String, String> {
         loaded.scene.body_count(),
         adapter_name
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Save slots (v1): versioned atomic persistence of player state
+// ---------------------------------------------------------------------------
+
+/// The only supported runtime save `format_version` (v1). A payload
+/// stamped with any other version is rejected by [`read_save`] /
+/// [`write_save`] with an error naming the actual version, never
+/// silently misread.
+pub const RUNTIME_SAVE_FORMAT_VERSION: u32 = 1;
+
+/// Maximum save-slot name length (characters). Slot names are also
+/// restricted to `[A-Za-z0-9_-]` — see [`save_path_for`].
+pub const RUNTIME_SAVE_MAX_SLOT_LEN: usize = 64;
+
+/// Saved orbit angles: field-for-field copies of [`OrbitState`]'s
+/// values (`yaw`/`pitch` in radians). [`OrbitState`] has no stored
+/// target or distance in v1 — the camera target and fit distance are
+/// derived from scene bounds per frame (see `orbit_mvp_bounds`) — so
+/// nothing else is persisted here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RuntimeSaveOrbit {
+    /// Orbit yaw in radians (YXZ Y angle), as stored in
+    /// [`OrbitState::yaw`].
+    pub yaw: f32,
+    /// Orbit pitch in radians (YXZ X angle), as stored in
+    /// [`OrbitState::pitch`].
+    pub pitch: f32,
+}
+
+/// Versioned runtime save payload (v1): the window-independent
+/// progress scalars that are worth restoring across runs — the scene
+/// source path plus the orbit and playback state. Everything else
+/// (GPU/device handles, the paused flag, scene contents) is
+/// deliberately excluded: the paused flag is not persisted in v1
+/// ([`apply_save_data`] leaves [`PlaybackState::playing`] alone),
+/// and the scene itself is reloaded from `scene_source`.
+///
+/// JSON shape (written by [`write_save`], read strictly by
+/// [`read_save`]):
+///
+/// ```json
+/// {
+///   "format_version": 1,
+///   "scene_source": "scenes/demo.glb",
+///   "orbit": {"yaw": 0.7, "pitch": 0.5},
+///   "clip_index": 0,
+///   "playhead_secs": 0.0
+/// }
+/// ```
+///
+/// Strictness: every field above is required and typed — a missing
+/// or mistyped field, a corrupt/truncated file, a non-finite float,
+/// or a negative `playhead_secs` is an `Err`, never a panic and
+/// never a silent default (there are no `#[serde(default)]`-style
+/// fallbacks in v1; the parser is hand-written over `serde_json`
+/// like [`parse_export_manifest`], because `dabi_runtime` depends
+/// on `serde_json` but not on `serde` with derive). Unknown extra
+/// fields are ignored, so a future additive v1 writer stays
+/// readable by this reader.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuntimeSaveData {
+    /// Save format version; [`RuntimeSaveData::new`] stamps
+    /// [`RUNTIME_SAVE_FORMAT_VERSION`] (= 1).
+    pub format_version: u32,
+    /// Scene source as a string (the loaded scene's `source_path`,
+    /// lossy UTF-8 — see [`save_data_from_state`]).
+    pub scene_source: String,
+    /// Orbit angles copied from [`OrbitState`].
+    pub orbit: RuntimeSaveOrbit,
+    /// Selected animation clip index, copied from
+    /// [`PlaybackState::clip_index`] (clamped to the clip range at
+    /// use sites, as in the live state).
+    pub clip_index: usize,
+    /// Playhead within the active clip in seconds, copied from
+    /// [`PlaybackState::time`]; must be finite and `>= 0.0`.
+    pub playhead_secs: f32,
+}
+
+impl RuntimeSaveData {
+    /// Build a v1 save payload, stamping `format_version` =
+    /// [`RUNTIME_SAVE_FORMAT_VERSION`] (mirror of
+    /// `dabi_scene_types::SceneFile::new`).
+    #[must_use]
+    pub fn new(
+        scene_source: String,
+        orbit: RuntimeSaveOrbit,
+        clip_index: usize,
+        playhead_secs: f32,
+    ) -> Self {
+        Self {
+            format_version: RUNTIME_SAVE_FORMAT_VERSION,
+            scene_source,
+            orbit,
+            clip_index,
+            playhead_secs,
+        }
+    }
+}
+
+/// Validate a save payload before it is written or applied: version
+/// must be [`RUNTIME_SAVE_FORMAT_VERSION`], every float must be
+/// finite (JSON cannot represent NaN, and `serde_json` would emit
+/// `null` for a non-finite `f32`, producing an unreadable file),
+/// and `playhead_secs` must not be negative.
+fn validate_runtime_save_data(data: &RuntimeSaveData) -> Result<(), String> {
+    if data.format_version != RUNTIME_SAVE_FORMAT_VERSION {
+        return Err(format!(
+            "unsupported save format_version {} (expected {})",
+            data.format_version, RUNTIME_SAVE_FORMAT_VERSION
+        ));
+    }
+    for (label, value) in [
+        ("orbit.yaw", data.orbit.yaw),
+        ("orbit.pitch", data.orbit.pitch),
+        ("playhead_secs", data.playhead_secs),
+    ] {
+        if !value.is_finite() {
+            return Err(format!("save field {label} must be finite"));
+        }
+    }
+    if data.playhead_secs < 0.0 {
+        return Err("save field playhead_secs must be >= 0".to_owned());
+    }
+    Ok(())
+}
+
+/// Whether `slot` is a valid save-slot name: 1–
+/// [`RUNTIME_SAVE_MAX_SLOT_LEN`] characters of `[A-Za-z0-9_-]` only.
+/// This rejects empty names, `.`/`..`, and every path separator, so
+/// a slot name can never escape its slot directory.
+fn valid_save_slot_name(slot: &str) -> bool {
+    !slot.is_empty()
+        && slot.len() <= RUNTIME_SAVE_MAX_SLOT_LEN
+        && slot
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// Resolve the file path for save `slot` inside `slot_dir`
+/// (`<slot_dir>/<slot>.json`).
+///
+/// Slot names are sanitized strictly: only 1–
+/// [`RUNTIME_SAVE_MAX_SLOT_LEN`] characters of `[A-Za-z0-9_-]` are
+/// accepted. Anything else — empty, `.`/`..`, `/` or `\` separators,
+/// dots, spaces, non-ASCII — is an `Err` naming the rejected slot,
+/// so a slot name can never traverse out of `slot_dir`.
+///
+/// # Errors
+///
+/// `invalid save slot name: "<slot>" (allowed: …)` for a rejected
+/// name.
+pub fn save_path_for(slot_dir: &Path, slot: &str) -> Result<PathBuf, String> {
+    if !valid_save_slot_name(slot) {
+        return Err(format!(
+            "invalid save slot name: {slot:?} (allowed: 1-{RUNTIME_SAVE_MAX_SLOT_LEN} chars of [A-Za-z0-9_-])"
+        ));
+    }
+    Ok(slot_dir.join(format!("{slot}.json")))
+}
+
+/// Temporary sibling path for atomic saves of `path`
+/// (`<file_name>.<pid>.tmp` in the same directory), mirroring
+/// `dabi_editor::settings`' atomic-save helper (duplicated here:
+/// the runtime crate must not depend on `dabi_editor`, both Tier 6).
+fn save_temp_sibling_path(path: &Path) -> PathBuf {
+    if let Some(file_name) = path.file_name() {
+        let mut name = file_name.to_owned();
+        name.push(format!(".{}.tmp", std::process::id()));
+        path.with_file_name(name)
+    } else {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{}.tmp", std::process::id()));
+        PathBuf::from(name)
+    }
+}
+
+/// Write `data` to `path` atomically (rename-only publish):
+/// parent directories are created, the pretty JSON is written to a
+/// temporary sibling file (`<name>.<pid>.tmp`, mirroring the editor
+/// settings save), then renamed over `path` — an atomic replace on
+/// POSIX, and atomic across the rename because the temp file is in
+/// the same directory as the target. The target is never written
+/// partially: readers see either the old file or the new one. On
+/// any failure the temp file is removed (best effort) and an error
+/// returned.
+///
+/// Honest scope: this guarantees no torn/partial target file, but
+/// *not* crash durability — there is no `fsync` of the file or its
+/// directory, so a power loss after the rename may still lose the
+/// newest save (the previous save is likewise not retained).
+///
+/// `data` is validated first (see `validate_runtime_save_data`):
+/// a wrong `format_version`, a non-finite float, or a negative
+/// `playhead_secs` is an `Err` before any filesystem write.
+///
+/// # Errors
+///
+/// Strings: the validation errors; `serialize save <path>: …`;
+/// `create save dir <dir>: …`; `write save <path>: …`;
+/// `rename save <temp> -> <path>: …`.
+pub fn write_save(path: &Path, data: &RuntimeSaveData) -> Result<(), String> {
+    validate_runtime_save_data(data)?;
+    let payload = serde_json::json!({
+        "format_version": data.format_version,
+        "scene_source": data.scene_source,
+        "orbit": {"yaw": data.orbit.yaw, "pitch": data.orbit.pitch},
+        "clip_index": data.clip_index,
+        "playhead_secs": data.playhead_secs,
+    });
+    let text = serde_json::to_string_pretty(&payload)
+        .map_err(|error| format!("serialize save {}: {error}", path.display()))?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create save dir {}: {error}", parent.display()))?;
+    }
+    let temp_path = save_temp_sibling_path(path);
+    if let Err(error) = std::fs::write(&temp_path, text) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("write save {}: {error}", temp_path.display()));
+    }
+    match std::fs::rename(&temp_path, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp_path);
+            Err(format!(
+                "rename save {} -> {}: {error}",
+                temp_path.display(),
+                path.display()
+            ))
+        }
+    }
+}
+
+/// Required field `field` of a save JSON object.
+fn save_required<'a>(
+    object: &'a serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<&'a serde_json::Value, String> {
+    object
+        .get(field)
+        .ok_or_else(|| format!("save missing field {field}"))
+}
+
+/// Required string field of a save JSON object.
+fn save_string_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<String, String> {
+    save_required(object, field)?
+        .as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("save field {field} must be a string"))
+}
+
+/// Required non-negative integer field, converted to `usize`.
+fn save_usize_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<usize, String> {
+    let value = save_required(object, field)?
+        .as_u64()
+        .ok_or_else(|| format!("save field {field} must be a non-negative integer"))?;
+    usize::try_from(value).map_err(|_| format!("save field {field} must be a non-negative integer"))
+}
+
+/// Required numeric field, converted to `f32`. Rejects non-finite
+/// results: JSON text like `1e999` parses through `serde_json` to a
+/// non-finite (or null) value, and a huge finite `f64` overflows
+/// `f32` to infinity — both are errors here, never a poisoned
+/// camera/playhead. The `f64 -> f32` truncation is deliberate and
+/// guarded by the finite check immediately after it.
+#[allow(clippy::cast_possible_truncation)]
+fn save_f32_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    label: &str,
+) -> Result<f32, String> {
+    let raw = save_required(object, field)?
+        .as_f64()
+        .ok_or_else(|| format!("save field {label} must be a number"))?;
+    let value = raw as f32;
+    if !value.is_finite() {
+        return Err(format!("save field {label} must be finite"));
+    }
+    Ok(value)
+}
+
+/// Read and strictly validate a save file (see [`RuntimeSaveData`]
+/// for the format and strictness rules). A corrupt save is always
+/// an `Err`, never a panic and never a silent default — callers
+/// decide whether to fall back to a fresh state.
+///
+/// # Errors
+///
+/// Strings: `save not found: <path>` when the file does not exist
+/// (distinct from every other failure); `read save <path>: …` for
+/// other I/O failures; `invalid save JSON in <path>: …` for
+/// unparseable content; `save must be a JSON object`;
+/// `unsupported save format_version <n> (expected 1)` naming the
+/// actual version; `save missing field <field>`; `save field
+/// <label> must be …` for mistyped/non-finite/negative values.
+pub fn read_save(path: &Path) -> Result<RuntimeSaveData, String> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("save not found: {}", path.display())
+        } else {
+            format!("read save {}: {error}", path.display())
+        }
+    })?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("invalid save JSON in {}: {error}", path.display()))?;
+    let Some(object) = value.as_object() else {
+        return Err("save must be a JSON object".to_owned());
+    };
+    let version = save_required(object, "format_version")?
+        .as_u64()
+        .ok_or_else(|| "save field format_version must be a non-negative integer".to_owned())?;
+    if version != u64::from(RUNTIME_SAVE_FORMAT_VERSION) {
+        return Err(format!(
+            "unsupported save format_version {version} (expected {RUNTIME_SAVE_FORMAT_VERSION})"
+        ));
+    }
+    let scene_source = save_string_field(object, "scene_source")?;
+    let orbit_value = save_required(object, "orbit")?;
+    let Some(orbit_object) = orbit_value.as_object() else {
+        return Err("save field orbit must be an object".to_owned());
+    };
+    let yaw = save_f32_field(orbit_object, "yaw", "orbit.yaw")?;
+    let pitch = save_f32_field(orbit_object, "pitch", "orbit.pitch")?;
+    let clip_index = save_usize_field(object, "clip_index")?;
+    let playhead_secs = save_f32_field(object, "playhead_secs", "playhead_secs")?;
+    let data = RuntimeSaveData {
+        format_version: RUNTIME_SAVE_FORMAT_VERSION,
+        scene_source,
+        orbit: RuntimeSaveOrbit { yaw, pitch },
+        clip_index,
+        playhead_secs,
+    };
+    validate_runtime_save_data(&data)?;
+    Ok(data)
+}
+
+/// List save-slot names in `dir`: the stems of regular `*.json`
+/// files whose stem is a valid slot name (see
+/// [`save_path_for`]), sorted ascending. Non-JSON files, invalid
+/// slot stems, and subdirectories are ignored. A missing/unreadable
+/// directory yields an empty vec (no error — mirrors the settings
+/// load's never-fail posture), so callers can list unconditionally.
+#[must_use]
+pub fn list_saves(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if valid_save_slot_name(stem) {
+            names.push(stem.to_owned());
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Snapshot live player state as a v1 [`RuntimeSaveData`]: `orbit`
+/// fields copied from `orbit`, `clip_index` / `playhead_secs` from
+/// `playback`, and `scene_source` from `scene_source` via lossy
+/// UTF-8 (a non-UTF-8 path would not round-trip byte-exact — scene
+/// sources in practice are UTF-8). Values are copied verbatim; a
+/// non-finite or negative value in the live state is rejected later
+/// by [`write_save`], not here.
+#[must_use]
+pub fn save_data_from_state(
+    scene_source: &Path,
+    orbit: &OrbitState,
+    playback: &PlaybackState,
+) -> RuntimeSaveData {
+    RuntimeSaveData::new(
+        scene_source.to_string_lossy().into_owned(),
+        RuntimeSaveOrbit {
+            yaw: orbit.yaw,
+            pitch: orbit.pitch,
+        },
+        playback.clip_index,
+        playback.time,
+    )
+}
+
+/// Restore `orbit` and `playback` from a v1 save payload: yaw is
+/// wrapped into `[-π, π)` and pitch clamped to
+/// `[-PITCH_LIMIT, PITCH_LIMIT]` — the same ranges [`apply_drag`]
+/// maintains — `clip_index` and `playhead_secs` are copied, and
+/// [`PlaybackState::playing`] is left untouched (the paused flag is
+/// not persisted in v1). The scene named by
+/// [`RuntimeSaveData::scene_source`] is *not* loaded here; the
+/// caller decides whether/how to reload it.
+///
+/// Validation happens before any mutation: an invalid payload
+/// (wrong version, non-finite float, negative playhead — see
+/// `validate_runtime_save_data`) is an `Err` and leaves both
+/// states unchanged.
+pub fn apply_save_data(
+    data: &RuntimeSaveData,
+    orbit: &mut OrbitState,
+    playback: &mut PlaybackState,
+) -> Result<(), String> {
+    validate_runtime_save_data(data)?;
+    let two_pi = core::f32::consts::TAU;
+    let pi = core::f32::consts::PI;
+    // Wrap only out-of-range yaw (the [`apply_drag`] formula), so an
+    // in-range saved yaw restores bit-exactly.
+    orbit.yaw = if data.orbit.yaw < -pi || data.orbit.yaw >= pi {
+        (data.orbit.yaw + pi).rem_euclid(two_pi) - pi
+    } else {
+        data.orbit.yaw
+    };
+    orbit.pitch = data.orbit.pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
+    playback.clip_index = data.clip_index;
+    playback.time = data.playhead_secs;
+    Ok(())
 }
 
 #[cfg(test)]

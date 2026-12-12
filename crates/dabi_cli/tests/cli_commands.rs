@@ -7,7 +7,8 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dabi_cli::{
-    CliCommand, InspectSummary, UsageError, parse_args, render_inspect_human, run_inspect, run_new,
+    CliCommand, InspectSummary, NewOptions, UsageError, parse_args, render_inspect_human,
+    render_new_human, run_inspect, run_new, run_new_opts, starter_scene,
 };
 
 fn strings(parts: &[&str]) -> Vec<String> {
@@ -64,7 +65,15 @@ fn parse_inspect_and_new_variants() {
     assert_eq!(
         parse_args(&strings(&["new", "my-game"])),
         Ok(CliCommand::New {
-            dir: PathBuf::from("my-game")
+            dir: PathBuf::from("my-game"),
+            terrain: false
+        })
+    );
+    assert_eq!(
+        parse_args(&strings(&["new", "my-game", "--terrain"])),
+        Ok(CliCommand::New {
+            dir: PathBuf::from("my-game"),
+            terrain: true
         })
     );
     assert_eq!(
@@ -306,6 +315,120 @@ fn new_creates_nested_directory() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[test]
+fn parse_new_terrain_flag_and_usage_errors() {
+    // `--terrain` is accepted before or after the positional, and
+    // repeating the boolean flag is idempotent (mirrors `--bundle`).
+    for args in [
+        &["new", "game", "--terrain"][..],
+        &["new", "--terrain", "game"][..],
+        &["new", "--terrain", "game", "--terrain"][..],
+    ] {
+        assert_eq!(
+            parse_args(&strings(args)),
+            Ok(CliCommand::New {
+                dir: PathBuf::from("game"),
+                terrain: true
+            }),
+            "args: {args:?}"
+        );
+    }
+    let cases: Vec<(Vec<String>, UsageError)> = vec![
+        (
+            strings(&["new", "--terrain"]),
+            UsageError::MissingArgument("<dir>"),
+        ),
+        (
+            strings(&["new", "game", "extra"]),
+            UsageError::UnexpectedArgument("extra".to_owned()),
+        ),
+        (
+            strings(&["new", "game", "--bogus"]),
+            UsageError::UnknownFlag("--bogus".to_owned()),
+        ),
+        (
+            strings(&["new", "game", "--terrain=true"]),
+            UsageError::UnknownFlag("--terrain=true".to_owned()),
+        ),
+    ];
+    for (args, expected) in cases {
+        assert_eq!(parse_args(&args), Err(expected), "args: {args:?}");
+    }
+}
+
+#[test]
+fn new_terrain_scaffolds_default_terrain_and_keeps_starter_meshes() {
+    let base = temp_dir("new_terrain_it");
+    let dir = base.join("terraproj");
+    let created = run_new_opts(&dir, &NewOptions { terrain: true })
+        .expect("run_new_opts with terrain creates");
+    assert_eq!(created, dir);
+
+    let scene_path = dir.join("scenes/main.dabiscene");
+    let envelope =
+        dabi_scene::load_scene_file_envelope(&scene_path).expect("terrain scene envelope loads");
+    // Exact default spec (render defaults, used verbatim).
+    let spec = envelope.terrain.expect("terrain spec present");
+    assert_eq!(spec, dabi_scene_types::TerrainSpec::default());
+    assert_eq!(spec.size, 32.0);
+    assert_eq!(spec.resolution, 32);
+    assert_eq!(spec.seed, 1);
+    assert_eq!(spec.octaves, 4);
+    assert_eq!(spec.base_height, 0.0);
+    assert_eq!(spec.amplitude, 4.0);
+    assert_eq!(spec.base_color, [0.4, 0.8, 0.3, 1.0]);
+
+    // Starter meshes coexist with the terrain spec, unchanged.
+    assert_eq!(envelope.scene, starter_scene());
+    assert_eq!(envelope.scene.meshes.len(), 1);
+    assert_eq!(envelope.scene.meshes[0].name, "StarterCube");
+    let scene = dabi_scene::load_scene(&scene_path).expect("scene-only load works");
+    assert_eq!(scene, starter_scene());
+
+    let human = render_new_human(&dir, true);
+    assert!(human.contains("terrain: default TerrainSpec"), "{human}");
+    assert!(human.contains("terraproj.dabiproject"), "{human}");
+    assert!(human.contains("scenes/main.dabiscene"), "{human}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn new_without_terrain_scene_is_byte_identical_to_pre_change_save_scene() {
+    let base = temp_dir("new_plain_it");
+    let dir = base.join("plainproj");
+    run_new(&dir).expect("run_new creates");
+
+    let scene_path = dir.join("scenes/main.dabiscene");
+    let envelope =
+        dabi_scene::load_scene_file_envelope(&scene_path).expect("plain scene envelope loads");
+    assert_eq!(envelope.terrain, None);
+    assert_eq!(envelope.scene, starter_scene());
+    let text = std::fs::read_to_string(&scene_path).expect("scene text reads");
+    assert!(!text.contains("\"terrain\""), "{text}");
+
+    // Byte-identical guarantee: the pre-change scaffold wrote via
+    // `dabi_scene::save_scene`; its output for the same starter
+    // scene must match the new envelope-aware no-terrain output
+    // byte for byte.
+    let expected_path = base.join("expected.dabiscene");
+    dabi_scene::save_scene(&expected_path, &starter_scene()).expect("save_scene writes");
+    let expected = std::fs::read(&expected_path).expect("expected bytes read");
+    let actual = std::fs::read(&scene_path).expect("actual bytes read");
+    assert_eq!(actual, expected);
+
+    let human = render_new_human(&dir, false);
+    assert_eq!(
+        human,
+        format!(
+            "created project {} (plainproj.dabiproject, scenes/main.dabiscene)",
+            dir.display()
+        )
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 // -- Binary behaviour: output + exit codes --
 
 #[test]
@@ -372,6 +495,56 @@ fn binary_new_creates_and_second_run_exit1() {
     let again = run_bin(&["new", &dir_arg]);
     assert_eq!(again.status.code(), Some(1));
     assert!(stderr(&again).contains("not empty"), "{}", stderr(&again));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn binary_new_terrain_flag_scaffolds_terrain_project() {
+    // Tag deliberately avoids the word for the plain-output assert.
+    let base = temp_dir("new_bin_flag");
+    let dir = base.join("flagproj");
+    let dir_arg = dir.to_string_lossy().into_owned();
+
+    let plain_arg = base.join("plainproj").to_string_lossy().into_owned();
+    let plain = run_bin(&["new", &plain_arg]);
+    assert_eq!(plain.status.code(), Some(0), "{}", stderr(&plain));
+    let plain_text = stdout(&plain);
+    assert!(plain_text.contains("created project"), "{plain_text}");
+    assert!(!plain_text.contains("terrain"), "{plain_text}");
+
+    let output = run_bin(&["new", &dir_arg, "--terrain"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("created project"), "{text}");
+    assert!(text.contains("flagproj.dabiproject"), "{text}");
+    assert!(text.contains("scenes/main.dabiscene"), "{text}");
+    assert!(text.contains("terrain: default TerrainSpec"), "{text}");
+
+    let envelope = dabi_scene::load_scene_file_envelope(&dir.join("scenes/main.dabiscene"))
+        .expect("binary terrain scene loads");
+    assert_eq!(
+        envelope.terrain,
+        Some(dabi_scene_types::TerrainSpec::default())
+    );
+    assert_eq!(envelope.scene, starter_scene());
+
+    for args in [
+        &["new", &dir_arg, "--bogus"][..],
+        &["new", &dir_arg, "extra"][..],
+    ] {
+        let usage = run_bin(args);
+        assert_eq!(usage.status.code(), Some(2), "args: {args:?}");
+        assert!(stderr(&usage).contains("Usage:"), "{}", stderr(&usage));
+        assert!(stderr(&usage).contains("[--terrain]"), "{}", stderr(&usage));
+    }
+
+    let help = run_bin(&["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(
+        stdout(&help).contains("dabi new <dir> [--terrain]"),
+        "{}",
+        stdout(&help)
+    );
     let _ = std::fs::remove_dir_all(&base);
 }
 

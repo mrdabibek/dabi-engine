@@ -439,7 +439,17 @@
 //!   [`EditorState::camera_target`] (it always centres the PIE
 //!   bounds, tracking the simulated subject); PIE stop clears a
 //!   frozen target so the static view re-centres on the canonical
-//!   scene (see [`handle_pie_requests`]).
+//!   scene (see [`handle_pie_requests`]). A drivable vehicle may
+//!   be spawned into the same session from the Viewport PIE
+//!   toolbar ("Spawn vehicle" / "Remove vehicle", applied by
+//!   [`handle_pie_requests`] like the Play/Stop flags): a default
+//!   `dabi_physics` vehicle over the PIE ground built by
+//!   [`build_pie`], driven by WASD + Space polled from egui while
+//!   PIE runs (see [`vehicle_controls_from_keys`]), rendered as
+//!   an extra rescaled-primary-mesh draw in
+//!   [`pie_viewport_mesh_draws`]. Like PIE scripts it is
+//!   session-only state — not persisted in scene v1 and discarded
+//!   with the `PieWorld` on Stop.
 //!
 //! The windowed runtime path (in `main.rs`) is
 //! IMPLEMENTED-UNVERIFIED: it compiles and shares the headless-verified
@@ -497,15 +507,18 @@ pub use settings::{EditorSettings, default_settings_path, settings_path_from};
 // and the binary (`main.rs` uses `find_mesh_node` /
 // `node_world_matrix`) keep working unchanged. `world_from_locals`
 // was private in the editor, so it stays a private import here (the
-// viewport posed/skin helpers below use it); `parent_map` (first
+// inline tests' hand-computed expectations use it; production
+// paths resolve worlds via `world_transforms`); `parent_map` (first
 // parent in node-index order wins) is used editor-side by the
 // prefab-override path search ([`find_path_from_root`]) so its
 // multi-parent semantics match the animation ancestor walks exactly.
+#[cfg(test)]
+use dabi_anim::world_from_locals;
 pub use dabi_anim::{
     clip_duration, find_mesh_node, node_local_matrix, node_world_matrix, posed_local_matrices,
     sample_rotation, sample_scale, sample_translation, sample_weights, skin_matrices, trs_matrix,
 };
-use dabi_anim::{parent_map, skin_matrices_with_worlds, world_from_locals, world_transforms};
+use dabi_anim::{parent_map, skin_matrices_with_worlds, world_transforms};
 
 /// Default viewport orbit yaw (radians), matching the sample fit
 /// rotation's Y angle (`samples/asset_gallery` `fit_mvp`).
@@ -741,6 +754,31 @@ pub struct EditorState {
     /// tab. Cleared on a successful start, on Stop, and when the
     /// user clicks Play again.
     pub pie_error: Option<String>,
+    /// Pending PIE vehicle spawn requested by the Viewport PIE
+    /// toolbar's "Spawn vehicle" button during the current UI
+    /// pass; [`handle_pie_requests`] applies it to the host-owned
+    /// `PieWorld` after the pass (which clears the flag) — the
+    /// vehicle is PIE-session state only, never persisted in the
+    /// scene (same boundary as PIE scripts).
+    pub pie_vehicle_wants_spawn: bool,
+    /// Pending PIE vehicle removal requested by the Viewport PIE
+    /// toolbar's "Remove vehicle" button; applied (and cleared)
+    /// by [`handle_pie_requests`] exactly like the spawn flag.
+    pub pie_vehicle_wants_remove: bool,
+    /// Mirror of "a vehicle is live in the host `PieWorld`",
+    /// re-synced by [`handle_pie_requests`] every call (the same
+    /// mirror pattern as [`Self::pie_active`]) so the toolbar can
+    /// enable its Remove button without owning the `PieWorld`.
+    pub pie_vehicle_live: bool,
+    /// Desired PIE vehicle inputs for the current frame, written
+    /// by the Viewport tab's egui key poll while PIE runs (see
+    /// [`vehicle_controls_from_keys`]) and copied into the
+    /// `PieWorld` by [`handle_pie_requests`] before the next
+    /// `step_pie`. Zero whenever PIE is inactive or egui reports
+    /// a focused text-entry widget. Tests drive PIE vehicles by
+    /// setting this field (the same field the egui wiring writes)
+    /// and calling [`handle_pie_requests`].
+    pub pie_vehicle_controls: dabi_physics::VehicleControls,
     /// Bounded undo/redo journal (`dabi_commands::CommandJournal`,
     /// limit [`DEFAULT_JOURNAL_LIMIT`]; v1 commands:
     /// `editor.set_translation`, `editor.set_rotation`,
@@ -1248,6 +1286,10 @@ impl EditorState {
             pie_wants_start: false,
             pie_wants_stop: false,
             pie_error: None,
+            pie_vehicle_wants_spawn: false,
+            pie_vehicle_wants_remove: false,
+            pie_vehicle_live: false,
+            pie_vehicle_controls: dabi_physics::VehicleControls::default(),
             journal: CommandJournal::new(DEFAULT_JOURNAL_LIMIT),
             reflect_registry: editor_reflect_registry(),
             translation_edit_session: None,
@@ -3334,7 +3376,7 @@ fn compute_mesh_draws(
 ///
 /// Each entry's `world` is composed from the posed locals
 /// ([`posed_local_matrices`] at `time` for `clip`, static locals
-/// otherwise) via [`world_from_locals`]; its `skin` resolves the
+/// otherwise) via `world_from_locals`; its `skin` resolves the
 /// node's own `NodeData::skin` (`scene.skins[node.skin]`) and is
 /// computed with that node's world when the mesh has skinning data,
 /// else `None` (a node without a stored skin draws its mesh
@@ -3589,10 +3631,14 @@ pub fn viewport_active_skin<'a>(
 /// `loaded` (explicit `skin` argument, first-mesh-node world):
 /// pose locals from
 /// `clip` sampled at `time` ([`posed_local_matrices`]) when a clip is
-/// given, else the scene's static locals; the mesh node's world
-/// matrix from those same locals ([`find_mesh_node`] →
-/// `world_from_locals`, identity when no node references the mesh);
-/// then [`skin_matrices`] for `skin`. Pair with a
+/// given, else the scene's static locals; every node's world
+/// resolved ONCE from those same locals (`world_transforms`), with
+/// the mesh node's world ([`find_mesh_node`]) indexed out of that
+/// resolution (identity when no node references the mesh); then
+/// `skin_matrices_with_worlds` for `skin` over those same worlds.
+/// The result is bit-identical to the former
+/// `world_from_locals` + [`skin_matrices`] composition (which
+/// resolved the worlds twice). Pair with a
 /// [`viewport_mvp_posed`] MVP computed from the same clip/time (it
 /// re-applies the mesh node's world, as the skin matrices are
 /// relative to mesh-node space).
@@ -3608,10 +3654,14 @@ pub fn viewport_skin_matrices(
         Some(clip) => posed_local_matrices(scene, clip, time),
         None => scene.nodes.iter().map(node_local_matrix).collect(),
     };
-    let mesh_world = find_mesh_node(scene, loaded.mesh_index).map_or(Mat4::IDENTITY, |node| {
-        world_from_locals(scene, &locals, node)
-    });
-    skin_matrices(scene, skin, &locals, mesh_world)
+    // Resolve every node's world once (linear) and index the mesh
+    // node's entry, instead of a single-node `world_from_locals`
+    // walk plus the second full resolution inside `skin_matrices`.
+    let worlds = world_transforms(scene, &locals);
+    let mesh_world = find_mesh_node(scene, loaded.mesh_index)
+        .and_then(|node| worlds.get(node).copied())
+        .unwrap_or(Mat4::IDENTITY);
+    skin_matrices_with_worlds(skin, &worlds, mesh_world)
 }
 
 /// Maximum frame dt fed into [`step_pie`]'s accumulator, in
@@ -3625,6 +3675,56 @@ pub const PIE_MAX_FRAME_DT: f32 = 0.25;
 /// time past the cap is retained for the next call (see
 /// [`PieWorld::step_pie`]).
 pub const PIE_MAX_FIXED_STEPS: usize = 5;
+
+/// Settled chassis-centre height above flat ground for the default
+/// [`dabi_physics::VehicleSpec`] (derived in
+/// `crates/dabi_physics/tests/vehicle.rs`:
+/// `rest - g / (4 * stiffness) + wheel_radius - wheel_offset_y`
+/// `= 0.5 - 9.81 / 80 + 0.35 + 0.3 ~= 1.0274` m). PIE vehicle spawns
+/// use this plus [`PIE_VEHICLE_SPAWN_DROP_M`] above the PIE ground
+/// top.
+pub const PIE_VEHICLE_REST_HEIGHT_M: f32 = 1.0274;
+
+/// Extra drop above rest height at PIE vehicle spawn (meters), so
+/// the chassis settles onto its suspension instead of spawning
+/// interpenetrating the ground (mirrors the physics vehicle tests).
+pub const PIE_VEHICLE_SPAWN_DROP_M: f32 = 0.5;
+
+/// Map one frame of held PIE driving keys to
+/// [`dabi_physics::VehicleControls`] (the pure mapping the
+/// Viewport tab's egui key poll uses every frame while PIE runs,
+/// mirroring `samples/vehicle_drive`'s `dabi_input` wiring):
+/// `w` throttle `+1`, `s` throttle `-1` (both cancel to `0`),
+/// `a` steer `+1` (left at identity heading — the facade sign,
+/// `VehicleControls.steer = +1` is full lock left), `d` steer
+/// `-1` (both cancel), `space` brake `1`. Pure; unit-tested.
+#[must_use]
+#[allow(clippy::fn_params_excessive_bools)] // one bool per driving key (w/a/s/d/space), by design
+pub fn vehicle_controls_from_keys(
+    w: bool,
+    a: bool,
+    s: bool,
+    d: bool,
+    space: bool,
+) -> dabi_physics::VehicleControls {
+    dabi_physics::VehicleControls {
+        throttle: if w && !s {
+            1.0
+        } else if s && !w {
+            -1.0
+        } else {
+            0.0
+        },
+        steer: if a && !d {
+            1.0
+        } else if d && !a {
+            -1.0
+        } else {
+            0.0
+        },
+        brake: if space { 1.0 } else { 0.0 },
+    }
+}
 
 /// One isolated PIE (Play-In-Editor) physics session (spec §5):
 /// a cloned runtime world holding an ECS [`dabi_ecs::World`], a
@@ -3663,6 +3763,40 @@ pub struct PieWorld {
     /// never touch the canonical scene, the undo journal, or any
     /// persisted file.
     pub pie_scripts: Option<PieScriptSession>,
+    /// Live PIE vehicle (see [`PieWorld::spawn_vehicle_on_pie`]):
+    /// `Some` only between a spawn and a remove/stop in this PIE
+    /// session. Session state like the scripts above — dropping
+    /// the `PieWorld` on Stop discards it with everything else;
+    /// it is **not** persisted in scene v1.
+    pub vehicle: Option<dabi_physics::VehicleId>,
+    /// Desired inputs for [`Self::vehicle`], applied by
+    /// [`Self::step_pie`] via
+    /// `PhysicsWorld::set_vehicle_controls` immediately before
+    /// each fixed physics step. The windowed flow writes it from
+    /// [`EditorState::pie_vehicle_controls`] in
+    /// [`handle_pie_requests`]; headless tests may set it
+    /// directly and step without an intervening
+    /// `handle_pie_requests` call.
+    pub vehicle_controls: dabi_physics::VehicleControls,
+    /// World-space Y of the PIE ground's top face, recorded by
+    /// [`build_pie`] (the mesh world-bounds minimum Y — see its
+    /// ground snap). Vehicle spawns sit
+    /// [`PIE_VEHICLE_REST_HEIGHT_M`] + [`PIE_VEHICLE_SPAWN_DROP_M`]
+    /// above it.
+    pub ground_top_y: f32,
+    /// World-space X/Z lane [`Self::spawn_vehicle_on_pie`] spawns
+    /// at: the PIE ground centre offset in `+X` by the mesh ball
+    /// radius + 3 m (capped at 40 m so the lane stays on the
+    /// 50 m-half-extent ground), so the vehicle never lands on
+    /// the falling mesh proxy ball sharing the ground centre.
+    pub vehicle_spawn_xz: [f32; 2],
+    /// Whether the PIE ground body is known present. [`build_pie`]
+    /// always spawns it (so this is `true` for every built world);
+    /// the vehicle-spawn path checks it flag-style and only adds
+    /// its own large static ground (top at `y = 0`, mirroring the
+    /// physics vehicle tests) for a hand-built groundless world,
+    /// so a double spawn never duplicates the ground.
+    pub vehicle_ground_ensured: bool,
 }
 
 /// Build an isolated PIE world from the loaded scene (v1: the
@@ -3763,6 +3897,16 @@ pub fn build_pie(scene: &CanonicalScene, loaded: &LoadedScene) -> Result<PieWorl
         mesh_entity,
         accumulator: 0.0,
         pie_scripts: None,
+        vehicle: None,
+        vehicle_controls: dabi_physics::VehicleControls::default(),
+        // The ground spawned above: top face at the world-bounds
+        // minimum Y, centred under the bounds in X/Z.
+        ground_top_y: world_min[1],
+        vehicle_spawn_xz: [
+            f32::midpoint(world_min[0], world_max[0]) + (radius + 3.0).min(40.0),
+            f32::midpoint(world_min[2], world_max[2]),
+        ],
+        vehicle_ground_ensured: true,
     })
 }
 
@@ -3799,6 +3943,23 @@ impl PieWorld {
         self.accumulator += dt;
         let mut steps = 0_usize;
         while self.accumulator >= dabi_physics::FIXED_DT && steps < PIE_MAX_FIXED_STEPS {
+            // Vehicle first, before the step: the facade applies
+            // stored controls inside `step_fixed`
+            // (`update_vehicles` runs before the pipeline step),
+            // so `set_vehicle_controls` must land before each
+            // `step_fixed` to take effect on that step (the same
+            // order the physics vehicle tests drive in). A stale
+            // id (chassis cascaded away) clears the session
+            // vehicle instead of erroring the step.
+            if let Some(vehicle) = self.vehicle
+                && self
+                    .physics
+                    .set_vehicle_controls(vehicle, self.vehicle_controls)
+                    .is_err()
+            {
+                self.vehicle = None;
+                self.vehicle_controls = dabi_physics::VehicleControls::default();
+            }
             self.physics.step_fixed();
             self.accumulator -= dabi_physics::FIXED_DT;
             steps += 1;
@@ -3812,6 +3973,11 @@ impl PieWorld {
         // [`PieScriptSession`]). No steps ran (sub-step frame dt
         // retained in the accumulator) means no script calls this
         // frame — the accumulator keeps the time for the next call.
+        // Tick order per fixed step is therefore: vehicle controls
+        // are set, then the physics step (including the vehicle
+        // controller) runs, then scripts tick — vehicles are not
+        // script-attached nodes in v1, so the two never interact
+        // beyond sharing the stepped world.
         if steps > 0
             && let Some(session) = self.pie_scripts.as_mut()
         {
@@ -3832,6 +3998,76 @@ impl PieWorld {
             .get::<Transform3>(self.mesh_entity)
             .map_or(Mat4::IDENTITY, Transform3::to_matrix)
     }
+
+    /// Spawn the PIE vehicle (default
+    /// [`dabi_physics::VehicleSpec`]) in this session, replacing
+    /// any live vehicle (the old one is removed first, so the
+    /// session never holds two). The chassis spawns at
+    /// [`Self::vehicle_spawn_xz`] (the ground-centre lane offset
+    /// clear of the mesh proxy ball), hovering
+    /// [`PIE_VEHICLE_REST_HEIGHT_M`] + [`PIE_VEHICLE_SPAWN_DROP_M`]
+    /// above [`Self::ground_top_y`], identity heading (forward
+    /// `-Z`), zero controls. [`build_pie`] already spawns the PIE
+    /// ground this sits over; for a hand-built world without one
+    /// ([`Self::vehicle_ground_ensured`] false) this adds one
+    /// large static ground with its top at `y = 0` (mirroring the
+    /// physics vehicle tests) and records it, flag-style, so a
+    /// repeated spawn never duplicates it. Session state only:
+    /// dropping the `PieWorld` on Stop discards the vehicle, and
+    /// nothing here touches the canonical scene.
+    ///
+    /// # Errors
+    /// Returns the facade spawn failure as a prefixed string
+    /// (nothing is left spawned on error; a replaced vehicle is
+    /// still removed, per the replace-first contract above).
+    pub fn spawn_vehicle_on_pie(&mut self) -> Result<dabi_physics::VehicleId, String> {
+        // Replace-first: a live session vehicle goes away before
+        // the new spawn, whatever the outcome below.
+        let _ = self.remove_vehicle_from_pie();
+        if !self.vehicle_ground_ensured {
+            self.physics
+                .spawn_body(&dabi_physics::BodyDesc {
+                    position: [self.vehicle_spawn_xz[0], -1.0, self.vehicle_spawn_xz[1]],
+                    kind: dabi_physics::BodyKind::Static,
+                    shape: dabi_physics::ColliderShape::Cuboid {
+                        half_extents: [100.0, 1.0, 100.0],
+                    },
+                    ..Default::default()
+                })
+                .map_err(|error| format!("PIE vehicle ground spawn failed: {error}"))?;
+            self.ground_top_y = 0.0;
+            self.vehicle_ground_ensured = true;
+        }
+        let spec = dabi_physics::VehicleSpec {
+            position: [
+                self.vehicle_spawn_xz[0],
+                self.ground_top_y + PIE_VEHICLE_REST_HEIGHT_M + PIE_VEHICLE_SPAWN_DROP_M,
+                self.vehicle_spawn_xz[1],
+            ],
+            ..Default::default()
+        };
+        let vehicle = self
+            .physics
+            .spawn_vehicle(&spec)
+            .map_err(|error| format!("PIE vehicle spawn failed: {error}"))?;
+        self.vehicle = Some(vehicle);
+        self.vehicle_controls = dabi_physics::VehicleControls::default();
+        Ok(vehicle)
+    }
+
+    /// Remove the live PIE vehicle (and its chassis body),
+    /// clearing the session controls. Returns `true` when a
+    /// session vehicle was present (even if the facade had
+    /// already cascaded it away — the session state is cleared
+    /// either way), `false` when none was live.
+    pub fn remove_vehicle_from_pie(&mut self) -> bool {
+        let Some(vehicle) = self.vehicle.take() else {
+            return false;
+        };
+        self.vehicle_controls = dabi_physics::VehicleControls::default();
+        let _removed = self.physics.remove_vehicle(vehicle);
+        true
+    }
 }
 
 /// Free-function form of [`PieWorld::step_pie`] (kept for callers
@@ -3844,6 +4080,54 @@ pub fn step_pie(pie: &mut PieWorld, dt: f32) {
 #[must_use]
 pub fn pie_mesh_world(pie: &PieWorld) -> Mat4 {
     pie.pie_mesh_world()
+}
+
+/// World matrix for the PIE vehicle draw in
+/// [`pie_viewport_mesh_draws`]: the chassis pose (position +
+/// rotation from the physics facade) composed with a scale that
+/// resizes the primary mesh's bounds to the default vehicle
+/// chassis extents, centred on the chassis origin. The vehicle
+/// has no document node (the `PieWorld` holds no scene clone to
+/// add one to — it owns only the ECS/physics worlds and node
+/// indices, and the canonical scene the host passes in must
+/// never be mutated by PIE), so option (b) of the vehicle slice:
+/// an extra draw appended by `pie_viewport_mesh_draws` reusing
+/// the primary mesh as a rescaled proxy. `None` when no vehicle
+/// is live or its chassis/mesh cannot be read (defensive).
+fn pie_vehicle_draw_world(
+    pie: &PieWorld,
+    scene: &CanonicalScene,
+    loaded: &LoadedScene,
+) -> Option<Mat4> {
+    let vehicle = pie.vehicle?;
+    let body = pie.physics.vehicle_body(vehicle).ok()?;
+    let position = pie.physics.body_position(body).ok()?;
+    let rotation = pie.physics.body_rotation_xyzw(body).ok()?;
+    let mesh = scene.meshes.get(loaded.mesh_index)?;
+    let chassis = Transform3 {
+        translation: Vec3::from(position),
+        rotation: Quat::from_xyzw(rotation[0], rotation[1], rotation[2], rotation[3]),
+        scale: Vec3::ONE,
+    }
+    .to_matrix();
+    let bounds_min = Vec3::from(mesh.bounds_min);
+    let bounds_max = Vec3::from(mesh.bounds_max);
+    let extent = bounds_max - bounds_min;
+    let target = Vec3::from(dabi_physics::VehicleSpec::default().chassis_half_extents) * 2.0;
+    let scale_component = |extent: f32, target: f32| {
+        if extent.is_finite() && extent > f32::EPSILON && target.is_finite() && target > 0.0 {
+            target / extent
+        } else {
+            1.0
+        }
+    };
+    let scale = Vec3::new(
+        scale_component(extent.x, target.x),
+        scale_component(extent.y, target.y),
+        scale_component(extent.z, target.z),
+    );
+    let centre = (bounds_min + bounds_max) * 0.5;
+    Some(chassis * Mat4::from_scale(scale) * Mat4::from_translation(-centre))
 }
 
 /// Viewport MVP for PIE playback with an optional animation pose,
@@ -3908,6 +4192,12 @@ pub fn pie_mesh_world(pie: &PieWorld) -> Mat4 {
 /// did. Single-mesh scenes reduce bit-identically to the old
 /// `pie_viewport_mvp_posed` formula (union of one).
 ///
+/// When a PIE vehicle is live ([`PieWorld::vehicle`]), one extra
+/// entry is appended: the primary mesh rescaled to the chassis
+/// extents at the chassis pose, `node_index: None`, and the fit
+/// is recomputed over the union including it (see
+/// `pie_vehicle_draw_world` for why there is no document node).
+///
 /// `aspect` is width/height and must be positive/finite (as in
 /// [`pie_viewport_mvp_posed`]).
 #[must_use]
@@ -3942,7 +4232,7 @@ pub fn pie_viewport_mesh_draws(
             }
         }
     }
-    compute_mesh_draws(
+    let mut draws = compute_mesh_draws(
         scene,
         loaded,
         &pose_locals,
@@ -3952,7 +4242,55 @@ pub fn pie_viewport_mesh_draws(
         yaw,
         pitch,
         aspect,
-    )
+    );
+    // PIE vehicle (v1): an extra draw appended after the document
+    // entries — the primary mesh rescaled to the chassis extents
+    // at the chassis pose (see `pie_vehicle_draw_world`), with
+    // `node_index: None` marking it as not a document node (the
+    // canonical scene is never mutated; the `PieWorld` holds no
+    // scene clone to add a node to). It is appended last so the
+    // legacy single-mesh delegation above still finds the
+    // document primary entry first. The one orbit fit is then
+    // recomputed over the union including the vehicle, so a
+    // driving vehicle stays framed (and every draw's
+    // `mvp == fit_mvp * world` identity is preserved).
+    if let Some(world) = pie_vehicle_draw_world(pie, scene, loaded) {
+        let fit = draws.first().map_or_else(
+            || orbit_mvp_bounds_centered([0.0; 3], [0.0; 3], [0.0; 3], yaw, pitch, aspect),
+            |draw| draw.fit_mvp,
+        );
+        draws.push(MeshDraw {
+            mesh_index: loaded.mesh_index,
+            node_index: None,
+            world,
+            mvp: fit * world,
+            fit_mvp: fit,
+            skin: None,
+            base_color: mesh_draw_base_color(scene, loaded, loaded.mesh_index),
+        });
+        let mut union_min = [f32::INFINITY; 3];
+        let mut union_max = [f32::NEG_INFINITY; 3];
+        for draw in &draws {
+            if let Some(mesh) = scene.meshes.get(draw.mesh_index) {
+                let (min, max) = world_bounds(mesh, draw.world);
+                for axis in 0..3 {
+                    union_min[axis] = union_min[axis].min(min[axis]);
+                    union_max[axis] = union_max[axis].max(max[axis]);
+                }
+            }
+        }
+        if union_min.iter().all(|value| value.is_finite())
+            && union_max.iter().all(|value| value.is_finite())
+        {
+            let centre = effective_fit_centre(union_min, union_max, None);
+            let fit = orbit_mvp_bounds_centered(union_min, union_max, centre, yaw, pitch, aspect);
+            for draw in &mut draws {
+                draw.fit_mvp = fit;
+                draw.mvp = fit * draw.world;
+            }
+        }
+    }
+    draws
 }
 
 /// Single-mesh PIE viewport MVP + skin matrices (legacy signature):
@@ -4054,6 +4392,19 @@ pub fn pie_viewport_mvp(
 ///   Stop drops the session with the world (script transforms are
 ///   discarded with the clone; the canonical scene was never
 ///   written).
+/// - **PIE vehicle:** pending spawn/remove flags
+///   ([`EditorState::pie_vehicle_wants_spawn`] /
+///   [`EditorState::pie_vehicle_wants_remove`]) apply to the live
+///   world (remove first, then spawn, so a same-frame pair nets
+///   spawned; a spawn replaces any live vehicle — see
+///   [`PieWorld::spawn_vehicle_on_pie`]; a spawn failure records
+///   `pie_error` first-error-wins). Every call then copies
+///   [`EditorState::pie_vehicle_controls`] into the live vehicle
+///   (the windowed host calls this at frame start, before stepping,
+///   so keys polled in the previous UI pass drive the next step)
+///   and re-syncs [`EditorState::pie_vehicle_live`]. Stop drops
+///   the vehicle with the world and clears all vehicle flags,
+///   controls, and the live mirror.
 /// - Afterwards the invariant `pie_active == pie.is_some()` is
 ///   re-asserted, so an externally dropped world cannot leave the
 ///   UI claiming PIE is running.
@@ -4068,6 +4419,10 @@ pub fn handle_pie_requests(
         *pie = None;
         state.pie_active = false;
         state.pie_error = None;
+        state.pie_vehicle_wants_spawn = false;
+        state.pie_vehicle_wants_remove = false;
+        state.pie_vehicle_live = false;
+        state.pie_vehicle_controls = dabi_physics::VehicleControls::default();
         // Back to the static view: resume auto-fit (see the Stop
         // docs above) instead of keeping a pre-PIE frozen centre.
         state.camera_target = None;
@@ -4089,6 +4444,8 @@ pub fn handle_pie_requests(
                                 PieScriptSession::start(&state.script_attachments, &loaded.scene);
                         }
                         state.pie_error = None;
+                        state.pie_vehicle_live = false;
+                        state.pie_vehicle_controls = dabi_physics::VehicleControls::default();
                         state.viewport_drag = None;
                         state.color_edit_session = None;
                         state.rotation_edit_session = None;
@@ -4123,6 +4480,32 @@ pub fn handle_pie_requests(
         if !logs.is_empty() {
             append_script_logs(state, logs);
         }
+    }
+    // PIE vehicle sync (see the PIE-vehicle bullet above): apply
+    // pending spawn/remove flags to the live world, copy this
+    // frame's desired controls in, and mirror liveness back for
+    // the toolbar. With no world the flags simply clear.
+    if let Some(pie_world) = pie.as_mut() {
+        if state.pie_vehicle_wants_remove {
+            state.pie_vehicle_wants_remove = false;
+            pie_world.remove_vehicle_from_pie();
+        }
+        if state.pie_vehicle_wants_spawn {
+            state.pie_vehicle_wants_spawn = false;
+            if let Err(error) = pie_world.spawn_vehicle_on_pie()
+                && state.pie_error.is_none()
+            {
+                state.pie_error = Some(error);
+            }
+        }
+        if pie_world.vehicle.is_some() {
+            pie_world.vehicle_controls = state.pie_vehicle_controls;
+        }
+        state.pie_vehicle_live = pie_world.vehicle.is_some();
+    } else {
+        state.pie_vehicle_wants_spawn = false;
+        state.pie_vehicle_wants_remove = false;
+        state.pie_vehicle_live = false;
     }
     state.pie_active = pie.is_some();
 }
@@ -11625,6 +12008,39 @@ impl EditorViewer<'_> {
             state.scale_edit_session = None;
             state.override_edit_session = None;
         }
+        // PIE vehicle keys (v1): poll egui's held keys once per
+        // presented frame while PIE runs — the same
+        // `ctx.input(...)` snapshot pattern as the gizmo
+        // modifiers above and the undo shortcuts in
+        // `draw_editor_ui` — and map them through the pure
+        // [`vehicle_controls_from_keys`]. PIE itself receives no
+        // keys any other way (`step_pie` reads only the
+        // `PieWorld` field [`handle_pie_requests`] copies this
+        // value into at frame start). Guarded by egui's
+        // text-entry focus report (the undo-shortcut pattern), so
+        // typing WASD/Space into a focused text field drives
+        // nothing and zeroes the controls instead. Known v1
+        // limit: the pre-existing keyboard orbit also binds
+        // WASD/arrows via `dabi_input`, so held WASD orbits the
+        // camera while it drives (mouse drag orbit is
+        // unaffected; splitting the bindings is follow-up work).
+        // WASD/Space do not collide with the gizmo, whose modes
+        // key off Alt/Shift/Ctrl modifiers only (and gizmo drags
+        // are disabled while PIE runs anyway).
+        if pie_active && !ui.ctx().egui_wants_keyboard_input() {
+            let (w, a, s, d, space) = ui.ctx().input(|input| {
+                (
+                    input.key_down(egui::Key::W),
+                    input.key_down(egui::Key::A),
+                    input.key_down(egui::Key::S),
+                    input.key_down(egui::Key::D),
+                    input.key_down(egui::Key::Space),
+                )
+            });
+            state.pie_vehicle_controls = vehicle_controls_from_keys(w, a, s, d, space);
+        } else {
+            state.pie_vehicle_controls = dabi_physics::VehicleControls::default();
+        }
         // Project hub: with no project/scene loaded the main
         // area is the start screen (recents + open-by-path +
         // disabled create) instead of the empty viewport. Any
@@ -11648,6 +12064,21 @@ impl EditorViewer<'_> {
                 if ui.button("Stop").clicked() {
                     state.pie_wants_stop = true;
                 }
+                // PIE vehicle (v1, session-only — see
+                // `PieWorld::spawn_vehicle_on_pie`): the buttons
+                // only set flags; `handle_pie_requests` applies
+                // them to the host `PieWorld` next frame. Spawn
+                // replaces a live vehicle; Remove is enabled
+                // only while one is live in the session.
+                if ui.button("Spawn vehicle").clicked() {
+                    state.pie_vehicle_wants_spawn = true;
+                }
+                if ui
+                    .add_enabled(state.pie_vehicle_live, egui::Button::new("Remove vehicle"))
+                    .clicked()
+                {
+                    state.pie_vehicle_wants_remove = true;
+                }
                 ui.label("PIE running — scene edits discarded on stop");
             } else {
                 let can_play = document.loaded.is_some();
@@ -11660,6 +12091,9 @@ impl EditorViewer<'_> {
                 }
             }
         });
+        if state.pie_active {
+            ui.label("WASD drive, Space brake (PIE only, not saved)");
+        }
         if let Some(error) = &state.pie_error {
             ui.label(egui::RichText::new(format!("PIE failed: {error}")).color(egui::Color32::RED));
         }
