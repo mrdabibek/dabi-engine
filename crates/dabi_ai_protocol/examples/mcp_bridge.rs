@@ -13,9 +13,10 @@
 //!   scene, journal, or build backend in this example's context,
 //!   and inventing semantics for those tools would be fabrication.
 //!   A host that wants real mutation tools wires its own
-//!   [`ToolExecutor`] to `run_mcp_bridge_full` (the library —
-//!   including its approval/enforcement obligations — is
-//!   documented in the `mcp` module).
+//!   [`ToolExecutor`] to `run_mcp_bridge_full` or to
+//!   `run_mcp_bridge_cfg` (the library — including its
+//!   approval/enforcement obligations — is documented in the
+//!   `mcp` module).
 //!
 //! This example serves the bridge's full variant, so it also
 //! exposes, over the same stdio channel:
@@ -28,7 +29,13 @@
 //!   module docs);
 //! - one resource, `dabi://catalog`
 //!   (`resources/list`/`resources/read`): the full tool catalog
-//!   as JSON text (`tools/list` keeps the identical shape).
+//!   as JSON text (`tools/list` keeps the identical shape);
+//! - **only with `--root <dir>`**: the regular files under
+//!   that directory as additional read-only `file://`
+//!   resources (see "File resources" below). Without `--root`
+//!   this binary's resources surface is exactly the catalog
+//!   resource above, byte-identical to before file resources
+//!   existed.
 //!
 //! # Protocol channel discipline
 //!
@@ -40,12 +47,20 @@
 //! # Usage
 //!
 //! ```text
-//! mcp_bridge [search-root]     (default: .)
+//! mcp_bridge [--root <dir>] [search-root]
 //! mcp_bridge --help
 //! ```
 //!
+//! The positional search root defaults to `.`; when `--root`
+//! is given without a positional argument, the search root
+//! defaults to the `--root` directory instead (and an explicit
+//! positional search root may differ from `--root`). Unknown
+//! arguments, a repeated `--root`, two positional arguments,
+//! or a valueless `--root` print the usage line to stderr and
+//! exit `2`.
+//!
 //! Build/run: `cargo run -p dabi_ai_protocol --example mcp_bridge
-//! -- [search-root]`.
+//! -- [--root <dir>] [search-root]`.
 //!
 //! # Search semantics (`project.search`)
 //!
@@ -61,6 +76,24 @@
 //! reported as `{path, line, snippet}` with `path` relative to the
 //! search root and `line` 1-based — exactly the catalog output
 //! schema's `matches` shape.
+//!
+//! # File resources (`--root`)
+//!
+//! Disabled by default (least exposure): file resources are
+//! served only when `--root <dir>` is passed, through the
+//! library's config entry point. The full rules — extensions
+//! enumerated (`dabiscene`/`dabiproject`/`md`/`json`/`toml`/
+//! `txt`), `.git`/`target`/symlink skipping, the 256-entry
+//! list cap, canonical-root containment for reads
+//! (traversal/symlink escapes are indistinguishable `-32002`),
+//! the 1 MiB read cap (`-32603`), and text-vs-base64-blob
+//! dispatch — are specified once in the `mcp` module docs
+//! ("File resources") and not restated behaviourally here;
+//! `--root` simply opts this binary into them. `--root` must
+//! name an existing directory or the binary exits non-zero
+//! before serving (the same startup check as the search
+//! root); a root that becomes invalid *after* startup follows
+//! the library rule (catalog-only / `-32002`).
 
 #![forbid(unsafe_code)]
 
@@ -69,14 +102,15 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-use dabi_ai_protocol::mcp::run_mcp_bridge_full;
+use dabi_ai_protocol::mcp::{McpBridgeConfig, run_mcp_bridge_cfg, run_mcp_bridge_full};
 use dabi_ai_protocol::{
     ProtocolError, SkillError, SkillManifest, SkillRegistry, ToolCall, ToolCatalog, ToolExecutor,
     ToolResult, ToolSpec, default_catalog,
 };
 use serde_json::json;
 
-const USAGE: &str = "usage: mcp_bridge [--help] [search-root]  (default search root: .)";
+const USAGE: &str = "usage: mcp_bridge [--help] [--root <dir>] [search-root]  \
+     (default search root: .; file resources disabled without --root)";
 
 /// Default cap on `project.search` hits when the caller does not
 /// pass `max_results` (documented in the module docs above).
@@ -272,29 +306,60 @@ fn demo_registry(catalog: &ToolCatalog) -> Result<SkillRegistry, SkillError> {
     Ok(registry)
 }
 
-fn run(root: &Path) -> ExitCode {
-    match fs::metadata(root) {
+fn run(search_root: &Path, files_root: Option<&Path>) -> ExitCode {
+    match fs::metadata(search_root) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => {
             eprintln!(
                 "mcp_bridge: search root is not a directory: {}",
-                root.display()
+                search_root.display()
             );
             return ExitCode::FAILURE;
         }
         Err(error) => {
             eprintln!(
                 "mcp_bridge: cannot stat search root {}: {error}",
-                root.display()
+                search_root.display()
             );
             return ExitCode::FAILURE;
         }
     }
-    eprintln!(
-        "mcp_bridge: serving MCP on stdio (search root: {}); \
-         stdout is the protocol channel, logs go to stderr",
-        root.display()
-    );
+    if let Some(files_root) = files_root {
+        match fs::metadata(files_root) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                eprintln!(
+                    "mcp_bridge: files root (--root) is not a directory: {}",
+                    files_root.display()
+                );
+                return ExitCode::FAILURE;
+            }
+            Err(error) => {
+                eprintln!(
+                    "mcp_bridge: cannot stat files root (--root) {}: {error}",
+                    files_root.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    // Without --root this line (and the whole protocol
+    // surface) is byte-identical to the pre-files behaviour.
+    if let Some(files_root) = files_root {
+        eprintln!(
+            "mcp_bridge: serving MCP on stdio (search root: {}; \
+             file resources root: {}); stdout is the protocol channel, \
+             logs go to stderr",
+            search_root.display(),
+            files_root.display()
+        );
+    } else {
+        eprintln!(
+            "mcp_bridge: serving MCP on stdio (search root: {}); \
+             stdout is the protocol channel, logs go to stderr",
+            search_root.display()
+        );
+    }
     let catalog = default_catalog();
     let skills = match demo_registry(&catalog) {
         Ok(registry) => registry,
@@ -304,17 +369,28 @@ fn run(root: &Path) -> ExitCode {
         }
     };
     let mut executor = ExampleExecutor {
-        root: root.to_path_buf(),
+        root: search_root.to_path_buf(),
     };
     let stdin = io::stdin();
     let stdout = io::stdout();
-    match run_mcp_bridge_full(
-        stdin.lock(),
-        stdout.lock(),
-        &catalog,
-        &mut executor,
-        Some(&skills),
-    ) {
+    let result = match files_root {
+        Some(files_root) => {
+            let config = McpBridgeConfig {
+                catalog: &catalog,
+                skills: Some(&skills),
+                files_root: Some(files_root.to_path_buf()),
+            };
+            run_mcp_bridge_cfg(stdin.lock(), stdout.lock(), &config, &mut executor)
+        }
+        None => run_mcp_bridge_full(
+            stdin.lock(),
+            stdout.lock(),
+            &catalog,
+            &mut executor,
+            Some(&skills),
+        ),
+    };
+    match result {
         Ok(responses) => {
             eprintln!("mcp_bridge: input closed, served {responses} response(s)");
             ExitCode::SUCCESS
@@ -328,18 +404,63 @@ fn run(root: &Path) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
-        [] => run(Path::new(".")),
-        [arg] if arg == "--help" || arg == "-h" => {
-            // stderr even here: this binary's stdout is reserved
-            // for MCP messages once run as a server.
-            eprintln!("{USAGE}");
-            ExitCode::SUCCESS
-        }
-        [root] => run(Path::new(root)),
-        _ => {
-            eprintln!("{USAGE}");
-            ExitCode::from(2)
+    // Grammar: [--help | -h] [--root <dir>] [search-root]
+    // (each at most once; --help only as the sole argument,
+    // as before). Anything else is a usage error on stderr
+    // with exit code 2 — stdout stays the protocol channel.
+    let mut search_root: Option<PathBuf> = None;
+    let mut files_root: Option<PathBuf> = None;
+    let mut help = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.as_str() {
+            "--help" | "-h" => {
+                help = true;
+                index += 1;
+            }
+            "--root" => {
+                if files_root.is_some() {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(2);
+                }
+                let Some(value) = args.get(index + 1) else {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(2);
+                };
+                files_root = Some(PathBuf::from(value));
+                index += 2;
+            }
+            _ if arg.starts_with("--") => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+            _ => {
+                if search_root.is_some() {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(2);
+                }
+                search_root = Some(PathBuf::from(arg));
+                index += 1;
+            }
         }
     }
+    if help {
+        eprintln!("{USAGE}");
+        // `--help` alone succeeds (legacy behaviour); help
+        // combined with other arguments is a usage error.
+        return if args.len() == 1 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(2)
+        };
+    }
+    // Default search root: the explicit positional, else the
+    // --root directory, else "." — so `--root <dir>` alone
+    // serves search and file resources over the same tree,
+    // while no --root at all keeps legacy behaviour exactly.
+    let search_root = search_root
+        .or_else(|| files_root.clone())
+        .unwrap_or_else(|| PathBuf::from("."));
+    run(&search_root, files_root.as_deref())
 }

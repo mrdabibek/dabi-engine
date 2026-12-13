@@ -1703,3 +1703,520 @@ fn validation_euler_angles_validated_as_scalars() {
         .is_ok()
     );
 }
+
+// ---------------------------------------------------------------------------
+// AddRotation slice (appended additive tests; the 42 tests above are
+// unchanged). Semantics under test: `q_new = q_delta ⊗ q_current`
+// (world/parent-frame premultiply, Hamilton product in xyzw matching
+// the glam/`dabi_math` `Quat * Quat` convention), renormalised by
+// the emitted `_dabi_quat_mul` helper.
+// ---------------------------------------------------------------------------
+
+/// Like `wrap_call`, but seeds `entity.rotation` from the Rust-held
+/// xyzw value so relative-rotation ticks can accumulate through
+/// live entity state exactly like the editor session TRS loop.
+fn wrap_call_with_rotation(
+    host: &mut dabi_script::ScriptHost,
+    name: &str,
+    rotation: [f32; 4],
+    call: &str,
+    read_back: &str,
+) -> Vec<String> {
+    let source = format!(
+        "__dabi_entity = {{ position = {{ x = 0, y = 0, z = 0 }}, \
+         rotation = {{ x = {}, y = {}, z = {}, w = {} }}, \
+         scale = {{ x = 1, y = 1, z = 1 }} }}\n{call}\n{read_back}\n",
+        rotation[0], rotation[1], rotation[2], rotation[3],
+    );
+    run_ok(host, name, &source);
+    host.take_logs()
+}
+
+fn parse_rotation(line: &str) -> [f32; 4] {
+    parse_numbers(line)
+        .try_into()
+        .unwrap_or_else(|v: Vec<f32>| panic!("expected 4 rotation numbers, got {v:?}"))
+}
+
+fn assert_rotation_close(rotation: [f32; 4], expected: [f64; 4], tol: f64, context: &str) {
+    for (component, want) in rotation.iter().zip(expected.iter()) {
+        assert!(
+            (f64::from(*component) - want).abs() < tol,
+            "{context}: rotation {rotation:?}: {component} differs from {want} by more than {tol}"
+        );
+    }
+}
+
+#[test]
+fn golden_add_rotation_const_identity_delta() {
+    let source = generate_ok(vec![
+        VNode::EventOnStart,
+        VNode::AddRotation {
+            delta: [0.0, 0.0, 0.0, 1.0].into(),
+        },
+    ]);
+    let expected = r"local function _dabi_quat_mul(ax, ay, az, aw, bx, by, bz, bw)
+    local x = aw * bx + ax * bw + ay * bz - az * by
+    local y = aw * by - ax * bz + ay * bw + az * bx
+    local z = aw * bz + ax * by - ay * bx + az * bw
+    local w = aw * bw - ax * bx - ay * by - az * bz
+    local len = math.sqrt(x * x + y * y + z * z + w * w)
+    if len == 0 then
+        return { x = bx, y = by, z = bz, w = bw }
+    end
+    local inv = 1 / len
+    return {
+        x = x * inv,
+        y = y * inv,
+        z = z * inv,
+        w = w * inv,
+    }
+end
+function on_start(entity)
+    local _dabi_rotadd_0 = _dabi_quat_mul(0, 0, 0, 1, entity.rotation.x, entity.rotation.y, entity.rotation.z, entity.rotation.w)
+    entity.rotation.x = _dabi_rotadd_0.x
+    entity.rotation.y = _dabi_rotadd_0.y
+    entity.rotation.z = _dabi_rotadd_0.z
+    entity.rotation.w = _dabi_rotadd_0.w
+end
+";
+    assert_eq!(source, expected);
+    assert_eq!(
+        source.matches("local function _dabi_quat_mul").count(),
+        1,
+        "multiply helper is emitted exactly once"
+    );
+    assert!(
+        !source.contains("_dabi_euler_to_quat"),
+        "constant deltas emit no Euler helper"
+    );
+}
+
+#[test]
+fn golden_add_rotation_euler_delta_both_helpers_once() {
+    let source = generate_ok(vec![
+        VNode::EventOnStart,
+        VNode::AddRotation {
+            delta: (
+                ScalarExpr::Const(0.0),
+                ScalarExpr::Const(90.0),
+                ScalarExpr::Const(0.0),
+            )
+                .into(),
+        },
+        VNode::AddRotation {
+            delta: (
+                ScalarExpr::Const(90.0),
+                ScalarExpr::Const(0.0),
+                ScalarExpr::Const(0.0),
+            )
+                .into(),
+        },
+    ]);
+    let expected = r"local function _dabi_euler_to_quat(x_deg, y_deg, z_deg)
+    local hx = math.rad(x_deg) * 0.5
+    local hy = math.rad(y_deg) * 0.5
+    local hz = math.rad(z_deg) * 0.5
+    local sx = math.sin(hx)
+    local cx = math.cos(hx)
+    local sy = math.sin(hy)
+    local cy = math.cos(hy)
+    local sz = math.sin(hz)
+    local cz = math.cos(hz)
+    return {
+        x = sx * cy * cz - cx * sy * sz,
+        y = cx * sy * cz + sx * cy * sz,
+        z = cx * cy * sz - sx * sy * cz,
+        w = cx * cy * cz + sx * sy * sz,
+    }
+end
+local function _dabi_quat_mul(ax, ay, az, aw, bx, by, bz, bw)
+    local x = aw * bx + ax * bw + ay * bz - az * by
+    local y = aw * by - ax * bz + ay * bw + az * bx
+    local z = aw * bz + ax * by - ay * bx + az * bw
+    local w = aw * bw - ax * bx - ay * by - az * bz
+    local len = math.sqrt(x * x + y * y + z * z + w * w)
+    if len == 0 then
+        return { x = bx, y = by, z = bz, w = bw }
+    end
+    local inv = 1 / len
+    return {
+        x = x * inv,
+        y = y * inv,
+        z = z * inv,
+        w = w * inv,
+    }
+end
+function on_start(entity)
+    local _dabi_rot_0 = _dabi_euler_to_quat(0, 90, 0)
+    local _dabi_rotadd_0 = _dabi_quat_mul(_dabi_rot_0.x, _dabi_rot_0.y, _dabi_rot_0.z, _dabi_rot_0.w, entity.rotation.x, entity.rotation.y, entity.rotation.z, entity.rotation.w)
+    entity.rotation.x = _dabi_rotadd_0.x
+    entity.rotation.y = _dabi_rotadd_0.y
+    entity.rotation.z = _dabi_rotadd_0.z
+    entity.rotation.w = _dabi_rotadd_0.w
+    local _dabi_rot_1 = _dabi_euler_to_quat(90, 0, 0)
+    local _dabi_rotadd_1 = _dabi_quat_mul(_dabi_rot_1.x, _dabi_rot_1.y, _dabi_rot_1.z, _dabi_rot_1.w, entity.rotation.x, entity.rotation.y, entity.rotation.z, entity.rotation.w)
+    entity.rotation.x = _dabi_rotadd_1.x
+    entity.rotation.y = _dabi_rotadd_1.y
+    entity.rotation.z = _dabi_rotadd_1.z
+    entity.rotation.w = _dabi_rotadd_1.w
+end
+";
+    assert_eq!(source, expected);
+    assert_eq!(
+        source.matches("local function _dabi_euler_to_quat").count(),
+        1,
+        "Euler helper is emitted exactly once"
+    );
+    assert_eq!(
+        source.matches("local function _dabi_quat_mul").count(),
+        1,
+        "multiply helper is emitted exactly once"
+    );
+}
+
+#[test]
+fn determinism_add_rotation_generate_twice_identical() {
+    // Nested bodies included: the pre-scan must still find the
+    // Euler delta (and the AddRotation) in the conditional branch.
+    let graph = VisualGraph::new(vec![
+        VNode::EventOnUpdate,
+        VNode::Conditional {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Elapsed,
+                right: ScalarExpr::Const(0.15),
+            },
+            then: vec![VNode::AddRotation {
+                delta: (
+                    ScalarExpr::Const(0.0),
+                    ScalarExpr::Const(90.0),
+                    ScalarExpr::Const(0.0),
+                )
+                    .into(),
+            }],
+            else_: vec![VNode::AddRotation {
+                delta: [0.0, 0.0, 0.0, 2.0].into(),
+            }],
+        },
+    ]);
+    let first = graph.generate().expect("first generate");
+    let second = graph.generate().expect("second generate");
+    assert_eq!(first, second);
+    assert_eq!(generate_visual(&graph).expect("free fn generate"), first);
+    assert_eq!(
+        first.matches("local function _dabi_euler_to_quat").count(),
+        1,
+        "nested Euler delta still emits the Euler helper exactly once"
+    );
+    assert_eq!(
+        first.matches("local function _dabi_quat_mul").count(),
+        1,
+        "nested AddRotation still emits the multiply helper exactly once"
+    );
+    assert!(graph.validate().is_ok());
+}
+
+#[test]
+fn execution_add_rotation_yaw90_then_yaw180_accumulates() {
+    let source = generate_ok(vec![
+        VNode::EventOnUpdate,
+        VNode::AddRotation {
+            delta: (
+                ScalarExpr::Const(0.0),
+                ScalarExpr::Const(90.0),
+                ScalarExpr::Const(0.0),
+            )
+                .into(),
+        },
+    ]);
+    let mut host = dabi_script::ScriptHost::new().expect("host");
+    run_ok(&mut host, "visual-addrotation-yaw", &source);
+
+    // Deltas accumulate through the live entity state fed back into
+    // each fresh wrapper table (identity at the start): tick 1
+    // applies yaw 90 to identity -> (0, sin45, 0, cos45); tick 2
+    // premultiplies yaw 90 again -> yaw 180 -> (0, 1, 0, 0).
+    let mut rotation = [0.0_f32, 0.0, 0.0, 1.0];
+    let sin45 = std::f64::consts::FRAC_PI_4.sin();
+    let cos45 = std::f64::consts::FRAC_PI_4.cos();
+    let expected_steps: [[f64; 4]; 2] = [[0.0, sin45, 0.0, cos45], [0.0, 1.0, 0.0, 0.0]];
+    for (index, expected) in expected_steps.iter().enumerate() {
+        let name = format!("wrap-addrotation-yaw-{index}");
+        let logs = wrap_call_with_rotation(
+            &mut host,
+            &name,
+            rotation,
+            "on_update(__dabi_entity, 0.1)",
+            LOG_ROTATION,
+        );
+        assert_eq!(logs.len(), 1, "only the rotation read-back logs");
+        rotation = parse_rotation(&logs[0]);
+        assert_rotation_close(rotation, *expected, 1e-6, "after yaw tick");
+    }
+    assert_rotation_close(rotation, [0.0, 1.0, 0.0, 0.0], 1e-6, "yaw 180");
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn execution_add_rotation_mixed_axis_world_premultiply_order() {
+    // `dabi_math` is a non-wasm dependency of this crate, so this
+    // oracle test is gated to the host profile (the generated code
+    // itself is pure Luau, exercised on every other test here).
+    use dabi_math::{Quat, Vec3};
+
+    let source = generate_ok(vec![
+        VNode::EventOnUpdate,
+        VNode::Conditional {
+            // Tick 1 (elapsed 0.1) takes the else/yaw branch; tick 2
+            // (elapsed 0.2) takes the then/pitch branch.
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Elapsed,
+                right: ScalarExpr::Const(0.15),
+            },
+            then: vec![VNode::AddRotation {
+                delta: (
+                    ScalarExpr::Const(90.0),
+                    ScalarExpr::Const(0.0),
+                    ScalarExpr::Const(0.0),
+                )
+                    .into(),
+            }],
+            else_: vec![VNode::AddRotation {
+                delta: (
+                    ScalarExpr::Const(0.0),
+                    ScalarExpr::Const(90.0),
+                    ScalarExpr::Const(0.0),
+                )
+                    .into(),
+            }],
+        },
+    ]);
+    let mut host = dabi_script::ScriptHost::new().expect("host");
+    run_ok(&mut host, "visual-addrotation-mixed", &source);
+
+    let mut rotation = [0.0_f32, 0.0, 0.0, 1.0];
+    // Tick 1: yaw 90 onto identity.
+    let logs = wrap_call_with_rotation(
+        &mut host,
+        "wrap-addrotation-mixed-0",
+        rotation,
+        "on_update(__dabi_entity, 0.1)",
+        LOG_ROTATION,
+    );
+    rotation = parse_rotation(&logs[0]);
+    let sin45 = std::f64::consts::FRAC_PI_4.sin();
+    assert_rotation_close(rotation, [0.0, sin45, 0.0, sin45], 1e-6, "after yaw tick");
+
+    // Tick 2: pitch 90 premultiplied (world frame) onto the yaw:
+    // q_new = qx90 ⊗ qy90 in glam/`dabi_math` `Quat` order. The
+    // postmultiply order qy90 ⊗ qx90 would give z = -0.5 instead
+    // of +0.5, so this pins the premultiply convention against
+    // the glam oracle. (cos45 == sin45, used above as well.)
+    let logs = wrap_call_with_rotation(
+        &mut host,
+        "wrap-addrotation-mixed-1",
+        rotation,
+        "on_update(__dabi_entity, 0.1)",
+        LOG_ROTATION,
+    );
+    rotation = parse_rotation(&logs[0]);
+    let pitch_quat = Quat::from_axis_angle(Vec3::X, std::f32::consts::FRAC_PI_2);
+    let yaw_quat = Quat::from_axis_angle(Vec3::Y, std::f32::consts::FRAC_PI_2);
+    let expected = pitch_quat * yaw_quat;
+    let expected_components = [
+        f64::from(expected.x),
+        f64::from(expected.y),
+        f64::from(expected.z),
+        f64::from(expected.w),
+    ];
+    // Oracle sanity pin: qx90 ⊗ qy90 == (0.5, 0.5, 0.5, 0.5).
+    assert_rotation_close(
+        [expected.x, expected.y, expected.z, expected.w],
+        [0.5, 0.5, 0.5, 0.5],
+        1e-6,
+        "glam premultiply oracle",
+    );
+    assert_rotation_close(rotation, expected_components, 1e-5, "qx90 premultiplied");
+    assert!(
+        (f64::from(rotation[2]) - (-0.5)).abs() > 0.9,
+        "postmultiply order would give z = -0.5, got {rotation:?}"
+    );
+}
+
+#[test]
+fn execution_add_rotation_const_delta_normalized_leaves_rotation_unchanged() {
+    let source = generate_ok(vec![
+        VNode::EventOnUpdate,
+        VNode::AddRotation {
+            // Normalised to the identity at codegen, so applying it
+            // must leave any current rotation unchanged.
+            delta: [0.0, 0.0, 0.0, 2.0].into(),
+        },
+    ]);
+    let mut host = dabi_script::ScriptHost::new().expect("host");
+    run_ok(&mut host, "visual-addrotation-normalized", &source);
+
+    let start = [0.5_f32, 0.5, 0.5, 0.5];
+    let logs = wrap_call_with_rotation(
+        &mut host,
+        "wrap-addrotation-normalized",
+        start,
+        "on_update(__dabi_entity, 0.1)",
+        LOG_ROTATION,
+    );
+    assert_eq!(logs.len(), 1, "only the rotation read-back logs");
+    let rotation = parse_rotation(&logs[0]);
+    assert_rotation_close(rotation, [0.5, 0.5, 0.5, 0.5], 1e-6, "identity delta");
+}
+
+#[test]
+fn validation_add_rotation_rules() {
+    // Zero-length constant delta: same rejection as SetRotation.
+    let text = generate_err_text(vec![
+        VNode::EventOnStart,
+        VNode::AddRotation {
+            delta: [0.0, 0.0, 0.0, 0.0].into(),
+        },
+    ]);
+    assert!(text.contains("quaternion"), "error text: {text}");
+    assert!(text.contains("zero"), "error text: {text}");
+
+    // Non-finite constant delta.
+    let text = generate_err_text(vec![
+        VNode::EventOnUpdate,
+        VNode::AddRotation {
+            delta: [f32::NAN, 0.0, 0.0, 1.0].into(),
+        },
+    ]);
+    assert!(text.contains("finite"), "error text: {text}");
+
+    // Non-finite Euler scalar in the delta (shared scalar walk).
+    let text = generate_err_text(vec![
+        VNode::EventOnUpdate,
+        VNode::AddRotation {
+            delta: (
+                ScalarExpr::Const(f32::NAN),
+                ScalarExpr::Const(0.0),
+                ScalarExpr::Const(0.0),
+            )
+                .into(),
+        },
+    ]);
+    assert!(text.contains("finite"), "error text: {text}");
+
+    // `Dt` inside an Euler delta in on_start: rejected through the
+    // scalar walk, at statement level and nested in a conditional.
+    let text = generate_err_text(vec![
+        VNode::EventOnStart,
+        VNode::AddRotation {
+            delta: (
+                ScalarExpr::Const(0.0),
+                ScalarExpr::Dt,
+                ScalarExpr::Const(0.0),
+            )
+                .into(),
+        },
+    ]);
+    assert!(text.contains("on_update"), "error text: {text}");
+
+    let text = generate_err_text(vec![
+        VNode::EventOnStart,
+        VNode::Conditional {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::Const(0.0),
+            },
+            then: vec![VNode::AddRotation {
+                delta: (
+                    ScalarExpr::Const(0.0),
+                    ScalarExpr::Const(0.0),
+                    ScalarExpr::Elapsed,
+                )
+                    .into(),
+            }],
+            else_: vec![],
+        },
+    ]);
+    assert!(text.contains("on_update"), "error text: {text}");
+}
+
+#[test]
+fn validation_add_rotation_nested_accepted_in_on_update() {
+    // Nested in a conditional in on_update: accepted (and the
+    // generated chunk carries both helpers exactly once).
+    let nested_conditional = VisualGraph::new(vec![
+        VNode::EventOnUpdate,
+        VNode::Conditional {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::Const(0.0),
+            },
+            then: vec![VNode::AddRotation {
+                delta: (
+                    ScalarExpr::Const(0.0),
+                    ScalarExpr::Const(90.0),
+                    ScalarExpr::Const(0.0),
+                )
+                    .into(),
+            }],
+            else_: vec![VNode::AddRotation {
+                delta: [0.0, 0.0, 0.0, 1.0].into(),
+            }],
+        },
+    ]);
+    assert!(nested_conditional.validate().is_ok());
+    let generated = nested_conditional
+        .generate()
+        .expect("nested graph generates");
+    assert_eq!(
+        generated
+            .matches("local function _dabi_euler_to_quat")
+            .count(),
+        1
+    );
+    assert_eq!(
+        generated.matches("local function _dabi_quat_mul").count(),
+        1
+    );
+
+    // Nested in a repeat-while in on_update: accepted, including a
+    // time read in the Euler delta.
+    let nested_repeat_while = VisualGraph::new(vec![
+        VNode::EventOnUpdate,
+        VNode::RepeatWhile {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::PositionComponent(Axis::X),
+            },
+            body: vec![VNode::AddRotation {
+                delta: (
+                    ScalarExpr::Const(0.0),
+                    ScalarExpr::Elapsed,
+                    ScalarExpr::Const(0.0),
+                )
+                    .into(),
+            }],
+            max_iterations: 2,
+        },
+    ]);
+    assert!(nested_repeat_while.validate().is_ok());
+    assert!(
+        nested_repeat_while
+            .generate()
+            .expect("repeat-while graph generates")
+            .contains("_dabi_quat_mul")
+    );
+
+    // A constant-delta AddRotation is legal in on_start too (the
+    // node itself is not update-only; only time reads are).
+    assert!(
+        VisualGraph::new(vec![
+            VNode::EventOnStart,
+            VNode::AddRotation {
+                delta: [0.0, 0.0, 0.0, 1.0].into(),
+            },
+        ])
+        .validate()
+        .is_ok()
+    );
+}

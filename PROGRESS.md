@@ -1068,3 +1068,37 @@ still needs user-desktop confirmation.
   host (ADR-0016 decision), Tier-5 crates. All other items are
   implemented (scoped) or blocked on user/hardware/upstream/
   toolchain decisions recorded in the matrix.
+
+## 2026-08 (joint gate) — FABRIK chains, MCP file resources, visual-script AddRotation
+- Status: VERIFIED (gate below, lead-run via tools/gate.sh).
+- VERIFIED FULL GATE (lead-run): ./tools/gate.sh exit 0 — fmt,
+  clippy, test, check, wasm-check, doc PASS; audit/sbom SKIP by
+  design; 2054 tests passed.
+- FABRIK (dabi_anim): solve_fabrik_positions (backward/forward
+  passes, straight stretch when unreachable, best-so-far on budget
+  exhaustion, perpendicular seed for collinear rests) +
+  apply_fabrik_chain (rotation-only write-back generalizing the
+  two-bone path, solve-first atomicity). Measured: 12-node chain
+  posed end error 6.4e-5 (no error growth with chain length),
+  unreachable 2.4e-7. 19 tests.
+- MCP file resources: McpBridgeConfig + run_mcp_bridge_cfg
+  (existing entry points delegate, skills/resources behavior
+  preserved); opt-in files_root enumerates dabiscene/dabiproject/
+  md/json/toml/txt (256 cap, target/.git/symlinks skipped),
+  reads are canonicalize+containment-checked with
+  indistinguishable -32002 for escapes, 1MiB cap -> -32603,
+  invalid UTF-8 -> base64 blob. Example gains --root (disabled by
+  default). 37 mcp tests.
+- Visual scripting AddRotation: world-premultiply delta
+  (q_delta x q_current, renormalized, zero-product keeps current)
+  via once-emitted Luau quat-mul helper; Euler deltas reuse the
+  euler helper (each emitted once). Mixed-axis execution pins
+  premultiply order against glam oracle (yaw-then-pitch tick
+  sequence -> [0.5,0.5,0.5,0.5]). 50 visual tests.
+- Coverage matrix row 47 -> VERIFIED (scoped): blend trees,
+  state machines + crossfades, two-bone IK + pose application,
+  FABRIK chains, retargeting, root motion all landed; remaining
+  limits are documented v1 semantics. Tallies: 66 VERIFIED /
+  2 IMPLEMENTED-UNVERIFIED / 19 PARTIAL / 2 BLOCKED / 4 MISSING
+  (93 items; row 47 flip offset by row 37/53 recount in the same
+  refresh — see matrix summary).

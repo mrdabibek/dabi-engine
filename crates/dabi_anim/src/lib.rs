@@ -1848,6 +1848,477 @@ pub fn apply_two_bone_ik(
 }
 
 // ---------------------------------------------------------------------
+// FABRIK chains (N-bone generalization of two-bone IK)
+// ---------------------------------------------------------------------
+
+/// Convergence tolerance of [`solve_fabrik_positions`], in world
+/// units (meters in this crate's 3D convention): iteration stops
+/// successfully once the solved end position lies within this
+/// absolute distance of the target.
+pub const FABRIK_TOLERANCE: f32 = 1e-4;
+
+/// Unit direction of `delta`, or `fallback` (a unit vector) when
+/// `delta` has zero or non-finite length. FABRIK passes hit the
+/// fallback when two working positions coincide exactly, where the
+/// placement direction is undefined; the caller passes the
+/// corresponding rest-segment direction, keeping the step
+/// deterministic and finite.
+fn fabrik_direction(delta: Vec3, fallback: Vec3) -> Vec3 {
+    let length = delta.length();
+    if length.is_finite() && length > 0.0 {
+        delta / length
+    } else {
+        fallback
+    }
+}
+
+/// Bend direction for the collinear seed of
+/// [`solve_fabrik_positions`]: `Some` when every rest point lies on
+/// the root-to-target line (within `1e-6 * total_length`
+/// perpendicular distance), namely the deterministic fallback
+/// perpendicular of that line's direction (the coordinate axis
+/// least aligned with it, ties in `+X`, `+Y`, `+Z` order — the same
+/// fallback [`solve_two_bone_ik`] uses for its bend direction).
+/// When the target sits on the root (`root_to_target_length` at
+/// most [`FABRIK_TOLERANCE`]) the line direction is undefined, so
+/// the rest chain's first segment defines the axis instead.
+/// `None` for two-point chains (no intermediate joint exists to
+/// seed) and for non-collinear rest poses.
+fn fabrik_collinear_bend(
+    rest_positions: &[Vec3],
+    root: Vec3,
+    root_to_target: Vec3,
+    root_to_target_length: f32,
+    total_length: f32,
+) -> Option<Vec3> {
+    if rest_positions.len() <= 2 {
+        return None;
+    }
+    let direction = if root_to_target_length.is_finite() && root_to_target_length > FABRIK_TOLERANCE
+    {
+        root_to_target / root_to_target_length
+    } else {
+        // Target on the root: fall back to the rest axis. The
+        // first segment length is positive and finite (validated
+        // by the caller), so this normalizes cleanly.
+        let first = rest_positions[1] - rest_positions[0];
+        first / first.length()
+    };
+    let threshold = 1e-6 * total_length;
+    let collinear = rest_positions.iter().all(|&point| {
+        let offset = point - root;
+        let perpendicular = offset - direction * offset.dot(direction);
+        perpendicular.length() <= threshold
+    });
+    if collinear && ik_vec3_is_finite(direction) {
+        Some(ik_fallback_perpendicular(direction))
+    } else {
+        None
+    }
+}
+
+/// Solve FABRIK for a chain of any length: given the rest joint
+/// positions `rest_positions` (root first, end last, in world
+/// space, conventionally read from the current pose by
+/// [`apply_fabrik_chain`] or [`world_transforms`]), a `target`
+/// end position, and an iteration budget, return the solved joint
+/// positions (same length and order as the input). Segment lengths
+/// are derived from consecutive rest positions; the root
+/// (`rest_positions[0]`) is pinned bit-exactly. Pure and
+/// deterministic: identical inputs give bit-identical outputs.
+///
+/// # Algorithm
+///
+/// Each iteration is one backward/forward pass pair:
+///
+/// - Backward: the end is placed on `target`, then each joint is
+///   placed at its segment length from the next joint, along the
+///   direction to its current working position (or, when the two
+///   coincide, along the corresponding rest-segment direction).
+/// - Forward: the root is re-pinned, then each joint is placed at
+///   its segment length from the previous joint, likewise along
+///   the direction to its working position.
+///
+/// Ending every iteration with the forward pass means every
+/// recorded candidate preserves all segment lengths (to float
+/// tolerance) and pins the root. Iteration stops when, after a
+/// forward pass, the end lies within [`FABRIK_TOLERANCE`] of
+/// `target`, or when a candidate repeats its predecessor exactly
+/// (a fixed point of the passes, reached immediately by a
+/// two-point chain): further passes would be identical.
+///
+/// Unreachable targets (`|target − root| >= total length`, the
+/// sum of the segment lengths) skip iteration entirely: positions
+/// are laid out along the root-to-target direction at the segment
+/// lengths, fully extended straight toward the target. A rest pose
+/// already within [`FABRIK_TOLERANCE`] of the target is returned
+/// unchanged.
+///
+/// # Bend direction (no pole)
+///
+/// Unlike [`solve_two_bone_ik`] there is no pole parameter: the
+/// bend emerges from the rest pose. FABRIK iterates from the rest
+/// positions, so a bent rest chain keeps its bend side, and a
+/// straight rest chain still bends toward an off-axis target
+/// because the first backward pass displaces the end off the rest
+/// line. The one case the passes cannot resolve on their own is a
+/// rest chain collinear with the root-to-target line (which
+/// includes a target on the root with a straight rest chain):
+/// every placement stays on that line and the end orbits without
+/// approaching. For that case only, before iterating, each
+/// intermediate joint is offset by half the shortest segment
+/// length along the deterministic fallback perpendicular (see
+/// `fabrik_collinear_bend`) — a working-guess seed only, after
+/// which the passes restore exact segment lengths. Two-point
+/// chains have no intermediate joint to seed; they solve by
+/// aiming the single segment at the target (the end lands on the
+/// target exactly when the target is one segment length from the
+/// root, and at segment length along the root-to-target direction
+/// otherwise).
+///
+/// # Non-convergence
+///
+/// Exhausting `max_iterations` is **not** an error: the
+/// best-so-far positions are returned (the candidate with the
+/// smallest end-to-target error among the rest pose and every
+/// post-forward-pass candidate), so the caller can measure the
+/// remaining end error itself. `None` is reserved for invalid
+/// input:
+///
+/// - fewer than two rest positions, or `max_iterations == 0`;
+/// - any non-finite component of a rest position or of `target`;
+/// - a zero-length or non-finite segment (consecutive rest
+///   positions coincide, or overflow at extreme scales), a
+///   non-finite total length or root-to-target distance, or a
+///   non-finite position in the straight-line unreachable result
+///   (overflow at extreme scales).
+///
+/// Non-goals (v1): joint limits, collision/self-collision
+/// avoidance, pole control (see above), and applying the solution
+/// to a pose/scene (that is [`apply_fabrik_chain`]).
+#[must_use]
+pub fn solve_fabrik_positions(
+    rest_positions: &[Vec3],
+    target: Vec3,
+    max_iterations: usize,
+) -> Option<Vec<Vec3>> {
+    if rest_positions.len() < 2
+        || max_iterations == 0
+        || !ik_vec3_is_finite(target)
+        || rest_positions
+            .iter()
+            .any(|&point| !ik_vec3_is_finite(point))
+    {
+        return None;
+    }
+    let mut lengths: Vec<f32> = Vec::with_capacity(rest_positions.len() - 1);
+    for pair in rest_positions.windows(2) {
+        let length = (pair[1] - pair[0]).length();
+        if !length.is_finite() || length <= 0.0 {
+            return None;
+        }
+        lengths.push(length);
+    }
+    let total_length: f32 = lengths.iter().sum();
+    if !total_length.is_finite() || total_length <= 0.0 {
+        return None;
+    }
+    let root = rest_positions[0];
+    let root_to_target = target - root;
+    let root_to_target_length = root_to_target.length();
+    if !root_to_target_length.is_finite() {
+        return None;
+    }
+    // Already there: return the rest pose untouched.
+    let initial_error = (rest_positions[rest_positions.len() - 1] - target).length();
+    if initial_error.is_finite() && initial_error <= FABRIK_TOLERANCE {
+        return Some(rest_positions.to_vec());
+    }
+    // Unreachable: lay the chain out straight toward the target.
+    // `root_to_target_length >= total_length > 0` here, so the
+    // direction is well defined.
+    if root_to_target_length >= total_length {
+        let direction = root_to_target / root_to_target_length;
+        let mut positions: Vec<Vec3> = Vec::with_capacity(rest_positions.len());
+        positions.push(root);
+        let mut cursor = root;
+        for &length in &lengths {
+            cursor += direction * length;
+            if !ik_vec3_is_finite(cursor) {
+                return None;
+            }
+            positions.push(cursor);
+        }
+        return Some(positions);
+    }
+    // Reachable: seed the collinear degenerate case (documented
+    // above), then iterate backward/forward passes.
+    let mut positions = rest_positions.to_vec();
+    if let Some(bend) = fabrik_collinear_bend(
+        rest_positions,
+        root,
+        root_to_target,
+        root_to_target_length,
+        total_length,
+    ) {
+        let min_length = lengths.iter().copied().fold(f32::INFINITY, f32::min);
+        let offset = bend * (0.5 * min_length);
+        let intermediates_end = positions.len() - 1;
+        for joint in positions.iter_mut().take(intermediates_end).skip(1) {
+            *joint += offset;
+        }
+    }
+    let last = positions.len() - 1;
+    let mut best = rest_positions.to_vec();
+    let mut best_error = initial_error;
+    let mut previous: Option<Vec<Vec3>> = None;
+    for _iteration in 0..max_iterations {
+        // Backward pass: end on the target, walk to the root.
+        positions[last] = target;
+        for index in (0..last).rev() {
+            let fallback = (rest_positions[index] - rest_positions[index + 1]) / lengths[index];
+            let direction = fabrik_direction(positions[index] - positions[index + 1], fallback);
+            positions[index] = positions[index + 1] + direction * lengths[index];
+        }
+        // Forward pass: root pinned, walk to the end.
+        positions[0] = root;
+        for index in 1..positions.len() {
+            let fallback = (rest_positions[index] - rest_positions[index - 1]) / lengths[index - 1];
+            let direction = fabrik_direction(positions[index] - positions[index - 1], fallback);
+            positions[index] = positions[index - 1] + direction * lengths[index - 1];
+        }
+        let error = (positions[last] - target).length();
+        if error.is_finite() && error < best_error {
+            best_error = error;
+            best.clone_from(&positions);
+        }
+        if error.is_finite() && error <= FABRIK_TOLERANCE {
+            break;
+        }
+        if previous.as_deref() == Some(positions.as_slice()) {
+            break;
+        }
+        previous = Some(positions.clone());
+    }
+    if best.iter().any(|&point| !ik_vec3_is_finite(point)) {
+        return None;
+    }
+    Some(best)
+}
+
+/// Apply FABRIK to a posed skeleton chain of any length: rotate
+/// every bone of `chain` except the last (in place, in the
+/// per-node local matrices `locals` parallel to `scene.nodes`, as
+/// produced by [`posed_local_matrices`]) so the chain's end joint
+/// lands on [`solve_fabrik_positions`]' solution for `target` —
+/// the target itself when the solver converged (within
+/// [`FABRIK_TOLERANCE`]), the straight-line reach-clamped position
+/// when the target is beyond reach, or the solver's best-so-far
+/// position when `max_iterations` runs out (see the solver docs;
+/// the caller can measure the remaining error with
+/// [`world_transforms`] afterwards). Returns `Some(())` when the
+/// pose was updated, `None` (with `locals` untouched, see
+/// *Atomicity*) when the request is invalid or the solver
+/// declines. A two-node chain is allowed: it aims its single
+/// segment at the target.
+///
+/// # Algorithm
+///
+/// 1. Resolve current worlds with [`world_transforms`]. Rest
+///    positions for the chain are read from the **current** pose
+///    (not the bind pose in `scene.nodes`), so FABRIK tracks
+///    whatever pose the caller passes in; a degenerate
+///    zero-length segment yields `None` via the solver.
+/// 2. Solve in world space:
+///    `solved = solve_fabrik_positions(rest, target, max_iterations)?`.
+/// 3. Per-bone rigid rotation update, root → end — the
+///    generalization of the two-bone path in
+///    [`apply_two_bone_ik`]: for each bone the shortest-arc
+///    rotation (`ik_rotation_arc`) taking its current world
+///    direction onto the solved direction is applied rigidly
+///    about the bone's root joint to the tracked positions of
+///    every downstream joint (rotating bone `i` carries the whole
+///    subtree beyond it), so the next bone's arc starts from the
+///    direction the previous adjustments actually produced. The
+///    bone's desired world quaternion is
+///    `arc * carried * current_world_quat`, where `carried` is
+///    the composition of all previous bones' arcs — the rotation
+///    the subtree has already been carried through — and the new
+///    local quaternion is the scene parent's (updated, for bones
+///    above the first) world quaternion inverse times the desired
+///    world quaternion; the chain root's parent world is the
+///    unchanged world of its scene parent, or the identity for a
+///    scene root. Each new local is recomposed as
+///    `Transform3 { translation: <unchanged>, rotation: <new
+///    normalized local quat>, scale: <unchanged> }` from the
+///    decomposed current local. The end node's local is never
+///    written: its world position is fully determined by the last
+///    bone's rotation. A bone whose arc is the exact identity is
+///    left bit-untouched (the parent adjustments already carry it
+///    to its desired world rotation), which makes applying FABRIK
+///    to an already-solved chain a bit-exact no-op.
+/// 4. Costs one [`parent_map`] + [`world_transforms`] resolution
+///    (linear in the node count) plus `max_iterations` solver
+///    passes over the chain.
+///
+/// # Preconditions (all validated, all failures return `None`)
+///
+/// - `chain` has at least two nodes; its indices are pairwise
+///   distinct and in range for `scene.nodes`, and `locals` is
+///   parallel to `scene.nodes` (`locals.len() == scene.nodes.len()`
+///   exactly; a short or long slice is rejected rather than
+///   treated as identity filler).
+/// - The chain really is a hierarchy chain in `scene`: every
+///   node's scene parent (per [`parent_map`], first parent in
+///   node order wins) is the previous chain node. A chain that
+///   skips a joint, walks sideways, or names non-chain nodes
+///   returns `None`.
+/// - `max_iterations > 0`, every current segment length is
+///   positive and finite, the current locals decompose to finite
+///   normalized quaternions, and [`solve_fabrik_positions`]
+///   accepts the inputs (finite `target`, sane lengths).
+///
+/// # Known v1 limits
+///
+/// - **Uniform-scale assumption.** Directions are corrected in
+///   world space but applied as pure rotations. That is exact
+///   only when the scale along (and above) the chain is uniform
+///   (or the identity): a non-uniform parent scale shears the
+///   composed world matrices, the decomposition drops the shear,
+///   and the end effector then lands near — not on — the solved
+///   position. Segment world lengths are still measured from the
+///   current pose; under non-uniform scale they just stop being
+///   rotation-invariant. Skinning-grade chains with uniform or
+///   unit scale are unaffected.
+/// - **Twist ambiguity.** Each bone gets the *shortest-arc*
+///   rotation taking its current direction to the solved
+///   direction, which does not preserve twist about the bone
+///   axis: a bone may roll en route, and downstream orientation
+///   (e.g. an end-effector frame or a skinned hand) inherits that
+///   roll. There is no pole to steer the bend by; the bend side
+///   comes from the current pose (see [`solve_fabrik_positions`]).
+///   Preserving a reference twist is follow-up work.
+/// - No joint limits, collision avoidance, or per-bone iteration
+///   limits beyond the shared `max_iterations` budget.
+///
+/// # Atomicity
+///
+/// Every validation, the solve, and all new locals are computed
+/// before anything is written; on any `None` return `locals` is
+/// bit-for-bit unchanged (unit-tested on the invalid-chain,
+/// degenerate-length, and solver-`None` paths). The function is
+/// pure and deterministic: identical inputs give bit-identical
+/// outputs.
+#[must_use]
+pub fn apply_fabrik_chain(
+    scene: &CanonicalScene,
+    locals: &mut [Mat4],
+    chain: &[usize],
+    target: Vec3,
+    max_iterations: usize,
+) -> Option<()> {
+    // Validation first: chain length, parallel locals, distinct
+    // in-range indices.
+    if chain.len() < 2 || max_iterations == 0 {
+        return None;
+    }
+    let node_count = scene.nodes.len();
+    if locals.len() != node_count {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    for &index in chain {
+        if index >= node_count || !seen.insert(index) {
+            return None;
+        }
+    }
+    // The chain must be a real parent → child → … chain in the
+    // scene hierarchy (first-parent-wins, as everywhere).
+    let parent_of = parent_map(scene);
+    for pair in chain.windows(2) {
+        if parent_of[pair[1]] != Some(pair[0]) {
+            return None;
+        }
+    }
+    let worlds = world_transforms(scene, locals);
+    let rest_positions: Vec<Vec3> = chain
+        .iter()
+        .map(|&index| worlds[index].transform_point3(Vec3::ZERO))
+        .collect();
+    let solved = solve_fabrik_positions(&rest_positions, target, max_iterations)?;
+    if solved.len() != chain.len() {
+        return None;
+    }
+    let world_quat =
+        |index: usize| ik_normalized_quat(worlds[index].to_scale_rotation_translation().1);
+    let root_parent_world_quat = match parent_of[chain[0]] {
+        Some(parent) => world_quat(parent)?,
+        None => Quat::IDENTITY,
+    };
+    // Tracked joint positions after the adjustments made so far,
+    // the composition of arcs already applied to the subtree, and
+    // the newest computed parent world quaternion. All new locals
+    // are collected before any write (atomicity).
+    let mut carried = Quat::IDENTITY;
+    let mut parent_world_quat_new = root_parent_world_quat;
+    let mut tracked = rest_positions.clone();
+    let mut pending: Vec<(usize, Quat, Mat4)> = Vec::with_capacity(chain.len() - 1);
+    for bone in 0..chain.len() - 1 {
+        let node = chain[bone];
+        let current_delta = tracked[bone + 1] - tracked[bone];
+        let current_length = current_delta.length();
+        let solved_delta = solved[bone + 1] - solved[bone];
+        let solved_length = solved_delta.length();
+        if !current_length.is_finite()
+            || current_length <= 0.0
+            || !solved_length.is_finite()
+            || solved_length <= 0.0
+        {
+            return None;
+        }
+        let arc = ik_rotation_arc(current_delta / current_length, solved_delta / solved_length)?;
+        // Rotating this bone rigidly carries the subtree beyond
+        // it: carry every downstream tracked position about this
+        // bone's root joint.
+        let pivot = tracked[bone];
+        for downstream in tracked.iter_mut().skip(bone + 1) {
+            *downstream = pivot + arc * (*downstream - pivot);
+        }
+        let desired_world_quat = ik_normalized_quat(arc * carried * world_quat(node)?)?;
+        let local_quat_new =
+            ik_normalized_quat(parent_world_quat_new.conjugate() * desired_world_quat)?;
+        let (scale, _rotation, translation) = locals[node].to_scale_rotation_translation();
+        let new_local = Transform3 {
+            translation,
+            rotation: local_quat_new,
+            scale,
+        }
+        .to_matrix();
+        pending.push((node, arc, new_local));
+        carried = ik_normalized_quat(arc * carried)?;
+        parent_world_quat_new = desired_world_quat;
+    }
+    // An exact-identity arc provably leaves that bone's world
+    // rotation equal to what it already reaches through the
+    // parent adjustments alone, so skip the write: the local
+    // stays bit-identical to the caller's (already-solved poses
+    // are a bit-exact no-op). The end node's local is never
+    // rewritten.
+    let is_identity = |quat: Quat| {
+        quat.x.to_bits() == 0
+            && quat.y.to_bits() == 0
+            && quat.z.to_bits() == 0
+            && quat.w.to_bits() == 1.0f32.to_bits()
+    };
+    for (node, arc, new_local) in pending {
+        if !is_identity(arc) {
+            locals[node] = new_local;
+        }
+    }
+    Some(())
+}
+
+// ---------------------------------------------------------------------
 // Pose retargeting + root motion (v1: name-matched, rotation-delta)
 // ---------------------------------------------------------------------
 

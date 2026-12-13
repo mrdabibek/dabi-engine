@@ -29,7 +29,7 @@
 //! attached scripts: `entity.position = {x, y, z}`,
 //! `entity.scale = {x, y, z}`, and `entity.rotation = {x, y, z, w}`
 //! (xyzw quaternion order, written fieldwise by
-//! [`VNode::SetRotation`] — the only rotation node in v1). Generated
+//! [`VNode::SetRotation`] and [`VNode::AddRotation`]). Generated
 //! code only mutates fields of the passed table, so it drops into
 //! the existing bridge unchanged: the editor (or a test wrapper
 //! chunk in the same shape) installs the table, calls the
@@ -44,6 +44,7 @@
 //! | `SetPosition` / `SetScale` | fieldwise `entity.position.x = …` (etc.) | the existing table is mutated field by field, never replaced |
 //! | `AddToPosition` | fieldwise `entity.position.x = entity.position.x + …` | once per execution of the node |
 //! | `SetRotation` | fieldwise `entity.rotation.x = …` (x/y/z/w) | see the rotation rules below |
+//! | `AddRotation` | `_dabi_rotadd_N = _dabi_quat_mul(delta…, entity.rotation.x, …)`, then fieldwise writes from `_dabi_rotadd_N` | relative rotation, world-premultiplied (`q_new = q_delta ⊗ q_current`), renormalised by the helper; see below |
 //! | `Log` | `dabi.log("…")` | constant string literal, escaped by codegen |
 //! | `Conditional` | `if … then … end` (`else` only when `else_` is non-empty) | condition reads live entity state |
 //! | `Repeat` | `for _i = 1, times do … end` | `times >= 1` |
@@ -76,6 +77,34 @@
 //!   callbacks; each Euler `SetRotation` statement takes its own
 //!   `_dabi_rot_N` temporary (emission-order `N` among Euler nodes)
 //!   and copies its fields into `entity.rotation`.
+//! - **Relative rotation (`AddRotation`).** [`VNode::AddRotation`]
+//!   composes a delta with the *live* `entity.rotation`:
+//!   `q_new = q_delta ⊗ q_current` (world/parent-frame
+//!   premultiply — the delta is applied after, i.e. outside, the
+//!   current rotation, so e.g. a yaw delta spins the entity about
+//!   the parent's up axis regardless of its current orientation).
+//!   The chunk-local helper `_dabi_quat_mul(ax, ay, az, aw, bx, by,
+//!   bz, bw)` computes the Hamilton product `a ⊗ b` in xyzw order
+//!   (the glam/`dabi_math` `Quat * Quat` convention), renormalises
+//!   the result (dividing by its length, so a non-unit current
+//!   rotation left by external edits is pulled back to unit
+//!   length), and — if the product's length is zero (only possible
+//!   when an input is already degenerate) — returns the *current*
+//!   rotation `b` unchanged rather than dividing by zero. The
+//!   helper is emitted exactly once iff any `AddRotation` appears
+//!   anywhere in the graph (nested bodies included, pre-scanned
+//!   like the Euler helper), after the Euler helper and before
+//!   both callbacks. Each `AddRotation` statement takes its own
+//!   `_dabi_rotadd_N` temporary (emission-order `N` among
+//!   `AddRotation` nodes), reads the live `entity.rotation`
+//!   fields as the right operand, and writes the result back
+//!   fieldwise (table identity preserved, exactly like
+//!   `SetRotation`). An Euler delta goes through
+//!   `_dabi_euler_to_quat` first (its own `_dabi_rot_N` temporary,
+//!   sharing the Euler counter with `SetRotation` Euler nodes);
+//!   there is deliberately no separate `AddRotationEulerDegrees`
+//!   node kind — [`QuatExpr`] reuse covers Euler deltas through
+//!   the [`QuatExpr::EulerDegrees`] variant.
 //! - **Depth accounting.** Each conditional (either branch), each
 //!   repeat, and each repeat-while adds exactly one nesting level
 //!   toward [`MAX_VISUAL_NESTING_DEPTH`].
@@ -111,8 +140,13 @@
 //!   [`VNode::RepeatWhile`] is the condition-checked loop, bounded
 //!   by a mandatory `max_iterations >= 1` cap enforced in the
 //!   generated code (see the codegen rules above).
-//! - No add/rotate-by rotation node ([`VNode::SetRotation`] only),
-//!   no string expressions (a log message is a constant), and no
+//! - Relative rotation is supported as [`VNode::AddRotation`]
+//!   (world-premultiplied, `q_new = q_delta ⊗ q_current`,
+//!   renormalised at runtime by `_dabi_quat_mul` — an externally
+//!   edited non-unit current rotation is renormalised as a side
+//!   effect, and a degenerate zero-length product keeps the
+//!   current rotation; see the codegen rules above). No string
+//!   expressions (a log message is a constant), and no
 //!   division. Vector×scalar exists as [`Vec3Expr::Scale`], so
 //!   `dt`-scaled motion is
 //!   `AddToPosition(Scale(delta, Dt))` in `on_update`;
@@ -241,8 +275,8 @@ pub enum Vec3Expr {
     },
 }
 
-/// A quaternion expression for [`VNode::SetRotation`], restricted
-/// to two shapes in v1:
+/// A quaternion expression for [`VNode::SetRotation`] and
+/// [`VNode::AddRotation`], restricted to two shapes in v1:
 ///
 /// - [`QuatExpr::Const`]: a finite, non-zero `[x, y, z, w]` value,
 ///   normalised in Rust at codegen time;
@@ -349,14 +383,31 @@ pub enum VNode {
         /// New scale value.
         value: Vec3Expr,
     },
-    /// Assign `entity.rotation` fieldwise (x/y/z/w) from `value`
-    /// (the only rotation node in v1 — there is no add/rotate-by
-    /// node). Constant quaternions are normalised at codegen;
-    /// Euler angles go through the `_dabi_euler_to_quat` helper
-    /// (see the module docs).
+    /// Assign `entity.rotation` fieldwise (x/y/z/w) from `value`.
+    /// Constant quaternions are normalised at codegen; Euler angles
+    /// go through the `_dabi_euler_to_quat` helper (see the module
+    /// docs). For a relative rotation use [`VNode::AddRotation`].
     SetRotation {
         /// New rotation value.
         value: QuatExpr,
+    },
+    /// Rotate `entity.rotation` relative to its live value:
+    /// `q_new = q_delta ⊗ q_current` (world/parent-frame
+    /// premultiply — `q_delta` is applied after/outside the
+    /// current rotation), computed by the `_dabi_quat_mul` helper
+    /// and renormalised there, then written back fieldwise (the
+    /// existing rotation table is mutated field by field, never
+    /// replaced). A statement node like `SetRotation`: it adds no
+    /// nesting level, events are forbidden inside it (it has no
+    /// bodies), and its [`QuatExpr`] delta is validated exactly
+    /// like a `SetRotation` value under the enclosing event
+    /// context (constant quaternions normalised at codegen; Euler
+    /// scalars walked for finite/`Dt`/`Elapsed` rules). There is
+    /// deliberately no separate Euler-delta node kind — an Euler
+    /// delta is `delta: QuatExpr::EulerDegrees { … }`.
+    AddRotation {
+        /// Rotation delta, premultiplied onto the live rotation.
+        delta: QuatExpr,
     },
     /// Emit `dabi.log(message)` with `message` as a constant
     /// Luau string literal (escaped by the codegen; any Rust
@@ -456,7 +507,9 @@ impl VisualGraph {
     /// - [`ScalarExpr::Dt`] / [`ScalarExpr::Elapsed`] appear only
     ///   inside the `on_update` body (including inside
     ///   [`Vec3Expr::Scale`] scalars, repeat-while conditions, and
-    ///   Euler rotation angles).
+    ///   Euler angles of `SetRotation`/`AddRotation` rotations);
+    ///   `AddRotation` deltas are validated exactly like
+    ///   `SetRotation` values.
     ///
     /// # Errors
     /// Returns [`VisualScriptError::Invalid`] naming the first
@@ -524,6 +577,12 @@ impl VisualGraph {
         // it as an upvalue.
         if contains_euler_degrees(&self.nodes) {
             out.push_str(EULER_TO_QUAT_LUAU);
+        }
+        // Same exactly-once rule for the quaternion-multiply
+        // helper: emitted iff any AddRotation appears anywhere
+        // (nested included), after the Euler helper.
+        if contains_add_rotation(&self.nodes) {
+            out.push_str(QUAT_MUL_LUAU);
         }
         if let Some(body) = start_body {
             out.push_str("function on_start(entity)\n");
@@ -604,6 +663,7 @@ fn validate_statement(
         VNode::SetPosition { value } | VNode::SetScale { value } => validate_vec3(value, in_update),
         VNode::AddToPosition { delta } => validate_vec3(delta, in_update),
         VNode::SetRotation { value } => validate_quat(value, in_update),
+        VNode::AddRotation { delta } => validate_quat(delta, in_update),
         VNode::Log { .. } => Ok(()),
         VNode::Conditional {
             condition,
@@ -900,13 +960,46 @@ const EULER_TO_QUAT_LUAU: &str = r"local function _dabi_euler_to_quat(x_deg, y_d
 end
 ";
 
+/// The chunk-local quaternion-multiply helper, emitted exactly
+/// once iff any [`VNode::AddRotation`] appears in the graph.
+/// Computes the Hamilton product `a ⊗ b` of xyzw quaternions
+/// (the glam/`dabi_math` `Quat * Quat` convention: `a` is applied
+/// after/outside `b`) and renormalises the result by dividing by
+/// its length. If the product's length is zero — only possible
+/// when an operand is already degenerate (validated inputs are
+/// unit quaternions, whose product is unit) — the *second*
+/// operand `b` (the live current rotation at every call site) is
+/// returned unchanged instead of dividing by zero.
+const QUAT_MUL_LUAU: &str = r"local function _dabi_quat_mul(ax, ay, az, aw, bx, by, bz, bw)
+    local x = aw * bx + ax * bw + ay * bz - az * by
+    local y = aw * by - ax * bz + ay * bw + az * bx
+    local z = aw * bz + ax * by - ay * bx + az * bw
+    local w = aw * bw - ax * bx - ay * by - az * bz
+    local len = math.sqrt(x * x + y * y + z * z + w * w)
+    if len == 0 then
+        return { x = bx, y = by, z = bz, w = bw }
+    end
+    local inv = 1 / len
+    return {
+        x = x * inv,
+        y = y * inv,
+        z = z * inv,
+        w = w * inv,
+    }
+end
+";
+
 /// Whether any statement in `nodes` (nested bodies included) is a
-/// [`VNode::SetRotation`] with [`QuatExpr::EulerDegrees`]. Drives
-/// the exactly-once helper emission in [`VisualGraph::generate`].
+/// rotation node ([`VNode::SetRotation`] or [`VNode::AddRotation`])
+/// with [`QuatExpr::EulerDegrees`]. Drives the exactly-once helper
+/// emission in [`VisualGraph::generate`].
 fn contains_euler_degrees(nodes: &[VNode]) -> bool {
     nodes.iter().any(|node| match node {
         VNode::SetRotation {
             value: QuatExpr::EulerDegrees { .. },
+        }
+        | VNode::AddRotation {
+            delta: QuatExpr::EulerDegrees { .. },
         } => true,
         VNode::Conditional { then, else_, .. } => {
             contains_euler_degrees(then) || contains_euler_degrees(else_)
@@ -914,6 +1007,20 @@ fn contains_euler_degrees(nodes: &[VNode]) -> bool {
         VNode::Repeat { body, .. } | VNode::RepeatWhile { body, .. } => {
             contains_euler_degrees(body)
         }
+        _ => false,
+    })
+}
+
+/// Whether any statement in `nodes` (nested bodies included) is a
+/// [`VNode::AddRotation`]. Drives the exactly-once `_dabi_quat_mul`
+/// helper emission in [`VisualGraph::generate`].
+fn contains_add_rotation(nodes: &[VNode]) -> bool {
+    nodes.iter().any(|node| match node {
+        VNode::AddRotation { .. } => true,
+        VNode::Conditional { then, else_, .. } => {
+            contains_add_rotation(then) || contains_add_rotation(else_)
+        }
+        VNode::Repeat { body, .. } | VNode::RepeatWhile { body, .. } => contains_add_rotation(body),
         _ => false,
     })
 }
@@ -926,9 +1033,11 @@ fn contains_euler_degrees(nodes: &[VNode]) -> bool {
 #[derive(Default)]
 struct CodegenState {
     /// Next `_dabi_rep_N` suffix for a repeat-while counter.
-    repeat_while_index: usize,
+    rep: usize,
     /// Next `_dabi_rot_N` suffix for an Euler rotation temporary.
-    euler_temp_index: usize,
+    rot: usize,
+    /// Next `_dabi_rotadd_N` suffix for an `AddRotation` temporary.
+    rotadd: usize,
 }
 
 fn push_indent(out: &mut String, depth: usize) {
@@ -987,6 +1096,7 @@ fn write_statement(out: &mut String, state: &mut CodegenState, node: &VNode, dep
             }
         }
         VNode::SetRotation { value } => write_set_rotation(out, state, value, depth),
+        VNode::AddRotation { delta } => write_add_rotation(out, state, delta, depth),
         VNode::Log { message } => {
             push_indent(out, depth);
             let _ = writeln!(out, "dabi.log(\"{}\")", escape_luau_string(message));
@@ -1035,8 +1145,8 @@ fn write_set_rotation(out: &mut String, state: &mut CodegenState, value: &QuatEx
             }
         }
         QuatExpr::EulerDegrees { x, y, z } => {
-            let index = state.euler_temp_index;
-            state.euler_temp_index += 1;
+            let index = state.rot;
+            state.rot += 1;
             push_indent(out, depth);
             let _ = writeln!(
                 out,
@@ -1053,6 +1163,55 @@ fn write_set_rotation(out: &mut String, state: &mut CodegenState, value: &QuatEx
     }
 }
 
+/// Emit an `AddRotation`: `q_new = q_delta ⊗ q_current`, where
+/// the live `entity.rotation` fields are read as the right
+/// operand at the point of use and the renormalised result is
+/// written back fieldwise from a `_dabi_rotadd_N` temporary. An
+/// Euler delta first goes through `_dabi_euler_to_quat` into a
+/// `_dabi_rot_N` temporary (the shared Euler counter); a constant
+/// delta is normalised in Rust and inlined as literals.
+fn write_add_rotation(out: &mut String, state: &mut CodegenState, delta: &QuatExpr, depth: usize) {
+    let index = state.rotadd;
+    state.rotadd += 1;
+    let delta_fields = match delta {
+        QuatExpr::Const(components) => {
+            let unit = normalized_quat(components);
+            unit.iter()
+                .map(|c| luau_number(*c))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+        QuatExpr::EulerDegrees { x, y, z } => {
+            let euler_index = state.rot;
+            state.rot += 1;
+            push_indent(out, depth);
+            let _ = writeln!(
+                out,
+                "local _dabi_rot_{euler_index} = _dabi_euler_to_quat({}, {}, {})",
+                scalar_to_string(x),
+                scalar_to_string(y),
+                scalar_to_string(z)
+            );
+            format!(
+                "_dabi_rot_{euler_index}.x, _dabi_rot_{euler_index}.y, \
+                 _dabi_rot_{euler_index}.z, _dabi_rot_{euler_index}.w"
+            )
+        }
+    };
+    push_indent(out, depth);
+    let _ = writeln!(
+        out,
+        "local _dabi_rotadd_{index} = _dabi_quat_mul({delta_fields}, entity.rotation.x, entity.rotation.y, entity.rotation.z, entity.rotation.w)"
+    );
+    for field in ["x", "y", "z", "w"] {
+        push_indent(out, depth);
+        let _ = writeln!(
+            out,
+            "entity.rotation.{field} = _dabi_rotadd_{index}.{field}"
+        );
+    }
+}
+
 fn write_repeat_while(
     out: &mut String,
     state: &mut CodegenState,
@@ -1061,8 +1220,8 @@ fn write_repeat_while(
     max_iterations: u32,
     depth: usize,
 ) {
-    let index = state.repeat_while_index;
-    state.repeat_while_index += 1;
+    let index = state.rep;
+    state.rep += 1;
     push_indent(out, depth);
     let _ = writeln!(out, "local _dabi_rep_{index} = 0");
     push_indent(out, depth);

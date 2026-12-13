@@ -1175,3 +1175,575 @@ fn subprocess_smoke_example_binary_prompts_and_catalog_resource() {
         "example catalog resource lists the full catalog"
     );
 }
+
+// ---------------------------------------------------------------------
+// Additive file-resources tests (`run_mcp_bridge_cfg` with a files
+// root; spec facts re-verified 2026-12-13 from
+// https://modelcontextprotocol.io/specification/2025-11-25/server/resources).
+// Everything above this line is the pre-existing suite, untouched.
+// ---------------------------------------------------------------------
+
+/// Exact content of the fixture `main.dabiscene`.
+const FIXTURE_SCENE: &str = "{\"scene\": 1, \"name\": \"fixture\"}\n";
+/// Exact content of the fixture `game.dabiproject`.
+const FIXTURE_PROJECT: &str = "{\"project\": \"fixture\"}\n";
+/// Exact content of the fixture `notes.md`.
+const FIXTURE_MD: &str = "# Fixture notes\n";
+/// Exact content of the fixture `data.json`.
+const FIXTURE_JSON: &str = "{\"fixture\": true}\n";
+/// Exact content of the fixture `sub/inner.md`.
+const FIXTURE_INNER: &str = "inner\n";
+/// Exact content of the fixture `file with spaces.md`.
+const FIXTURE_SPACES: &str = "spaces file\n";
+
+/// Unique empty scratch directory for file-resource tests.
+fn empty_files_root(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock is after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "dabi-mcp-files-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("create files fixture root");
+    root
+}
+
+/// Fixture tree: six listable files, plus a `target/` file, a
+/// `.git/` file, and an unsupported-extension file that must
+/// never be listed.
+fn files_fixture_root() -> PathBuf {
+    let root = empty_files_root("fixture");
+    fs::write(root.join("main.dabiscene"), FIXTURE_SCENE).expect("write dabiscene");
+    fs::write(root.join("game.dabiproject"), FIXTURE_PROJECT).expect("write dabiproject");
+    fs::write(root.join("notes.md"), FIXTURE_MD).expect("write notes.md");
+    fs::write(root.join("data.json"), FIXTURE_JSON).expect("write data.json");
+    fs::write(root.join("file with spaces.md"), FIXTURE_SPACES).expect("write spaces file");
+    fs::create_dir_all(root.join("sub")).expect("create sub dir");
+    fs::write(root.join("sub").join("inner.md"), FIXTURE_INNER).expect("write inner.md");
+    fs::create_dir_all(root.join("target")).expect("create target dir");
+    fs::write(root.join("target").join("skip.md"), "skip target\n").expect("write target file");
+    fs::create_dir_all(root.join(".git")).expect("create .git dir");
+    fs::write(root.join(".git").join("skip.md"), "skip git\n").expect("write .git file");
+    fs::write(root.join("image.png"), "not really a png").expect("write png-named file");
+    root
+}
+
+/// `file://` + canonical path of `root`, the prefix every
+/// fixture uri starts with (no percent-encoding needed for it).
+fn root_uri_prefix(root: &PathBuf) -> String {
+    let canonical = fs::canonicalize(root).expect("fixture root canonicalizes");
+    format!("file://{}", canonical.display())
+}
+
+/// Build the config entry point's configuration (fully
+/// qualified so this additive section needs no new top-level
+/// imports).
+fn bridge_cfg<'a>(
+    catalog: &'a ToolCatalog,
+    skills: Option<&'a SkillRegistry>,
+    files_root: Option<PathBuf>,
+) -> dabi_ai_protocol::mcp::McpBridgeConfig<'a> {
+    dabi_ai_protocol::mcp::McpBridgeConfig {
+        catalog,
+        skills,
+        files_root,
+    }
+}
+
+/// Run the bridge through [`dabi_ai_protocol::mcp::run_mcp_bridge_cfg`].
+fn run_bridge_cfg(
+    text: &str,
+    config: &dabi_ai_protocol::mcp::McpBridgeConfig<'_>,
+    executor: &mut RecordingExecutor,
+) -> (usize, Vec<Value>) {
+    let mut output: Vec<u8> = Vec::new();
+    let count = dabi_ai_protocol::mcp::run_mcp_bridge_cfg(
+        Cursor::new(text.as_bytes()),
+        &mut output,
+        config,
+        executor,
+    )
+    .expect("bridge loop must not fail on in-memory IO");
+    let text_out = String::from_utf8(output).expect("bridge output must be UTF-8");
+    let responses: Vec<Value> = text_out
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str(line).expect("each response line must parse as JSON"))
+        .collect();
+    assert_eq!(
+        count,
+        responses.len(),
+        "reported count must match lines written"
+    );
+    (count, responses)
+}
+
+#[test]
+fn cfg_without_files_root_keeps_catalog_only_resources() {
+    let catalog = default_catalog();
+    let config = bridge_cfg(&catalog, None, None);
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let file_uri = "file:///somewhere/main.dabiscene";
+    let (_, responses) = run_bridge_cfg(
+        &input(&[
+            request(json!(1), "initialize", initialize_params("2025-11-25")),
+            request(json!(2), "resources/list", json!({})),
+            request(
+                json!(3),
+                "resources/read",
+                json!({ "uri": "dabi://catalog" }),
+            ),
+            request(json!(4), "resources/read", json!({ "uri": file_uri })),
+        ]),
+        &config,
+        &mut executor,
+    );
+    assert_eq!(responses.len(), 4);
+    assert_eq!(
+        responses[0]["result"]["capabilities"],
+        json!({ "tools": {}, "resources": {} }),
+        "config entry point without skills/files matches the full variant"
+    );
+    // Byte-identical catalog-only list, as pinned pre-existing.
+    assert_eq!(
+        responses[1]["result"],
+        json!({
+            "resources": [{
+                "uri": "dabi://catalog",
+                "name": "Tool catalog",
+                "description": "Dabi tool catalog: name, description, and \
+                                input/output schemas for every registered tool.",
+                "mimeType": "application/json",
+            }],
+        })
+    );
+    let catalog_text = responses[2]["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("catalog text");
+    let parsed: Value = serde_json::from_str(catalog_text).expect("catalog text parses");
+    assert_eq!(parsed["tools"].as_array().expect("tools array").len(), 21);
+    // With no file root, even a well-formed file uri is unknown.
+    assert_eq!(responses[3]["error"]["code"], -32002);
+    assert_eq!(responses[3]["error"]["data"], json!({ "uri": file_uri }));
+    assert!(responses[3].get("result").is_none());
+}
+
+#[test]
+fn file_resources_list_enumerates_fixture_sorted_excluding_skipped() {
+    let root = files_fixture_root();
+    let prefix = root_uri_prefix(&root);
+    let catalog = default_catalog();
+    let config = bridge_cfg(&catalog, None, Some(root.clone()));
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let (_, responses) = run_bridge_cfg(
+        &input(&[request(json!(1), "resources/list", json!({}))]),
+        &config,
+        &mut executor,
+    );
+    let _ = fs::remove_dir_all(&root);
+    let resources = responses[0]["result"]["resources"]
+        .as_array()
+        .expect("resources array");
+    assert_eq!(
+        resources.len(),
+        7,
+        "catalog + six listable fixture files: {resources:?}"
+    );
+    let uris: Vec<String> = resources
+        .iter()
+        .map(|resource| resource["uri"].as_str().expect("resource uri").to_owned())
+        .collect();
+    let mut sorted = uris.clone();
+    sorted.sort();
+    assert_eq!(uris, sorted, "resources/list is sorted by uri");
+    assert_eq!(uris[0], "dabi://catalog");
+    for uri in &uris {
+        assert!(!uri.contains("/target/"), "target/ excluded: {uri}");
+        assert!(!uri.contains("/.git/"), ".git/ excluded: {uri}");
+        assert!(
+            !std::path::Path::new(uri)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png")),
+            "unsupported extension excluded: {uri}"
+        );
+    }
+    let expected_files = [
+        format!("{prefix}/main.dabiscene"),
+        format!("{prefix}/game.dabiproject"),
+        format!("{prefix}/notes.md"),
+        format!("{prefix}/data.json"),
+        format!("{prefix}/sub/inner.md"),
+        // Space percent-encoded as %20 in the uri.
+        format!("{prefix}/file%20with%20spaces.md"),
+    ];
+    for expected in &expected_files {
+        assert!(uris.contains(expected), "missing {expected} in {uris:?}");
+    }
+    let scene = resources
+        .iter()
+        .find(|resource| resource["name"] == "main.dabiscene")
+        .expect("scene entry");
+    assert_eq!(scene["mimeType"], "application/json");
+    assert_eq!(scene["size"], json!(FIXTURE_SCENE.len()));
+    let notes = resources
+        .iter()
+        .find(|resource| resource["name"] == "notes.md")
+        .expect("notes entry");
+    assert_eq!(notes["mimeType"], "text/markdown");
+    let spaces = resources
+        .iter()
+        .find(|resource| resource["name"] == "file with spaces.md")
+        .expect("spaces entry keeps the literal file name");
+    assert_eq!(spaces["mimeType"], "text/markdown");
+}
+
+#[test]
+fn file_resources_read_text_files_and_catalog_alongside_files() {
+    let root = files_fixture_root();
+    let prefix = root_uri_prefix(&root);
+    let catalog = default_catalog();
+    let config = bridge_cfg(&catalog, None, Some(root.clone()));
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let scene_uri = format!("{prefix}/main.dabiscene");
+    let md_uri = format!("{prefix}/notes.md");
+    let spaces_uri = format!("{prefix}/file%20with%20spaces.md");
+    let (_, responses) = run_bridge_cfg(
+        &input(&[
+            request(json!(1), "resources/read", json!({ "uri": scene_uri })),
+            request(json!(2), "resources/read", json!({ "uri": md_uri })),
+            request(json!(3), "resources/read", json!({ "uri": spaces_uri })),
+            request(
+                json!(4),
+                "resources/read",
+                json!({ "uri": "dabi://catalog" }),
+            ),
+        ]),
+        &config,
+        &mut executor,
+    );
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(responses.len(), 4);
+    let scene = &responses[0]["result"]["contents"][0];
+    assert_eq!(scene["uri"], scene_uri.as_str());
+    assert_eq!(scene["mimeType"], "application/json");
+    assert_eq!(scene["text"], FIXTURE_SCENE, "exact file text, verbatim");
+    assert!(scene.get("blob").is_none());
+    let md = &responses[1]["result"]["contents"][0];
+    assert_eq!(md["uri"], md_uri.as_str());
+    assert_eq!(md["mimeType"], "text/markdown");
+    assert_eq!(md["text"], FIXTURE_MD);
+    let spaces = &responses[2]["result"]["contents"][0];
+    assert_eq!(
+        spaces["uri"],
+        format!("{prefix}/file%20with%20spaces.md").as_str(),
+        "percent-encoded uri echoes and resolves"
+    );
+    assert_eq!(spaces["text"], FIXTURE_SPACES);
+    // The catalog resource still works alongside files.
+    let catalog_entry = &responses[3]["result"]["contents"][0];
+    assert_eq!(catalog_entry["uri"], "dabi://catalog");
+    assert_eq!(catalog_entry["mimeType"], "application/json");
+    let parsed: Value = serde_json::from_str(catalog_entry["text"].as_str().expect("catalog text"))
+        .expect("catalog text parses");
+    assert_eq!(parsed["tools"].as_array().expect("tools array").len(), 21);
+}
+
+#[test]
+fn file_resources_read_traversal_missing_and_directory_are_32002() {
+    let root = files_fixture_root();
+    let prefix = root_uri_prefix(&root);
+    let catalog = default_catalog();
+    let config = bridge_cfg(&catalog, None, Some(root.clone()));
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let uris: Vec<String> = vec![
+        // Absolute path outside the root.
+        "file:///etc/passwd".to_owned(),
+        // Literal parent traversal out of the root.
+        format!("{prefix}/../outside.md"),
+        // Percent-encoded parent traversal (%2e%2e%2f == ../).
+        format!("{prefix}/%2e%2e%2foutside.md"),
+        format!("{prefix}/%2e%2e/%2e%2e/etc/passwd"),
+        // Missing file inside the root.
+        format!("{prefix}/nope.md"),
+        // A directory inside the root.
+        format!("{prefix}/sub"),
+        // Invalid percent escape.
+        format!("{prefix}/%zz.md"),
+        // Unknown custom uri and non-file scheme.
+        "dabi://nope".to_owned(),
+        "https://example.com/notes.md".to_owned(),
+    ];
+    let requests: Vec<Value> = uris
+        .iter()
+        .enumerate()
+        .map(|(index, uri)| request(json!(index + 1), "resources/read", json!({ "uri": uri })))
+        .collect();
+    let (_, responses) = run_bridge_cfg(&input(&requests), &config, &mut executor);
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(responses.len(), uris.len());
+    for (response, uri) in responses.iter().zip(&uris) {
+        assert_eq!(
+            response["error"]["code"], -32002,
+            "{uri} must be indistinguishable resource-not-found"
+        );
+        assert_eq!(response["error"]["data"], json!({ "uri": uri }));
+        assert!(response.get("result").is_none(), "{uri} has no result");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn file_resources_read_symlink_escape_is_32002_and_not_listed() {
+    let root = files_fixture_root();
+    let prefix = root_uri_prefix(&root);
+    let outside_root = empty_files_root("outside");
+    let outside_file = outside_root.join("secret.md");
+    fs::write(&outside_file, "SECRET OUTSIDE\n").expect("write outside file");
+    let link = root.join("leak.md");
+    if let Err(error) = std::os::unix::fs::symlink(&outside_file, &link) {
+        // Honest skip: symlink creation unavailable in this
+        // environment; nothing claimed about escape handling.
+        eprintln!("symlink unavailable, skipping escape check: {error}");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside_root);
+        return;
+    }
+    let catalog = default_catalog();
+    let config = bridge_cfg(&catalog, None, Some(root.clone()));
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let leak_uri = format!("{prefix}/leak.md");
+    let (_, responses) = run_bridge_cfg(
+        &input(&[
+            request(json!(1), "resources/list", json!({})),
+            request(json!(2), "resources/read", json!({ "uri": leak_uri })),
+        ]),
+        &config,
+        &mut executor,
+    );
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside_root);
+    let resources = responses[0]["result"]["resources"]
+        .as_array()
+        .expect("resources array");
+    assert!(
+        !resources.iter().any(|resource| resource["uri"]
+            .as_str()
+            .is_some_and(|uri| uri.contains("leak"))),
+        "symlink is never enumerated: {resources:?}"
+    );
+    assert_eq!(responses[1]["error"]["code"], -32002);
+    assert_eq!(
+        responses[1]["error"]["data"],
+        json!({ "uri": format!("{prefix}/leak.md") })
+    );
+    assert!(responses[1].get("result").is_none());
+}
+
+#[test]
+fn file_resources_read_oversized_file_is_32603() {
+    assert_eq!(
+        dabi_ai_protocol::mcp::MAX_FILE_RESOURCE_BYTES,
+        1_048_576,
+        "documented 1 MiB cap"
+    );
+    let root = files_fixture_root();
+    let prefix = root_uri_prefix(&root);
+    fs::write(root.join("big.md"), vec![b'a'; 1_048_577]).expect("write oversized file");
+    let catalog = default_catalog();
+    let config = bridge_cfg(&catalog, None, Some(root.clone()));
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let big_uri = format!("{prefix}/big.md");
+    let (_, responses) = run_bridge_cfg(
+        &input(&[request(
+            json!(1),
+            "resources/read",
+            json!({ "uri": big_uri }),
+        )]),
+        &config,
+        &mut executor,
+    );
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(responses[0]["error"]["code"], -32603);
+    let message = responses[0]["error"]["message"]
+        .as_str()
+        .expect("error message");
+    assert!(message.contains("too large"), "{message}");
+    assert!(responses[0].get("result").is_none());
+}
+
+#[test]
+fn file_resources_read_invalid_utf8_txt_is_blob_base64() {
+    let root = files_fixture_root();
+    let prefix = root_uri_prefix(&root);
+    // Invalid UTF-8 (\xff\xfe) in a .txt file: text reading
+    // must not lossy-decode; the blob is standard base64.
+    // Expected value computed independently of the bridge
+    // (python3 base64.b64encode of exactly these bytes).
+    let mut bytes = vec![0xff, 0xfe, 0x00, 0x01];
+    bytes.extend_from_slice(b"hello");
+    fs::write(root.join("bin.txt"), &bytes).expect("write binary txt");
+    let catalog = default_catalog();
+    let config = bridge_cfg(&catalog, None, Some(root.clone()));
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let bin_uri = format!("{prefix}/bin.txt");
+    let (_, responses) = run_bridge_cfg(
+        &input(&[request(
+            json!(1),
+            "resources/read",
+            json!({ "uri": bin_uri }),
+        )]),
+        &config,
+        &mut executor,
+    );
+    let _ = fs::remove_dir_all(&root);
+    let contents = &responses[0]["result"]["contents"][0];
+    assert_eq!(contents["uri"], format!("{prefix}/bin.txt").as_str());
+    assert_eq!(contents["mimeType"], "text/plain");
+    assert_eq!(contents["blob"], "//4AAWhlbGxv");
+    assert!(contents.get("text").is_none());
+}
+
+#[test]
+fn file_resources_list_caps_at_documented_max_sorted() {
+    assert_eq!(
+        dabi_ai_protocol::mcp::MAX_FILE_RESOURCES,
+        256,
+        "documented list cap"
+    );
+    let root = empty_files_root("cap");
+    for index in 0..260 {
+        fs::write(root.join(format!("f{index:03}.md")), "x\n").expect("write cap fixture file");
+    }
+    let catalog = default_catalog();
+    let config = bridge_cfg(&catalog, None, Some(root.clone()));
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let (_, responses) = run_bridge_cfg(
+        &input(&[request(json!(1), "resources/list", json!({}))]),
+        &config,
+        &mut executor,
+    );
+    let _ = fs::remove_dir_all(&root);
+    let resources = responses[0]["result"]["resources"]
+        .as_array()
+        .expect("resources array");
+    assert_eq!(
+        resources.len(),
+        257,
+        "catalog + exactly the 256-entry file cap"
+    );
+    let uris: Vec<String> = resources
+        .iter()
+        .map(|resource| resource["uri"].as_str().expect("uri").to_owned())
+        .collect();
+    let mut sorted = uris.clone();
+    sorted.sort();
+    assert_eq!(uris, sorted, "capped list stays sorted by uri");
+    assert_eq!(uris[0], "dabi://catalog");
+    assert!(
+        uris[1].ends_with("/f000.md"),
+        "smallest uri kept first: {}",
+        uris[1]
+    );
+    assert!(
+        uris[256].ends_with("/f255.md"),
+        "truncation after sorting keeps f000..=f255: {}",
+        uris[256]
+    );
+}
+
+/// Subprocess smoke test of the example binary's `--root`
+/// flag: with `--root <dir>` (and no positional), it serves
+/// the fixture files as resources over the same tree it
+/// searches, while the catalog resource keeps working.
+/// Piped stdio only, via the existing harness.
+#[test]
+fn subprocess_smoke_example_binary_root_flag_enables_file_resources() {
+    let root = files_fixture_root();
+    let prefix = root_uri_prefix(&root);
+    let binary = example_binary();
+    assert!(
+        binary.is_file(),
+        "example binary must be built at {}",
+        binary.display()
+    );
+    let mut child = Command::new(&binary)
+        .arg("--root")
+        .arg(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp_bridge example");
+    let scene_uri = format!("{prefix}/main.dabiscene");
+    let text = input(&[
+        request(json!(1), "initialize", initialize_params("2025-11-25")),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        request(json!(2), "resources/list", json!({})),
+        request(json!(3), "resources/read", json!({ "uri": scene_uri })),
+        request(
+            json!(4),
+            "resources/read",
+            json!({ "uri": "dabi://catalog" }),
+        ),
+    ]);
+    {
+        let mut stdin = child.stdin.take().expect("child stdin");
+        stdin.write_all(text.as_bytes()).expect("write requests");
+        // Dropping stdin here is the MCP stdio shutdown signal.
+    }
+    let output = child.wait_with_output().expect("wait for mcp_bridge");
+    let _ = fs::remove_dir_all(&root);
+    assert!(
+        output.status.success(),
+        "binary must exit 0 on EOF: {:?}",
+        output.status
+    );
+    let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8 protocol lines");
+    let responses: Vec<Value> = stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str(line).expect("each stdout line is one JSON-RPC message"))
+        .collect();
+    assert_eq!(
+        responses.len(),
+        4,
+        "notification gets no response: {stdout}"
+    );
+    assert_eq!(
+        responses[0]["result"]["capabilities"],
+        json!({ "tools": {}, "prompts": {}, "resources": {} })
+    );
+    let resources = responses[1]["result"]["resources"]
+        .as_array()
+        .expect("resources array");
+    assert_eq!(
+        resources.len(),
+        7,
+        "--root lists catalog + six fixture files: {resources:?}"
+    );
+    for resource in resources {
+        let uri = resource["uri"].as_str().expect("resource uri");
+        assert!(!uri.contains("/target/"), "{uri}");
+        assert!(!uri.contains("/.git/"), "{uri}");
+        assert!(
+            !std::path::Path::new(uri)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png")),
+            "{uri}"
+        );
+    }
+    let scene = &responses[2]["result"]["contents"][0];
+    assert_eq!(scene["mimeType"], "application/json");
+    assert_eq!(scene["text"], FIXTURE_SCENE);
+    let catalog_text = responses[3]["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("catalog text");
+    let catalog_json: Value =
+        serde_json::from_str(catalog_text).expect("catalog resource text parses as JSON");
+    assert_eq!(
+        catalog_json["tools"].as_array().expect("tools array").len(),
+        21
+    );
+}
