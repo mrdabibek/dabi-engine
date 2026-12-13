@@ -986,3 +986,41 @@ still needs user-desktop confirmation.
   host (ADR-0016 decision), Tier-5 crates. Everything else is
   implemented (scoped) or blocked on user/hardware/upstream/
   toolchain decisions recorded in the matrix.
+
+## 2026-08 (joint gate) — shader-graph render integration, anim state machine, IK pose application, CLI import/cook, nav smoothing, visual-script else/repeat
+- Status: VERIFIED (gate below, lead-run via tools/gate.sh).
+- VERIFIED FULL GATE (lead-run): ./tools/gate.sh exit 0 — fmt,
+  clippy, test, check, wasm-check, doc PASS; audit/sbom SKIP by
+  design; 1955 tests passed.
+- Shader graph wired into rendering: render_shader_graph_offscreen
+  (fixed vertex passthrough feeding GraphIn, two-group layout with
+  fragment bindings verbatim + vertex uniforms in group 1).
+  Pixel proofs on RTX 3070: constant albedo [255,137,0] (sRGB),
+  fresnel centre-vs-corner delta, texture halves red/green.
+  Per-call pipeline rebuild + no PBR lighting consumption are
+  documented v1 limits.
+- Anim state machine (dabi_anim): hard transitions, declaration
+  order, one-per-tick, scaled clip time, Event/Param/AfterSeconds/
+  Always conditions; failed ticks leave the machine unchanged.
+  Integration proof via posed_local_matrices (event transition
+  changes world translation bit-wise). 15 tests.
+- IK pose application: apply_two_bone_ik rotates root/mid bone
+  locals along a parent-child chain (solve-first atomicity,
+  identity-arc bit-exact skip, uniform-scale/twist limits
+  documented). End-effector error <=2.4e-7 on measured cases.
+- CLI import/cook (10/17 subcommands): import writes
+  <project>/scenes/<stem>.dabiscene (traversal-guarded --out-scene,
+  overwrite refuse/--force, reload self-check; wav rejected);
+  cook emits KTX2 via dabi_cook (BC7 desktop / ASTC mobile,
+  atomic write, cook key reported). Smoke-verified end-to-end.
+- Nav smoothing: LOS supercover DDA with exact rational corner
+  rule (conservative pinch handling) + greedy string pulling;
+  open-grid 9->2 cells, wall-gap 13->4 measured. find_path
+  semantics untouched. Lead synced stale crate-doc lines.
+- Visual scripting else/repeat: Conditional gains else_ (empty
+  else byte-identical goldens preserved), Repeat counted loop
+  (times>=1 validation, depth accounting). Execution proofs:
+  else tick logs/positions exact, repeat adds 0.5/tick x3.
+  Lead fixed stale crate-doc + mobile_casual doc link.
+- Coverage matrix: 65 VERIFIED / 2 IMPLEMENTED-UNVERIFIED /
+  20 PARTIAL / 2 BLOCKED / 4 MISSING (93 items).

@@ -23,9 +23,9 @@
 //! Analytic two-bone IK ([`solve_two_bone_ik`], [`two_bone_angles`])
 //! solves the two interior joint positions for a
 //! root/target/pole triple by the law of cosines (reach-clamped;
-//! see those functions for the degenerate-input rules). Applying
-//! IK solutions to poses/scenes is follow-up wiring — v1 is the
-//! pure solver only.
+//! see those functions for the degenerate-input rules), and
+//! [`apply_two_bone_ik`] applies a solution to posed locals along
+//! a parent-child chain (rotation-only; see its docs for limits).
 
 #![forbid(unsafe_code)]
 
@@ -898,6 +898,306 @@ pub fn blended_local_matrices(
     )
 }
 
+use std::collections::{BTreeMap, BTreeSet};
+
+// ---------------------------------------------------------------------
+// Animation state machine (v1: pure state logic, hard transitions)
+// ---------------------------------------------------------------------
+
+/// One state of an [`AnimStateMachine`]: a clip by index into the
+/// caller's clip list (validated at tick time, never at construction —
+/// the machine does not own clips, exactly like [`BlendEntry`]), a
+/// unique name, and a playback `speed` multiplier.
+///
+/// `speed` must be finite and strictly positive (validated by
+/// [`AnimStateMachine::new`]): negative speeds (reverse playback) are
+/// a follow-up, not part of v1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimState {
+    /// State name, unique within the machine.
+    pub name: String,
+    /// Index into the caller's clip list.
+    pub clip: usize,
+    /// Playback speed multiplier (finite, `> 0.0`).
+    pub speed: f32,
+}
+
+/// Condition of an [`AnimTransition`], evaluated against the
+/// per-tick inputs of [`AnimStateMachine::tick`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum TransitionCond {
+    /// Fires when `name` appears in this tick's `events` slice.
+    /// Events are per-tick only: the caller passes the events for
+    /// this tick and the machine stores no queue, so the same event
+    /// passed again on a later tick is a new occurrence.
+    Event(String),
+    /// Fires when the named parameter is present and strictly
+    /// greater than `threshold` (`value == threshold` does not
+    /// fire; a missing or non-finite parameter value never fires).
+    ParamGreater {
+        /// Parameter name looked up in the per-tick parameter map.
+        param: String,
+        /// Strict lower bound.
+        threshold: f32,
+    },
+    /// Fires when the named parameter is present and strictly
+    /// less than `threshold` (mirrors [`TransitionCond::ParamGreater`]).
+    ParamLess {
+        /// Parameter name looked up in the per-tick parameter map.
+        param: String,
+        /// Strict upper bound.
+        threshold: f32,
+    },
+    /// Fires when the *scaled* (clip-time) time spent in the current
+    /// state reaches the duration (`state_time >= seconds`, unlike
+    /// the strict parameter comparisons). With `speed == 2.0` an
+    /// `AfterSeconds(1.0)` fires after `0.5` wall-clock seconds.
+    AfterSeconds(f32),
+    /// Unconditional: fires whenever evaluation reaches it in
+    /// declaration order (typical use: a fallback declared after
+    /// the conditioned transitions out of a state).
+    Always,
+}
+
+/// One directed edge of an [`AnimStateMachine`]: from state index
+/// `from` to state index `to` when `cond` holds. Declaration order
+/// in the machine's transition list is the priority order — there
+/// is no separate priority field in v1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimTransition {
+    /// Index of the source state.
+    pub from: usize,
+    /// Index of the destination state.
+    pub to: usize,
+    /// Firing condition.
+    pub cond: TransitionCond,
+}
+
+/// Output of one successful [`AnimStateMachine::tick`]: the
+/// (possibly just-entered) state index, its clip index into the
+/// caller's clip list, and the scaled clip time to sample that clip
+/// at (feed straight into [`posed_local_matrices`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnimTick {
+    /// State index after this tick.
+    pub state: usize,
+    /// Clip index of `state`.
+    pub clip: usize,
+    /// Scaled clip time in the current state.
+    pub time: f32,
+}
+
+/// Whether `cond` holds for a tick starting in a state that has
+/// already accumulated `state_time` scaled seconds, given this
+/// tick's events and parameters.
+fn transition_cond_matches(
+    cond: &TransitionCond,
+    state_time: f32,
+    events: &[&str],
+    params: &BTreeMap<String, f32>,
+) -> bool {
+    match cond {
+        TransitionCond::Event(name) => events.iter().any(|event| event == name),
+        TransitionCond::ParamGreater { param, threshold } => {
+            params.get(param).is_some_and(|value| value > threshold)
+        }
+        TransitionCond::ParamLess { param, threshold } => {
+            params.get(param).is_some_and(|value| value < threshold)
+        }
+        TransitionCond::AfterSeconds(seconds) => state_time >= *seconds,
+        TransitionCond::Always => true,
+    }
+}
+
+/// A hard-cut animation state machine (v1): pure state logic over
+/// caller-owned clips, with no crossfade/blending on transitions
+/// (crossfade is a follow-up). Construct via
+/// [`AnimStateMachine::new`], drive via [`AnimStateMachine::tick`],
+/// and sample the returned clip/time with
+/// [`posed_local_matrices`] — the same caller-owns-the-clip-list
+/// split as [`BlendTree1D`].
+///
+/// Semantics, pinned by `crates/dabi_anim/tests/state_machine.rs`:
+///
+/// | Aspect | Rule |
+/// | --- | --- |
+/// | Initial state | state `0` at scaled time `0.0` |
+/// | Evaluation order | transitions out of the current state, in declaration order, at tick start against the accumulated `state_time` and this tick's events/parameters |
+/// | Transitions per tick | at most one (no chaining within a tick) |
+/// | On transition | `state_time` resets to `0` (no carry-over of overshoot), then this tick's `dt` advances the *new* state by `dt * new_speed` |
+/// | `state_time` | scaled clip time: `Σ dt * speed` since entering the state; [`TransitionCond::AfterSeconds`] compares against it |
+/// | Events | per-tick slice only; the machine stores no queue |
+/// | Parameters | missing or non-finite values never fire `ParamGreater`/`ParamLess`; unknown parameter names are not a construction error (parameters are dynamic) |
+/// | No wrap | returned time may exceed the clip duration; samplers clamp to the end pose ([`AnimClip`] carries no loop flag — duration is derived via [`clip_duration`]) |
+/// | `None` ticks | invalid `dt`, an out-of-range clip index for the state that would be returned, or a non-finite advanced time: `tick` returns `None` and leaves the machine completely unchanged |
+///
+/// Non-goals (v1): crossfade/blend on transition, per-state blend
+/// trees, normalized exit-time conditions (exit time as a fraction
+/// of clip duration), any-state transitions, negative/reverse speed,
+/// and entry/exit hooks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimStateMachine {
+    states: Vec<AnimState>,
+    transitions: Vec<AnimTransition>,
+    current: usize,
+    state_time: f32,
+}
+
+impl AnimStateMachine {
+    /// Build a machine from `states` and `transitions`, starting in
+    /// state `0` at scaled time `0.0`. Returns `None` (mirroring
+    /// [`BlendTree1D::new`]) when `states` is empty, two states
+    /// share a name, any `speed` is non-finite or `<= 0.0`, any
+    /// transition endpoint is out of range, a transition has
+    /// `from == to` (self-transitions are rejected in v1 rather
+    /// than given restart semantics), a parameter threshold is
+    /// non-finite, or an `AfterSeconds` duration is negative or
+    /// non-finite. Clip indices and parameter names are *not*
+    /// validated here: the clip list belongs to the caller (clip
+    /// indices are checked per tick against `clips_len`) and
+    /// parameters are dynamic per-tick values.
+    #[must_use]
+    pub fn new(states: Vec<AnimState>, transitions: Vec<AnimTransition>) -> Option<Self> {
+        if states.is_empty()
+            || states
+                .iter()
+                .any(|state| !state.speed.is_finite() || state.speed <= 0.0)
+        {
+            return None;
+        }
+        let mut names = BTreeSet::new();
+        if states.iter().any(|state| !names.insert(&state.name)) {
+            return None;
+        }
+        let valid_cond = |cond: &TransitionCond| match cond {
+            TransitionCond::Event(_) | TransitionCond::Always => true,
+            TransitionCond::ParamGreater { threshold, .. }
+            | TransitionCond::ParamLess { threshold, .. } => threshold.is_finite(),
+            TransitionCond::AfterSeconds(seconds) => seconds.is_finite() && *seconds >= 0.0,
+        };
+        if transitions.iter().any(|transition| {
+            transition.from >= states.len()
+                || transition.to >= states.len()
+                || transition.from == transition.to
+                || !valid_cond(&transition.cond)
+        }) {
+            return None;
+        }
+        Some(Self {
+            states,
+            transitions,
+            current: 0,
+            state_time: 0.0,
+        })
+    }
+
+    /// The machine's states, in declaration order.
+    #[must_use]
+    pub fn states(&self) -> &[AnimState] {
+        &self.states
+    }
+
+    /// The machine's transitions, in declaration (priority) order.
+    #[must_use]
+    pub fn transitions(&self) -> &[AnimTransition] {
+        &self.transitions
+    }
+
+    /// Index of the current state.
+    #[must_use]
+    pub fn current_state(&self) -> usize {
+        self.current
+    }
+
+    /// Scaled clip time accumulated in the current state.
+    #[must_use]
+    pub fn state_time(&self) -> f32 {
+        self.state_time
+    }
+
+    /// Name of the current state (`""` only if the machine somehow
+    /// lost its state list; construction guarantees state `0`
+    /// exists and tick only moves along validated edges).
+    #[must_use]
+    pub fn state_name(&self) -> &str {
+        self.states
+            .get(self.current)
+            .map_or("", |state| state.name.as_str())
+    }
+
+    /// Back to state `0` at scaled time `0.0`.
+    pub fn reset(&mut self) {
+        self.current = 0;
+        self.state_time = 0.0;
+    }
+
+    /// Advance the machine by one tick and return the state/clip/time
+    /// to sample.
+    ///
+    /// Order of operations (see the type-level semantics table):
+    /// validate `dt`, evaluate the transitions out of the current
+    /// state in declaration order against the accumulated
+    /// `state_time` and this tick's `events`/`params` (at most one
+    /// fires), reset `state_time` to `0` on a transition, advance
+    /// by `dt * speed` of the resulting state, and return it. The
+    /// caller passes events for *this tick only* and owns the
+    /// parameter map; the machine stores neither.
+    ///
+    /// Returns `None` — leaving the machine completely unchanged —
+    /// when `dt` is non-finite or negative, when the clip index of
+    /// the state that would be returned is `>= clips_len` (a fired
+    /// transition to an out-of-range clip is rolled back, not
+    /// consumed), or when the advanced time would be non-finite.
+    /// The returned time is not wrapped or clamped to the clip
+    /// duration: sampling clamps per-clip key ranges, so a time
+    /// past the end holds the end pose.
+    #[must_use]
+    pub fn tick(
+        &mut self,
+        clips_len: usize,
+        dt: f32,
+        events: &[&str],
+        params: &BTreeMap<String, f32>,
+    ) -> Option<AnimTick> {
+        if !dt.is_finite() || dt < 0.0 {
+            return None;
+        }
+        // `current` is in range by construction and only ever moves
+        // along validated edges; the `?` is defensive, not control
+        // flow for reachable states.
+        self.states.get(self.current)?;
+        let fired_to = self
+            .transitions
+            .iter()
+            .filter(|transition| transition.from == self.current)
+            .find(|transition| {
+                transition_cond_matches(&transition.cond, self.state_time, events, params)
+            })
+            .map(|transition| transition.to);
+        let next = fired_to.unwrap_or(self.current);
+        let next_state = self.states.get(next)?;
+        if next_state.clip >= clips_len {
+            return None;
+        }
+        let base = if fired_to.is_some() {
+            0.0
+        } else {
+            self.state_time
+        };
+        let new_time = base + dt * next_state.speed;
+        if !new_time.is_finite() {
+            return None;
+        }
+        self.current = next;
+        self.state_time = new_time;
+        Some(AnimTick {
+            state: next,
+            clip: next_state.clip,
+            time: new_time,
+        })
+    }
+}
+
 /// Whether every component of `value` is finite (IK input guard).
 fn ik_vec3_is_finite(value: Vec3) -> bool {
     value.x.is_finite() && value.y.is_finite() && value.z.is_finite()
@@ -1104,6 +1404,283 @@ pub fn solve_two_bone_ik(
     } else {
         None
     }
+}
+
+/// A three-node chain for [`apply_two_bone_ik`]: node indices into
+/// `scene.nodes` (and into the parallel pose-local slice), ordered
+/// root → mid → end. The chain is valid only when the indices are
+/// distinct and in range and the scene hierarchy really is
+/// root → mid → end (mid's scene parent is root, end's scene parent
+/// is mid); see [`apply_two_bone_ik`] for the full precondition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoneChain {
+    /// Index of the chain-root joint node.
+    pub root: usize,
+    /// Index of the middle joint node.
+    pub mid: usize,
+    /// Index of the end-effector joint node.
+    pub end: usize,
+}
+
+/// Shortest-arc unit rotation taking unit vector `from` onto unit
+/// vector `to` (the minimal rotation in the plane they span).
+///
+/// Built from the unnormalized quaternion `(from × to, 1 + from·to)`,
+/// normalized defensively. When the cross product vanishes
+/// (`length² ≤ 1e-12`, the crate's near-zero rule): colinear-same
+/// directions (`dot ≥ 0`) give the exact identity, and opposite
+/// directions give a half-turn about
+/// [`ik_fallback_perpendicular`]`(from)` — the deterministic
+/// axis least aligned with `from` (ties in `+X`, `+Y`, `+Z` order),
+/// the same fallback the solver uses for its bend direction.
+/// Returns `None` for a non-finite input or a degenerate
+/// normalization.
+fn ik_rotation_arc(from: Vec3, to: Vec3) -> Option<Quat> {
+    if !ik_vec3_is_finite(from) || !ik_vec3_is_finite(to) {
+        return None;
+    }
+    let from = from.normalize();
+    let to = to.normalize();
+    if !ik_vec3_is_finite(from) || !ik_vec3_is_finite(to) {
+        return None;
+    }
+    let dot = from.dot(to);
+    let axis = from.cross(to);
+    if axis.length_squared() > 1e-12 {
+        ik_normalized_quat(Quat::from_xyzw(axis.x, axis.y, axis.z, 1.0 + dot))
+    } else if dot >= 0.0 {
+        Some(Quat::IDENTITY)
+    } else {
+        Some(Quat::from_axis_angle(
+            ik_fallback_perpendicular(from),
+            core::f32::consts::PI,
+        ))
+    }
+}
+
+/// Normalize a quaternion defensively: `None` for a zero-length,
+/// near-zero (`length² ≤ 1e-12`), or non-finite input (same rule as
+/// [`normalized_quat`]).
+fn ik_normalized_quat(quat: Quat) -> Option<Quat> {
+    let length_squared = quat.length_squared();
+    if length_squared.is_finite() && length_squared > 1e-12 {
+        Some(quat.normalize())
+    } else {
+        None
+    }
+}
+
+/// Apply analytic two-bone IK to a posed skeleton: rotate the
+/// `root` and `mid` joint locals of `chain` (in place, in the
+/// per-node local matrices `locals` parallel to `scene.nodes`, as
+/// produced by [`posed_local_matrices`]) so the `end` joint lands
+/// on [`solve_two_bone_ik`]'s solution for `target`/`pole` — the
+/// end position itself when reachable, the reach-clamped position
+/// along the root-to-target direction otherwise. Returns
+/// `Some(())` when the pose was updated, `None` (with `locals`
+/// untouched, see *Atomicity*) when the request is invalid or the
+/// solver declines.
+///
+/// # Algorithm
+///
+/// 1. Resolve current worlds with [`world_transforms`]. Segment
+///    lengths are measured from the **current** pose,
+///    `len1 = |mid − root|` and `len2 = |end − mid|` in world space
+///    (not from the bind pose in `scene.nodes`), so IK tracks
+///    whatever pose the caller passes in; a degenerate
+///    zero-length segment yields `None`.
+/// 2. Solve in world space:
+///    `(new_mid, new_end) = solve_two_bone_ik(root, pole, target,
+///    len1, len2)?` (reach-clamped exactly as the solver documents).
+/// 3. Per-bone rigid rotation update, root → mid, keeping every
+///    local translation and scale unchanged (rotations only, so
+///    both segment lengths are preserved rigidly and the root
+///    joint's world position cannot move — its local translation
+///    and its parent chain are untouched):
+///    - root bone: `arc_root` is the shortest-arc rotation taking
+///      the current world direction `root → mid` onto
+///      `root → new_mid` (`ik_rotation_arc`); the desired root
+///      world quaternion is `arc_root * current_root_world_quat`,
+///      and the new local quaternion is
+///      `parent_world_quat⁻¹ * desired`, where the parent world
+///      quaternion comes from the (unchanged) world of root's
+///      scene parent, or the identity for a scene root.
+///    - mid bone: applying `arc_root` rigidly carries the subtree,
+///      so the post-root-adjustment `mid → end` direction is
+///      `arc_root` applied to the current one; `arc_mid` is the
+///      shortest arc from that direction onto
+///      `new_mid → new_end`. The desired mid world quaternion is
+///      `arc_mid * arc_root * current_mid_world_quat` and the new
+///      local quaternion is `new_root_world_quat⁻¹ * desired`
+///      (the updated parent world, since root is processed first).
+///      Each new local is recomposed as
+///      `Transform3 { translation: <unchanged>, rotation: <new
+///      normalized local quat>, scale: <unchanged> }` from the
+///      decomposed current local ([`Mat4::to_scale_rotation_translation`]).
+///      The `end` node's local is never written: its world position
+///      is fully determined by the mid rotation above. A bone whose
+///      arc is the exact identity is left bit-untouched (its desired
+///      world rotation equals its current one), which makes applying
+///      IK to an already-solved straight chain a bit-exact no-op.
+/// 4. Costs one [`parent_map`] + [`world_transforms`] resolution
+///    (linear in the node count); the parent map is shared with
+///    the world resolution, not rebuilt per bone.
+///
+/// # Preconditions (all validated, all failures return `None`)
+///
+/// - `chain.root`, `chain.mid`, `chain.end` are pairwise distinct
+///   and in range for both `scene.nodes` and `locals` (`locals`
+///   must be parallel to `scene.nodes`, as everywhere in this
+///   crate; a short `locals` is rejected rather than treated as
+///   identity filler).
+/// - The chain really is a hierarchy chain in `scene`: mid's
+///   parent (per [`parent_map`], first parent in node order wins)
+///   is root and end's parent is mid. A chain that skips a joint
+///   (end's parent is root), has mid elsewhere, or names non-chain
+///   nodes returns `None`.
+/// - Both current segment lengths are positive and finite, the
+///   current locals decompose to finite normalized quaternions,
+///   and [`solve_two_bone_ik`] accepts the inputs (finite
+///   `target`/`pole`, sane lengths).
+///
+/// # Known v1 limits
+///
+/// - **Uniform-scale assumption.** Directions are corrected in
+///   world space but applied as pure rotations. That is exact
+///   only when the scale along (and above) the chain is uniform
+///   (or the identity): a non-uniform parent scale shears the
+///   composed world matrices, `to_scale_rotation_translation`
+///   drops the shear, and the end effector then lands near — not
+///   on — the solved position. Lengths are still measured in
+///   world space from the current pose, they just stop being
+///   rotation-invariant. Skinning-grade chains with uniform or
+///   unit scale are unaffected.
+/// - **Twist ambiguity.** Each bone gets the *shortest-arc*
+///   rotation taking its current direction to the solved
+///   direction, which does not preserve twist about the bone
+///   axis: a bone may roll en route, and downstream orientation
+///   (e.g. an end-effector frame or a skinned hand) inherits that
+///   roll. The pole controls only where the mid joint bends, not
+///   bone twist. Preserving a reference twist is follow-up work.
+/// - No joint limits, collision avoidance, or chains longer than
+///   two bones (the solver's non-goals, inherited here).
+///
+/// # Atomicity
+///
+/// Every validation, the solve, and both new locals are computed
+/// before anything is written; on any `None` return `locals` is
+/// bit-for-bit unchanged (unit-tested on the invalid-chain,
+/// degenerate-length, and solver-`None` paths). The function is
+/// pure and deterministic: identical inputs give bit-identical
+/// outputs.
+#[must_use]
+pub fn apply_two_bone_ik(
+    scene: &CanonicalScene,
+    locals: &mut [Mat4],
+    chain: BoneChain,
+    target: Vec3,
+    pole: Vec3,
+) -> Option<()> {
+    // Validation first: distinct, in-range indices for both the
+    // scene and the parallel locals slice.
+    if chain.root == chain.mid || chain.mid == chain.end || chain.root == chain.end {
+        return None;
+    }
+    let node_count = scene.nodes.len();
+    if chain.root >= node_count
+        || chain.mid >= node_count
+        || chain.end >= node_count
+        || chain.root >= locals.len()
+        || chain.mid >= locals.len()
+        || chain.end >= locals.len()
+    {
+        return None;
+    }
+    // The chain must be a real parent → child → grandchild chain
+    // in the scene hierarchy (first-parent-wins, as everywhere).
+    let parent_of = parent_map(scene);
+    if parent_of[chain.mid] != Some(chain.root) || parent_of[chain.end] != Some(chain.mid) {
+        return None;
+    }
+    let worlds = world_transforms(scene, locals);
+    let position = |index: usize| worlds[index].transform_point3(Vec3::ZERO);
+    let root_pos = position(chain.root);
+    let mid_pos = position(chain.mid);
+    let end_pos = position(chain.end);
+    // Lengths from the current pose (world space), per the docs.
+    let len1 = (mid_pos - root_pos).length();
+    let len2 = (end_pos - mid_pos).length();
+    if !len1.is_finite() || !len2.is_finite() || len1 <= 0.0 || len2 <= 0.0 {
+        return None;
+    }
+    let (new_mid_pos, new_end_pos) = solve_two_bone_ik(root_pos, pole, target, len1, len2)?;
+
+    let dir_root_cur = (mid_pos - root_pos).normalize();
+    let dir_root_new = (new_mid_pos - root_pos).normalize();
+    let arc_root = ik_rotation_arc(dir_root_cur, dir_root_new)?;
+    // The root rotation rigidly carries the subtree: the mid
+    // segment's direction after the root adjustment is `arc_root`
+    // applied to its current direction.
+    let mid_after_root = root_pos + arc_root * (mid_pos - root_pos);
+    let end_after_root = root_pos + arc_root * (end_pos - root_pos);
+    let dir_mid_cur = (end_after_root - mid_after_root).normalize();
+    let dir_mid_new = (new_end_pos - new_mid_pos).normalize();
+    let arc_mid = ik_rotation_arc(dir_mid_cur, dir_mid_new)?;
+
+    // World quaternions from the current worlds, composed with the
+    // arcs; the root's scene parent is above the chain, so its
+    // world is unaffected by the update.
+    let world_quat =
+        |index: usize| ik_normalized_quat(worlds[index].to_scale_rotation_translation().1);
+    let root_world_quat = world_quat(chain.root)?;
+    let mid_world_quat = world_quat(chain.mid)?;
+    let root_parent_world_quat = match parent_of[chain.root] {
+        Some(parent) => world_quat(parent)?,
+        None => Quat::IDENTITY,
+    };
+    let root_world_quat_new = ik_normalized_quat(arc_root * root_world_quat)?;
+    let root_local_quat_new =
+        ik_normalized_quat(root_parent_world_quat.conjugate() * root_world_quat_new)?;
+    let mid_world_quat_new = ik_normalized_quat(arc_mid * arc_root * mid_world_quat)?;
+    let mid_local_quat_new =
+        ik_normalized_quat(root_world_quat_new.conjugate() * mid_world_quat_new)?;
+
+    // Recompose with unchanged local translation/scale. Both new
+    // locals exist before either is written (atomicity).
+    let (root_scale, _root_rotation, root_translation) =
+        locals[chain.root].to_scale_rotation_translation();
+    let (mid_scale, _mid_rotation, mid_translation) =
+        locals[chain.mid].to_scale_rotation_translation();
+    let new_root_local = Transform3 {
+        translation: root_translation,
+        rotation: root_local_quat_new,
+        scale: root_scale,
+    }
+    .to_matrix();
+    let new_mid_local = Transform3 {
+        translation: mid_translation,
+        rotation: mid_local_quat_new,
+        scale: mid_scale,
+    }
+    .to_matrix();
+
+    // An exact-identity arc provably leaves that bone's world
+    // rotation unchanged, so skip the write: the local stays
+    // bit-identical to the caller's (already-solved poses are a
+    // bit-exact no-op). The end node's local is never rewritten.
+    let is_identity = |quat: Quat| {
+        quat.x.to_bits() == 0
+            && quat.y.to_bits() == 0
+            && quat.z.to_bits() == 0
+            && quat.w.to_bits() == 1.0f32.to_bits()
+    };
+    if !is_identity(arc_root) {
+        locals[chain.root] = new_root_local;
+    }
+    if !is_identity(arc_mid) {
+        locals[chain.mid] = new_mid_local;
+    }
+    Some(())
 }
 
 #[cfg(test)]

@@ -14,13 +14,26 @@
 //! (feeding its `GraphIn` inputs/bindings is a follow-up slice),
 //! so these tests assert the generated *string* and that `wgpu`
 //! compiles it — not that anything renders through it yet.
+//!
+//! Additive integration slice (appended below; the original
+//! codegen tests are unchanged): `render_shader_graph_offscreen`
+//! pairs the generated fragment with a fixed vertex stage and
+//! renders into the shared `Rgba8UnormSrgb` offscreen target, and
+//! the appended tests assert measured readback pixels for a
+//! constant graph, a view-dependent Fresnel graph, and a sampled
+//! texture graph, plus rejection of empty draws and invalid
+//! graphs. Pixel expectations account for the sRGB target
+//! encoding linear fragment output (see `sprites.rs`'s colour
+//! note): linear `0.25` encodes to byte ~137, not 64.
 
 #![forbid(unsafe_code)]
 
+use dabi_asset_types::MeshData;
 use dabi_platform::{GpuDevice, PlatformError};
 use dabi_render::{
-    NodeId, RenderError, SURFACE_PORT_ALBEDO, ShaderEdge, ShaderGraph, ShaderNode, ShaderNodeKind,
-    ShaderType, ShaderValue, generate_fragment,
+    GraphVertex, Mat4, NodeId, OffscreenRenderer, RenderError, SURFACE_PORT_ALBEDO, ShaderEdge,
+    ShaderGraph, ShaderGraphDraw, ShaderGraphTexture, ShaderNode, ShaderNodeKind, ShaderType,
+    ShaderValue, SpriteTexture, generate_fragment, render_shader_graph_offscreen,
 };
 
 /// Edge helper for the common single-output-port case.
@@ -572,4 +585,264 @@ fn generated_wgsl_compiles_on_gpu() {
             "{name} generated WGSL failed to compile: {errors:?}\n{wgsl}"
         );
     }
+}
+
+/// Warm constant graph for the render integration test: linear
+/// albedo `(1.0, 0.25, 0.0)` into `Surface.albedo`. In the shared
+/// `Rgba8UnormSrgb` offscreen target that encodes to byte
+/// `(255, ~137, 0)` (see the module colour note), not `(255, 64, 0)`.
+fn warm_constant_graph() -> ShaderGraph {
+    let mut graph = ShaderGraph::default();
+    let constant = graph.add_node(ShaderNodeKind::Constant {
+        value: ShaderValue::F32x3([1.0, 0.25, 0.0]),
+    });
+    let surface = graph.add_node(ShaderNodeKind::Surface);
+    graph.add_edge(edge(constant, surface, SURFACE_PORT_ALBEDO));
+    graph
+}
+
+/// Texture-sample graph for the render integration test:
+/// `TextureSample(0)` at the `Uv` source straight into
+/// `Surface.albedo` (the vec4 sample's `.rgb`). Node ids: 0 Uv,
+/// 1 `TextureSample`, 2 Surface.
+fn texture_sample_graph() -> ShaderGraph {
+    let mut graph = ShaderGraph::with_texture_count(1);
+    let uv = graph.add_node(ShaderNodeKind::Uv);
+    let sampled = graph.add_node(ShaderNodeKind::TextureSample { texture_index: 0 });
+    let surface = graph.add_node(ShaderNodeKind::Surface);
+    graph.add_edge(edge(uv, sampled, 0));
+    graph.add_edge(edge(sampled, surface, SURFACE_PORT_ALBEDO));
+    graph
+}
+
+fn graph_vertex(position: [f32; 3], uv: [f32; 2]) -> GraphVertex {
+    GraphVertex {
+        position,
+        normal: [0.0, 0.0, 1.0],
+        uv,
+    }
+}
+
+/// One triangle covering the whole clip-space viewport
+/// (`(-1,-1)`, `(3,-1)`, `(-1,3)` at identity `view_proj`), with
+/// `uv.x`/`.y` following NDC so sampled UVs are a sane gradient.
+fn fullscreen_triangle_vertices() -> [GraphVertex; 3] {
+    [
+        graph_vertex([-1.0, -1.0, 0.0], [0.0, 0.0]),
+        graph_vertex([3.0, -1.0, 0.0], [2.0, 0.0]),
+        graph_vertex([-1.0, 3.0, 0.0], [0.0, 2.0]),
+    ]
+}
+
+/// Two triangles forming the unit quad `[-1, 1]^2` in clip space,
+/// `uv.x` running `0..=1` left→right and `uv.y` fixed at the
+/// texture-row centre `0.5` (for the single-row texture test).
+fn quad_vertices() -> [GraphVertex; 6] {
+    [
+        graph_vertex([-1.0, -1.0, 0.0], [0.0, 0.5]),
+        graph_vertex([1.0, -1.0, 0.0], [1.0, 0.5]),
+        graph_vertex([1.0, 1.0, 0.0], [1.0, 0.5]),
+        graph_vertex([-1.0, -1.0, 0.0], [0.0, 0.5]),
+        graph_vertex([1.0, 1.0, 0.0], [1.0, 0.5]),
+        graph_vertex([-1.0, 1.0, 0.0], [0.0, 0.5]),
+    ]
+}
+
+/// Identity-`view_proj` draw parameters for a 64×64 target (the
+/// geometry above is authored directly in clip space).
+fn graph_draw<'a>(
+    vertices: &'a [GraphVertex],
+    textures: &'a [ShaderGraphTexture<'a>],
+    camera_pos: [f32; 3],
+    time: f32,
+) -> ShaderGraphDraw<'a> {
+    ShaderGraphDraw {
+        vertices,
+        view_proj: Mat4::IDENTITY,
+        camera_pos,
+        time,
+        textures,
+        width: 64,
+        height: 64,
+    }
+}
+
+fn assert_graph_pixel_near(actual: [u8; 4], expected: [u8; 4], tol: i32, what: &str) {
+    for i in 0..4 {
+        let diff = (i32::from(actual[i]) - i32::from(expected[i])).abs();
+        assert!(
+            diff <= tol,
+            "{what}: channel {i} actual {} expected {} (tol {tol}), pixel {actual:?}",
+            actual[i],
+            expected[i]
+        );
+    }
+}
+
+#[test]
+fn constant_graph_renders_warm_colour_fullscreen() {
+    let Some(gpu) = request_gpu() else {
+        return;
+    };
+    eprintln!("adapter: {}", gpu.report().adapter_name);
+    let graph = warm_constant_graph();
+    let vertices = fullscreen_triangle_vertices();
+    let draw = graph_draw(&vertices, &[], [0.0, 0.0, 5.0], 0.0);
+    let image = render_shader_graph_offscreen(gpu.device(), gpu.queue(), &graph, &draw)
+        .expect("constant shader graph render");
+    assert_eq!(image.rgba.len(), 64 * 64 * 4);
+
+    // Linear (1.0, 0.25, 0.0) into Rgba8UnormSrgb: red 255, green
+    // is the sRGB encoding of 0.25 (~137, not 64), blue 0.
+    let expected = [255, 137, 0, 255];
+    let centre = image.pixel(32, 32).expect("centre pixel");
+    eprintln!("shader-graph constant centre pixel: {centre:?}");
+    assert_graph_pixel_near(centre, expected, 2, "constant graph centre");
+    // The triangle covers the viewport: every pixel is the colour.
+    let matching = image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| (0..4).all(|i| (i32::from(pixel[i]) - i32::from(expected[i])).abs() <= 2))
+        .count();
+    eprintln!("shader-graph constant matching pixels: {matching}/4096");
+    assert_eq!(
+        matching,
+        64 * 64,
+        "fullscreen triangle must cover every pixel"
+    );
+}
+
+#[test]
+fn fresnel_graph_render_is_view_dependent() {
+    let Some(gpu) = request_gpu() else {
+        return;
+    };
+    eprintln!("adapter: {}", gpu.report().adapter_name);
+    // Clear bytes from an empty mesh render (sibling pattern), for
+    // the non-clear coverage count below.
+    let clear_renderer = OffscreenRenderer::new(&gpu);
+    let clear_image = clear_renderer
+        .render_mesh(
+            &MeshData::default(),
+            Mat4::IDENTITY,
+            [1.0, 1.0, 1.0, 1.0],
+            64,
+            64,
+        )
+        .expect("empty-mesh clear render");
+    let clear = clear_image.pixel(0, 0).expect("clear pixel");
+
+    // Camera close on +Z: at the quad centre view_dir ≈ +Z
+    // (fresnel ≈ 0, so the reddish albedo shows); toward a corner
+    // the interpolated view_dir tilts away from the +Z normal
+    // (fresnel grows, mixing toward white). Time 1.0 sets the
+    // fresnel power to 1 via the existing fresnel_graph fixture.
+    let graph = fresnel_graph();
+    let vertices = quad_vertices();
+    let draw = graph_draw(&vertices, &[], [0.0, 0.0, 1.0], 1.0);
+    let image = render_shader_graph_offscreen(gpu.device(), gpu.queue(), &graph, &draw)
+        .expect("fresnel shader graph render");
+
+    let centre = image.pixel(32, 32).expect("centre pixel");
+    let corner = image.pixel(4, 4).expect("corner pixel");
+    eprintln!(
+        "shader-graph fresnel centre pixel: {centre:?}; corner (4,4) pixel: {corner:?}; clear: {clear:?}"
+    );
+    assert_ne!(centre, corner, "fresnel render must be view-dependent");
+    assert!(
+        i32::from(corner[1]) > i32::from(centre[1]) + 20,
+        "corner (fresnel → white) green channel must exceed centre by >20: centre {centre:?}, corner {corner:?}"
+    );
+    assert_ne!(centre, clear, "centre must be drawn, not clear");
+    assert_ne!(corner, clear, "corner must be drawn, not clear");
+    let covered = image.non_clear_pixel_count(clear);
+    eprintln!("shader-graph fresnel non-clear pixels: {covered}/4096");
+    assert_eq!(covered, 64 * 64, "quad must cover the whole target");
+}
+
+#[test]
+fn texture_graph_samples_red_left_green_right() {
+    let Some(gpu) = request_gpu() else {
+        return;
+    };
+    eprintln!("adapter: {}", gpu.report().adapter_name);
+    // 2×1 texture: left texel red, right texel green (row 0 = v 0).
+    // sRGB bytes decode to linear on sample and re-encode on
+    // write into the sRGB target, so pure texels round-trip.
+    let texture = SpriteTexture::from_rgba8(
+        gpu.device(),
+        gpu.queue(),
+        2,
+        1,
+        &[255, 0, 0, 255, 0, 255, 0, 255],
+    )
+    .expect("2x1 red/green texture");
+    let textures = [ShaderGraphTexture {
+        view: texture.view(),
+        sampler: texture.sampler(),
+    }];
+
+    let graph = texture_sample_graph();
+    let vertices = quad_vertices();
+    let draw = graph_draw(&vertices, &textures, [0.0, 0.0, 5.0], 0.0);
+    let image = render_shader_graph_offscreen(gpu.device(), gpu.queue(), &graph, &draw)
+        .expect("texture shader graph render");
+
+    let left = image.pixel(12, 32).expect("left pixel");
+    let right = image.pixel(52, 32).expect("right pixel");
+    eprintln!("shader-graph texture left pixel: {left:?}; right pixel: {right:?}");
+    assert!(
+        left[0] > left[1] && left[0] > 150,
+        "left sample must be reddish, got {left:?}"
+    );
+    assert!(
+        right[1] > right[0] && right[1] > 150,
+        "right sample must be greenish, got {right:?}"
+    );
+    assert_ne!(left, right, "the two texels must render distinctly");
+}
+
+#[test]
+fn empty_vertex_list_is_rejected_without_panic() {
+    let Some(gpu) = request_gpu() else {
+        return;
+    };
+    let graph = warm_constant_graph();
+    let draw = graph_draw(&[], &[], [0.0, 0.0, 5.0], 0.0);
+    let result = render_shader_graph_offscreen(gpu.device(), gpu.queue(), &graph, &draw);
+    assert!(
+        matches!(result, Err(RenderError::InvalidMesh(_))),
+        "empty vertices must be InvalidMesh, got {result:?}"
+    );
+}
+
+#[test]
+fn invalid_graph_and_missing_texture_are_rejected_without_panic() {
+    let Some(gpu) = request_gpu() else {
+        return;
+    };
+    let vertices = fullscreen_triangle_vertices();
+
+    // No Surface node: validation fails inside generate_fragment,
+    // before any submit.
+    let mut invalid = ShaderGraph::default();
+    invalid.add_node(ShaderNodeKind::Constant {
+        value: ShaderValue::F32x3([1.0, 0.25, 0.0]),
+    });
+    let draw = graph_draw(&vertices, &[], [0.0, 0.0, 5.0], 0.0);
+    let result = render_shader_graph_offscreen(gpu.device(), gpu.queue(), &invalid, &draw);
+    assert!(
+        matches!(result, Err(RenderError::InvalidShaderGraph(_))),
+        "invalid graph must be InvalidShaderGraph, got {result:?}"
+    );
+
+    // Valid texture graph, but no texture supplied for index 0.
+    let graph = texture_sample_graph();
+    let result = render_shader_graph_offscreen(gpu.device(), gpu.queue(), &graph, &draw);
+    assert!(
+        matches!(result, Err(RenderError::InvalidShaderGraph(_))),
+        "missing texture must be InvalidShaderGraph, got {result:?}"
+    );
 }

@@ -115,6 +115,11 @@ fn grid_and_perception_compose_for_a_guarded_goal() {
     let grid = GridNav::open(5, 5).expect("5x5 grid is valid");
     let path = grid.find_path((0, 0), (4, 4)).expect("connected");
     assert_eq!(path.len(), 9, "8 Manhattan steps + start cell");
+    assert_eq!(
+        grid.smooth_path(&path),
+        vec![(0, 0), (4, 4)],
+        "open grid: string pulling collapses the Manhattan path to one segment"
+    );
 
     let goal = cell_to_world((4, 4));
     assert!(dabi_game_ai::visible_to(

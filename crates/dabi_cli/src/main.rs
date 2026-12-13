@@ -1,17 +1,20 @@
 //! `dabi` CLI entry point (Tier 6).
 //!
 //! Implements the `doctor`, `inspect`, `new`, `export`, `run`,
-//! `validate`, `formats`, and `open` commands (spec section 11):
+//! `validate`, `formats`, `open`, `import`, and `cook` commands
+//! (spec section 11):
 //! environment prerequisite checks, asset summary, project
 //! scaffolding, cooked-bundle export, launching the runtime player
 //! on a scene, validating a project/scene/pack, listing the
-//! supported formats, and launching the editor on a project. All
+//! supported formats, launching the editor on a project, importing
+//! one asset into a project scene, and cooking one standalone
+//! image to a `.ktx2` blob. All
 //! parsing and logic lives in the `dabi_cli` library; this file
 //! only wires argv/stdout/exit codes.
 //!
 //! Exit codes: `0` success (doctor: all checks ok, or only warns
 //! without `--strict`); `1` runtime failure (doctor: any `fail`, or
-//! any `warn` with `--strict`; inspect/new/export/open: the
+//! any `warn` with `--strict`; inspect/new/export/open/import/cook: the
 //! operation failed, reported as `dabi: ...` on stderr; validate:
 //! the report is invalid); `2` usage error (usage on stderr). For
 //! `run` and `open`, the exit code is the child's code when it is
@@ -22,11 +25,11 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use dabi_cli::{
-    CliCommand, ExportOptions, NewOptions, ProjectTemplate, RunOptions, USAGE, collect_args,
-    parse_args, render_export_human, render_formats_human, render_inspect_human,
-    render_new_human_with_template, render_open_human, render_run_human, render_validate_human,
-    run_doctor, run_export_opts, run_formats, run_inspect, run_new_opts, run_open, run_scene_opts,
-    run_validate,
+    CliCommand, ExportOptions, ExportTarget, NewOptions, ProjectTemplate, RunOptions, USAGE,
+    collect_args, parse_args, render_cook_human, render_export_human, render_formats_human,
+    render_import_human, render_inspect_human, render_new_human_with_template, render_open_human,
+    render_run_human, render_validate_human, run_cook, run_doctor, run_export_opts, run_formats,
+    run_import, run_inspect, run_new_opts, run_open, run_scene_opts, run_validate,
 };
 
 fn main() -> ExitCode {
@@ -107,11 +110,76 @@ fn main() -> ExitCode {
         Ok(CliCommand::Open { target, editor_bin }) => {
             dispatch_open(&target, editor_bin.as_deref())
         }
+        Ok(CliCommand::Import {
+            asset,
+            project,
+            out_scene,
+            force,
+            json,
+        }) => dispatch_import(&asset, &project, out_scene.as_deref(), force, json),
+        Ok(CliCommand::Cook {
+            input,
+            out,
+            target,
+            force,
+            json,
+        }) => dispatch_cook(&input, &out, target, force, json),
         Err(error) => {
             eprintln!("dabi: {error}");
             eprintln!();
             eprintln!("{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// `dabi import` dispatch: print the import summary (human or
+/// JSON); a failure is `dabi: ...` on stderr, exit 1.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_import(
+    asset: &Path,
+    project: &Path,
+    out_scene: Option<&Path>,
+    force: bool,
+    json: bool,
+) -> ExitCode {
+    match run_import(asset, project, out_scene, force) {
+        Ok(summary) => {
+            if json {
+                println!("{}", summary.to_json_pretty());
+            } else {
+                println!("{}", render_import_human(&summary));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("dabi: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `dabi cook` dispatch: print the cook report (human or JSON);
+/// a failure is `dabi: ...` on stderr, exit 1.
+fn dispatch_cook(
+    input: &Path,
+    out: &Path,
+    target: ExportTarget,
+    force: bool,
+    json: bool,
+) -> ExitCode {
+    match run_cook(input, out, target, force) {
+        Ok(summary) => {
+            if json {
+                println!("{}", summary.to_json_pretty());
+            } else {
+                println!("{}", render_cook_human(&summary));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("dabi: {error}");
+            ExitCode::from(1)
         }
     }
 }

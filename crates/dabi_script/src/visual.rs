@@ -8,8 +8,9 @@
 //! by at most one [`VNode::EventOnStart`] and at most one
 //! [`VNode::EventOnUpdate`] marker. Every action node after an
 //! event marker belongs to that event's body until the next event
-//! marker. [`VNode::Conditional`] wraps a nested `Vec<VNode>` body,
-//! so the whole graph is a tree of statements — there are no
+//! marker. [`VNode::Conditional`] wraps nested `then`/`else_`
+//! `Vec<VNode>` bodies and [`VNode::Repeat`] wraps a counted-loop
+//! body, so the whole graph is a tree of statements — there are no
 //! back-edges, no dataflow pins, and no free-form wiring in v1.
 //! That restriction is the point of the slice: the emitted Luau is
 //! a direct, auditable transcription of the tree, and migrating to
@@ -45,21 +46,31 @@
 //! the chunk is reloaded. There is no wait/yield node in v1: the
 //! callback contract cannot yield across the wrapper-chunk bridge,
 //! so timed behaviour is expressed with `Elapsed` comparisons
-//! inside conditionals.
+//! inside conditionals (in either branch) and repeats.
 //!
 //! # Limits (v1)
 //!
-//! - Conditional nesting is capped at
+//! - Conditional/repeat nesting is capped at
 //!   [`MAX_VISUAL_NESTING_DEPTH`] (16); deeper trees fail
 //!   validation instead of risking unbounded codegen recursion.
+//!   Each conditional (in the `then` or the `else_` branch) and
+//!   each repeat adds one nesting level.
 //! - All float constants must be finite (`NaN`/`±∞` are rejected).
-//! - No else branch, no loops, no rotation nodes, no string
-//!   expressions (a log message is a constant), no division, and
+//! - [`VNode::Conditional`] has a `then` body and an `else_`
+//!   body; an empty `else_` emits no `else` block at all, so a
+//!   then-only conditional codegens byte-identically to the
+//!   pre-else output. [`VNode::Repeat`] is a bounded counted loop
+//!   (`for _i = 1, times do ... end`) requiring `times >= 1` —
+//!   zero is rejected rather than emitted as a no-op loop — and
+//!   there is no while-style repeat in v1.
+//! - No rotation nodes, no string expressions (a log message is
+//!   a constant), no division, and
 //!   no vector×scalar node — `dt`-scaled motion must currently be
 //!   built from position components in scalar expressions used by
 //!   conditionals, while [`VNode::AddToPosition`] adds its delta
-//!   once per callback invocation (i.e. per tick, `dt`-independent
-//!   unless the delta reads the live position).
+//!   once per execution of the node (per tick at statement level,
+//!   per iteration inside a repeat; `dt`-independent unless the
+//!   delta reads the live position).
 //! - The generated code assumes the bridge's entity table shape
 //!   (`position`/`scale` tables with numeric `x`/`y`/`z` fields);
 //!   a malformed table fails at Luau runtime inside the host's
@@ -67,9 +78,11 @@
 
 use std::fmt::Write as _;
 
-/// Maximum [`VNode::Conditional`] nesting depth accepted by
-/// [`VisualGraph::validate`]. The top-level statements inside an
-/// event body are depth 1; each nested conditional adds one.
+/// Maximum nesting depth accepted by [`VisualGraph::validate`]:
+/// each nested conditional (in either branch) or repeat body adds
+/// one level, so a statement directly inside an event body that
+/// sits within `MAX_VISUAL_NESTING_DEPTH` wrappers is accepted and
+/// one within one more is rejected.
 pub const MAX_VISUAL_NESTING_DEPTH: usize = 16;
 
 /// Errors reported by visual-graph validation and codegen.
@@ -86,9 +99,10 @@ pub const MAX_VISUAL_NESTING_DEPTH: usize = 16;
 pub enum VisualScriptError {
     /// The graph is structurally invalid (empty, duplicate or
     /// misplaced event, action outside an event, excessive
-    /// nesting) or carries a value the codegen cannot emit
-    /// faithfully (non-finite constant, `dt`/`elapsed` used
-    /// outside `on_update`). The message names the problem.
+    /// nesting, a repeat count of zero) or carries a value the
+    /// codegen cannot emit faithfully (non-finite constant,
+    /// `dt`/`elapsed` used outside `on_update`). The message
+    /// names the problem.
     #[error("visual script: {0}")]
     Invalid(String),
 }
@@ -180,14 +194,17 @@ pub enum CondExpr {
     },
 }
 
-/// One node of a [`VisualGraph`]: an event marker, an action, or
-/// a conditional wrapping a nested statement list.
+/// One node of a [`VisualGraph`]: an event marker, an action, a
+/// conditional wrapping nested statement lists, or a counted
+/// repeat wrapping a statement list.
 ///
 /// Event markers (`EventOnStart`/`EventOnUpdate`) are only legal
 /// at the top level, at most once each; they head the linear
 /// chain of following statements until the next marker. Actions
-/// before the first marker are rejected, as are markers inside a
-/// [`VNode::Conditional`] body.
+/// before the first marker are rejected, as are markers anywhere
+/// inside a [`VNode::Conditional`] (`then` or `else_`) or
+/// [`VNode::Repeat`] body — events are only accepted as
+/// top-level chain heads.
 #[derive(Clone, Debug, PartialEq)]
 pub enum VNode {
     /// Head of the `on_start(entity)` body (top level, at most
@@ -206,7 +223,7 @@ pub enum VNode {
         value: Vec3Expr,
     },
     /// Add `delta` to `entity.position` componentwise, once per
-    /// callback invocation.
+    /// execution of this node (per iteration inside a repeat).
     AddToPosition {
         /// Per-invocation delta.
         delta: Vec3Expr,
@@ -224,15 +241,35 @@ pub enum VNode {
         /// Constant log message.
         message: String,
     },
-    /// Run the `then` body only when `condition` holds. The body
-    /// is a nested statement list (events are not allowed inside);
-    /// nesting depth is capped at [`MAX_VISUAL_NESTING_DEPTH`].
-    /// There is no else branch in v1.
+    /// Run the `then` body when `condition` holds, otherwise the
+    /// `else_` body. Both are nested statement lists (events are
+    /// not allowed inside either); nesting depth of each branch
+    /// is capped at [`MAX_VISUAL_NESTING_DEPTH`]. An empty `else_`
+    /// omits the `else` block entirely (then-only output is
+    /// byte-identical to the pre-else spelling); a non-empty
+    /// `else_` emits `else` at the conditional's own indent.
     Conditional {
         /// Guard condition.
         condition: CondExpr,
         /// Statements executed when the condition holds.
         then: Vec<VNode>,
+        /// Statements executed when the condition does not hold
+        /// (empty = no `else` block is emitted).
+        else_: Vec<VNode>,
+    },
+    /// Run `body` exactly `times` times in sequence (a bounded
+    /// counted loop, emitted as `for _i = 1, times do ... end`).
+    /// `times` must be at least 1 (zero is rejected at validation
+    /// rather than emitted as a no-op loop). The loop variable
+    /// `_i` is not readable by any expression in v1; nested
+    /// repeats simply shadow it. The body is a nested statement
+    /// list (events are not allowed inside) and adds one nesting
+    /// level, capped at [`MAX_VISUAL_NESTING_DEPTH`].
+    Repeat {
+        /// Number of iterations (must be `>= 1`).
+        times: u32,
+        /// Statements executed on each iteration.
+        body: Vec<VNode>,
     },
 }
 
@@ -261,10 +298,13 @@ impl VisualGraph {
     /// - the graph is non-empty and contains at least one event
     ///   marker;
     /// - each event marker appears at most once, at the top
-    ///   level only, and every action/conditional node sits
-    ///   under a preceding marker;
-    /// - conditional nesting is at most
+    ///   level only, and every action/conditional/repeat node
+    ///   sits under a preceding marker (markers inside a
+    ///   conditional branch or repeat body are rejected);
+    /// - conditional/repeat nesting (counting `then`, `else_`,
+    ///   and repeat bodies alike) is at most
     ///   [`MAX_VISUAL_NESTING_DEPTH`];
+    /// - every repeat has `times >= 1`;
     /// - every float constant is finite;
     /// - [`ScalarExpr::Dt`] / [`ScalarExpr::Elapsed`] appear only
     ///   inside the `on_update` body.
@@ -398,7 +438,7 @@ fn split_bodies(nodes: &[VNode]) -> (Option<Vec<&VNode>>, Option<Vec<&VNode>>) {
 fn validate_statement(
     node: &VNode,
     in_update: bool,
-    conditional_depth: usize,
+    nesting_depth: usize,
 ) -> Result<(), VisualScriptError> {
     match node {
         VNode::EventOnStart | VNode::EventOnUpdate => Err(invalid(
@@ -407,15 +447,39 @@ fn validate_statement(
         VNode::SetPosition { value } | VNode::SetScale { value } => validate_vec3(value, in_update),
         VNode::AddToPosition { delta } => validate_vec3(delta, in_update),
         VNode::Log { .. } => Ok(()),
-        VNode::Conditional { condition, then } => {
-            let depth = conditional_depth + 1;
+        VNode::Conditional {
+            condition,
+            then,
+            else_,
+        } => {
+            let depth = nesting_depth + 1;
             if depth > MAX_VISUAL_NESTING_DEPTH {
                 return Err(invalid(format!(
-                    "conditional nesting depth {depth} exceeds the maximum of {MAX_VISUAL_NESTING_DEPTH}"
+                    "conditional/repeat nesting depth {depth} exceeds the maximum of {MAX_VISUAL_NESTING_DEPTH}"
                 )));
             }
             validate_condition(condition, in_update)?;
             for statement in then {
+                validate_statement(statement, in_update, depth)?;
+            }
+            for statement in else_ {
+                validate_statement(statement, in_update, depth)?;
+            }
+            Ok(())
+        }
+        VNode::Repeat { times, body } => {
+            if *times == 0 {
+                return Err(invalid(
+                    "repeat times must be at least 1: a counted repeat with zero iterations is rejected",
+                ));
+            }
+            let depth = nesting_depth + 1;
+            if depth > MAX_VISUAL_NESTING_DEPTH {
+                return Err(invalid(format!(
+                    "conditional/repeat nesting depth {depth} exceeds the maximum of {MAX_VISUAL_NESTING_DEPTH}"
+                )));
+            }
+            for statement in body {
                 validate_statement(statement, in_update, depth)?;
             }
             Ok(())
@@ -577,9 +641,9 @@ fn push_indent(out: &mut String, depth: usize) {
     }
 }
 
-/// Emit a statement list at conditional-nesting `depth` (0 =
-/// directly inside the callback). Assumes the graph validated:
-/// event markers never reach this function.
+/// Emit a statement list at nesting `depth` (0 = directly
+/// inside the callback). Assumes the graph validated: event
+/// markers never reach this function.
 fn write_block(out: &mut String, nodes: &[&VNode], depth: usize) {
     for node in nodes {
         write_statement(out, node, depth);
@@ -629,10 +693,28 @@ fn write_statement(out: &mut String, node: &VNode, depth: usize) {
             push_indent(out, depth);
             let _ = writeln!(out, "dabi.log(\"{}\")", escape_luau_string(message));
         }
-        VNode::Conditional { condition, then } => {
+        VNode::Conditional {
+            condition,
+            then,
+            else_,
+        } => {
             push_indent(out, depth);
             let _ = writeln!(out, "if {} then", condition_to_string(condition));
             let inner: Vec<&VNode> = then.iter().collect();
+            write_block(out, &inner, depth + 1);
+            if !else_.is_empty() {
+                push_indent(out, depth);
+                out.push_str("else\n");
+                let inner: Vec<&VNode> = else_.iter().collect();
+                write_block(out, &inner, depth + 1);
+            }
+            push_indent(out, depth);
+            out.push_str("end\n");
+        }
+        VNode::Repeat { times, body } => {
+            push_indent(out, depth);
+            let _ = writeln!(out, "for _i = 1, {times} do");
+            let inner: Vec<&VNode> = body.iter().collect();
             write_block(out, &inner, depth + 1);
             push_indent(out, depth);
             out.push_str("end\n");

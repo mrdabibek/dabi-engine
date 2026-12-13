@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dabi_asset_types::{BodyKindData, ColorSpace, ShapeData, TextureData, TextureSource};
 use dabi_cli::{
-    CliCommand, ExportTarget, FormatsReport, InspectSummary, NewOptions, ProjectTemplate,
-    UsageError, ValidateReport, parse_args, render_inspect_human, render_new_human,
-    render_new_human_with_template, render_validate_human, run_export, run_inspect, run_new,
-    run_new_opts, run_validate, starter_scene, template_implies_terrain, template_scene,
+    CliCommand, CookSummary, ExportTarget, FormatsReport, ImportSummary, InspectSummary,
+    NewOptions, ProjectTemplate, UsageError, ValidateReport, parse_args, render_cook_human,
+    render_import_human, render_inspect_human, render_new_human, render_new_human_with_template,
+    render_validate_human, run_cook, run_export, run_import, run_inspect, run_new, run_new_opts,
+    run_validate, starter_scene, template_implies_terrain, template_scene,
 };
 
 fn strings(parts: &[&str]) -> Vec<String> {
@@ -1669,4 +1670,466 @@ fn binary_run_save_flag_usage_errors_exit2() {
             stderr(&output)
         );
     }
+}
+
+// -- Import / cook commands --
+
+/// `KTX2` file identifier (`«KTX 20»` + `\xBB\r\n\x1A\n` framing).
+/// (The tiny-PNG fixture above, `TINY_PNG_2X2_RED`, is reused.)
+const KTX2_MAGIC: [u8; 12] = [
+    0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
+];
+
+#[test]
+fn import_box_glb_writes_envelope_collision_and_force() {
+    let base = temp_dir("import_box");
+    let project = base.join("importproj");
+    run_new(&project).expect("run_new scaffolds");
+    let asset = fixture("glb/Box.glb");
+
+    let summary: ImportSummary =
+        run_import(&asset, &project, None, false).expect("Box.glb imports into project");
+    assert_eq!(summary.format, "glb");
+    assert_eq!(summary.project, "importproj");
+    assert_eq!(summary.meshes, 1);
+    assert_eq!(summary.triangles, 12);
+    let written = project.join("scenes/Box.dabiscene");
+    assert_eq!(summary.written_scene, written.display().to_string());
+    assert!(written.is_file(), "written scene must exist");
+    assert!(summary.bytes > 0);
+    assert_eq!(
+        summary.bytes,
+        u64::try_from(std::fs::read(&written).expect("written scene reads").len())
+            .expect("scene length fits u64")
+    );
+    let envelope = dabi_scene::load_scene_file_envelope(&written).expect("envelope loads");
+    assert_eq!(envelope.format_version, 1);
+    assert_eq!(envelope.scene.meshes.len(), 1);
+    assert!(envelope.terrain.is_none());
+
+    let human = render_import_human(&summary);
+    assert!(human.contains("format: glb"), "{human}");
+    assert!(human.contains("meshes: 1"), "{human}");
+    assert!(human.contains("written_scene:"), "{human}");
+
+    // JSON shape + round-trip through the derived Deserialize.
+    let json: serde_json::Value =
+        serde_json::from_str(&summary.to_json_pretty()).expect("import JSON parses");
+    assert_eq!(json["format"], "glb");
+    assert_eq!(json["meshes"], 1);
+    assert_eq!(json["triangles"], 12);
+    assert_eq!(json["written_scene"], written.display().to_string());
+    assert!(json["bytes"].as_u64().expect("bytes number") > 0);
+    let back: ImportSummary =
+        serde_json::from_str(&summary.to_json_pretty()).expect("import JSON parses back");
+    assert_eq!(back, summary);
+
+    // Collision: refused without --force, byte-identical file kept.
+    let before = std::fs::read(&written).expect("scene reads before collision");
+    let error = run_import(&asset, &project, None, false)
+        .expect_err("second import without force must refuse overwrite");
+    assert!(error.contains("refusing to overwrite"), "{error}");
+    assert!(error.contains("--force"), "{error}");
+    assert!(error.contains("Box.dabiscene"), "{error}");
+    assert_eq!(
+        std::fs::read(&written).expect("scene reads after refusal"),
+        before,
+        "refused overwrite must not touch the existing scene"
+    );
+
+    // --force overwrites (deterministic bytes: same import, same file).
+    let forced = run_import(&asset, &project, None, true).expect("forced import overwrites");
+    assert_eq!(forced.meshes, 1);
+    assert_eq!(
+        std::fs::read(&written).expect("scene reads after force"),
+        before
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn import_out_scene_traversal_rejected_and_nested_ok() {
+    let base = temp_dir("import_traversal");
+    let project = base.join("travproj");
+    run_new(&project).expect("run_new scaffolds");
+    let asset = fixture("glb/Box.glb");
+
+    for bad in [
+        "../escape.dabiscene",
+        "sub/../../escape.dabiscene",
+        "/tmp/evil.dabiscene",
+    ] {
+        let error = run_import(&asset, &project, Some(Path::new(bad)), false)
+            .expect_err("escaping --out-scene must be rejected");
+        assert!(
+            error.contains("escape") || error.contains("relative"),
+            "{bad}: {error}"
+        );
+        assert!(
+            !project.join("escape.dabiscene").exists(),
+            "no file may be written for {bad}"
+        );
+    }
+    let dot_error = run_import(&asset, &project, Some(Path::new(".")), false)
+        .expect_err("bare . --out-scene must be rejected");
+    assert!(dot_error.contains("--out-scene"), "{dot_error}");
+
+    // A nested relative path under scenes/ is created with parents.
+    let summary = run_import(
+        &asset,
+        &project,
+        Some(Path::new("sub/dir/custom.dabiscene")),
+        false,
+    )
+    .expect("nested --out-scene imports");
+    let written = project.join("scenes/sub/dir/custom.dabiscene");
+    assert_eq!(summary.written_scene, written.display().to_string());
+    assert!(written.is_file());
+    let envelope = dabi_scene::load_scene_file_envelope(&written).expect("nested loads");
+    assert_eq!(envelope.scene.meshes.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn import_wav_rejected_missing_project_and_missing_asset() {
+    let base = temp_dir("import_rejects");
+    let project = base.join("rejproj");
+    run_new(&project).expect("run_new scaffolds");
+    let asset = fixture("glb/Box.glb");
+
+    // wav: rejected with the documented message before any write.
+    let wav = base.join("tone.wav");
+    std::fs::write(&wav, b"RIFF....WAVE").expect("wav fixture writes");
+    let error = run_import(&wav, &project, None, false).expect_err("wav import must be rejected");
+    assert!(
+        error.contains("audio import into scene not supported by dabi import"),
+        "{error}"
+    );
+    assert!(!project.join("scenes/tone.dabiscene").exists());
+
+    // Missing loadable manifest: error names the project path.
+    let manifestless = base.join("bareproj");
+    std::fs::create_dir_all(&manifestless).expect("bare project dir");
+    let error = run_import(&asset, &manifestless, None, false)
+        .expect_err("project without manifest must err");
+    assert!(error.contains("load project manifest"), "{error}");
+    assert!(
+        error.contains(&manifestless.display().to_string()),
+        "{error}"
+    );
+
+    // Missing asset file in a valid project: read error, no scene.
+    let missing = base.join("missing.glb");
+    let error = run_import(&missing, &project, None, false).expect_err("missing asset must err");
+    assert!(error.contains("failed to read"), "{error}");
+    assert!(error.contains("missing.glb"), "{error}");
+    assert!(!project.join("scenes/missing.dabiscene").exists());
+
+    // Unsupported extension: typed CLI error, no scene.
+    let bin = base.join("model.bin");
+    std::fs::write(&bin, b"nope").expect("bin fixture writes");
+    let error = run_import(&bin, &project, None, false).expect_err("bin must be unsupported");
+    assert!(error.contains("unsupported import format: bin"), "{error}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cook_tiny_png_happy_targets_overwrite_and_parent() {
+    let base = temp_dir("cook_png");
+    let input = base.join("red.png");
+    std::fs::write(&input, TINY_PNG_2X2_RED).expect("tiny png writes");
+    let out = base.join("red.ktx2");
+
+    let summary: CookSummary =
+        run_cook(&input, &out, ExportTarget::Desktop, false).expect("tiny png cooks (desktop)");
+    assert_eq!(summary.target, ExportTarget::Desktop);
+    assert_eq!(summary.width, 2);
+    assert_eq!(summary.height, 2);
+    assert!(summary.bytes > 0);
+    assert_eq!(summary.key.len(), 64, "cook key is 64 hex chars");
+    assert!(
+        summary
+            .key
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "cook key must be lowercase hex: {}",
+        summary.key
+    );
+    let blob = std::fs::read(&out).expect("ktx2 reads");
+    assert_eq!(
+        summary.bytes,
+        u64::try_from(blob.len()).expect("blob fits u64")
+    );
+    assert_eq!(summary.out, out.display().to_string());
+    assert!(
+        blob.starts_with(&KTX2_MAGIC),
+        "ktx2 must start with the KTX2 identifier, got {:?}",
+        &blob[..blob.len().min(12)]
+    );
+
+    let human = render_cook_human(&summary);
+    assert!(human.contains("target: desktop"), "{human}");
+    assert!(human.contains(&format!("key: {}", summary.key)), "{human}");
+
+    // JSON shape + round-trip.
+    let json: serde_json::Value =
+        serde_json::from_str(&summary.to_json_pretty()).expect("cook JSON parses");
+    assert_eq!(json["target"], "desktop");
+    assert_eq!(json["key"], summary.key);
+    assert_eq!(json["bytes"], summary.bytes);
+    assert_eq!(json["width"], 2);
+    let back: CookSummary =
+        serde_json::from_str(&summary.to_json_pretty()).expect("cook JSON parses back");
+    assert_eq!(back, summary);
+
+    // Mobile: different target folds into a different cook key.
+    let mobile_out = base.join("red_mobile.ktx2");
+    let mobile = run_cook(&input, &mobile_out, ExportTarget::Mobile, false)
+        .expect("tiny png cooks (mobile)");
+    assert_eq!(mobile.target, ExportTarget::Mobile);
+    assert_ne!(
+        mobile.key, summary.key,
+        "target must fold into the cook key"
+    );
+    assert!(
+        std::fs::read(&mobile_out)
+            .expect("mobile ktx2 reads")
+            .starts_with(&KTX2_MAGIC)
+    );
+
+    // Overwrite refused without force (file untouched), then forced.
+    let error = run_cook(&input, &out, ExportTarget::Desktop, false)
+        .expect_err("existing --out must refuse overwrite");
+    assert!(error.contains("refusing to overwrite"), "{error}");
+    assert!(error.contains("--force"), "{error}");
+    assert_eq!(std::fs::read(&out).expect("ktx2 reads"), blob);
+    let forced =
+        run_cook(&input, &out, ExportTarget::Desktop, true).expect("forced cook overwrites");
+    assert_eq!(forced.key, summary.key);
+    assert_eq!(std::fs::read(&out).expect("ktx2 reads"), blob);
+
+    // Parent directory must exist (never created).
+    let nested_out = base.join("nope/red.ktx2");
+    let error = run_cook(&input, &nested_out, ExportTarget::Desktop, false)
+        .expect_err("missing parent must err");
+    assert!(error.contains("output directory does not exist"), "{error}");
+    assert!(!nested_out.exists());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cook_garbage_and_missing_input_err_without_output() {
+    let base = temp_dir("cook_garbage");
+    let garbage = base.join("garbage.png");
+    std::fs::write(&garbage, b"this is not an image").expect("garbage writes");
+    let out = base.join("garbage.ktx2");
+    let error = run_cook(&garbage, &out, ExportTarget::Desktop, false)
+        .expect_err("garbage image must fail the cook decode");
+    assert!(error.contains("cook texture"), "{error}");
+    assert!(!out.exists(), "failed cook must not leave an output file");
+
+    let missing = base.join("missing.png");
+    let error =
+        run_cook(&missing, &out, ExportTarget::Desktop, false).expect_err("missing input must err");
+    assert!(error.contains("failed to read"), "{error}");
+    assert!(!out.exists());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn binary_import_exit_codes() {
+    let base = temp_dir("import_bin");
+    let project = base.join("binproj");
+    run_new(&project).expect("run_new scaffolds");
+    let asset = fixture("glb/Box.glb");
+    let asset_arg = asset.to_string_lossy().into_owned();
+    let project_arg = project.to_string_lossy().into_owned();
+
+    // Happy path exit 0, human + JSON shapes.
+    let output = run_bin(&["import", &asset_arg, "--project", &project_arg]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("format: glb"), "{text}");
+    assert!(text.contains("meshes: 1"), "{text}");
+    assert!(text.contains("written_scene:"), "{text}");
+    assert!(project.join("scenes/Box.dabiscene").is_file());
+
+    let json_out = run_bin(&[
+        "import",
+        &asset_arg,
+        "--project",
+        &project_arg,
+        "--json",
+        "--force",
+    ]);
+    assert_eq!(json_out.status.code(), Some(0), "{}", stderr(&json_out));
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout(&json_out)).expect("import --json parses");
+    assert_eq!(json["meshes"], 1);
+    assert_eq!(json["format"], "glb");
+
+    // Runtime failures exit 1: collision, traversal, wav, missing asset.
+    let collision = run_bin(&["import", &asset_arg, "--project", &project_arg]);
+    assert_eq!(collision.status.code(), Some(1));
+    assert!(
+        stderr(&collision).contains("refusing to overwrite"),
+        "{}",
+        stderr(&collision)
+    );
+
+    let traversal = run_bin(&[
+        "import",
+        &asset_arg,
+        "--project",
+        &project_arg,
+        "--out-scene",
+        "../escape.dabiscene",
+    ]);
+    assert_eq!(traversal.status.code(), Some(1));
+    assert!(
+        stderr(&traversal).contains("escape"),
+        "{}",
+        stderr(&traversal)
+    );
+
+    let wav_arg = base.join("tone.wav");
+    std::fs::write(&wav_arg, b"RIFF....WAVE").expect("wav writes");
+    let wav_out = run_bin(&[
+        "import",
+        &wav_arg.to_string_lossy(),
+        "--project",
+        &project_arg,
+    ]);
+    assert_eq!(wav_out.status.code(), Some(1));
+    assert!(
+        stderr(&wav_out).contains("audio import into scene not supported by dabi import"),
+        "{}",
+        stderr(&wav_out)
+    );
+
+    let missing_out = run_bin(&[
+        "import",
+        "/nonexistent/missing.glb",
+        "--project",
+        &project_arg,
+    ]);
+    assert_eq!(missing_out.status.code(), Some(1));
+    assert!(
+        stderr(&missing_out).contains("failed to read"),
+        "{}",
+        stderr(&missing_out)
+    );
+
+    // Usage errors exit 2: missing positional, missing --project.
+    for args in [
+        &["import"][..],
+        &["import", &asset_arg][..],
+        &["import", &asset_arg, "--project"][..],
+        &["import", &asset_arg, "--project", &project_arg, "--bogus"][..],
+    ] {
+        let usage = run_bin(args);
+        assert_eq!(usage.status.code(), Some(2), "args: {args:?}");
+        assert!(stderr(&usage).contains("Usage:"), "{}", stderr(&usage));
+        assert!(
+            stderr(&usage).contains("dabi import <asset-file>"),
+            "{}",
+            stderr(&usage)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn binary_cook_exit_codes() {
+    let base = temp_dir("cook_bin");
+    let input = base.join("red.png");
+    std::fs::write(&input, TINY_PNG_2X2_RED).expect("tiny png writes");
+    let input_arg = input.to_string_lossy().into_owned();
+    let out = base.join("red.ktx2");
+    let out_arg = out.to_string_lossy().into_owned();
+
+    // Happy path exit 0, human shape.
+    let output = run_bin(&["cook", &input_arg, "--out", &out_arg]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("target: desktop"), "{text}");
+    assert!(text.contains("key:"), "{text}");
+    assert!(
+        std::fs::read(&out)
+            .expect("ktx2 reads")
+            .starts_with(&KTX2_MAGIC)
+    );
+
+    // JSON + mobile target.
+    let mobile_out = base.join("red_mobile.ktx2");
+    let mobile_arg = mobile_out.to_string_lossy().into_owned();
+    let json_out = run_bin(&[
+        "cook",
+        &input_arg,
+        "--out",
+        &mobile_arg,
+        "--target",
+        "mobile",
+        "--json",
+    ]);
+    assert_eq!(json_out.status.code(), Some(0), "{}", stderr(&json_out));
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout(&json_out)).expect("cook --json parses");
+    assert_eq!(json["target"], "mobile");
+    assert_eq!(json["width"], 2);
+    assert_eq!(json["key"].as_str().expect("key string").len(), 64);
+
+    // Runtime failures exit 1: overwrite refusal, garbage input.
+    let collision = run_bin(&["cook", &input_arg, "--out", &out_arg]);
+    assert_eq!(collision.status.code(), Some(1));
+    assert!(
+        stderr(&collision).contains("refusing to overwrite"),
+        "{}",
+        stderr(&collision)
+    );
+
+    let garbage = base.join("garbage.png");
+    std::fs::write(&garbage, b"not an image").expect("garbage writes");
+    let garbage_out = run_bin(&[
+        "cook",
+        &garbage.to_string_lossy(),
+        "--out",
+        &base.join("garbage.ktx2").to_string_lossy(),
+    ]);
+    assert_eq!(garbage_out.status.code(), Some(1));
+    assert!(
+        stderr(&garbage_out).contains("cook texture"),
+        "{}",
+        stderr(&garbage_out)
+    );
+
+    // Forced overwrite exits 0 again.
+    let forced = run_bin(&["cook", &input_arg, "--out", &out_arg, "--force"]);
+    assert_eq!(forced.status.code(), Some(0), "{}", stderr(&forced));
+
+    // Usage errors exit 2: missing positional, missing --out, bad target.
+    for args in [
+        &["cook"][..],
+        &["cook", &input_arg][..],
+        &["cook", &input_arg, "--out"][..],
+        &["cook", &input_arg, "--out", &out_arg, "--target", "bogus"][..],
+        &["cook", &input_arg, "--out", &out_arg, "--bogus"][..],
+    ] {
+        let usage = run_bin(args);
+        assert_eq!(usage.status.code(), Some(2), "args: {args:?}");
+        assert!(stderr(&usage).contains("Usage:"), "{}", stderr(&usage));
+        assert!(
+            stderr(&usage).contains("dabi cook <texture-file>"),
+            "{}",
+            stderr(&usage)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
 }

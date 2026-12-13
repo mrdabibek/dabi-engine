@@ -133,8 +133,10 @@ fn golden_conditional_nesting_and_set_scale() {
                     then: vec![VNode::Log {
                         message: "deep".to_string(),
                     }],
+                    else_: vec![],
                 },
             ],
+            else_: vec![],
         },
     ]);
     let expected = r#"local _dabi_elapsed = 0
@@ -243,6 +245,7 @@ fn execution_conditional_uses_accumulated_elapsed() {
                     value: Vec3Expr::Const([2.0, 2.0, 2.0]),
                 },
             ],
+            else_: vec![],
         },
     ]);
     let mut host = dabi_script::ScriptHost::new().expect("host");
@@ -331,6 +334,7 @@ fn validation_action_before_event_rejected() {
         then: vec![VNode::Log {
             message: "x".to_string(),
         }],
+        else_: vec![],
     }]);
     assert!(text.contains("before any event"), "error text: {text}");
 }
@@ -345,6 +349,7 @@ fn validation_event_inside_conditional_rejected() {
                 right: ScalarExpr::Const(0.0),
             },
             then: vec![VNode::EventOnStart],
+            else_: vec![],
         },
     ]);
     assert!(text.contains("top level"), "error text: {text}");
@@ -384,6 +389,7 @@ fn validation_non_finite_constants_rejected() {
                 right: ScalarExpr::Const(0.0),
             },
             then: vec![],
+            else_: vec![],
         },
     ]);
     assert!(text.contains("finite"), "error text: {text}");
@@ -411,6 +417,7 @@ fn nested_conditional(depth: usize) -> VNode {
                 right: ScalarExpr::Const(0.0),
             },
             then: vec![node],
+            else_: vec![],
         };
     }
     node
@@ -447,6 +454,7 @@ fn validation_time_reads_rejected_outside_on_update() {
                     right: ScalarExpr::Const(0.0),
                 },
                 then: vec![],
+                else_: vec![],
             },
         ]);
         assert!(text.contains("on_update"), "error text: {text}");
@@ -462,6 +470,7 @@ fn validation_time_reads_rejected_outside_on_update() {
                     right: ScalarExpr::Dt,
                 },
                 then: vec![],
+                else_: vec![],
             },
         ])
         .validate()
@@ -488,5 +497,465 @@ fn determinism_generate_twice_identical() {
     let second = graph.generate().expect("second generate");
     assert_eq!(first, second);
     assert_eq!(generate_visual(&graph).expect("free fn generate"), first);
+    assert!(graph.validate().is_ok());
+}
+
+fn nested_repeat(depth: usize) -> VNode {
+    let mut node = VNode::Log {
+        message: "leaf".to_string(),
+    };
+    for _ in 0..depth {
+        node = VNode::Repeat {
+            times: 1,
+            body: vec![node],
+        };
+    }
+    node
+}
+
+fn nested_else_conditional(depth: usize) -> VNode {
+    let mut node = VNode::Log {
+        message: "leaf".to_string(),
+    };
+    for _ in 0..depth {
+        node = VNode::Conditional {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::Const(0.0),
+            },
+            then: vec![],
+            else_: vec![node],
+        };
+    }
+    node
+}
+
+#[test]
+fn golden_conditional_else_branch() {
+    let source = generate_ok(vec![
+        VNode::EventOnUpdate,
+        VNode::Conditional {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Elapsed,
+                right: ScalarExpr::Const(0.15),
+            },
+            then: vec![VNode::SetPosition {
+                value: Vec3Expr::Const([9.0, 9.0, 9.0]),
+            }],
+            else_: vec![VNode::Log {
+                message: "early".to_string(),
+            }],
+        },
+    ]);
+    let expected = r#"local _dabi_elapsed = 0
+function on_update(entity, dt)
+    _dabi_elapsed = _dabi_elapsed + dt
+    if _dabi_elapsed > 0.15 then
+        entity.position.x = 9
+        entity.position.y = 9
+        entity.position.z = 9
+    else
+        dabi.log("early")
+    end
+end
+"#;
+    assert_eq!(source, expected);
+}
+
+#[test]
+fn execution_conditional_else_takes_both_paths() {
+    let source = generate_ok(vec![
+        VNode::EventOnUpdate,
+        VNode::Conditional {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Elapsed,
+                right: ScalarExpr::Const(0.15),
+            },
+            then: vec![VNode::SetPosition {
+                value: Vec3Expr::Const([9.0, 9.0, 9.0]),
+            }],
+            else_: vec![VNode::Log {
+                message: "early".to_string(),
+            }],
+        },
+    ]);
+    let mut host = dabi_script::ScriptHost::new().expect("host");
+    run_ok(&mut host, "visual-else", &source);
+
+    // dt = 0.1 per tick: tick 1 accumulates elapsed 0.1 (else path:
+    // logs "early", position untouched), ticks 2-3 accumulate
+    // 0.2/0.3 (then path: position set to 9,9,9, no other log).
+    // Each tick feeds the parsed read-back into the next fresh
+    // table, exactly like the editor session TRS loop.
+    let mut position = [0.0_f32, 0.0, 0.0];
+    let expected_logs: [&[&str]; 3] = [&["early", "0,0,0"], &["9,9,9"], &["9,9,9"]];
+    for (index, expected) in expected_logs.iter().enumerate() {
+        let name = format!("wrap-else-tick-{index}");
+        let logs = wrap_call(
+            &mut host,
+            &name,
+            position,
+            [1.0, 1.0, 1.0],
+            "on_update(__dabi_entity, 0.1)",
+            LOG_POSITION,
+        );
+        assert_eq!(logs, *expected, "after tick {}", index + 1);
+        position = parse_numbers(&logs[logs.len() - 1])
+            .try_into()
+            .unwrap_or_else(|v: Vec<f32>| panic!("expected 3 position numbers, got {v:?}"));
+    }
+    assert_eq!(position, [9.0, 9.0, 9.0]);
+}
+
+#[test]
+fn golden_repeat_counted_loop() {
+    let source = generate_ok(vec![
+        VNode::EventOnUpdate,
+        VNode::Repeat {
+            times: 3,
+            body: vec![
+                VNode::AddToPosition {
+                    delta: Vec3Expr::Const([0.5, 0.0, 0.0]),
+                },
+                VNode::Log {
+                    message: "step".to_string(),
+                },
+            ],
+        },
+    ]);
+    let expected = r#"local _dabi_elapsed = 0
+function on_update(entity, dt)
+    _dabi_elapsed = _dabi_elapsed + dt
+    for _i = 1, 3 do
+        entity.position.x = entity.position.x + 0.5
+        entity.position.y = entity.position.y + 0
+        entity.position.z = entity.position.z + 0
+        dabi.log("step")
+    end
+end
+"#;
+    assert_eq!(source, expected);
+}
+
+#[test]
+fn execution_repeat_adds_per_iteration_and_logs() {
+    let source = generate_ok(vec![
+        VNode::EventOnUpdate,
+        VNode::Repeat {
+            times: 3,
+            body: vec![
+                VNode::AddToPosition {
+                    delta: Vec3Expr::Const([0.5, 0.0, 0.0]),
+                },
+                VNode::Log {
+                    message: "step".to_string(),
+                },
+            ],
+        },
+    ]);
+    let mut host = dabi_script::ScriptHost::new().expect("host");
+    run_ok(&mut host, "visual-repeat", &source);
+
+    // One on_update call runs the body 3 times: x advances by
+    // 3 * 0.5 = 1.5 and "step" is logged once per iteration.
+    let mut position = [0.0_f32, 0.0, 0.0];
+    for (index, expected) in ["1.5,0,0", "3,0,0"].iter().enumerate() {
+        let name = format!("wrap-repeat-{index}");
+        let logs = wrap_call(
+            &mut host,
+            &name,
+            position,
+            [1.0, 1.0, 1.0],
+            "on_update(__dabi_entity, 0.1)",
+            LOG_POSITION,
+        );
+        assert_eq!(
+            logs,
+            ["step", "step", "step", *expected],
+            "after repeat call {}",
+            index + 1
+        );
+        position = parse_numbers(&logs[3])
+            .try_into()
+            .unwrap_or_else(|v: Vec<f32>| panic!("expected 3 position numbers, got {v:?}"));
+    }
+    assert_eq!(position, [3.0, 0.0, 0.0]);
+}
+
+#[test]
+fn golden_repeat_inside_else_indent() {
+    let source = generate_ok(vec![
+        VNode::EventOnUpdate,
+        VNode::Conditional {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Elapsed,
+                right: ScalarExpr::Const(0.15),
+            },
+            then: vec![VNode::SetPosition {
+                value: Vec3Expr::Const([9.0, 9.0, 9.0]),
+            }],
+            else_: vec![VNode::Repeat {
+                times: 2,
+                body: vec![VNode::Log {
+                    message: "early-step".to_string(),
+                }],
+            }],
+        },
+    ]);
+    let expected = r#"local _dabi_elapsed = 0
+function on_update(entity, dt)
+    _dabi_elapsed = _dabi_elapsed + dt
+    if _dabi_elapsed > 0.15 then
+        entity.position.x = 9
+        entity.position.y = 9
+        entity.position.z = 9
+    else
+        for _i = 1, 2 do
+            dabi.log("early-step")
+        end
+    end
+end
+"#;
+    assert_eq!(source, expected);
+}
+
+#[test]
+fn validation_repeat_zero_times_rejected() {
+    let text = generate_err_text(vec![
+        VNode::EventOnStart,
+        VNode::Repeat {
+            times: 0,
+            body: vec![VNode::Log {
+                message: "x".to_string(),
+            }],
+        },
+    ]);
+    assert!(text.contains("repeat"), "error text: {text}");
+    assert!(text.contains("at least 1"), "error text: {text}");
+
+    // Zero is rejected anywhere in the tree, not only at the top.
+    let text = generate_err_text(vec![
+        VNode::EventOnUpdate,
+        VNode::Conditional {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::Const(0.0),
+            },
+            then: vec![],
+            else_: vec![VNode::Repeat {
+                times: 0,
+                body: vec![],
+            }],
+        },
+    ]);
+    assert!(text.contains("repeat"), "error text: {text}");
+}
+
+#[test]
+fn validation_event_inside_repeat_and_else_rejected() {
+    let text = generate_err_text(vec![
+        VNode::EventOnUpdate,
+        VNode::Repeat {
+            times: 2,
+            body: vec![VNode::EventOnStart],
+        },
+    ]);
+    assert!(text.contains("top level"), "error text: {text}");
+
+    let text = generate_err_text(vec![
+        VNode::EventOnUpdate,
+        VNode::Conditional {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::Const(0.0),
+            },
+            then: vec![],
+            else_: vec![VNode::EventOnUpdate],
+        },
+    ]);
+    assert!(text.contains("top level"), "error text: {text}");
+
+    // Nested inside both a conditional and a repeat still rejects.
+    let text = generate_err_text(vec![
+        VNode::EventOnStart,
+        VNode::Conditional {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::Const(0.0),
+            },
+            then: vec![VNode::Repeat {
+                times: 1,
+                body: vec![VNode::EventOnUpdate],
+            }],
+            else_: vec![],
+        },
+    ]);
+    assert!(text.contains("top level"), "error text: {text}");
+}
+
+#[test]
+fn validation_repeat_and_else_nesting_depth_cap() {
+    // Repeat chains: exactly at the cap generates, one deeper errs.
+    let ok = VisualGraph::new(vec![
+        VNode::EventOnStart,
+        nested_repeat(MAX_VISUAL_NESTING_DEPTH),
+    ]);
+    assert!(
+        ok.generate()
+            .expect("at-cap repeat graph generates")
+            .contains("\"leaf\"")
+    );
+    let text = generate_err_text(vec![
+        VNode::EventOnStart,
+        nested_repeat(MAX_VISUAL_NESTING_DEPTH + 1),
+    ]);
+    assert!(text.contains("nesting"), "error text: {text}");
+
+    // Else-branch chains count toward the same cap.
+    let ok = VisualGraph::new(vec![
+        VNode::EventOnStart,
+        nested_else_conditional(MAX_VISUAL_NESTING_DEPTH),
+    ]);
+    assert!(
+        ok.generate()
+            .expect("at-cap else graph generates")
+            .contains("\"leaf\"")
+    );
+    let text = generate_err_text(vec![
+        VNode::EventOnStart,
+        nested_else_conditional(MAX_VISUAL_NESTING_DEPTH + 1),
+    ]);
+    assert!(text.contains("nesting"), "error text: {text}");
+
+    // Conditional and repeat levels add together.
+    let wrap_in_conditional = |body: VNode| VNode::Conditional {
+        condition: CondExpr::Greater {
+            left: ScalarExpr::Const(1.0),
+            right: ScalarExpr::Const(0.0),
+        },
+        then: vec![body],
+        else_: vec![],
+    };
+    assert!(
+        VisualGraph::new(vec![
+            VNode::EventOnStart,
+            wrap_in_conditional(nested_repeat(MAX_VISUAL_NESTING_DEPTH - 1)),
+        ])
+        .validate()
+        .is_ok()
+    );
+    let text = generate_err_text(vec![
+        VNode::EventOnStart,
+        wrap_in_conditional(nested_repeat(MAX_VISUAL_NESTING_DEPTH)),
+    ]);
+    assert!(text.contains("nesting"), "error text: {text}");
+}
+
+#[test]
+fn validation_time_reads_in_repeat_and_else_follow_event_context() {
+    for expr in [ScalarExpr::Elapsed, ScalarExpr::Dt] {
+        // Inside a repeat within on_update the same reads are legal.
+        assert!(
+            VisualGraph::new(vec![
+                VNode::EventOnUpdate,
+                VNode::Repeat {
+                    times: 2,
+                    body: vec![VNode::Conditional {
+                        condition: CondExpr::Greater {
+                            left: expr.clone(),
+                            right: ScalarExpr::Const(0.0),
+                        },
+                        then: vec![VNode::Log {
+                            message: "x".to_string(),
+                        }],
+                        else_: vec![],
+                    }],
+                },
+            ])
+            .validate()
+            .is_ok()
+        );
+        // Inside a repeat within on_start they are rejected.
+        let text = generate_err_text(vec![
+            VNode::EventOnStart,
+            VNode::Repeat {
+                times: 2,
+                body: vec![VNode::Conditional {
+                    condition: CondExpr::Greater {
+                        left: expr,
+                        right: ScalarExpr::Const(0.0),
+                    },
+                    then: vec![VNode::Log {
+                        message: "x".to_string(),
+                    }],
+                    else_: vec![],
+                }],
+            },
+        ]);
+        assert!(text.contains("on_update"), "error text: {text}");
+    }
+
+    // Else branches follow the same rule in both contexts.
+    let else_with_elapsed = |event: bool| {
+        vec![
+            if event {
+                VNode::EventOnUpdate
+            } else {
+                VNode::EventOnStart
+            },
+            VNode::Conditional {
+                condition: CondExpr::Greater {
+                    left: ScalarExpr::Const(1.0),
+                    right: ScalarExpr::Const(0.0),
+                },
+                then: vec![],
+                else_: vec![VNode::Conditional {
+                    condition: CondExpr::Greater {
+                        left: ScalarExpr::Elapsed,
+                        right: ScalarExpr::Const(0.0),
+                    },
+                    then: vec![VNode::Log {
+                        message: "x".to_string(),
+                    }],
+                    else_: vec![],
+                }],
+            },
+        ]
+    };
+    assert!(VisualGraph::new(else_with_elapsed(true)).validate().is_ok());
+    let text = generate_err_text(else_with_elapsed(false));
+    assert!(text.contains("on_update"), "error text: {text}");
+}
+
+#[test]
+fn determinism_else_repeat_generate_twice_identical() {
+    let graph = VisualGraph::new(vec![
+        VNode::EventOnStart,
+        VNode::SetScale {
+            value: Vec3Expr::Const([1.0, 1.0, 1.0]),
+        },
+        VNode::EventOnUpdate,
+        VNode::Conditional {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Elapsed,
+                right: ScalarExpr::Const(0.15),
+            },
+            then: vec![VNode::Repeat {
+                times: 2,
+                body: vec![VNode::AddToPosition {
+                    delta: Vec3Expr::Const([0.25, 0.0, 0.0]),
+                }],
+            }],
+            else_: vec![VNode::Log {
+                message: "early".to_string(),
+            }],
+        },
+    ]);
+    let first = graph.generate().expect("first generate");
+    let second = graph.generate().expect("second generate");
+    assert_eq!(first, second);
+    assert_eq!(generate_visual(&graph).expect("free fn generate"), first);
+    assert!(first.contains("    else\n"));
+    assert!(first.contains("        for _i = 1, 2 do\n"));
     assert!(graph.validate().is_ok());
 }

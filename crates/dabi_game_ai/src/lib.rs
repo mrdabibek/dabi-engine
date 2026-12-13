@@ -5,7 +5,8 @@
 //!
 //! * Grid A* over a plain blocked-cell grid ([`GridNav`]): 4-connected,
 //!   Manhattan heuristic, reproducible tie-breaking documented on
-//!   [`GridNav::find_path`]. No path smoothing in v1.
+//!   [`GridNav::find_path`]. [`GridNav::smooth_path`] applies greedy
+//!   line-of-sight string pulling on top of A* paths.
 //! * Steering behaviours as pure `Vec3` math ([`seek`], [`flee`], [`arrive`],
 //!   [`separation`], [`wander`], [`pursuit`]) plus a clamped integrator
 //!   ([`integrate`]); [`Steering`] bundles `max_speed` / `max_force` limits
@@ -36,7 +37,7 @@
 //! # Non-goals (follow-ups)
 //!
 //! Navmesh meshes and off-grid (3D) pathfinding, 8-connected / diagonal-cost
-//! variants, path smoothing, utility AI, behaviour-tree asset
+//! variants, utility AI, behaviour-tree asset
 //! serialization and visual editing, extra `Parallel` policies, cooldown
 //! decorators, ECS/physics integration, and nav serialization are
 //! deliberately out of v1 scope.

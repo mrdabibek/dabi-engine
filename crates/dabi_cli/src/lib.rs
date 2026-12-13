@@ -1,5 +1,5 @@
 //! Dabi CLI logic (Tier 6): `doctor`, `inspect`, `new`, `export`,
-//! `run`, `validate`, `formats`, and `open` commands.
+//! `run`, `validate`, `formats`, `open`, `import`, and `cook` commands.
 //!
 //! `doctor` reports missing prerequisites with remediation (master spec
 //! section 11) in human form by default and as machine-readable JSON
@@ -69,13 +69,18 @@
 //! ([`supported_formats`]). `open` launches the located
 //! `dabi_editor` binary (`--project <dir>` for a directory,
 //! `--model <file>` for a file; [`run_open`]), mirroring `run`'s
-//! binary-location precedence for the runtime player.
+//! binary-location precedence for the runtime player. `import`
+//! imports one asset into a project as a canonical scene file under
+//! `<project>/scenes/` ([`run_import`]; layout/overwrite/traversal
+//! contract documented there), and `cook` cooks one standalone
+//! PNG/JPEG image file to a `.ktx2` blob with `dabi_cook`
+//! ([`run_cook`]), reusing the export cook settings/targets.
 
 #![forbid(unsafe_code)]
 
 use std::ffi::OsString;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -91,6 +96,8 @@ Usage: dabi doctor [--json] [--strict] [--project <path>]
        dabi validate <path> [--json]
        dabi formats [--json]
        dabi open <project> [--editor-bin <path>]
+       dabi import <asset-file> --project <dir> [--out-scene <relative/path.dabiscene>] [--force] [--json]
+       dabi cook <texture-file> --out <file.ktx2> [--target desktop|mobile] [--force] [--json]
        dabi --help
        dabi --version
 
@@ -129,6 +136,12 @@ Commands:
   open <project>     Launch the dabi_editor binary on <project>
                      (directory: --project; file: --model; the
                      child inherits stdout/stderr)
+  import <asset>     Import one asset (glb/gltf/fbx/obj/usda/stl/
+                     ply/xyz; binary USD rejected) into a project
+                     as <project>/scenes/<stem>.dabiscene (wav is
+                     rejected: no canonical scene)
+  cook <texture>     Cook one PNG/JPEG image file to a .ktx2 blob
+                     (desktop BC7 by default; mobile ASTC 4x4)
 
 Options (doctor):
   --json             Machine-readable JSON report on stdout
@@ -200,6 +213,26 @@ Options (validate):
 Options (formats):
   --json             Machine-readable JSON listing on stdout
 
+Options (import):
+  --project <dir>    Project directory (required; must contain a
+                     loadable .dabiproject manifest)
+  --out-scene <rel>  Scene path relative to <project>/scenes/
+                     (absolute paths and .. escapes are rejected;
+                     default: <asset file stem>.dabiscene)
+  --force            Overwrite the destination scene if it exists
+                     (without it, an existing destination is an
+                     error and nothing is written)
+  --json             Machine-readable JSON summary on stdout
+
+Options (cook):
+  --out <file.ktx2>  Output .ktx2 file (required; its parent
+                     directory must already exist)
+  --target <t>       Cook target: desktop (BC7 textures, default)
+                     or mobile (ASTC 4x4 textures)
+  --force            Overwrite the output file if it exists
+                     (without it, an existing file is an error)
+  --json             Machine-readable JSON report on stdout
+
 Options (open):
   --editor-bin <p>   Editor binary to launch (default:
                      $DABI_EDITOR_BIN, then a dabi_editor sibling
@@ -214,7 +247,7 @@ Common:
 
 Exit codes: 0 success (doctor: all checks ok, or only warns without
 --strict); 1 runtime failure (doctor: a check failed, or any check
-warned with --strict; inspect/new/export: the operation failed;
+warned with --strict; inspect/new/export/import/cook: the operation failed;
 validate: the target is invalid; open: the editor was not found,
 failed to launch, or exited non-zero); 2 usage error. For `run`
 and `open`, the exit code is the child's exit code when it is
@@ -1713,6 +1746,333 @@ pub fn run_inspect(path: &Path) -> Result<InspectSummary, String> {
     })
 }
 
+/// Summary of one successful [`run_import`]: the asset and target
+/// project, the written scene path and its on-disk size, the
+/// canonical counts (mesh/node/vertex/triangle counts from
+/// `dabi_import`'s `ImportReport`; material/texture/animation/
+/// skin/audio counts from the canonical scene, mirroring
+/// [`InspectSummary`] field naming), and the importer diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSummary {
+    /// Imported asset path, as displayed (lossy).
+    pub asset: String,
+    /// Lowercased format/extension (`"glb"`, `"gltf"`, `"fbx"`,
+    /// `"obj"`, `"usda"`, `"stl"`, `"ply"`, `"xyz"`).
+    pub format: String,
+    /// Project name from the `.dabiproject` manifest.
+    pub project: String,
+    /// Written canonical scene path, as displayed (lossy).
+    pub written_scene: String,
+    /// On-disk size of the written scene file in bytes.
+    pub bytes: u64,
+    /// Number of canonical meshes.
+    pub meshes: usize,
+    /// Number of canonical nodes.
+    pub nodes: usize,
+    /// Total vertices across all canonical meshes.
+    pub vertices: usize,
+    /// Total complete triangles across all canonical meshes.
+    pub triangles: usize,
+    /// Number of canonical materials.
+    pub materials: usize,
+    /// Number of canonical textures.
+    pub textures: usize,
+    /// Number of canonical animation clips.
+    pub animations: usize,
+    /// Number of canonical skins.
+    pub skins: usize,
+    /// Number of canonical audio clips.
+    pub audios: usize,
+    /// Importer diagnostics (lossy/unsupported-feature notes).
+    pub diagnostics: Vec<String>,
+}
+
+impl ImportSummary {
+    /// Pretty-printed JSON form (the `import --json` output).
+    ///
+    /// Serialization of this plain-data struct cannot fail in
+    /// practice; the fallback keeps the CLI panic-free regardless.
+    #[must_use]
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_owned())
+    }
+}
+
+/// Human-readable rendering of an [`ImportSummary`]: one
+/// `key: value` line per field (mirrors [`render_inspect_human`]),
+/// then one `diagnostic: ...` line per importer diagnostic.
+#[must_use]
+pub fn render_import_human(summary: &ImportSummary) -> String {
+    let mut lines = vec![
+        format!("asset: {}", summary.asset),
+        format!("format: {}", summary.format),
+        format!("project: {}", summary.project),
+        format!("written_scene: {}", summary.written_scene),
+        format!("bytes: {}", summary.bytes),
+        format!("meshes: {}", summary.meshes),
+        format!("nodes: {}", summary.nodes),
+        format!("vertices: {}", summary.vertices),
+        format!("triangles: {}", summary.triangles),
+        format!("materials: {}", summary.materials),
+        format!("textures: {}", summary.textures),
+        format!("animations: {}", summary.animations),
+        format!("skins: {}", summary.skins),
+        format!("audios: {}", summary.audios),
+    ];
+    for diagnostic in &summary.diagnostics {
+        lines.push(format!("diagnostic: {diagnostic}"));
+    }
+    lines.join("\n")
+}
+
+/// Imports one asset with the exact dispatch of [`run_inspect`]'s
+/// mesh arms (see there for the per-format rules, including the
+/// OBJ sibling-`<stem>.mtl` heuristic): `glb`/`fbx`/`stl`/`usda`
+/// read bytes, `gltf` hands the path to `dabi_import::import_gltf`,
+/// `obj`/`ply`/`xyz` read text. The binary-USD extensions `usd`,
+/// `usdc`, and `usdz` are also dispatched to `dabi_import::import_usd`
+/// (unlike `inspect`'s unsupported-format rejection): a text `#usda`
+/// payload under one of those extensions imports, and binary USD
+/// (e.g. a `PXR-USDC` crate) propagates the importer's typed error.
+/// `wav` never reaches this helper ([`run_import`] rejects it: a
+/// WAV has no canonical scene; inspect its header with `inspect`).
+fn import_outcome_for(asset: &Path, format: &str) -> Result<dabi_import::ImportOutcome, String> {
+    match format {
+        "glb" => {
+            let bytes = std::fs::read(asset)
+                .map_err(|error| format!("failed to read {}: {error}", asset.display()))?;
+            dabi_import::import_glb(&bytes)
+        }
+        "gltf" => dabi_import::import_gltf(asset),
+        "fbx" => {
+            let bytes = std::fs::read(asset)
+                .map_err(|error| format!("failed to read {}: {error}", asset.display()))?;
+            dabi_import::import_fbx(&bytes)
+        }
+        "obj" => {
+            let obj_text = std::fs::read_to_string(asset)
+                .map_err(|error| format!("failed to read {}: {error}", asset.display()))?;
+            // Sibling-MTL heuristic (mirrors run_inspect): `<stem>.mtl`
+            // beside the OBJ, if it exists, is passed explicitly.
+            let mtl_text = if asset.file_stem().is_some() {
+                let mtl_path = asset.with_extension("mtl");
+                if mtl_path.is_file() {
+                    Some(std::fs::read_to_string(&mtl_path).map_err(|error| {
+                        format!("failed to read {}: {error}", mtl_path.display())
+                    })?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            dabi_import::import_obj(&obj_text, mtl_text.as_deref())
+        }
+        "usda" | "usd" | "usdc" | "usdz" => {
+            // USD ASCII (text) only; binary USD returns the typed
+            // "unsupported binary USD" importer error (see dabi_import::usd).
+            let bytes = std::fs::read(asset)
+                .map_err(|error| format!("failed to read {}: {error}", asset.display()))?;
+            dabi_import::import_usd(&bytes)
+        }
+        "stl" => {
+            let bytes = std::fs::read(asset)
+                .map_err(|error| format!("failed to read {}: {error}", asset.display()))?;
+            dabi_import::import_stl(&bytes)
+        }
+        "ply" => {
+            let ply_text = std::fs::read_to_string(asset)
+                .map_err(|error| format!("failed to read {}: {error}", asset.display()))?;
+            dabi_import::import_ply(&ply_text)
+        }
+        "xyz" => {
+            let xyz_text = std::fs::read_to_string(asset)
+                .map_err(|error| format!("failed to read {}: {error}", asset.display()))?;
+            dabi_import::import_xyz(&xyz_text)
+        }
+        "" => {
+            return Err(format!(
+                "unsupported import format: {} (no extension)",
+                asset.display()
+            ));
+        }
+        other => return Err(format!("unsupported import format: {other}")),
+    }
+    .map_err(|error| format!("failed to import {}: {error}", asset.display()))
+}
+
+/// Resolves the destination scene path for [`run_import`]:
+///
+/// * `out_scene = Some(rel)`: `rel` must be a non-empty relative
+///   path naming a file, joined under `<project>/scenes/`. Absolute
+///   paths and any `..` component (parent escape) are rejected;
+///   `.` components are inert. Validation is lexical over path
+///   components (a symlinked directory inside `scenes/` pointing
+///   outside is not chased — this CLI does not resolve symlinks).
+/// * `out_scene = None`: `<project>/scenes/<stem>.dabiscene` where
+///   `stem` is the asset's [`Path::file_stem`] (lossy, verbatim —
+///   no sanitizing beyond the file name itself, which cannot
+///   contain a separator); an asset with no usable stem is an error.
+fn import_scene_target(
+    project: &Path,
+    asset: &Path,
+    out_scene: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let scenes_dir = project.join("scenes");
+    if let Some(rel) = out_scene {
+        if rel.as_os_str().is_empty() {
+            return Err("--out-scene must not be empty".to_owned());
+        }
+        if rel.is_absolute() {
+            return Err(format!(
+                "--out-scene must be a relative path under scenes/: {}",
+                rel.display()
+            ));
+        }
+        let mut has_normal = false;
+        for component in rel.components() {
+            match component {
+                Component::Normal(_) => has_normal = true,
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!(
+                        "--out-scene must not escape the project scenes directory: {}",
+                        rel.display()
+                    ));
+                }
+            }
+        }
+        if !has_normal {
+            return Err(format!(
+                "--out-scene must name a scene file under scenes/: {}",
+                rel.display()
+            ));
+        }
+        return Ok(scenes_dir.join(rel));
+    }
+    let stem = asset
+        .file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty() && name != "." && name != "..");
+    let Some(stem) = stem else {
+        return Err(format!(
+            "cannot derive scene name from asset path {}: missing file stem",
+            asset.display()
+        ));
+    };
+    Ok(scenes_dir.join(format!("{stem}.dabiscene")))
+}
+
+/// Imports one asset file into the project at `project` as a
+/// canonical `.dabiscene` and returns its [`ImportSummary`].
+///
+/// Contract:
+///
+/// * **Project**: `project` must contain a loadable `.dabiproject`
+///   manifest (`dabi_scene::load_project_manifest`); otherwise an
+///   `Err` naming the project path (mirroring `run_export`).
+/// * **Formats**: dispatched by lowercased extension exactly like
+///   [`run_inspect`]'s mesh arms (`glb`, `gltf`, `fbx`, `obj` with
+///   the sibling-MTL heuristic, `usda`, `stl`, `ply`, `xyz`), plus
+///   `usd`/`usdc`/`usdz` routed to `dabi_import::import_usd` so
+///   binary USD propagates the importer's typed error (a text
+///   `#usda` payload under those extensions imports). `wav` is
+///   **rejected** (`audio import into scene not supported by dabi
+///   import: …`): a WAV clip has no canonical scene — use
+///   `dabi inspect` for its header summary. `.dabipak` and any
+///   other extension are unsupported here.
+/// * **Layout**: the canonical scene envelope
+///   (`dabi_scene_types::SceneFile::new`, terrain `None`) is written
+///   under `<project>/scenes/`: by default to
+///   `<project>/scenes/<asset file stem>.dabiscene`, or to
+///   `--out-scene <relative/path>` joined under `scenes/` (absolute
+///   paths and `..` escapes rejected; see `import_scene_target`).
+///   Missing parent directories under `scenes/` are created.
+/// * **Overwrite**: if the destination exists and `force` is false,
+///   this is an `Err` refusing to overwrite (checked before the
+///   import runs; nothing is written). With `force`, the atomic
+///   `dabi_scene::save_scene_file` replace applies (an existing
+///   destination survives any failure before the rename).
+/// * **Self-check**: after writing, the scene is reloaded with
+///   `dabi_scene::load_scene_file_envelope` and its mesh count must
+///   match the import outcome's report count, or this is an `Err`
+///   (internal consistency guard; the written file is left in place
+///   for inspection in that impossible-in-practice case).
+///
+/// # Errors
+///
+/// `Err` strings naming the failing stage: manifest load, the
+/// `wav` rejection, destination resolution (traversal/collision),
+/// asset read/import, parent-directory creation, scene save,
+/// reload, the mesh-count self-check, or stat of the written file.
+pub fn run_import(
+    asset: &Path,
+    project: &Path,
+    out_scene: Option<&Path>,
+    force: bool,
+) -> Result<ImportSummary, String> {
+    let (manifest, _start_path) = dabi_scene::load_project_manifest(project)
+        .map_err(|error| format!("load project manifest in {}: {error}", project.display()))?;
+    let format = asset
+        .extension()
+        .map_or_default(|extension| extension.to_string_lossy().to_lowercase());
+    if format == "wav" {
+        return Err(format!(
+            "audio import into scene not supported by dabi import: {} \
+             (wav has no canonical scene; use `dabi inspect {}` for the wav header summary)",
+            asset.display(),
+            asset.display()
+        ));
+    }
+    let target = import_scene_target(project, asset, out_scene)?;
+    if target.exists() && !force {
+        return Err(format!(
+            "refusing to overwrite existing scene {} (pass --force to overwrite)",
+            target.display()
+        ));
+    }
+    let outcome = import_outcome_for(asset, &format)?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create directory {}: {error}", parent.display()))?;
+    }
+    let envelope = dabi_scene_types::SceneFile::new(outcome.scene.clone());
+    dabi_scene::save_scene_file(&target, &envelope)
+        .map_err(|error| format!("failed to save {}: {error}", target.display()))?;
+    let reloaded = dabi_scene::load_scene_file_envelope(&target)
+        .map_err(|error| format!("reload written scene {}: {error}", target.display()))?;
+    if reloaded.scene.mesh_count() != outcome.report.mesh_count {
+        return Err(format!(
+            "written scene {} mesh count {} does not match imported mesh count {} \
+             (internal consistency check failed)",
+            target.display(),
+            reloaded.scene.mesh_count(),
+            outcome.report.mesh_count
+        ));
+    }
+    let bytes = std::fs::metadata(&target)
+        .map(|metadata| metadata.len())
+        .map_err(|error| format!("failed to stat written scene {}: {error}", target.display()))?;
+    let scene = &outcome.scene;
+    Ok(ImportSummary {
+        asset: asset.display().to_string(),
+        format,
+        project: manifest.name,
+        written_scene: target.display().to_string(),
+        bytes,
+        meshes: outcome.report.mesh_count,
+        nodes: outcome.report.node_count,
+        vertices: outcome.report.vertex_count,
+        triangles: outcome.report.triangle_count,
+        materials: scene.material_count(),
+        textures: scene.texture_count(),
+        animations: scene.animation_count(),
+        skins: scene.skin_count(),
+        audios: scene.audio_count(),
+        diagnostics: outcome.report.diagnostics,
+    })
+}
+
 /// Project name for a `new` target directory: the directory's
 /// `file_name`, or `"dabi_project"` when it has none (e.g. `/`, `.`).
 #[must_use]
@@ -2285,7 +2645,8 @@ pub fn template_scene(template: ProjectTemplate) -> dabi_asset_types::CanonicalS
 /// `Desktop` cooks embedded textures as BC7; `Mobile` cooks them as
 /// ASTC 4x4. The target string (`"desktop"`/`"mobile"`) is folded
 /// into every pack entry key, so the two bundles never collide.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ExportTarget {
     /// Desktop target (BC7 textures). The default.
     #[default]
@@ -3240,6 +3601,199 @@ fn run_export_core(
     })
 }
 
+/// Summary of one successful [`run_cook`]: the input image, the
+/// cook target, the written `.ktx2` path and byte length, the
+/// `dabi_cook::cook_key` of the cooked texture (64 lowercase hex
+/// characters, as recorded in export pack manifests), and the
+/// cooked blob's base dimensions / stored format.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookSummary {
+    /// Input image path, as displayed (lossy).
+    pub input: String,
+    /// Cook target (`"desktop"` / `"mobile"`).
+    pub target: ExportTarget,
+    /// Written `.ktx2` path, as displayed (lossy).
+    pub out: String,
+    /// On-disk size of the written `.ktx2` blob in bytes.
+    pub bytes: u64,
+    /// Cook key of the cooked texture (64 lowercase hex characters).
+    pub key: String,
+    /// Base-level width in texels (after the 4096 cap).
+    pub width: u32,
+    /// Base-level height in texels (after the 4096 cap).
+    pub height: u32,
+    /// Number of stored mip levels.
+    pub mip_level_count: u32,
+    /// Vulkan format name of the stored levels (see
+    /// `dabi_cook::CookedTexture::vk_format_name`).
+    pub vk_format_name: String,
+}
+
+impl CookSummary {
+    /// Pretty-printed JSON form (the `cook --json` output).
+    ///
+    /// Serialization of this plain-data struct cannot fail in
+    /// practice; the fallback keeps the CLI panic-free regardless.
+    #[must_use]
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_owned())
+    }
+}
+
+/// Human-readable rendering of a [`CookSummary`]: one
+/// `key: value` line per field (mirrors [`render_inspect_human`]).
+#[must_use]
+pub fn render_cook_human(summary: &CookSummary) -> String {
+    [
+        format!("input: {}", summary.input),
+        format!("target: {}", summary.target),
+        format!("out: {}", summary.out),
+        format!("bytes: {}", summary.bytes),
+        format!("key: {}", summary.key),
+        format!("width: {}", summary.width),
+        format!("height: {}", summary.height),
+        format!("mip_level_count: {}", summary.mip_level_count),
+        format!("vk_format: {}", summary.vk_format_name),
+    ]
+    .join("\n")
+}
+
+/// Advisory MIME type sniffed from the magic bytes of an image
+/// file (`image/png` / `image/jpeg`): `dabi_cook`'s decode sniffs
+/// the format itself and ignores the recorded MIME, so this only
+/// documents what was cooked (and is folded nowhere — the cook key
+/// hashes the bytes, the name, and the color space).
+fn sniff_texture_mime(bytes: &[u8]) -> Option<String> {
+    const PNG_MAGIC: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if bytes.starts_with(&PNG_MAGIC) {
+        return Some("image/png".to_owned());
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg".to_owned());
+    }
+    None
+}
+
+/// Writes `bytes` to `path` atomically for [`run_cook`]: write +
+/// `sync_all` a sibling temp file `<path>.tmp-<pid>`, then rename
+/// over `path`; on any error the temp file is removed best-effort
+/// and an existing destination is left untouched. The parent
+/// directory must already exist (the caller checks; this helper
+/// never creates directories).
+fn write_cook_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_name);
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to write {}: {error}", path.display()));
+    }
+    if let Err(error) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to write {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+/// Cooks one standalone image file into a `.ktx2` blob at `out`
+/// and returns its [`CookSummary`].
+///
+/// Contract:
+///
+/// * **Input**: the file bytes are read and wrapped as an embedded
+///   [`dabi_asset_types::TextureData`] — name = the input file
+///   stem (lossy; `"texture"` when it has none), dimensions
+///   unknown, color space sRGB (standalone files carry no label;
+///   this mirrors the `dabi_cook` cook probe), MIME sniffed from
+///   the magic bytes (advisory only; decode sniffs the format).
+///   The decode therefore accepts exactly what
+///   `dabi_cook::cook_texture` accepts: PNG and JPEG (the `image`
+///   crate with `png`/`jpeg` features). Anything else (garbage,
+///   other image formats) is the cook decode error.
+/// * **Cook**: settings come from `export_cook_settings`
+///   (`Desktop` → BC7, `Mobile` → ASTC 4x4, over the `dabi_cook`
+///   defaults: mipmaps on, 4096 cap) with `ExportTarget`'s cook
+///   target — the same path `run_export` cooks embedded textures
+///   with. The reported key is `dabi_cook::cook_key` for that
+///   texture/settings/target, folded over the bytes, the stem
+///   name, and the sRGB label.
+/// * **Output**: `out`'s parent directory must already exist
+///   (never created here). If `out` exists and `force` is false,
+///   this is an `Err` refusing to overwrite (checked before the
+///   cook runs; nothing is written). The blob is published
+///   atomically (sibling `<out>.tmp-<pid>` + rename; see
+///   `write_cook_atomic`), so a failed cook/write leaves no
+///   partial file and an existing destination untouched.
+///
+/// # Errors
+///
+/// `Err` strings naming the failing stage: missing output parent
+/// directory, overwrite refusal, input read
+/// (`"failed to read <path>: …"`), cook failure
+/// (`"cook texture <path>: …"`, mirroring `run_export`'s per-texture
+/// prefix), or the atomic write.
+pub fn run_cook(
+    input: &Path,
+    out: &Path,
+    target: ExportTarget,
+    force: bool,
+) -> Result<CookSummary, String> {
+    if let Some(parent) = out.parent().filter(|parent| !parent.as_os_str().is_empty())
+        && !parent.is_dir()
+    {
+        return Err(format!(
+            "output directory does not exist: {} \
+             (cook --out parent directories are not created)",
+            parent.display()
+        ));
+    }
+    if out.exists() && !force {
+        return Err(format!(
+            "refusing to overwrite existing file {} (pass --force to overwrite)",
+            out.display()
+        ));
+    }
+    let bytes = std::fs::read(input)
+        .map_err(|error| format!("failed to read {}: {error}", input.display()))?;
+    let mime = sniff_texture_mime(&bytes);
+    let name = input
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| "texture".to_owned());
+    let tex = dabi_asset_types::TextureData {
+        name,
+        source: dabi_asset_types::TextureSource::Embedded { bytes, mime },
+        width: None,
+        height: None,
+        color_space: dabi_asset_types::ColorSpace::SRgb,
+    };
+    let settings = export_cook_settings(target);
+    let cook_target = target.cook_target();
+    let cooked = dabi_cook::cook_texture(&tex, &settings, cook_target)
+        .map_err(|error| format!("cook texture {}: {error}", input.display()))?;
+    let key = dabi_cook::cook_key(&tex, &settings, cook_target);
+    write_cook_atomic(out, &cooked.ktx2_bytes)?;
+    Ok(CookSummary {
+        input: input.display().to_string(),
+        target,
+        out: out.display().to_string(),
+        bytes: u64::try_from(cooked.ktx2_bytes.len()).unwrap_or(u64::MAX),
+        key: key.as_str().to_owned(),
+        width: cooked.width,
+        height: cooked.height,
+        mip_level_count: cooked.mip_level_count,
+        vk_format_name: cooked.vk_format_name.to_owned(),
+    })
+}
+
 /// Report of one [`run_validate`] check: the target kind, whether
 /// it validated, structured error strings (empty when valid), the
 /// loaded scene's canonical counts when a scene was loaded, and
@@ -3674,15 +4228,21 @@ impl FormatsReport {
 
 /// Lists the formats this CLI actually dispatches, derived from the
 /// real dispatch tables in this crate (there is no importer
-/// registry in `dabi_import` to enumerate — `run_inspect`'s
-/// extension dispatch and `run_export`'s cook targets are the
-/// source of truth, and unit tests pin this list against them):
+/// registry in `dabi_import` to enumerate — `run_inspect`'s /
+/// `run_import`'s extension dispatch and `run_export`'s /
+/// `run_cook`'s cook targets are the source of truth, and unit
+/// tests pin this list against them):
 ///
 /// * **import** — exactly the extensions `run_inspect` accepts
-///   (`glb`, `gltf`, `fbx`, `obj`, `usda`, `wav`, `dabipak`),
-///   each with its `dabi_import` backend and limits (binary USD
-///   rejected; `obj` sibling-MTL heuristic; `wav` header-only;
-///   `dabipak` listed, not imported);
+///   (`glb`, `gltf`, `fbx`, `obj`, `usda`, `stl`, `ply`, `xyz`,
+///   `wav`, `dabipak`), each with its `dabi_import` backend and
+///   limits (binary USD rejected; `obj` sibling-MTL heuristic;
+///   `wav` header-only; `dabipak` listed, not imported). The mesh
+///   formats are also dispatched by `run_import` (backend strings
+///   say so); `wav` is rejected there (no canonical scene) and
+///   `dabipak` is not imported at all, so their backends stay
+///   `run_inspect`-only. This list enumerates *formats*, not
+///   commands, so `import`/`cook` add no rows of their own;
 /// * **native** — `dabiproject` / `dabiscene` through
 ///   `dabi_scene`'s loaders;
 /// * **export** — the `run_export` bundle (`dabipak`, plaintext
@@ -3691,7 +4251,8 @@ impl FormatsReport {
 ///   [`ExportTarget`] (the compression string is derived from
 ///   `ExportTarget::compression`, not hand-copied), with the
 ///   embedded-PNG/JPEG-only and external-texture-rejected limits
-///   of `dabi_cook::cook_texture` as dispatched by `run_export`.
+///   of `dabi_cook::cook_texture` as dispatched by `run_export`
+///   and by the standalone-file `run_cook`.
 #[must_use]
 #[allow(clippy::too_many_lines)] // format table reads top-to-bottom in one place
 pub fn supported_formats() -> Vec<FormatInfo> {
@@ -3707,49 +4268,49 @@ pub fn supported_formats() -> Vec<FormatInfo> {
         info(
             "glb",
             "import",
-            "dabi_import::import_glb via run_inspect",
+            "dabi_import::import_glb via run_inspect/run_import",
             "binary glTF 2.0 (GLB container)",
         ),
         info(
             "gltf",
             "import",
-            "dabi_import::import_gltf via run_inspect",
+            "dabi_import::import_gltf via run_inspect/run_import",
             "external buffers loaded with URI containment; uri images are recorded external and never read",
         ),
         info(
             "fbx",
             "import",
-            "dabi_import::import_fbx via run_inspect",
+            "dabi_import::import_fbx via run_inspect/run_import",
             "ufbx loader on native targets; the wasm target returns a typed unsupported error",
         ),
         info(
             "obj",
             "import",
-            "dabi_import::import_obj via run_inspect",
+            "dabi_import::import_obj via run_inspect/run_import",
             "sibling <stem>.mtl beside the .obj is used when present (no mtllib parsing)",
         ),
         info(
             "usda",
             "import",
-            "dabi_import::import_usd via run_inspect",
+            "dabi_import::import_usd via run_inspect/run_import",
             "USD ASCII subset (#usda) only; binary USD (.usd/.usdc/.usdz) is rejected with a typed error",
         ),
         info(
             "stl",
             "import",
-            "dabi_import::import_stl via run_inspect",
+            "dabi_import::import_stl via run_inspect/run_import",
             "ASCII and binary STL (binary detected by the 84+50*count size equation, winning over a 'solid' header); triangle soup with facet normals",
         ),
         info(
             "ply",
             "import",
-            "dabi_import::import_ply via run_inspect",
+            "dabi_import::import_ply via run_inspect/run_import",
             "ASCII PLY 1.0 via inspect (binary_little_endian via dabi_import::import_ply_bytes; binary_big_endian rejected); vertex colors parsed and ignored (no MeshData field)",
         ),
         info(
             "xyz",
             "import",
-            "dabi_import::import_xyz via run_inspect",
+            "dabi_import::import_xyz via run_inspect/run_import",
             "plain-text XYZ point cloud (x y z per line, # comments); extra columns beyond x y z ignored with a diagnostic; no faces — not rendered as points in v1 (no point-list renderer)",
         ),
         info(
@@ -3799,7 +4360,7 @@ pub fn supported_formats() -> Vec<FormatInfo> {
         formats.push(FormatInfo {
             format: format!("ktx2/{}", target.compression().as_str()),
             category: "cook".to_owned(),
-            backend: format!("dabi_cook::cook_texture via run_export --target {target}"),
+            backend: format!("dabi_cook::cook_texture via run_export/run_cook --target {target}"),
             notes: "embedded PNG/JPEG textures only (dabi_cook decode); external textures are rejected at export"
                 .to_owned(),
         });
@@ -4184,6 +4745,36 @@ pub enum CliCommand {
         /// candidates (see [`run_open`]).
         editor_bin: Option<PathBuf>,
     },
+    /// `dabi import <asset-file> --project <dir> [--out-scene <relative/path.dabiscene>] [--force] [--json]`.
+    Import {
+        /// Asset file to import (dispatched by extension; see
+        /// [`run_import`]).
+        asset: PathBuf,
+        /// Project directory to import into (must contain a
+        /// loadable `.dabiproject` manifest).
+        project: PathBuf,
+        /// Destination scene path relative to `<project>/scenes/`,
+        /// or `None` for `<asset file stem>.dabiscene` (see
+        /// [`run_import`]).
+        out_scene: Option<PathBuf>,
+        /// Overwrite the destination scene if it exists.
+        force: bool,
+        /// Emit the JSON summary instead of the human rendering.
+        json: bool,
+    },
+    /// `dabi cook <texture-file> --out <file.ktx2> [--target desktop|mobile] [--force] [--json]`.
+    Cook {
+        /// Image file to cook (PNG/JPEG; see [`run_cook`]).
+        input: PathBuf,
+        /// Output `.ktx2` file (parent must already exist).
+        out: PathBuf,
+        /// Cook target (desktop by default).
+        target: ExportTarget,
+        /// Overwrite the output file if it exists.
+        force: bool,
+        /// Emit the JSON report instead of the human rendering.
+        json: bool,
+    },
     /// `dabi --help` / `dabi -h` / `dabi doctor --help`.
     Help,
     /// `dabi --version`.
@@ -4215,6 +4806,10 @@ pub enum UsageError {
     /// are the given flag and the required flag (e.g. `"--slot-dir"`
     /// requires `"--save-slot"` for `dabi run`).
     RequiresFlag(&'static str, &'static str),
+    /// A flag that must be given was absent (payload: the flag
+    /// spelling, e.g. `"--project"` for `dabi import`, `"--out"`
+    /// for `dabi cook`).
+    MissingRequiredFlag(&'static str),
 }
 
 impl fmt::Display for UsageError {
@@ -4223,7 +4818,7 @@ impl fmt::Display for UsageError {
             Self::MissingCommand => {
                 write!(
                     f,
-                    "missing command (expected `doctor`, `inspect`, `new`, `export`, `run`, `validate`, `formats`, or `open`)"
+                    "missing command (expected `doctor`, `inspect`, `new`, `export`, `run`, `validate`, `formats`, `open`, `import`, or `cook`)"
                 )
             }
             Self::UnknownCommand(command) => write!(f, "unknown command: {command}"),
@@ -4244,6 +4839,9 @@ impl fmt::Display for UsageError {
             Self::RequiresFlag(flag, required) => {
                 write!(f, "flag {flag} requires {required}")
             }
+            Self::MissingRequiredFlag(flag) => {
+                write!(f, "missing required flag: {flag}")
+            }
         }
     }
 }
@@ -4254,7 +4852,8 @@ impl std::error::Error for UsageError {}
 ///
 /// Hand-written (no `clap` dependency): top level accepts
 /// `--help`/`-h`, `--version`, and the `doctor`, `inspect`, `new`,
-/// `export`, `run`, `validate`, `formats`, and `open` subcommands;
+/// `export`, `run`, `validate`, `formats`, `open`, `import`, and
+/// `cook` subcommands;
 /// `doctor` accepts `--json`,
 /// `--strict`, `--project <path>` (or `--project=<path>`), and
 /// `--help`/`-h`; `inspect` accepts one positional `<path>` plus
@@ -4275,7 +4874,17 @@ impl std::error::Error for UsageError {}
 /// `--json` and `--help`/`-h`; `formats` accepts `--json` and
 /// `--help`/`-h` only (no positional); `open` accepts one
 /// positional `<project>` plus `--editor-bin <path>` (space or `=`
-/// form) and `--help`/`-h`. Anything else is a [`UsageError`].
+/// form) and `--help`/`-h`; `import` accepts one positional
+/// `<asset-file>` plus the required `--project <dir>`, optional
+/// `--out-scene <relative/path>`, and the boolean `--force` /
+/// `--json` flags (space or `=` form for the value flags);
+/// `cook` accepts one positional `<texture-file>` plus the
+/// required `--out <file.ktx2>`, `--target desktop|mobile`
+/// (default desktop), and the boolean `--force` / `--json` flags
+/// (space or `=` form for the value flags). Both accept
+/// `--help`/`-h`. Anything else is a [`UsageError`]; a missing
+/// required flag is [`UsageError::MissingRequiredFlag`] and an
+/// empty required-flag value is [`UsageError::InvalidFlagValue`].
 /// Duplicate flags: the last one wins. For `run`, `--slot-dir`
 /// without `--save-slot` is a usage error, as are empty
 /// `--save-slot` / `--slot-dir` values; the slot name's other
@@ -4295,6 +4904,8 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, UsageError> {
         "validate" => parse_validate_args(rest),
         "formats" => parse_formats_args(rest),
         "open" => parse_open_args(rest),
+        "import" => parse_import_args(rest),
+        "cook" => parse_cook_args(rest),
         other if other.starts_with('-') => Err(UsageError::UnknownFlag(other.to_owned())),
         other => Err(UsageError::UnknownCommand(other.to_owned())),
     }
@@ -4624,6 +5235,150 @@ fn parse_open_args(args: &[String]) -> Result<CliCommand, UsageError> {
     }
     let target = target.ok_or(UsageError::MissingArgument("<project>"))?;
     Ok(CliCommand::Open { target, editor_bin })
+}
+
+/// Parses the arguments after the `import` subcommand: one
+/// positional `<asset-file>` (required) plus `--project <dir>`
+/// (required), `--out-scene <relative/path>`, and the boolean
+/// `--force` / `--json` flags, in space or `=` form for the value
+/// flags, before or after the positional. Duplicate flags: last
+/// wins (mirroring `--target`/`--out`). The missing-positional
+/// error takes precedence over the missing-required-flag error
+/// (mirroring `run`'s scene-before-cross-flag rule); an empty
+/// `--project` / `--out-scene` value is
+/// [`UsageError::InvalidFlagValue`]. Boolean flags take no `=`
+/// value (`--force=true` is an unknown flag, like `--terrain=true`
+/// for `new`). The `--out-scene` path itself is validated by
+/// [`run_import`] (traversal is a runtime error, exit 1, not a
+/// usage error).
+fn parse_import_args(args: &[String]) -> Result<CliCommand, UsageError> {
+    let mut asset: Option<PathBuf> = None;
+    let mut project: Option<PathBuf> = None;
+    let mut out_scene: Option<PathBuf> = None;
+    let mut force = false;
+    let mut json = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(CliCommand::Help),
+            "--json" => json = true,
+            "--force" => force = true,
+            "--project" => {
+                let value = iter
+                    .next()
+                    .ok_or(UsageError::MissingFlagValue("--project"))?;
+                if value.is_empty() {
+                    return Err(UsageError::InvalidFlagValue("--project", value.clone()));
+                }
+                project = Some(PathBuf::from(value));
+            }
+            "--out-scene" => {
+                let value = iter
+                    .next()
+                    .ok_or(UsageError::MissingFlagValue("--out-scene"))?;
+                if value.is_empty() {
+                    return Err(UsageError::InvalidFlagValue("--out-scene", value.clone()));
+                }
+                out_scene = Some(PathBuf::from(value));
+            }
+            _ if arg.starts_with("--project=") => {
+                let value = &arg["--project=".len()..];
+                if value.is_empty() {
+                    return Err(UsageError::InvalidFlagValue("--project", value.to_owned()));
+                }
+                project = Some(PathBuf::from(value));
+            }
+            _ if arg.starts_with("--out-scene=") => {
+                let value = &arg["--out-scene=".len()..];
+                if value.is_empty() {
+                    return Err(UsageError::InvalidFlagValue(
+                        "--out-scene",
+                        value.to_owned(),
+                    ));
+                }
+                out_scene = Some(PathBuf::from(value));
+            }
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                return Err(UsageError::UnknownFlag(arg.clone()));
+            }
+            _ if asset.is_none() => asset = Some(PathBuf::from(arg)),
+            _ => return Err(UsageError::UnexpectedArgument(arg.clone())),
+        }
+    }
+    let asset = asset.ok_or(UsageError::MissingArgument("<asset-file>"))?;
+    let project = project.ok_or(UsageError::MissingRequiredFlag("--project"))?;
+    Ok(CliCommand::Import {
+        asset,
+        project,
+        out_scene,
+        force,
+        json,
+    })
+}
+
+/// Parses the arguments after the `cook` subcommand: one
+/// positional `<texture-file>` (required) plus `--out <file.ktx2>`
+/// (required), `--target desktop|mobile` (default desktop), and
+/// the boolean `--force` / `--json` flags, in space or `=` form
+/// for the value flags, before or after the positional. Duplicate
+/// flags: last wins (mirroring `export`). The missing-positional
+/// error takes precedence over the missing-required-flag error;
+/// an empty `--out` value is [`UsageError::InvalidFlagValue`].
+/// Boolean flags take no `=` value.
+fn parse_cook_args(args: &[String]) -> Result<CliCommand, UsageError> {
+    let mut input: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut target = ExportTarget::Desktop;
+    let mut force = false;
+    let mut json = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(CliCommand::Help),
+            "--json" => json = true,
+            "--force" => force = true,
+            "--out" => {
+                let value = iter.next().ok_or(UsageError::MissingFlagValue("--out"))?;
+                if value.is_empty() {
+                    return Err(UsageError::InvalidFlagValue("--out", value.clone()));
+                }
+                out = Some(PathBuf::from(value));
+            }
+            "--target" => {
+                let value = iter
+                    .next()
+                    .ok_or(UsageError::MissingFlagValue("--target"))?;
+                target = ExportTarget::parse(value)
+                    .ok_or_else(|| UsageError::InvalidFlagValue("--target", value.clone()))?;
+            }
+            _ if arg.starts_with("--out=") => {
+                let value = &arg["--out=".len()..];
+                if value.is_empty() {
+                    return Err(UsageError::InvalidFlagValue("--out", value.to_owned()));
+                }
+                out = Some(PathBuf::from(value));
+            }
+            _ if arg.starts_with("--target=") => {
+                let value = &arg["--target=".len()..];
+                target = ExportTarget::parse(value)
+                    .ok_or_else(|| UsageError::InvalidFlagValue("--target", value.to_owned()))?;
+            }
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                return Err(UsageError::UnknownFlag(arg.clone()));
+            }
+            _ if input.is_none() => input = Some(PathBuf::from(arg)),
+            _ => return Err(UsageError::UnexpectedArgument(arg.clone())),
+        }
+    }
+    let input = input.ok_or(UsageError::MissingArgument("<texture-file>"))?;
+    let out = out.ok_or(UsageError::MissingRequiredFlag("--out"))?;
+    Ok(CliCommand::Cook {
+        input,
+        out,
+        target,
+        force,
+        json,
+    })
 }
 
 /// Collects `std::env::args_os()` (skipping the program name) as
@@ -7122,6 +7877,202 @@ mod tests {
             (
                 strings(&["open", "a", "b"]),
                 UsageError::UnexpectedArgument("b".to_owned()),
+            ),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(parse_args(&args), Err(expected), "args: {args:?}");
+        }
+    }
+
+    // -- Import / cook parsing --
+
+    #[test]
+    fn parse_import_cook_variants() {
+        assert_eq!(
+            parse_args(&strings(&["import", "Box.glb", "--project", "my-game"])),
+            Ok(CliCommand::Import {
+                asset: PathBuf::from("Box.glb"),
+                project: PathBuf::from("my-game"),
+                out_scene: None,
+                force: false,
+                json: false
+            })
+        );
+        // Flags in any position, space and equals forms.
+        assert_eq!(
+            parse_args(&strings(&[
+                "import",
+                "--json",
+                "--project=my-game",
+                "Box.glb",
+                "--out-scene",
+                "sub/Box.dabiscene",
+                "--force"
+            ])),
+            Ok(CliCommand::Import {
+                asset: PathBuf::from("Box.glb"),
+                project: PathBuf::from("my-game"),
+                out_scene: Some(PathBuf::from("sub/Box.dabiscene")),
+                force: true,
+                json: true
+            })
+        );
+        assert_eq!(
+            parse_args(&strings(&[
+                "import",
+                "Box.glb",
+                "--project",
+                "my-game",
+                "--out-scene=Custom.dabiscene"
+            ])),
+            Ok(CliCommand::Import {
+                asset: PathBuf::from("Box.glb"),
+                project: PathBuf::from("my-game"),
+                out_scene: Some(PathBuf::from("Custom.dabiscene")),
+                force: false,
+                json: false
+            })
+        );
+        assert_eq!(
+            parse_args(&strings(&["import", "--help"])),
+            Ok(CliCommand::Help)
+        );
+        assert_eq!(
+            parse_args(&strings(&["cook", "red.png", "--out", "red.ktx2"])),
+            Ok(CliCommand::Cook {
+                input: PathBuf::from("red.png"),
+                out: PathBuf::from("red.ktx2"),
+                target: ExportTarget::Desktop,
+                force: false,
+                json: false
+            })
+        );
+        assert_eq!(
+            parse_args(&strings(&[
+                "cook",
+                "--target=mobile",
+                "red.png",
+                "--out=out/red.ktx2",
+                "--force",
+                "--json"
+            ])),
+            Ok(CliCommand::Cook {
+                input: PathBuf::from("red.png"),
+                out: PathBuf::from("out/red.ktx2"),
+                target: ExportTarget::Mobile,
+                force: true,
+                json: true
+            })
+        );
+        assert_eq!(
+            parse_args(&strings(&[
+                "cook", "red.png", "--out", "red.ktx2", "--target", "desktop"
+            ])),
+            Ok(CliCommand::Cook {
+                input: PathBuf::from("red.png"),
+                out: PathBuf::from("red.ktx2"),
+                target: ExportTarget::Desktop,
+                force: false,
+                json: false
+            })
+        );
+        assert_eq!(parse_args(&strings(&["cook", "-h"])), Ok(CliCommand::Help));
+    }
+
+    #[test]
+    fn parse_import_cook_usage_errors() {
+        let cases: Vec<(Vec<String>, UsageError)> = vec![
+            (
+                strings(&["import"]),
+                UsageError::MissingArgument("<asset-file>"),
+            ),
+            (
+                strings(&["import", "--project", "my-game"]),
+                UsageError::MissingArgument("<asset-file>"),
+            ),
+            (
+                strings(&["import", "Box.glb"]),
+                UsageError::MissingRequiredFlag("--project"),
+            ),
+            (
+                strings(&["import", "Box.glb", "--json"]),
+                UsageError::MissingRequiredFlag("--project"),
+            ),
+            (
+                strings(&["import", "Box.glb", "--project"]),
+                UsageError::MissingFlagValue("--project"),
+            ),
+            (
+                strings(&["import", "Box.glb", "--project="]),
+                UsageError::InvalidFlagValue("--project", String::new()),
+            ),
+            (
+                strings(&["import", "Box.glb", "--project", ""]),
+                UsageError::InvalidFlagValue("--project", String::new()),
+            ),
+            (
+                strings(&["import", "Box.glb", "--project", "g", "--out-scene"]),
+                UsageError::MissingFlagValue("--out-scene"),
+            ),
+            (
+                strings(&["import", "Box.glb", "--project", "g", "--out-scene="]),
+                UsageError::InvalidFlagValue("--out-scene", String::new()),
+            ),
+            (
+                strings(&["import", "Box.glb", "--project", "g", "--bogus"]),
+                UsageError::UnknownFlag("--bogus".to_owned()),
+            ),
+            (
+                strings(&["import", "Box.glb", "--project", "g", "--force=true"]),
+                UsageError::UnknownFlag("--force=true".to_owned()),
+            ),
+            (
+                strings(&["import", "a.glb", "b.glb", "--project", "g"]),
+                UsageError::UnexpectedArgument("b.glb".to_owned()),
+            ),
+            (
+                strings(&["cook"]),
+                UsageError::MissingArgument("<texture-file>"),
+            ),
+            (
+                strings(&["cook", "--out", "red.ktx2"]),
+                UsageError::MissingArgument("<texture-file>"),
+            ),
+            (
+                strings(&["cook", "red.png"]),
+                UsageError::MissingRequiredFlag("--out"),
+            ),
+            (
+                strings(&["cook", "red.png", "--json"]),
+                UsageError::MissingRequiredFlag("--out"),
+            ),
+            (
+                strings(&["cook", "red.png", "--out"]),
+                UsageError::MissingFlagValue("--out"),
+            ),
+            (
+                strings(&["cook", "red.png", "--out="]),
+                UsageError::InvalidFlagValue("--out", String::new()),
+            ),
+            (
+                strings(&["cook", "red.png", "--out", ""]),
+                UsageError::InvalidFlagValue("--out", String::new()),
+            ),
+            (
+                strings(&["cook", "red.png", "--out", "r.ktx2", "--target"]),
+                UsageError::MissingFlagValue("--target"),
+            ),
+            (
+                strings(&["cook", "red.png", "--out", "r.ktx2", "--target", "bogus"]),
+                UsageError::InvalidFlagValue("--target", "bogus".to_owned()),
+            ),
+            (
+                strings(&["cook", "red.png", "--out", "r.ktx2", "--bogus"]),
+                UsageError::UnknownFlag("--bogus".to_owned()),
+            ),
+            (
+                strings(&["cook", "a.png", "b.png", "--out", "r.ktx2"]),
+                UsageError::UnexpectedArgument("b.png".to_owned()),
             ),
         ];
         for (args, expected) in cases {

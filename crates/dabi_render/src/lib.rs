@@ -2775,20 +2775,20 @@ impl ShaderGraph {
 /// `Display` with a `.0` suffix when needed to stay float-typed
 /// (see `shader_graph_format_f32`).
 ///
-/// V1 limits (honest scope): this is codegen + compile-checking
-/// only — it is **not** wired into the existing hand-written
-/// pipelines, and no visual editor exists. The emitted fragment
-/// shader declares a fixed `GraphIn` input struct (`@location(0)`
-/// normal, `@location(1)` `view_dir`, `@location(2)` `uv`) and
-/// `@fragment fn main`; there is no generated vertex stage (a
-/// fixed passthrough feeding `GraphIn` is the follow-up pipeline
-/// integration, which must also honour the binding allocation
-/// above). Roughness/metallic/normal surface ports are validated,
+/// V1 limits (honest scope): the emitted fragment shader declares
+/// a fixed `GraphIn` input struct (`@location(0)` normal,
+/// `@location(1)` `view_dir`, `@location(2)` `uv`) and
+/// `@fragment fn main`; there is no generated vertex stage — the
+/// fixed passthrough feeding `GraphIn` lives in
+/// [`render_shader_graph_offscreen`], which honours the binding
+/// allocation above and is the (v1) integration path for generated
+/// graphs. This is still not wired into the existing hand-written
+/// pipelines (e.g. PBR), and no visual editor exists.
+/// Roughness/metallic/normal surface ports are validated,
 /// defaulted, and emitted as unused `_`-prefixed variables; only
 /// albedo (+ emissive) affect the returned color. A follow-up
-/// slice owns pipeline integration (feeding `GraphIn`/bindings
-/// and consuming the roughness/metallic/normal outputs, e.g. in
-/// the existing PBR path).
+/// slice owns consuming the roughness/metallic/normal outputs, e.g.
+/// in the existing PBR path.
 ///
 /// # Errors
 ///
@@ -3172,6 +3172,566 @@ fn shader_graph_input_var(
                 target.0
             ))
         })
+}
+
+/// Interleaved vertex for [`render_shader_graph_offscreen`]:
+/// position, normal and UV, matching `@location(0/1/2)` of the
+/// fixed vertex stage (stride 32, normal at 12, uv at 24 — the
+/// same byte layout as the private PBR vertex). Positions are
+/// world-space (the caller supplies the full `view_proj`); normals
+/// are passed to the generated fragment stage as-is (no normal
+/// matrix in v1 — see [`render_shader_graph_offscreen`]).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GraphVertex {
+    /// World-space position (`vec3<f32>`), transformed by the
+    /// caller's `view_proj` in the vertex stage.
+    pub position: [f32; 3],
+    /// Normal, forwarded verbatim to the fragment `GraphIn.normal`
+    /// (not transformed by a normal matrix in v1).
+    pub normal: [f32; 3],
+    /// Texture coordinates, forwarded to `GraphIn.uv`.
+    pub uv: [f32; 2],
+}
+
+const _: () = assert!(core::mem::size_of::<GraphVertex>() == 32);
+
+const GRAPH_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 3] = [
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 0,
+        shader_location: 0,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: core::mem::offset_of!(GraphVertex, normal) as wgpu::BufferAddress,
+        shader_location: 1,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x2,
+        offset: core::mem::offset_of!(GraphVertex, uv) as wgpu::BufferAddress,
+        shader_location: 2,
+    },
+];
+
+const GRAPH_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: core::mem::size_of::<GraphVertex>() as wgpu::BufferAddress,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &GRAPH_VERTEX_ATTRIBUTES,
+};
+
+/// The `@group(1) @binding(0)` vertex-stage uniform block:
+/// `view_proj` (column-major) plus `camera_pos` (`xyz`, `w` unused
+/// padding to the `vec3`'s 16-byte uniform alignment). 80 bytes,
+/// matching the WGSL struct in [`SHADER_GRAPH_VERTEX_WGSL`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShaderGraphVertexUniforms {
+    view_proj: [f32; 16],
+    camera_pos: [f32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<ShaderGraphVertexUniforms>() == 80);
+
+const SHADER_GRAPH_VERTEX_UNIFORM_SIZE: wgpu::BufferSize = match NonZeroU64::new(80) {
+    Some(size) => size,
+    None => NonZeroU64::MIN,
+};
+
+/// The `@group(0)` time uniform emitted by [`generate_fragment`]
+/// (`GraphUniforms { time }`, 4 bytes) when the graph has a
+/// [`ShaderNodeKind::Time`] node.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShaderGraphTimeUniform {
+    time: f32,
+}
+
+const _: () = assert!(core::mem::size_of::<ShaderGraphTimeUniform>() == 4);
+
+const SHADER_GRAPH_TIME_UNIFORM_SIZE: wgpu::BufferSize = match NonZeroU64::new(4) {
+    Some(size) => size,
+    None => NonZeroU64::MIN,
+};
+
+/// Fixed vertex stage paired with the generated fragment shader by
+/// [`render_shader_graph_offscreen`].
+///
+/// Outputs must match the generated `GraphIn` exactly: the
+/// `@builtin(position)` clip position plus `@location(0)` normal,
+/// `@location(1)` `view_dir`, `@location(2)` `uv` varyings. The
+/// normal is forwarded as-is (no normal matrix in v1);
+/// `view_dir` is `normalize(camera_pos - world_pos)` computed here
+/// (a zero-length offset falls back to `+Z`, mirroring the lambert
+/// stage's zero-normal fallback, instead of normalizing zero).
+/// The uniforms live in their own group (`@group(1) @binding(0)`)
+/// so they can never collide with the generated fragment's
+/// `@group(0)` texture/time allocation.
+const SHADER_GRAPH_VERTEX_WGSL: &str = r"
+struct GraphVertexUniforms {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec3<f32>,
+};
+
+@group(1) @binding(0) var<uniform> graph_vertex_uniforms: GraphVertexUniforms;
+
+struct GraphVertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) view_dir: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+) -> GraphVertexOutput {
+    var output: GraphVertexOutput;
+    output.position = graph_vertex_uniforms.view_proj * vec4<f32>(position, 1.0);
+    output.normal = normal;
+    let to_camera = graph_vertex_uniforms.camera_pos - position;
+    output.view_dir = select(
+        vec3<f32>(0.0, 0.0, 1.0),
+        normalize(to_camera),
+        length(to_camera) > 0.0,
+    );
+    output.uv = uv;
+    return output;
+}
+";
+
+/// One texture/sampler pair supplied to
+/// [`render_shader_graph_offscreen`] for a
+/// [`ShaderNodeKind::TextureSample`] binding. Entries are indexed
+/// by `texture_index`: `textures[i]` is bound at the generated
+/// `@group(0) @binding(2i)` (view) and `@binding(2i + 1)` (sampler).
+#[derive(Debug, Clone, Copy)]
+pub struct ShaderGraphTexture<'a> {
+    /// Sampled texture view (2D float texture, e.g.
+    /// [`SpriteTexture::view`]).
+    pub view: &'a wgpu::TextureView,
+    /// Filtering sampler paired with `view` (e.g.
+    /// [`SpriteTexture::sampler`]).
+    pub sampler: &'a wgpu::Sampler,
+}
+
+/// Everything one [`render_shader_graph_offscreen`] call needs
+/// besides the graph itself. See that function for the binding
+/// layout and validation rules.
+pub struct ShaderGraphDraw<'a> {
+    /// Non-indexed triangle vertices (count must be a multiple of
+    /// 3); drawn as a single non-indexed triangle-list draw.
+    pub vertices: &'a [GraphVertex],
+    /// World → clip transform applied by the fixed vertex stage
+    /// (column-major, as `Mat4::to_cols_array` produces).
+    pub view_proj: Mat4,
+    /// World-space camera position; the vertex stage computes
+    /// `GraphIn.view_dir = normalize(camera_pos - world_pos)`.
+    pub camera_pos: [f32; 3],
+    /// Time uploaded to the fragment `GraphUniforms` uniform when
+    /// the graph has a [`ShaderNodeKind::Time`] node (ignored
+    /// otherwise, but must still be finite).
+    pub time: f32,
+    /// Texture/sampler pairs indexed by `texture_index`; every
+    /// index the graph actually samples must be present (unused
+    /// entries are not bound).
+    pub textures: &'a [ShaderGraphTexture<'a>],
+    /// Offscreen target width in pixels (non-zero, within device
+    /// limits, as in [`OffscreenRenderer::render_mesh`]).
+    pub width: u32,
+    /// Offscreen target height in pixels (same rules as `width`).
+    pub height: u32,
+}
+
+/// Renders a [`ShaderGraph`] offscreen through a real pipeline and
+/// reads the result back, pairing the fragment shader from
+/// [`generate_fragment`] with the fixed vertex stage in
+/// `SHADER_GRAPH_VERTEX_WGSL`.
+///
+/// This is the v1 integration path for generated shader graphs
+/// (the existing hand-written pipelines — lambert-lite, skinned,
+/// sprite, PBR — are unchanged and uninvolved). The two stages
+/// meet at the generated `GraphIn` contract: the vertex stage
+/// emits `@builtin(position)` plus `@location(0)` `normal`
+/// (`vec3`, forwarded as-is — no normal matrix in v1),
+/// `@location(1)` `view_dir` (`vec3`, computed per-vertex as
+/// `normalize(camera_pos - world_pos)` and interpolated), and
+/// `@location(2)` `uv` (`vec2`), exactly the fragment inputs
+/// [`generate_fragment`] declares. The fragment returns
+/// `vec4(albedo + emissive, 1.0)` as generated — there is **no**
+/// lighting/PBR evaluation in this path (the generated
+/// roughness/metallic/normal surface outputs are unused
+/// variables in the fragment shader, as documented on
+/// [`generate_fragment`]).
+///
+/// # Bind-group layout
+///
+/// Two groups, built explicitly (never auto-layout) so the
+/// allocation is stable:
+///
+/// * `@group(0)` — exactly the generated fragment allocation:
+///   for each *used* texture `i`, `@binding(2i)` is the
+///   `textures[i].view` (`texture_2d<f32>`) and `@binding(2i + 1)`
+///   is its filtering sampler; when the graph has a
+///   [`ShaderNodeKind::Time`] node, `@binding(2 * texture_count)`
+///   is the `GraphUniforms { time }` uniform uploaded from
+///   [`ShaderGraphDraw::time`]. A graph using neither binds an
+///   empty group 0.
+/// * `@group(1) @binding(0)` — the vertex-stage uniform
+///   (`view_proj` + `camera_pos`, 80 bytes), vertex-stage only.
+///   Keeping it in its own group means it can never collide with
+///   the fragment's group-0 numbering.
+///
+/// The pipeline renders non-indexed triangles (no index buffer,
+/// no depth attachment, double-sided) into a fresh
+/// `Rgba8UnormSrgb` target of `width`×`height` cleared to
+/// [`CLEAR_COLOR`], then reads it back through the same shared
+/// tail as [`OffscreenRenderer::render_mesh`], so pixel bytes
+/// follow the same sRGB conventions as the other offscreen paths.
+///
+/// # Cost (v1)
+///
+/// Everything is rebuilt per call: shader modules (checked via
+/// `compile_shader_checked`), pipeline, bind-group layouts,
+/// bind groups, vertex/uniform buffers and the target texture.
+/// There is no caching yet (mirrors the documented Phase-1
+/// per-call allocation limitation of [`draw_mesh`]); a cache keyed
+/// by graph identity is future work.
+///
+/// # Errors
+///
+/// Validation happens before any GPU work is submitted:
+/// [`RenderError::InvalidSize`] for a bad target size,
+/// [`RenderError::InvalidMesh`] for an empty vertex list, a vertex
+/// count that is not a multiple of 3, or a non-finite vertex /
+/// `view_proj` / `camera_pos` / `time` component, and
+/// [`RenderError::InvalidShaderGraph`] when the graph fails
+/// [`ShaderGraph::validate`] (via [`generate_fragment`]), when a
+/// sampled `texture_index` has no entry in
+/// [`ShaderGraphDraw::textures`], or when either shader stage or
+/// the pipeline fails checked compilation/validation (there is no
+/// magenta fallback here — a graph shader that does not compile
+/// is an error, mirroring the generated-WGSL contract).
+#[allow(clippy::too_many_lines)]
+pub fn render_shader_graph_offscreen(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    graph: &ShaderGraph,
+    draw: &ShaderGraphDraw<'_>,
+) -> Result<RenderedImage, RenderError> {
+    validate_image_size(device, draw.width, draw.height)?;
+    if draw.vertices.is_empty() {
+        return Err(RenderError::InvalidMesh(
+            "shader graph draw vertices must be non-empty",
+        ));
+    }
+    if !draw.vertices.len().is_multiple_of(3) {
+        return Err(RenderError::InvalidMesh(
+            "shader graph draw vertex count must be a multiple of 3",
+        ));
+    }
+    let vertices_finite = draw.vertices.iter().all(|vertex| {
+        vertex
+            .position
+            .iter()
+            .chain(vertex.normal.iter())
+            .chain(vertex.uv.iter())
+            .all(|component| component.is_finite())
+    });
+    let params_finite = draw
+        .view_proj
+        .to_cols_array()
+        .iter()
+        .all(|component| component.is_finite())
+        && draw
+            .camera_pos
+            .iter()
+            .all(|component| component.is_finite())
+        && draw.time.is_finite();
+    if !vertices_finite || !params_finite {
+        return Err(RenderError::InvalidMesh(
+            "shader graph draw vertices, view_proj, camera_pos and time must be finite",
+        ));
+    }
+    let vertex_count = u32::try_from(draw.vertices.len())
+        .map_err(|_| RenderError::InvalidMesh("shader graph vertex count exceeds u32 range"))?;
+
+    // Codegen validates the graph; an invalid graph fails here,
+    // before any shader compilation or buffer creation.
+    let fragment_wgsl = generate_fragment(graph)?;
+    let used_texture_indices: BTreeSet<u32> = graph
+        .nodes
+        .iter()
+        .filter_map(|node| match node.kind {
+            ShaderNodeKind::TextureSample { texture_index } => Some(texture_index),
+            _ => None,
+        })
+        .collect();
+    let uses_time = graph
+        .nodes
+        .iter()
+        .any(|node| matches!(node.kind, ShaderNodeKind::Time));
+    for &texture_index in &used_texture_indices {
+        let supplied =
+            usize::try_from(texture_index).is_ok_and(|index| index < draw.textures.len());
+        if !supplied {
+            return Err(shader_graph_invalid(format!(
+                "shader graph samples texture {texture_index} but only {} texture(s) were supplied",
+                draw.textures.len()
+            )));
+        }
+    }
+
+    let (fragment_shader, fragment_diagnostics) = compile_shader_checked(device, &fragment_wgsl);
+    if fragment_diagnostics.has_errors() {
+        return Err(shader_graph_invalid(format!(
+            "generated fragment shader failed to compile: {}",
+            fragment_diagnostics.errors.join("; ")
+        )));
+    }
+    let (vertex_shader, vertex_diagnostics) =
+        compile_shader_checked(device, SHADER_GRAPH_VERTEX_WGSL);
+    if vertex_diagnostics.has_errors() {
+        return Err(shader_graph_invalid(format!(
+            "shader graph vertex shader failed to compile: {}",
+            vertex_diagnostics.errors.join("; ")
+        )));
+    }
+
+    // Group 0: the generated fragment allocation (see fn docs).
+    let mut fragment_entries: Vec<wgpu::BindGroupLayoutEntry> = Vec::new();
+    for &texture_index in &used_texture_indices {
+        fragment_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: texture_index * 2,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        });
+        fragment_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: texture_index * 2 + 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        });
+    }
+    if uses_time {
+        fragment_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: graph.texture_count * 2,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: Some(SHADER_GRAPH_TIME_UNIFORM_SIZE),
+            },
+            count: None,
+        });
+    }
+    let fragment_bind_group_layout =
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("dabi shader graph fragment layout"),
+            entries: &fragment_entries,
+        });
+
+    // Group 1: vertex-stage camera uniforms (own group, no
+    // collision with the fragment allocation above).
+    let vertex_bind_group_layout =
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("dabi shader graph vertex layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: Some(SHADER_GRAPH_VERTEX_UNIFORM_SIZE),
+                },
+                count: None,
+            }],
+        });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("dabi shader graph layout"),
+        bind_group_layouts: &[
+            Some(&fragment_bind_group_layout),
+            Some(&vertex_bind_group_layout),
+        ],
+        immediate_size: 0,
+    });
+
+    let pipeline_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("dabi shader graph pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &vertex_shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(GRAPH_VERTEX_LAYOUT)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &fragment_shader,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: TARGET_FORMAT,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    let pipeline_error = match poll_future_blocking(device, pipeline_scope.pop()) {
+        Some(Some(error)) => Some(format!("pipeline validation error: {error}")),
+        Some(None) => None,
+        None => {
+            Some("pipeline validation error scope could not be resolved on this backend".to_owned())
+        }
+    };
+    if let Some(message) = pipeline_error {
+        return Err(shader_graph_invalid(format!(
+            "shader graph pipeline failed to create: {message}"
+        )));
+    }
+
+    let vertex_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi shader graph vertices",
+        bytemuck::cast_slice(draw.vertices),
+        wgpu::BufferUsages::VERTEX,
+    );
+    let vertex_uniforms = ShaderGraphVertexUniforms {
+        view_proj: draw.view_proj.to_cols_array(),
+        camera_pos: [
+            draw.camera_pos[0],
+            draw.camera_pos[1],
+            draw.camera_pos[2],
+            0.0,
+        ],
+    };
+    let vertex_uniform_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi shader graph vertex uniforms",
+        bytemuck::bytes_of(&vertex_uniforms),
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let vertex_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("dabi shader graph vertex uniforms"),
+        layout: &vertex_bind_group_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &vertex_uniform_buffer,
+                offset: 0,
+                size: Some(SHADER_GRAPH_VERTEX_UNIFORM_SIZE),
+            }),
+        }],
+    });
+
+    let time_uniform_buffer = uses_time.then(|| {
+        upload_buffer(
+            device,
+            queue,
+            "dabi shader graph time uniform",
+            bytemuck::bytes_of(&ShaderGraphTimeUniform { time: draw.time }),
+            wgpu::BufferUsages::UNIFORM,
+        )
+    });
+    let mut fragment_bind_entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::new();
+    for &texture_index in &used_texture_indices {
+        let texture = draw
+            .textures
+            .get(usize::try_from(texture_index).unwrap_or(usize::MAX))
+            .ok_or_else(|| {
+                shader_graph_invalid(format!(
+                    "shader graph samples texture {texture_index} but only {} texture(s) were supplied",
+                    draw.textures.len()
+                ))
+            })?;
+        fragment_bind_entries.push(wgpu::BindGroupEntry {
+            binding: texture_index * 2,
+            resource: wgpu::BindingResource::TextureView(texture.view),
+        });
+        fragment_bind_entries.push(wgpu::BindGroupEntry {
+            binding: texture_index * 2 + 1,
+            resource: wgpu::BindingResource::Sampler(texture.sampler),
+        });
+    }
+    if let Some(time_buffer) = &time_uniform_buffer {
+        fragment_bind_entries.push(wgpu::BindGroupEntry {
+            binding: graph.texture_count * 2,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: time_buffer,
+                offset: 0,
+                size: Some(SHADER_GRAPH_TIME_UNIFORM_SIZE),
+            }),
+        });
+    }
+    let fragment_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("dabi shader graph fragment bindings"),
+        layout: &fragment_bind_group_layout,
+        entries: &fragment_bind_entries,
+    });
+
+    let output = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("dabi shader graph offscreen target"),
+        size: wgpu::Extent3d {
+            width: draw.width,
+            height: draw.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: TARGET_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = output.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("dabi shader graph offscreen encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("dabi shader graph offscreen pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &fragment_bind_group, &[]);
+        pass.set_bind_group(1, &vertex_bind_group, &[]);
+        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+        pass.draw(0..vertex_count, 0..1);
+    }
+
+    readback_texture(device, queue, encoder, &output, draw.width, draw.height)
 }
 
 /// Builds the mesh pipeline for `format` from `wgsl`, without any
