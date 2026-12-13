@@ -2296,11 +2296,13 @@ pub const SURFACE_PORT_NORMAL: u8 = 4;
 
 /// The typed surface ports of shader-graph v1: the material outputs
 /// the single [`ShaderNodeKind::Surface`] root accepts, named for
-/// what a future PBR integration will consume them as. In v1 the
-/// generated fragment stage returns `albedo + emissive` only;
-/// roughness/metallic/normal are emitted as (unused) `_`-prefixed
-/// variables so graphs can author them today and the follow-up PBR
-/// slice can consume them without a graph-format change. The
+/// what a future PBR integration will consume them as. In legacy
+/// v1 output the generated fragment returns `albedo + emissive`
+/// only; roughness/metallic/normal are emitted as (unused)
+/// `_`-prefixed variables so graphs can author them today. The
+/// PBR output mode ([`generate_fragment_pbr`]) instead consumes
+/// all five ports in its lighting model, without a graph-format
+/// change. The
 /// albedo/emissive ports additionally accept `vec4<f32>` sources
 /// (generated code takes `.rgb`), so a
 /// [`ShaderNodeKind::TextureSample`] output can feed them
@@ -2757,7 +2759,55 @@ impl ShaderGraph {
         }
         Ok(())
     }
+
+    /// Builds the PBR `WGSL` fragment shader for this graph (see
+    /// the free [`generate_fragment_pbr`] function, which has the
+    /// identical contract; this method form simply forwards
+    /// `self` to it).
+    ///
+    /// # Errors
+    ///
+    /// Returns every [`Self::validate`] error unchanged, plus the
+    /// same internal-lookup errors as [`generate_fragment_pbr`].
+    pub fn generate_fragment_pbr(&self) -> Result<String, RenderError> {
+        shader_graph_generate_fragment(self, ShaderGraphOutputMode::Pbr)
+    }
 }
+
+/// Which surface-output evaluation the shader-graph codegen emits.
+///
+/// `LegacyAlbedoEmissive` is the original v1 output (byte-stable:
+/// `generate_fragment` delegates with this mode). `Pbr` consumes
+/// the roughness/metallic/normal ports in a one-light
+/// Cook-Torrance model (see [`generate_fragment_pbr`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShaderGraphOutputMode {
+    LegacyAlbedoEmissive,
+    Pbr,
+}
+
+/// Fixed v1 graph-PBR light direction **toward** the light (`L` in
+/// the lighting equations on [`generate_fragment_pbr`]), already
+/// normalized. This is a shader-graph-mode rig constant (mirrored
+/// by the runtime light uniform uploaded by
+/// [`render_shader_graph_offscreen_pbr`]), not the scene key
+/// light: it deliberately points along `+Z` ("from the camera" for
+/// the usual `+Z`-looking test setups) so a flat `+Z` normal is
+/// fully lit at the centre of the frame.
+pub const SHADER_GRAPH_PBR_LIGHT_DIR: [f32; 3] = [0.0, 0.0, 1.0];
+
+/// Fixed v1 graph-PBR light radiance (`vec3` RGB multiplied into
+/// the direct-light term), mirroring the radiated intensity of
+/// [`KEY_LIGHT_RADIANCE`] as a single neutral-white directional
+/// light. Uploaded by [`render_shader_graph_offscreen_pbr`] in
+/// the light uniform block described on [`generate_fragment_pbr`].
+pub const SHADER_GRAPH_PBR_LIGHT_COLOR: [f32; 3] = [3.0, 3.0, 3.0];
+
+/// Fixed v1 graph-PBR exposure multiplied into the linear HDR
+/// colour before the in-shader ACES fitted curve (see
+/// [`generate_fragment_pbr`]). The `1.0` literal in generated
+/// `WGSL` is the spelling of this constant; keep them in sync.
+pub const SHADER_GRAPH_PBR_EXPOSURE: f32 = 1.0;
 
 /// Builds the v1 `WGSL` fragment shader for a validated graph.
 ///
@@ -2786,9 +2836,13 @@ impl ShaderGraph {
 /// pipelines (e.g. PBR), and no visual editor exists.
 /// Roughness/metallic/normal surface ports are validated,
 /// defaulted, and emitted as unused `_`-prefixed variables; only
-/// albedo (+ emissive) affect the returned color. A follow-up
-/// slice owns consuming the roughness/metallic/normal outputs, e.g.
-/// in the existing PBR path.
+/// albedo (+ emissive) affect the returned color.
+///
+/// Mode selection: this function always emits the legacy
+/// albedo+emissive output above (byte-stable goldens). The PBR
+/// output mode is [`generate_fragment_pbr`], which shares the
+/// validation/node-emission internals and additionally consumes
+/// the roughness/metallic/normal ports.
 ///
 /// # Errors
 ///
@@ -2796,8 +2850,157 @@ impl ShaderGraph {
 /// [`RenderError::InvalidShaderGraph`] if an internal lookup fails
 /// after validation (unreachable for a validated graph; reported
 /// rather than panicking).
-#[allow(clippy::too_many_lines)]
 pub fn generate_fragment(graph: &ShaderGraph) -> Result<String, RenderError> {
+    shader_graph_generate_fragment(graph, ShaderGraphOutputMode::LegacyAlbedoEmissive)
+}
+
+/// Builds the PBR-mode `WGSL` fragment shader for a validated
+/// graph: same `GraphIn` inputs, the same graph-node `let`
+/// bindings in the same topological order, and the same
+/// `@group(0)` texture/sampler/time allocation as
+/// [`generate_fragment`], but the [`ShaderNodeKind::Surface`]
+/// ports are consumed by a hand-written one-light Cook-Torrance
+/// lighting template emitted in place of the legacy
+/// `vec4(albedo + emissive, 1)` return.
+///
+/// # Lighting model (v1, fixed)
+///
+/// One directional light, no shadows, no ambient/IBL terms: the
+/// light direction-to-light `L` (normalized) and radiance are read
+/// from the generated `GraphLightUniforms` uniform (see the
+/// binding delta below; uploaded by
+/// [`render_shader_graph_offscreen_pbr`] from
+/// [`SHADER_GRAPH_PBR_LIGHT_DIR`] / [`SHADER_GRAPH_PBR_LIGHT_COLOR`],
+/// i.e. `L = (0, 0, 1)` and radiance `vec3(3, 3, 3)`).
+/// `N` is the normalized wired `normal` port (or `input.normal`
+/// when unwired; a zero-length normal falls back to `+Z`), `V` is
+/// the normalized `input.view_dir` (zero-length falls back to
+/// `+Z`), `roughness` is clamped to `0.045..=1` and `metallic` to
+/// `0..=1` (defaults from [`SurfaceOutputs::V1`] when unwired),
+/// and `H = normalize(V + L)`. With `F0 = mix(0.04, albedo,
+/// metallic)`: `D` is the GGX distribution
+/// (`alpha = roughness²`), `G` is Smith-Schlick-GGX
+/// (`k = alpha / 2`, product of the `NdotV` and `NdotL` terms),
+/// `F` is Fresnel-Schlick at `HdotV`, `specular = D·G·F /
+/// max(4·NdotV·NdotL, 0.001)`, `diffuse = (1 − F)·(1 − metallic)·
+/// albedo / π`, and the light contributes
+/// `(diffuse + specular)·radiance·NdotL` (`0` when
+/// `NdotL <= 0`). Emissive is added to that linear HDR sum, the
+/// result is multiplied by the fixed exposure
+/// [`SHADER_GRAPH_PBR_EXPOSURE`] (`1.0`) and passed through the
+/// ACES fitted curve of Krzysztof Narkowicz,
+/// `x·(2.51x + 0.03) / (x·(2.43x + 0.59) + 0.14)` clamped to
+/// `0..=1` per channel (the per-channel curve only — unlike
+/// [`PBR_WGSL`]'s Hill fit this v1 graph template omits the
+/// input/output colour matrices). The tonemapped colour is
+/// written to the `Rgba8UnormSrgb` offscreen target, whose
+/// hardware sRGB encode follows, as in the other offscreen paths.
+///
+/// # Binding layout delta (PBR mode only)
+///
+/// Legacy `@group(0)` allocation is unchanged (textures at
+/// `@binding(2i)`/`(2i + 1)`, optional time uniform at
+/// `@binding(2 * texture_count)`), and PBR mode reserves one
+/// further slot immediately after it:
+/// `@binding(2 * texture_count + (1 if a `Time` node exists else
+/// 0))` holds `GraphLightUniforms { light_dir: vec4, light_color:
+/// vec4 }` (32 bytes; `.w` fields are unused padding uploaded as
+/// `0.0`). The vertex-stage `@group(1)` uniform is untouched and
+/// stays vertex-only, so no cross-stage visibility change is
+/// needed. When PBR mode is off, no light binding is emitted (the
+/// legacy output is byte-identical to before this mode existed).
+///
+/// # Errors
+///
+/// Returns every [`ShaderGraph::validate`] error unchanged, plus
+/// [`RenderError::InvalidShaderGraph`] if an internal lookup
+/// fails after validation or if the reserved light binding index
+/// overflows `u32` for an extreme `texture_count` (unreachable
+/// for validated graphs of sane size; reported rather than
+/// panicking).
+pub fn generate_fragment_pbr(graph: &ShaderGraph) -> Result<String, RenderError> {
+    shader_graph_generate_fragment(graph, ShaderGraphOutputMode::Pbr)
+}
+
+/// The `@group(0)` binding of the PBR light uniform: directly
+/// after the declared texture/sampler slots and the optional
+/// time slot (see [`generate_fragment_pbr`]).
+fn shader_graph_pbr_light_binding(
+    graph: &ShaderGraph,
+    uses_time: bool,
+) -> Result<u32, RenderError> {
+    let after_textures = graph.texture_count.checked_mul(2).ok_or_else(|| {
+        shader_graph_invalid(format!(
+            "shader graph PBR light uniform binding overflows u32 for texture_count {}",
+            graph.texture_count
+        ))
+    });
+    match after_textures {
+        Ok(binding) if uses_time => binding.checked_add(1).ok_or_else(|| {
+            shader_graph_invalid(format!(
+                "shader graph PBR light uniform binding overflows u32 for texture_count {}",
+                graph.texture_count
+            ))
+        }),
+        result => result,
+    }
+}
+
+/// The fixed PBR lighting tail emitted after the surface-output
+/// `let` bindings in PBR mode: Cook-Torrance direct lighting from
+/// the `graph_light` uniform plus the ACES fitted curve (see
+/// [`generate_fragment_pbr`] for the equations). Written as a
+/// plain template (no interpolation) so the golden test pins it
+/// byte-exactly.
+const SHADER_GRAPH_PBR_LIGHTING_WGSL: &str = r"    let pbr_pi: f32 = 3.141592653589793;
+    let pbr_exposure: f32 = 1.0;
+    let pbr_n_len = length(normal_override);
+    let pbr_n = normalize(select(vec3<f32>(0.0, 0.0, 1.0), normal_override / pbr_n_len, pbr_n_len > 0.0));
+    let pbr_v_len = length(input.view_dir);
+    let pbr_v = normalize(select(vec3<f32>(0.0, 0.0, 1.0), input.view_dir / pbr_v_len, pbr_v_len > 0.0));
+    let pbr_l = normalize(graph_light.light_dir.xyz);
+    let pbr_radiance = graph_light.light_color.xyz;
+    let pbr_roughness = clamp(max(roughness, 0.045), 0.0, 1.0);
+    let pbr_metallic = clamp(metallic, 0.0, 1.0);
+    let pbr_ndl = max(dot(pbr_n, pbr_l), 0.0);
+    let pbr_ndv = max(dot(pbr_n, pbr_v), 0.0);
+    var pbr_lo: vec3<f32> = vec3<f32>(0.0);
+    if (pbr_ndl > 0.0) {
+        let pbr_h_sum = pbr_v + pbr_l;
+        let pbr_h_len = length(pbr_h_sum);
+        let pbr_h = normalize(select(pbr_n, pbr_h_sum / pbr_h_len, pbr_h_len > 0.0));
+        let pbr_ndh = max(dot(pbr_n, pbr_h), 0.0);
+        let pbr_hdv = max(dot(pbr_h, pbr_v), 0.0);
+        let pbr_alpha = pbr_roughness * pbr_roughness;
+        let pbr_alpha2 = pbr_alpha * pbr_alpha;
+        let pbr_d_denom = pbr_ndh * pbr_ndh * (pbr_alpha2 - 1.0) + 1.0;
+        let pbr_d = pbr_alpha2 / (pbr_pi * pbr_d_denom * pbr_d_denom);
+        let pbr_k = pbr_alpha * 0.5;
+        let pbr_g = (pbr_ndv / (pbr_ndv * (1.0 - pbr_k) + pbr_k)) * (pbr_ndl / (pbr_ndl * (1.0 - pbr_k) + pbr_k));
+        let pbr_f0 = mix(vec3<f32>(0.04), albedo, pbr_metallic);
+        let pbr_f_m = clamp(1.0 - pbr_hdv, 0.0, 1.0);
+        let pbr_f = pbr_f0 + (vec3<f32>(1.0) - pbr_f0) * (pbr_f_m * pbr_f_m * pbr_f_m * pbr_f_m * pbr_f_m);
+        let pbr_spec = (pbr_d * pbr_g * pbr_f) / max(4.0 * pbr_ndv * pbr_ndl, 0.001);
+        let pbr_kd = (vec3<f32>(1.0) - pbr_f) * (1.0 - pbr_metallic);
+        let pbr_diffuse = pbr_kd * albedo / pbr_pi;
+        pbr_lo = (pbr_diffuse + pbr_spec) * pbr_radiance * pbr_ndl;
+    }
+    let pbr_hdr = (pbr_lo + emissive) * pbr_exposure;
+    // ACES fitted curve (Narkowicz): x*(2.51x+0.03)/(x*(2.43x+0.59)+0.14), clamped to 0..=1.
+    let pbr_mapped = clamp((pbr_hdr * (2.51 * pbr_hdr + 0.03)) / (pbr_hdr * (2.43 * pbr_hdr + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(pbr_mapped, 1.0);
+}
+";
+
+/// Shared codegen core behind [`generate_fragment`] (legacy mode)
+/// and [`generate_fragment_pbr`] (PBR mode). The legacy branch is
+/// byte-identical to the pre-PBR generator; every PBR-only
+/// addition is gated on `mode == ShaderGraphOutputMode::Pbr`.
+#[allow(clippy::too_many_lines)]
+fn shader_graph_generate_fragment(
+    graph: &ShaderGraph,
+    mode: ShaderGraphOutputMode,
+) -> Result<String, RenderError> {
     use std::fmt::Write as _;
 
     graph.validate()?;
@@ -2823,8 +3026,13 @@ pub fn generate_fragment(graph: &ShaderGraph) -> Result<String, RenderError> {
         .find(|node| matches!(node.kind, ShaderNodeKind::Surface))
         .map(|node| node.id)
         .ok_or_else(|| shader_graph_invalid("validated graph lost its Surface node".to_owned()))?;
-    let mut wgsl = String::from("// Generated by dabi_render shader graph v1.\n");
-    if !used_texture_indices.is_empty() || uses_time {
+    let pbr_mode = mode == ShaderGraphOutputMode::Pbr;
+    let mut wgsl = String::from(if pbr_mode {
+        "// Generated by dabi_render shader graph v1 (PBR).\n"
+    } else {
+        "// Generated by dabi_render shader graph v1.\n"
+    });
+    if !used_texture_indices.is_empty() || uses_time || pbr_mode {
         for texture_index in &used_texture_indices {
             let _ = writeln!(
                 wgsl,
@@ -2843,6 +3051,19 @@ pub fn generate_fragment(graph: &ShaderGraph) -> Result<String, RenderError> {
                 wgsl,
                 "@group(0) @binding({}) var<uniform> graph_uniforms: GraphUniforms;",
                 graph.texture_count * 2
+            );
+        }
+        if pbr_mode {
+            // One-light uniforms in the first group-0 slot after
+            // the texture/sampler pairs and the optional time
+            // uniform (see generate_fragment_pbr docs).
+            let light_binding = shader_graph_pbr_light_binding(graph, uses_time)?;
+            wgsl.push_str(
+                "\nstruct GraphLightUniforms {\n    light_dir: vec4<f32>,\n    light_color: vec4<f32>,\n};\n\n",
+            );
+            let _ = writeln!(
+                wgsl,
+                "@group(0) @binding({light_binding}) var<uniform> graph_light: GraphLightUniforms;"
             );
         }
         wgsl.push('\n');
@@ -2935,27 +3156,54 @@ pub fn generate_fragment(graph: &ShaderGraph) -> Result<String, RenderError> {
         "    let albedo: {} = {albedo};",
         SurfaceOutputs::V1.albedo.wgsl_name()
     );
-    let _ = writeln!(
-        wgsl,
-        "    let emissive: {} = {emissive};",
-        SurfaceOutputs::V1.emissive.wgsl_name()
-    );
-    let _ = writeln!(
-        wgsl,
-        "    let _roughness: {} = {roughness};",
-        SurfaceOutputs::V1.roughness.wgsl_name()
-    );
-    let _ = writeln!(
-        wgsl,
-        "    let _metallic: {} = {metallic};",
-        SurfaceOutputs::V1.metallic.wgsl_name()
-    );
-    let _ = writeln!(
-        wgsl,
-        "    let _normal: {} = {normal};",
-        SurfaceOutputs::V1.normal.wgsl_name()
-    );
-    wgsl.push_str("    return vec4<f32>(albedo + emissive, 1.0);\n}\n");
+    if pbr_mode {
+        let _ = writeln!(
+            wgsl,
+            "    let roughness: {} = {roughness};",
+            SurfaceOutputs::V1.roughness.wgsl_name()
+        );
+        let _ = writeln!(
+            wgsl,
+            "    let metallic: {} = {metallic};",
+            SurfaceOutputs::V1.metallic.wgsl_name()
+        );
+        let _ = writeln!(
+            wgsl,
+            "    let emissive: {} = {emissive};",
+            SurfaceOutputs::V1.emissive.wgsl_name()
+        );
+        let _ = writeln!(
+            wgsl,
+            "    let normal_override: {} = {normal};",
+            SurfaceOutputs::V1.normal.wgsl_name()
+        );
+        // One-light Cook-Torrance template (see
+        // generate_fragment_pbr for the equations): graph values
+        // arrive as the lets above; everything after is fixed.
+        wgsl.push_str(SHADER_GRAPH_PBR_LIGHTING_WGSL);
+    } else {
+        let _ = writeln!(
+            wgsl,
+            "    let emissive: {} = {emissive};",
+            SurfaceOutputs::V1.emissive.wgsl_name()
+        );
+        let _ = writeln!(
+            wgsl,
+            "    let _roughness: {} = {roughness};",
+            SurfaceOutputs::V1.roughness.wgsl_name()
+        );
+        let _ = writeln!(
+            wgsl,
+            "    let _metallic: {} = {metallic};",
+            SurfaceOutputs::V1.metallic.wgsl_name()
+        );
+        let _ = writeln!(
+            wgsl,
+            "    let _normal: {} = {normal};",
+            SurfaceOutputs::V1.normal.wgsl_name()
+        );
+        wgsl.push_str("    return vec4<f32>(albedo + emissive, 1.0);\n}\n");
+    }
     Ok(wgsl)
 }
 
@@ -3254,6 +3502,28 @@ const SHADER_GRAPH_TIME_UNIFORM_SIZE: wgpu::BufferSize = match NonZeroU64::new(4
     None => NonZeroU64::MIN,
 };
 
+/// The `@group(0)` PBR light uniform emitted by
+/// [`generate_fragment_pbr`] (`GraphLightUniforms`, two `vec4`s,
+/// 32 bytes): `light_dir.xyz` is the direction toward the single
+/// fixed light ([`SHADER_GRAPH_PBR_LIGHT_DIR`], `.w` unused
+/// padding `0.0`) and `light_color.xyz` its radiance
+/// ([`SHADER_GRAPH_PBR_LIGHT_COLOR`], `.w` unused padding `0.0`).
+/// Uploaded only in PBR mode, at the binding computed by the
+/// codegen helper (after textures and the optional time slot).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShaderGraphLightUniform {
+    light_dir: [f32; 4],
+    light_color: [f32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<ShaderGraphLightUniform>() == 32);
+
+const SHADER_GRAPH_LIGHT_UNIFORM_SIZE: wgpu::BufferSize = match NonZeroU64::new(32) {
+    Some(size) => size,
+    None => NonZeroU64::MIN,
+};
+
 /// Fixed vertex stage paired with the generated fragment shader by
 /// [`render_shader_graph_offscreen`].
 ///
@@ -3364,7 +3634,9 @@ pub struct ShaderGraphDraw<'a> {
 /// lighting/PBR evaluation in this path (the generated
 /// roughness/metallic/normal surface outputs are unused
 /// variables in the fragment shader, as documented on
-/// [`generate_fragment`]).
+/// [`generate_fragment`]). For PBR evaluation of the same graph
+/// use [`render_shader_graph_offscreen_pbr`] (mode selection:
+/// this function is always the legacy output).
 ///
 /// # Bind-group layout
 ///
@@ -3414,12 +3686,71 @@ pub struct ShaderGraphDraw<'a> {
 /// the pipeline fails checked compilation/validation (there is no
 /// magenta fallback here — a graph shader that does not compile
 /// is an error, mirroring the generated-WGSL contract).
-#[allow(clippy::too_many_lines)]
 pub fn render_shader_graph_offscreen(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     graph: &ShaderGraph,
     draw: &ShaderGraphDraw<'_>,
+) -> Result<RenderedImage, RenderError> {
+    render_shader_graph_offscreen_mode(
+        device,
+        queue,
+        graph,
+        draw,
+        ShaderGraphOutputMode::LegacyAlbedoEmissive,
+    )
+}
+
+/// Renders a [`ShaderGraph`] offscreen in PBR output mode: the
+/// same fixed vertex stage, target and readback as
+/// [`render_shader_graph_offscreen`], but the fragment shader
+/// comes from [`generate_fragment_pbr`] (one fixed directional
+/// light, Cook-Torrance direct lighting, emissive added in linear
+/// space, then the in-shader ACES fitted curve at exposure `1.0`
+/// — see that function for the full lighting model, its limits
+/// (one light, no shadows/IBL/ambient in graph mode), and the
+/// constants involved).
+///
+/// # Bind-group layout delta
+///
+/// Identical to [`render_shader_graph_offscreen`] except that
+/// `@group(0)` gains one fragment-visible uniform entry,
+/// `GraphLightUniforms` (32 bytes, see the codegen docs for the
+/// binding index: after the texture/sampler pairs and the
+/// optional time uniform), uploaded from
+/// [`SHADER_GRAPH_PBR_LIGHT_DIR`] / [`SHADER_GRAPH_PBR_LIGHT_COLOR`]
+/// (`.w` padding `0.0`). `@group(1)` remains the vertex-only
+/// camera uniform block (80 bytes), unchanged. The legacy entry
+/// point above is unaffected (no light binding is ever declared
+/// or bound in legacy mode).
+///
+/// # Errors
+///
+/// Exactly as [`render_shader_graph_offscreen`], except graph
+/// validation/codegen errors come from [`generate_fragment_pbr`]
+/// (including its light-binding overflow check).
+pub fn render_shader_graph_offscreen_pbr(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    graph: &ShaderGraph,
+    draw: &ShaderGraphDraw<'_>,
+) -> Result<RenderedImage, RenderError> {
+    render_shader_graph_offscreen_mode(device, queue, graph, draw, ShaderGraphOutputMode::Pbr)
+}
+
+/// Shared render core behind [`render_shader_graph_offscreen`]
+/// (legacy mode) and [`render_shader_graph_offscreen_pbr`] (PBR
+/// mode). The legacy branch builds the same pipeline, layouts
+/// and bind groups as the pre-PBR implementation; PBR mode only
+/// swaps the generated fragment and adds the one group-0 light
+/// uniform entry/buffer described on the wrapper.
+#[allow(clippy::too_many_lines)]
+fn render_shader_graph_offscreen_mode(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    graph: &ShaderGraph,
+    draw: &ShaderGraphDraw<'_>,
+    mode: ShaderGraphOutputMode,
 ) -> Result<RenderedImage, RenderError> {
     validate_image_size(device, draw.width, draw.height)?;
     if draw.vertices.is_empty() {
@@ -3460,7 +3791,7 @@ pub fn render_shader_graph_offscreen(
 
     // Codegen validates the graph; an invalid graph fails here,
     // before any shader compilation or buffer creation.
-    let fragment_wgsl = generate_fragment(graph)?;
+    let fragment_wgsl = shader_graph_generate_fragment(graph, mode)?;
     let used_texture_indices: BTreeSet<u32> = graph
         .nodes
         .iter()
@@ -3473,6 +3804,17 @@ pub fn render_shader_graph_offscreen(
         .nodes
         .iter()
         .any(|node| matches!(node.kind, ShaderNodeKind::Time));
+    let pbr_mode = mode == ShaderGraphOutputMode::Pbr;
+    // PBR mode only: the group-0 light uniform sits after the
+    // texture/sampler slots and the optional time slot (the
+    // codegen already enforced the same index when emitting the
+    // declaration; recomputing it here keeps layout and shader
+    // in lockstep through one helper).
+    let light_binding = if pbr_mode {
+        Some(shader_graph_pbr_light_binding(graph, uses_time)?)
+    } else {
+        None
+    };
     for &texture_index in &used_texture_indices {
         let supplied =
             usize::try_from(texture_index).is_ok_and(|index| index < draw.textures.len());
@@ -3528,6 +3870,21 @@ pub fn render_shader_graph_offscreen(
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
                 min_binding_size: Some(SHADER_GRAPH_TIME_UNIFORM_SIZE),
+            },
+            count: None,
+        });
+    }
+    if let Some(binding) = light_binding {
+        // PBR mode only: the generated GraphLightUniforms block,
+        // reserved after the texture/sampler slots and the
+        // optional time slot (see generate_fragment_pbr docs).
+        fragment_entries.push(wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: Some(SHADER_GRAPH_LIGHT_UNIFORM_SIZE),
             },
             count: None,
         });
@@ -3652,6 +4009,28 @@ pub fn render_shader_graph_offscreen(
             wgpu::BufferUsages::UNIFORM,
         )
     });
+    let light_uniform_buffer = light_binding.map(|_| {
+        upload_buffer(
+            device,
+            queue,
+            "dabi shader graph light uniform",
+            bytemuck::bytes_of(&ShaderGraphLightUniform {
+                light_dir: [
+                    SHADER_GRAPH_PBR_LIGHT_DIR[0],
+                    SHADER_GRAPH_PBR_LIGHT_DIR[1],
+                    SHADER_GRAPH_PBR_LIGHT_DIR[2],
+                    0.0,
+                ],
+                light_color: [
+                    SHADER_GRAPH_PBR_LIGHT_COLOR[0],
+                    SHADER_GRAPH_PBR_LIGHT_COLOR[1],
+                    SHADER_GRAPH_PBR_LIGHT_COLOR[2],
+                    0.0,
+                ],
+            }),
+            wgpu::BufferUsages::UNIFORM,
+        )
+    });
     let mut fragment_bind_entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::new();
     for &texture_index in &used_texture_indices {
         let texture = draw
@@ -3679,6 +4058,16 @@ pub fn render_shader_graph_offscreen(
                 buffer: time_buffer,
                 offset: 0,
                 size: Some(SHADER_GRAPH_TIME_UNIFORM_SIZE),
+            }),
+        });
+    }
+    if let (Some(binding), Some(light_buffer)) = (light_binding, &light_uniform_buffer) {
+        fragment_bind_entries.push(wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: light_buffer,
+                offset: 0,
+                size: Some(SHADER_GRAPH_LIGHT_UNIFORM_SIZE),
             }),
         });
     }

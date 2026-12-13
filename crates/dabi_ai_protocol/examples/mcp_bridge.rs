@@ -13,9 +13,22 @@
 //!   scene, journal, or build backend in this example's context,
 //!   and inventing semantics for those tools would be fabrication.
 //!   A host that wants real mutation tools wires its own
-//!   [`ToolExecutor`] to [`run_mcp_bridge`] (the library — including
-//!   its approval/enforcement obligations — is documented in the
-//!   `mcp` module).
+//!   [`ToolExecutor`] to `run_mcp_bridge_full` (the library —
+//!   including its approval/enforcement obligations — is
+//!   documented in the `mcp` module).
+//!
+//! This example serves the bridge's full variant, so it also
+//! exposes, over the same stdio channel:
+//!
+//! - one prompt, `dabi-search` (`prompts/list`/`prompts/get`): a
+//!   real skill whose system-prompt text instructs the reader to
+//!   use `project.search` (prompt text is data this binary ships;
+//!   it is delivered as a `user`-role MCP prompt message because
+//!   MCP prompt messages have no system role — see the `mcp`
+//!   module docs);
+//! - one resource, `dabi://catalog`
+//!   (`resources/list`/`resources/read`): the full tool catalog
+//!   as JSON text (`tools/list` keeps the identical shape).
 //!
 //! # Protocol channel discipline
 //!
@@ -56,8 +69,10 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
+use dabi_ai_protocol::mcp::run_mcp_bridge_full;
 use dabi_ai_protocol::{
-    ProtocolError, ToolCall, ToolExecutor, ToolResult, ToolSpec, default_catalog, run_mcp_bridge,
+    ProtocolError, SkillError, SkillManifest, SkillRegistry, ToolCall, ToolCatalog, ToolExecutor,
+    ToolResult, ToolSpec, default_catalog,
 };
 use serde_json::json;
 
@@ -229,6 +244,34 @@ fn collect_matches(
     }
 }
 
+/// The one demo skill this example serves as an MCP prompt: real
+/// instruction text (data, not executed code) directing the
+/// reader at the one real tool path above, `project.search`.
+/// Registration is validated against the catalog like any host
+/// registry; a failure here is a programming error in this
+/// example and is surfaced by `run` as a startup failure.
+fn demo_registry(catalog: &ToolCatalog) -> Result<SkillRegistry, SkillError> {
+    let mut registry = SkillRegistry::new();
+    registry.register(
+        SkillManifest {
+            name: "dabi-search".to_owned(),
+            description: "Search project files with project.search and report exact hits."
+                .to_owned(),
+            system_prompt: "You are helping with a Dabi project. To find text in project \
+                            files, use the project.search tool: pass a non-empty query, an \
+                            optional relative scope inside the search root, and an optional \
+                            max_results. Report each hit's path, 1-based line number, and \
+                            snippet exactly as returned; never claim a match exists unless \
+                            project.search returned it."
+                .to_owned(),
+            tools: vec!["project.search".to_owned()],
+            version: "1".to_owned(),
+        },
+        catalog,
+    )?;
+    Ok(registry)
+}
+
 fn run(root: &Path) -> ExitCode {
     match fs::metadata(root) {
         Ok(metadata) if metadata.is_dir() => {}
@@ -253,12 +296,25 @@ fn run(root: &Path) -> ExitCode {
         root.display()
     );
     let catalog = default_catalog();
+    let skills = match demo_registry(&catalog) {
+        Ok(registry) => registry,
+        Err(error) => {
+            eprintln!("mcp_bridge: demo skill registration failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut executor = ExampleExecutor {
         root: root.to_path_buf(),
     };
     let stdin = io::stdin();
     let stdout = io::stdout();
-    match run_mcp_bridge(stdin.lock(), stdout.lock(), &catalog, &mut executor) {
+    match run_mcp_bridge_full(
+        stdin.lock(),
+        stdout.lock(),
+        &catalog,
+        &mut executor,
+        Some(&skills),
+    ) {
         Ok(responses) => {
             eprintln!("mcp_bridge: input closed, served {responses} response(s)");
             ExitCode::SUCCESS

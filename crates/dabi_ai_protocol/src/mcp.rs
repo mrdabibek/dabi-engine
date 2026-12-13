@@ -1,7 +1,10 @@
 //! Minimal Model Context Protocol (MCP) stdio bridge over
-//! [`ToolCatalog`] + [`ToolExecutor`] (spec §10.3/§3.3, coverage row
-//! "MCP" — a transport adapter only: it executes nothing itself and
-//! owns no approval policy).
+//! [`ToolCatalog`] + [`ToolExecutor`], plus — in the
+//! [`crate::mcp::run_mcp_bridge_full`] variant only — an optional
+//! [`SkillRegistry`] exposed as MCP prompts and a single catalog
+//! resource (spec §10.3/§3.3, coverage row "MCP" — a transport
+//! adapter only: it executes nothing itself and owns no approval
+//! policy).
 //!
 //! # Protocol facts (fetched this session, 2026-12-12)
 //!
@@ -23,6 +26,30 @@
 //!   Unknown tools and malformed call requests are **protocol
 //!   errors** (the spec's example is `-32602` "Unknown tool: …");
 //!   tool *execution* failures are results with `isError: true`.)
+//! - Prompts (fetched this session, 2026-12-13):
+//!   <https://modelcontextprotocol.io/specification/2025-11-25/server/prompts>
+//!   (`prompts/list` returns `prompts[]` with `name`, optional
+//!   `title`/`description`, and optional `arguments[]` of
+//!   `{name, description?, required?}`; `prompts/get` takes
+//!   `params.name` + optional `params.arguments` object and returns
+//!   optional `description` plus `messages[]` whose `role` is
+//!   `"user"` or `"assistant"` **only** — there is no system role in
+//!   MCP prompt messages — with text content
+//!   `{type:"text", text}`. Invalid prompt name and missing
+//!   required arguments are `-32602`; internal errors `-32603`.
+//!   Servers supporting prompts MUST declare the `prompts`
+//!   capability; its `listChanged` flag is optional.)
+//! - Resources (fetched this session, 2026-12-13):
+//!   <https://modelcontextprotocol.io/specification/2025-11-25/server/resources>
+//!   (`resources/list` returns `resources[]` with `uri` and `name`
+//!   plus optional `title`/`description`/`mimeType`/`size`;
+//!   `resources/read` takes `params.uri` and returns
+//!   `contents[]` of `{uri, mimeType?, text}` or `{uri, blob}`.
+//!   Resource not found is `-32002` (the spec's example carries
+//!   `error.data: {uri}`); internal errors `-32603`. Servers
+//!   supporting resources MUST declare the `resources` capability;
+//!   both its `subscribe` and `listChanged` flags are optional —
+//!   `{}` means neither is supported.)
 //! - Ping:
 //!   <https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/ping>
 //!   (`ping` MUST be answered promptly with an empty result `{}`.)
@@ -40,16 +67,28 @@
 //!
 //! # What this bridge does (v1, honest scope)
 //!
-//! [`run_mcp_bridge`] reads newline-delimited JSON-RPC messages
-//! until EOF and writes one compact JSON object per line per
-//! response, flushing after every response. Supported methods:
+//! [`run_mcp_bridge`] (the original tools-only entry point) and
+//! [`crate::mcp::run_mcp_bridge_full`] (the additive variant) read
+//! newline-delimited JSON-RPC messages until EOF and write one
+//! compact JSON object per line per response, flushing after every
+//! response. `run_mcp_bridge` delegates to the same core with
+//! resources disabled and no skills, so its wire behaviour is
+//! unchanged. Capability advertisement matches exactly what each
+//! entry point serves:
 //!
-//! - `initialize` → `{protocolVersion, capabilities:{tools:{}},
-//!   serverInfo:{name:"dabi", version}}` with negotiation as
-//!   above ([`SUPPORTED_PROTOCOL_VERSIONS`]; anything else gets
-//!   [`LATEST_PROTOCOL_VERSION`]). `tools:{}` deliberately omits
-//!   `listChanged`: this bridge never emits list-changed
-//!   notifications, so it must not claim it will.
+//! - `initialize` → `{protocolVersion, capabilities, serverInfo:
+//!   {name:"dabi", version}}` with negotiation as above
+//!   ([`SUPPORTED_PROTOCOL_VERSIONS`]; anything else gets
+//!   [`LATEST_PROTOCOL_VERSION`]). `capabilities` is
+//!   `{tools:{}}` on the legacy entry point; the full entry point
+//!   adds `resources:{}` unconditionally and `prompts:{}` only
+//!   when a skills registry was supplied. All three capability
+//!   objects deliberately omit `listChanged` (and `subscribe` for
+//!   resources): this bridge never emits list-changed or
+//!   subscription notifications, so it must not claim it will.
+//!   Conditional advertisement is spec-legal — clients only call
+//!   methods whose capability was declared — and the undeclared
+//!   methods answer `-32601` (see the matrix below).
 //! - `ping` → `{}`.
 //! - `tools/list` → every catalog tool, in catalog (sorted) order:
 //!   `name`, `description`, `inputSchema`, and `outputSchema`
@@ -64,6 +103,54 @@
 //!   `structuredContent`. Executor failure (`Ok` with
 //!   `ok:false`, any `Err`, or a mismatched `call_id`) is a
 //!   result with `isError:true`, never a JSON-RPC error.
+//! - `prompts/list` (full entry point, skills supplied only) →
+//!   every registry skill, sorted by name: `name`, `title` (the
+//!   name again — a manifest has no separate title), `description`
+//!   (the manifest description), and `arguments: []`. Skill
+//!   manifests v1 declare no prompt arguments, hence the empty
+//!   list; no pagination `nextCursor` is returned and an incoming
+//!   `cursor` is ignored, exactly as in `tools/list`.
+//! - `prompts/get` (same gating) → `{description, messages:[
+//!   {role:"user", content:{type:"text", text}}]}` where `text` is
+//!   the skill's `system_prompt` **verbatim**.
+//!
+//!   **Role-mapping decision (prominent, because it loses
+//!   information):** a skill's prompt is a *system* prompt in this
+//!   crate, but MCP prompt messages allow only `user`/`assistant`
+//!   roles (see the fetched facts above), so it is delivered as a
+//!   single `user` message. An `assistant` prefill was rejected:
+//!   it would fabricate model output the model never produced.
+//!   Clients/hosts must therefore treat a retrieved skill prompt
+//!   as user-supplied instructions, not as a system message with
+//!   system-level precedence. `params.arguments` is accepted when
+//!   absent/null/an object and then **ignored** (v1 manifests are
+//!   template-free: there is no substitution to apply, so the text
+//!   is returned verbatim regardless); a non-object `arguments`
+//!   is `-32602`.
+//! - `resources/list` (full entry point only) → exactly one
+//!   resource: `{uri:"dabi://catalog", name:"Tool catalog",
+//!   description, mimeType:"application/json"}` ([
+//!   `crate::mcp::CATALOG_RESOURCE_URI`]). Same no-pagination rule as
+//!   `tools/list`.
+//! - `resources/read` (full entry point only) with
+//!   `uri=="dabi://catalog"` → `contents:[{uri, mimeType:
+//!   "application/json", text}]` where `text` is the compact JSON
+//!   serialization of `{"tools":[…]}` with the same per-tool
+//!   objects `tools/list` sends (`name`, `description`,
+//!   `inputSchema`, `outputSchema` — the same omission of
+//!   risk/permission as `tools/list`). Any other uri is the
+//!   spec's resource-not-found error `-32002` with
+//!   `error.data:{uri}`.
+//!
+//! Capability matrix (advertised ⇒ served; otherwise `-32601`):
+//!
+//! | method | legacy | full, skills `None` | full, skills `Some` |
+//! |---|---|---|---|
+//! | `tools/*`, `ping`, `initialize` | yes | yes | yes |
+//! | `prompts/list`, `prompts/get` | no (`-32601`) | no (`-32601`) | yes |
+//! | `resources/list`, `resources/read` | no (`-32601`) | yes | yes |
+//! | everything else | no (`-32601`) | no (`-32601`) | no (`-32601`) |
+//!
 //! - Any other notification (including
 //!   `notifications/initialized` and unknown notifications) gets
 //!   no response, per JSON-RPC. Client *responses* (objects with
@@ -73,9 +160,14 @@
 //! Error mapping, pinned by `tests/mcp_bridge.rs`: malformed JSON
 //! line → `-32700` with `id:null` and the loop **continues**;
 //! non-object message or missing/non-string `method` → `-32600`;
-//! unknown method → `-32601`; unknown tool, missing/non-string
-//! `tools/call` name, non-object `arguments`, oversize arguments,
-//! and malformed `initialize`/`tools/list` params → `-32602`.
+//! unknown method (including a gated prompts/resources method on
+//! an entry point that does not serve it) → `-32601`; unknown
+//! tool, missing/non-string `tools/call` name, non-object
+//! `arguments`, oversize arguments, malformed
+//! `initialize`/`tools/list`/`prompts/*`/`resources/*` params,
+//! unknown prompt name, and missing/non-string prompt name or
+//! resource uri → `-32602`; unknown resource uri → `-32002`
+//! (with `error.data:{uri}`, per the resources spec example).
 //! Empty lines are skipped. Batches (a top-level JSON array on a
 //! line): stdio carries individual messages, so an array is one
 //! invalid-request response (`-32600`, `id:null`), not a batch
@@ -111,9 +203,18 @@
 //!   `tools/list`/`tools/call`/`ping` whether or not `initialize`
 //!   happened first (the spec says initialization MUST be first;
 //!   real clients do it, and gating is future work).
-//! - No `resources/*`, `prompts/*`, `logging/*`, `completions/*`,
-//!   sampling, tasks, or elicitation — those methods get `-32601`
-//!   because the corresponding capabilities are not declared.
+//! - No `logging/*`, `completions/*`, sampling, tasks, elicitation,
+//!   `resources/subscribe`, or `resources/templates/list` — those
+//!   methods get `-32601` because the corresponding capabilities
+//!   are not declared. `prompts/*`/`resources/*` exist only in the
+//!   limited forms above and only where the capability matrix
+//!   advertises them.
+//! - No server-initiated notifications at all: no
+//!   `notifications/prompts/list_changed`,
+//!   `notifications/resources/list_changed`, or
+//!   `notifications/resources/updated` (the stdio bridge holds no
+//!   push channel and the registry/catalog are immutable for the
+//!   loop's lifetime), matching the omitted `listChanged` flags.
 //! - stdio transport only; no Streamable HTTP transport.
 //! - Input lines must be UTF-8: invalid UTF-8 surfaces as an
 //!   [`std::io::Error`] from the read and ends the loop (malformed
@@ -125,7 +226,7 @@ use std::io::{self, BufRead, Write};
 
 use serde_json::{Value, json};
 
-use super::{CallLimits, ToolCall, ToolCatalog, ToolExecutor, ToolResult, ToolSpec};
+use super::{CallLimits, SkillRegistry, ToolCall, ToolCatalog, ToolExecutor, ToolResult, ToolSpec};
 
 /// Latest MCP protocol version this bridge speaks (fetched
 /// 2026-12-12; see the module docs for the source URL).
@@ -145,11 +246,28 @@ const CODE_INVALID_REQUEST: i64 = -32600;
 const CODE_METHOD_NOT_FOUND: i64 = -32601;
 /// JSON-RPC 2.0 invalid params — also MCP's unknown-tool code.
 const CODE_INVALID_PARAMS: i64 = -32602;
+/// JSON-RPC 2.0 internal error.
+const CODE_INTERNAL_ERROR: i64 = -32603;
+/// MCP resource-not-found error (resources spec error handling;
+/// the spec's example carries `error.data: {uri}`).
+const CODE_RESOURCE_NOT_FOUND: i64 = -32002;
+
+/// URI of the single catalog resource served by
+/// [`run_mcp_bridge_full`]'s `resources/list`/`resources/read`.
+pub const CATALOG_RESOURCE_URI: &str = "dabi://catalog";
+
+/// `mimeType` of the catalog resource (its `text` content is the
+/// JSON serialization documented on the module).
+pub const CATALOG_RESOURCE_MIME_TYPE: &str = "application/json";
 
 /// One JSON-RPC protocol error awaiting framing by the bridge.
 struct RpcError {
     code: i64,
     message: String,
+    /// Optional JSON-RPC `error.data` payload (only the
+    /// resource-not-found error carries one, per the MCP
+    /// resources spec example).
+    data: Option<Value>,
 }
 
 impl RpcError {
@@ -157,11 +275,24 @@ impl RpcError {
         Self {
             code,
             message: message.into(),
+            data: None,
         }
     }
 
     fn invalid_params(message: impl Into<String>) -> Self {
         Self::new(CODE_INVALID_PARAMS, message)
+    }
+
+    fn method_not_found(method: &str) -> Self {
+        Self::new(CODE_METHOD_NOT_FOUND, format!("Method not found: {method}"))
+    }
+
+    fn resource_not_found(uri: &str) -> Self {
+        Self {
+            code: CODE_RESOURCE_NOT_FOUND,
+            message: format!("Resource not found: {uri}"),
+            data: Some(json!({ "uri": uri })),
+        }
     }
 }
 
@@ -171,16 +302,75 @@ impl RpcError {
 /// `executor` against `catalog`. See the module docs for the
 /// method/error contract and the executor's obligations.
 ///
+/// This is the original tools-only entry point: it advertises
+/// only the `tools` capability and serves only `tools/*` (plus
+/// `initialize`/`ping`), so `prompts/*` and `resources/*` answer
+/// `-32601`. It delegates to the same core as
+/// [`run_mcp_bridge_full`] with resources disabled and no skills;
+/// prefer the full variant when prompts/resources are wanted.
+///
 /// Returns the number of responses written (notifications and
 /// ignored client responses write none). IO failures — including
 /// invalid UTF-8 on the input (lines are read as text) — are
 /// returned as [`std::io::Error`]; malformed JSON lines do not fail
 /// the loop (they become `-32700` responses).
 pub fn run_mcp_bridge<R, W>(
+    input: R,
+    output: W,
+    catalog: &ToolCatalog,
+    executor: &mut dyn ToolExecutor,
+) -> io::Result<usize>
+where
+    R: BufRead,
+    W: Write,
+{
+    run_mcp_bridge_inner(input, output, catalog, executor, None, false)
+}
+
+/// Like [`run_mcp_bridge`], plus the additive prompts/resources
+/// surface (see the module docs' capability matrix for the exact
+/// gating):
+///
+/// - `resources/list`/`resources/read` for the single catalog
+///   resource ([`CATALOG_RESOURCE_URI`]) are always served by this
+///   variant — the capability is declared unconditionally.
+/// - `prompts/list`/`prompts/get` over `skills` are served, and
+///   the `prompts` capability declared, only when `skills` is
+///   `Some`; with `None` they answer `-32601` and no `prompts`
+///   capability is advertised (resources still work).
+///
+/// The extra `Option<&SkillRegistry>` parameter (rather than a
+/// config struct) mirrors this crate's existing borrowed-catalog
+/// ergonomics: `run_mcp_bridge`'s signature stays untouched, the
+/// registry is only borrowed for the loop's lifetime, and no
+/// `Arc` ownership is forced on the caller. Tools behaviour is
+/// identical to [`run_mcp_bridge`].
+///
+/// Returns and IO-failure semantics are as on [`run_mcp_bridge`].
+pub fn run_mcp_bridge_full<R, W>(
+    input: R,
+    output: W,
+    catalog: &ToolCatalog,
+    executor: &mut dyn ToolExecutor,
+    skills: Option<&SkillRegistry>,
+) -> io::Result<usize>
+where
+    R: BufRead,
+    W: Write,
+{
+    run_mcp_bridge_inner(input, output, catalog, executor, skills, true)
+}
+
+/// Shared stdio loop behind both entry points. `resources_enabled`
+/// is the legacy/full distinguisher for the resources surface;
+/// prompts additionally require `skills` to be `Some`.
+fn run_mcp_bridge_inner<R, W>(
     mut input: R,
     mut output: W,
     catalog: &ToolCatalog,
     executor: &mut dyn ToolExecutor,
+    skills: Option<&SkillRegistry>,
+    resources_enabled: bool,
 ) -> io::Result<usize>
 where
     R: BufRead,
@@ -189,6 +379,8 @@ where
     let mut bridge = McpBridge {
         catalog,
         executor,
+        skills,
+        resources_enabled,
         next_call: 1,
     };
     let mut responses: usize = 0;
@@ -214,6 +406,12 @@ where
 struct McpBridge<'a> {
     catalog: &'a ToolCatalog,
     executor: &'a mut dyn ToolExecutor,
+    /// Skill registry served as MCP prompts; `None` on the legacy
+    /// entry point and when the full caller supplies none.
+    skills: Option<&'a SkillRegistry>,
+    /// Whether the single catalog resource is served (full entry
+    /// point only; the legacy entry point answers `-32601`).
+    resources_enabled: bool,
     next_call: u64,
 }
 
@@ -252,27 +450,38 @@ impl McpBridge<'_> {
         let id = request.get("id")?.clone();
         match self.dispatch(method, request.get("params")) {
             Ok(result) => Some(success_response(&id, &result)),
-            Err(error) => Some(error_response(&id, error.code, &error.message)),
-        }
-    }
-
-    /// Dispatch one request (a message carrying an `id`) by method.
-    fn dispatch(&mut self, method: &str, params: Option<&Value>) -> Result<Value, RpcError> {
-        match method {
-            "initialize" => Self::initialize(params),
-            "ping" => Ok(json!({})),
-            "tools/list" => self.tools_list(params),
-            "tools/call" => self.tools_call(params),
-            other => Err(RpcError::new(
-                CODE_METHOD_NOT_FOUND,
-                format!("Method not found: {other}"),
+            Err(error) => Some(error_response_with_data(
+                &id,
+                error.code,
+                &error.message,
+                error.data.as_ref(),
             )),
         }
     }
 
+    /// Dispatch one request (a message carrying an `id`) by method.
+    /// Prompts/resources arms are guarded by the same conditions
+    /// that gate their capability advertisement, so a method this
+    /// entry point does not serve falls through to the existing
+    /// `-32601` arm with its existing message shape.
+    fn dispatch(&mut self, method: &str, params: Option<&Value>) -> Result<Value, RpcError> {
+        match method {
+            "initialize" => self.initialize(params),
+            "ping" => Ok(json!({})),
+            "tools/list" => self.tools_list(params),
+            "tools/call" => self.tools_call(params),
+            "prompts/list" if self.skills.is_some() => self.prompts_list(params),
+            "prompts/get" if self.skills.is_some() => self.prompts_get(params),
+            "resources/list" if self.resources_enabled => Self::resources_list(params),
+            "resources/read" if self.resources_enabled => self.resources_read(params),
+            other => Err(RpcError::method_not_found(other)),
+        }
+    }
+
     /// `initialize` handshake: negotiate the protocol version and
-    /// advertise the tools capability plus server info.
-    fn initialize(params: Option<&Value>) -> Result<Value, RpcError> {
+    /// advertise exactly the capabilities this entry point serves
+    /// (see the module capability matrix), plus server info.
+    fn initialize(&self, params: Option<&Value>) -> Result<Value, RpcError> {
         let requested = params
             .and_then(Value::as_object)
             .and_then(|object| object.get("protocolVersion"))
@@ -285,9 +494,20 @@ impl McpBridge<'_> {
         } else {
             LATEST_PROTOCOL_VERSION
         };
+        let mut capabilities = json!({ "tools": {} });
+        if self.skills.is_some()
+            && let Some(object) = capabilities.as_object_mut()
+        {
+            object.insert("prompts".to_owned(), json!({}));
+        }
+        if self.resources_enabled
+            && let Some(object) = capabilities.as_object_mut()
+        {
+            object.insert("resources".to_owned(), json!({}));
+        }
         Ok(json!({
             "protocolVersion": negotiated,
-            "capabilities": { "tools": {} },
+            "capabilities": capabilities,
             "serverInfo": {
                 "name": "dabi",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -309,14 +529,7 @@ impl McpBridge<'_> {
             .catalog
             .list()
             .into_iter()
-            .map(|spec: &ToolSpec| {
-                json!({
-                    "name": spec.name,
-                    "description": spec.description,
-                    "inputSchema": spec.input_schema,
-                    "outputSchema": spec.output_schema,
-                })
-            })
+            .map(tool_list_entry)
             .collect();
         Ok(json!({ "tools": tools }))
     }
@@ -360,6 +573,141 @@ impl McpBridge<'_> {
             Err(error) => Ok(tool_error_result(&error.to_string())),
         }
     }
+
+    /// `prompts/list` (dispatch guarantees `skills` is `Some`):
+    /// every skill sorted by name, `arguments: []` because v1
+    /// manifests declare no prompt arguments. No pagination.
+    fn prompts_list(&self, params: Option<&Value>) -> Result<Value, RpcError> {
+        if let Some(params) = params
+            && !params.is_object()
+            && !params.is_null()
+        {
+            return Err(RpcError::invalid_params(
+                "prompts/list params must be an object when present",
+            ));
+        }
+        let Some(skills) = self.skills else {
+            return Err(RpcError::method_not_found("prompts/list"));
+        };
+        let prompts: Vec<Value> = skills
+            .list()
+            .into_iter()
+            .map(|manifest| {
+                json!({
+                    "name": manifest.name,
+                    "title": manifest.name,
+                    "description": manifest.description,
+                    "arguments": [],
+                })
+            })
+            .collect();
+        Ok(json!({ "prompts": prompts }))
+    }
+
+    /// `prompts/get` (dispatch guarantees `skills` is `Some`): the
+    /// skill's `system_prompt` verbatim as a single `user`-role
+    /// text message — the role-mapping decision documented in the
+    /// module docs (MCP prompt messages have no system role).
+    fn prompts_get(&self, params: Option<&Value>) -> Result<Value, RpcError> {
+        let Some(skills) = self.skills else {
+            return Err(RpcError::method_not_found("prompts/get"));
+        };
+        let params = params
+            .and_then(Value::as_object)
+            .ok_or_else(|| RpcError::invalid_params("prompts/get requires params object"))?;
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| RpcError::invalid_params("prompts/get requires string params.name"))?
+            .to_owned();
+        // Accepted-and-ignored when absent/null/object (no v1
+        // template substitution exists); non-object is malformed.
+        match params.get("arguments") {
+            None | Some(Value::Null) => {}
+            Some(value) if value.is_object() => {}
+            Some(_) => {
+                return Err(RpcError::invalid_params(
+                    "prompts/get params.arguments must be an object",
+                ));
+            }
+        }
+        let Some(manifest) = skills.get(&name) else {
+            return Err(RpcError::invalid_params(format!("Unknown prompt: {name}")));
+        };
+        Ok(json!({
+            "description": manifest.description,
+            "messages": [{
+                "role": "user",
+                "content": { "type": "text", "text": manifest.system_prompt },
+            }],
+        }))
+    }
+
+    /// `resources/list` (dispatch guarantees resources are
+    /// enabled): the single catalog resource, no pagination.
+    fn resources_list(params: Option<&Value>) -> Result<Value, RpcError> {
+        if let Some(params) = params
+            && !params.is_object()
+            && !params.is_null()
+        {
+            return Err(RpcError::invalid_params(
+                "resources/list params must be an object when present",
+            ));
+        }
+        Ok(json!({
+            "resources": [{
+                "uri": CATALOG_RESOURCE_URI,
+                "name": "Tool catalog",
+                "description": "Dabi tool catalog: name, description, and \
+                                input/output schemas for every registered tool.",
+                "mimeType": CATALOG_RESOURCE_MIME_TYPE,
+            }],
+        }))
+    }
+
+    /// `resources/read` (dispatch guarantees resources are
+    /// enabled): [`CATALOG_RESOURCE_URI`]'s contents are the
+    /// catalog as `{"tools":[…]}` JSON text, using the same
+    /// per-tool objects as `tools/list`. Unknown uris are the
+    /// spec's `-32002` resource-not-found error.
+    fn resources_read(&self, params: Option<&Value>) -> Result<Value, RpcError> {
+        let params = params
+            .and_then(Value::as_object)
+            .ok_or_else(|| RpcError::invalid_params("resources/read requires params object"))?;
+        let uri = params
+            .get("uri")
+            .and_then(Value::as_str)
+            .filter(|uri| !uri.is_empty())
+            .ok_or_else(|| RpcError::invalid_params("resources/read requires string params.uri"))?
+            .to_owned();
+        if uri != CATALOG_RESOURCE_URI {
+            return Err(RpcError::resource_not_found(&uri));
+        }
+        let catalog = json!({
+            "tools": self.catalog.list().into_iter().map(tool_list_entry).collect::<Vec<_>>(),
+        });
+        let text = serde_json::to_string(&catalog)
+            .map_err(|_| RpcError::new(CODE_INTERNAL_ERROR, "failed to serialize tool catalog"))?;
+        Ok(json!({
+            "contents": [{
+                "uri": CATALOG_RESOURCE_URI,
+                "mimeType": CATALOG_RESOURCE_MIME_TYPE,
+                "text": text,
+            }],
+        }))
+    }
+}
+
+/// One `tools/list`-shaped catalog entry, shared by `tools/list`
+/// and the catalog resource so both surfaces stay identical.
+fn tool_list_entry(spec: &ToolSpec) -> Value {
+    json!({
+        "name": spec.name,
+        "description": spec.description,
+        "inputSchema": spec.input_schema,
+        "outputSchema": spec.output_schema,
+    })
 }
 
 /// Map an executor [`ToolResult`] to an MCP tool-call result. A
@@ -390,10 +738,24 @@ fn success_response(id: &Value, result: &Value) -> Value {
 
 /// JSON-RPC error envelope (`error` carries `code` + `message`).
 fn error_response(id: &Value, code: i64, message: &str) -> Value {
+    error_response_with_data(id, code, message, None)
+}
+
+/// Error envelope variant carrying `error.data` when present (the
+/// MCP resource-not-found error, whose spec example includes the
+/// requested `uri`); every other error keeps the byte-identical
+/// `code` + `message`-only shape.
+fn error_response_with_data(id: &Value, code: i64, message: &str, data: Option<&Value>) -> Value {
+    let mut error = json!({ "code": code, "message": message });
+    if let Some(data) = data
+        && let Some(object) = error.as_object_mut()
+    {
+        object.insert("data".to_owned(), data.clone());
+    }
     json!({
         "jsonrpc": "2.0",
         "id": id,
-        "error": { "code": code, "message": message },
+        "error": error,
     })
 }
 

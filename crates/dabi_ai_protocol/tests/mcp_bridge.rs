@@ -13,6 +13,13 @@
 //! <https://modelcontextprotocol.io/specification/2025-11-25/server/tools>
 //! and …/basic/lifecycle; `-32700`/`-32601`/`-32602`/`-32600`
 //! error codes from <https://www.jsonrpc.org/specification>.
+//!
+//! The additive prompts/resources tests below pin facts fetched
+//! 2026-12-13: `prompts/list`/`prompts/get` shapes, `user`/
+//! `assistant`-only prompt-message roles, and invalid-prompt-name
+//! `-32602` from …/2025-11-25/server/prompts; `resources/list`/
+//! `resources/read` shapes and resource-not-found `-32002` (with
+//! `error.data:{uri}`) from …/2025-11-25/server/resources.
 
 use std::fs;
 use std::io::{Cursor, Write as _};
@@ -20,9 +27,10 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use dabi_ai_protocol::mcp::run_mcp_bridge_full;
 use dabi_ai_protocol::{
-    LATEST_PROTOCOL_VERSION, ProtocolError, ToolCall, ToolCatalog, ToolExecutor, ToolResult,
-    ToolSpec, default_catalog, run_mcp_bridge,
+    LATEST_PROTOCOL_VERSION, ProtocolError, SkillManifest, SkillRegistry, ToolCall, ToolCatalog,
+    ToolExecutor, ToolResult, ToolSpec, default_catalog, run_mcp_bridge,
 };
 use serde_json::{Value, json};
 
@@ -124,6 +132,81 @@ fn run_bridge(
         "reported count must match lines written"
     );
     (count, responses)
+}
+
+/// Like [`run_bridge`], but through the additive
+/// [`run_mcp_bridge_full`] entry point with an optional skills
+/// registry.
+fn run_bridge_full(
+    text: &str,
+    catalog: &ToolCatalog,
+    executor: &mut RecordingExecutor,
+    skills: Option<&SkillRegistry>,
+) -> (usize, Vec<Value>) {
+    let mut output: Vec<u8> = Vec::new();
+    let count = run_mcp_bridge_full(
+        Cursor::new(text.as_bytes()),
+        &mut output,
+        catalog,
+        executor,
+        skills,
+    )
+    .expect("bridge loop must not fail on in-memory IO");
+    let text_out = String::from_utf8(output).expect("bridge output must be UTF-8");
+    let responses: Vec<Value> = text_out
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str(line).expect("each response line must parse as JSON"))
+        .collect();
+    assert_eq!(
+        count,
+        responses.len(),
+        "reported count must match lines written"
+    );
+    (count, responses)
+}
+
+/// Exact system-prompt text of the `alpha-skill` test skill.
+const ALPHA_PROMPT: &str = "Alpha instructions: use project.search.";
+
+fn skill_manifest(name: &str, description: &str, prompt: &str, tools: &[&str]) -> SkillManifest {
+    SkillManifest {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        system_prompt: prompt.to_owned(),
+        tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+        version: "1".to_owned(),
+    }
+}
+
+/// Two-skill registry registered in reverse alphabetical order
+/// (`zeta-skill` before `alpha-skill`), so sorted-output
+/// assertions prove ordering rather than registration order.
+fn demo_skills(catalog: &ToolCatalog) -> SkillRegistry {
+    let mut registry = SkillRegistry::new();
+    registry
+        .register(
+            skill_manifest(
+                "zeta-skill",
+                "Zeta description.",
+                "Zeta prompt text.",
+                &["scene.inspect"],
+            ),
+            catalog,
+        )
+        .expect("zeta-skill registers against the default catalog");
+    registry
+        .register(
+            skill_manifest(
+                "alpha-skill",
+                "Alpha description.",
+                ALPHA_PROMPT,
+                &["project.search"],
+            ),
+            catalog,
+        )
+        .expect("alpha-skill registers against the default catalog");
+    registry
 }
 
 fn initialize_params(version: &str) -> Value {
@@ -529,6 +612,348 @@ fn eof_ends_the_loop_cleanly_with_exact_response_count() {
     assert_eq!(responses.len(), 3);
 }
 
+#[test]
+fn legacy_bridge_advertises_no_prompts_or_resources_and_answers_32601() {
+    let catalog = default_catalog();
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let (_, responses) = run_bridge(
+        &input(&[
+            request(json!(1), "initialize", initialize_params("2025-11-25")),
+            request(json!(2), "prompts/list", json!({})),
+            request(json!(3), "prompts/get", json!({ "name": "alpha-skill" })),
+            request(json!(4), "resources/list", json!({})),
+            request(
+                json!(5),
+                "resources/read",
+                json!({ "uri": "dabi://catalog" }),
+            ),
+        ]),
+        &catalog,
+        &mut executor,
+    );
+    assert_eq!(responses.len(), 5);
+    assert_eq!(
+        responses[0]["result"]["capabilities"],
+        json!({ "tools": {} }),
+        "legacy initialize advertises tools only: no prompts, no resources"
+    );
+    for (index, method) in [
+        "prompts/list",
+        "prompts/get",
+        "resources/list",
+        "resources/read",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = &responses[index + 1];
+        assert_eq!(response["id"], json!(index + 2));
+        assert_eq!(response["error"]["code"], -32601, "{method} must be -32601");
+        assert_eq!(
+            response["error"]["message"],
+            format!("Method not found: {method}")
+        );
+        assert!(response.get("result").is_none(), "{method} has no result");
+    }
+}
+
+#[test]
+fn full_bridge_without_skills_advertises_resources_but_not_prompts() {
+    let catalog = default_catalog();
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let (_, responses) = run_bridge_full(
+        &input(&[
+            request(json!(1), "initialize", initialize_params("2025-11-25")),
+            request(json!(2), "prompts/list", json!({})),
+            request(json!(3), "resources/list", json!({})),
+        ]),
+        &catalog,
+        &mut executor,
+        None,
+    );
+    assert_eq!(responses.len(), 3);
+    assert_eq!(
+        responses[0]["result"]["capabilities"],
+        json!({ "tools": {}, "resources": {} }),
+        "full variant without skills: resources declared, prompts absent"
+    );
+    assert_eq!(responses[1]["error"]["code"], -32601);
+    assert_eq!(
+        responses[1]["error"]["message"], "Method not found: prompts/list",
+        "prompts stay unserved (and undeclared) without a registry"
+    );
+    let resources = responses[2]["result"]["resources"]
+        .as_array()
+        .expect("resources array");
+    assert_eq!(resources.len(), 1, "the catalog resource needs no skills");
+}
+
+#[test]
+fn full_bridge_with_empty_registry_lists_no_prompts_but_advertises_capability() {
+    let catalog = default_catalog();
+    let registry = SkillRegistry::new();
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let (_, responses) = run_bridge_full(
+        &input(&[
+            request(json!(1), "initialize", initialize_params("2025-11-25")),
+            request(json!(2), "prompts/list", json!({})),
+        ]),
+        &catalog,
+        &mut executor,
+        Some(&registry),
+    );
+    assert_eq!(
+        responses[0]["result"]["capabilities"],
+        json!({ "tools": {}, "prompts": {}, "resources": {} }),
+        "supplying even an empty registry declares the prompts capability"
+    );
+    assert_eq!(responses[1]["result"], json!({ "prompts": [] }));
+}
+
+#[test]
+fn prompts_list_with_skills_is_sorted_with_exact_shapes() {
+    let catalog = default_catalog();
+    let registry = demo_skills(&catalog);
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let (_, responses) = run_bridge_full(
+        &input(&[
+            request(json!(1), "initialize", initialize_params("2025-11-25")),
+            request(json!(2), "prompts/list", json!({})),
+        ]),
+        &catalog,
+        &mut executor,
+        Some(&registry),
+    );
+    assert_eq!(
+        responses[0]["result"]["capabilities"],
+        json!({ "tools": {}, "prompts": {}, "resources": {} })
+    );
+    assert_eq!(
+        responses[1]["result"]["prompts"],
+        json!([
+            {
+                "name": "alpha-skill",
+                "title": "alpha-skill",
+                "description": "Alpha description.",
+                "arguments": [],
+            },
+            {
+                "name": "zeta-skill",
+                "title": "zeta-skill",
+                "description": "Zeta description.",
+                "arguments": [],
+            },
+        ]),
+        "sorted by name (registration was reversed), title mirrors name, \
+         v1 manifests declare no arguments"
+    );
+}
+
+#[test]
+fn prompts_get_returns_system_prompt_verbatim_as_user_message() {
+    let catalog = default_catalog();
+    let registry = demo_skills(&catalog);
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let (_, responses) = run_bridge_full(
+        &input(&[
+            request(
+                json!(1),
+                "prompts/get",
+                json!({ "name": "alpha-skill", "arguments": {} }),
+            ),
+            request(json!(2), "prompts/get", json!({ "name": "zeta-skill" })),
+        ]),
+        &catalog,
+        &mut executor,
+        Some(&registry),
+    );
+    // MCP prompt messages have no system role (roles are user/
+    // assistant only), so the skill system_prompt arrives verbatim
+    // as a user message — pinned here so the mapping is explicit.
+    assert_eq!(
+        responses[0]["result"],
+        json!({
+            "description": "Alpha description.",
+            "messages": [{
+                "role": "user",
+                "content": { "type": "text", "text": ALPHA_PROMPT },
+            }],
+        })
+    );
+    assert_eq!(
+        responses[1]["result"]["messages"][0]["content"]["text"],
+        "Zeta prompt text."
+    );
+    assert_eq!(responses[1]["result"]["messages"][0]["role"], "user");
+}
+
+#[test]
+fn prompts_get_unknown_missing_and_malformed_params_are_32602() {
+    let catalog = default_catalog();
+    let registry = demo_skills(&catalog);
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let (_, responses) = run_bridge_full(
+        &input(&[
+            request(json!(1), "prompts/get", json!({ "name": "nope" })),
+            request(json!(2), "prompts/get", json!({})),
+            request(
+                json!(3),
+                "prompts/get",
+                json!({ "name": "alpha-skill", "arguments": [1, 2] }),
+            ),
+            request(json!(4), "prompts/list", json!([1, 2])),
+        ]),
+        &catalog,
+        &mut executor,
+        Some(&registry),
+    );
+    assert_eq!(responses.len(), 4);
+    for (index, response) in responses.iter().enumerate() {
+        assert_eq!(
+            response["error"]["code"],
+            -32602,
+            "case {} must be -32602",
+            index + 1
+        );
+        assert!(response.get("result").is_none());
+    }
+    assert_eq!(responses[0]["error"]["message"], "Unknown prompt: nope");
+}
+
+#[test]
+fn resources_list_is_the_single_catalog_entry() {
+    let catalog = default_catalog();
+    let registry = demo_skills(&catalog);
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let (_, responses) = run_bridge_full(
+        &input(&[request(json!(1), "resources/list", json!({}))]),
+        &catalog,
+        &mut executor,
+        Some(&registry),
+    );
+    assert_eq!(
+        responses[0]["result"],
+        json!({
+            "resources": [{
+                "uri": "dabi://catalog",
+                "name": "Tool catalog",
+                "description": "Dabi tool catalog: name, description, and \
+                                input/output schemas for every registered tool.",
+                "mimeType": "application/json",
+            }],
+        })
+    );
+}
+
+#[test]
+fn resources_read_catalog_json_contains_every_tool() {
+    let catalog = default_catalog();
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let (_, responses) = run_bridge_full(
+        &input(&[request(
+            json!(7),
+            "resources/read",
+            json!({ "uri": "dabi://catalog" }),
+        )]),
+        &catalog,
+        &mut executor,
+        None,
+    );
+    let contents = responses[0]["result"]["contents"]
+        .as_array()
+        .expect("contents array");
+    assert_eq!(contents.len(), 1);
+    assert_eq!(contents[0]["uri"], "dabi://catalog");
+    assert_eq!(contents[0]["mimeType"], "application/json");
+    let text = contents[0]["text"].as_str().expect("text content");
+    let parsed: Value = serde_json::from_str(text).expect("catalog text parses as JSON");
+    let tools = parsed["tools"]
+        .as_array()
+        .expect("tools array in catalog text");
+    assert_eq!(tools.len(), 21);
+    let expected: Vec<Value> = catalog
+        .list()
+        .iter()
+        .map(|spec| {
+            json!({
+                "name": spec.name,
+                "description": spec.description,
+                "inputSchema": spec.input_schema,
+                "outputSchema": spec.output_schema,
+            })
+        })
+        .collect();
+    assert_eq!(
+        *tools, expected,
+        "catalog resource text carries the same per-tool objects as tools/list"
+    );
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name"))
+        .collect();
+    for spec in catalog.list() {
+        assert!(
+            names.contains(&spec.name.as_str()),
+            "catalog resource must contain {}",
+            spec.name
+        );
+    }
+}
+
+#[test]
+fn resources_read_unknown_uri_is_32002_and_missing_uri_is_32602() {
+    let catalog = default_catalog();
+    let mut executor = RecordingExecutor::new(Mode::EchoOk);
+    let (_, responses) = run_bridge_full(
+        &input(&[
+            request(json!(1), "resources/read", json!({ "uri": "dabi://nope" })),
+            request(json!(2), "resources/read", json!({})),
+            request(json!(3), "resources/read", json!({ "uri": 42 })),
+        ]),
+        &catalog,
+        &mut executor,
+        None,
+    );
+    assert_eq!(responses.len(), 3);
+    // -32002 (not -32602) is the resources spec's not-found code,
+    // and its example carries error.data {uri}.
+    assert_eq!(responses[0]["error"]["code"], -32002);
+    assert_eq!(
+        responses[0]["error"]["data"],
+        json!({ "uri": "dabi://nope" })
+    );
+    assert_eq!(responses[1]["error"]["code"], -32602);
+    assert_eq!(responses[2]["error"]["code"], -32602);
+    for response in &responses {
+        assert!(response.get("result").is_none());
+    }
+}
+
+#[test]
+fn tools_list_is_unchanged_when_skills_are_present() {
+    let catalog = default_catalog();
+    let registry = demo_skills(&catalog);
+    let mut full_executor = RecordingExecutor::new(Mode::EchoOk);
+    let (_, full) = run_bridge_full(
+        &input(&[request(json!(1), "tools/list", json!({}))]),
+        &catalog,
+        &mut full_executor,
+        Some(&registry),
+    );
+    let mut legacy_executor = RecordingExecutor::new(Mode::EchoOk);
+    let (_, legacy) = run_bridge(
+        &input(&[request(json!(1), "tools/list", json!({}))]),
+        &catalog,
+        &mut legacy_executor,
+    );
+    assert_eq!(
+        full[0]["result"], legacy[0]["result"],
+        "skills presence must not alter tools/list in any field"
+    );
+    let tools = full[0]["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 21);
+}
+
 /// Path to the example binary: `CARGO_BIN_EXE_mcp_bridge` when
 /// Cargo provides it (probed 2026-12-12: this toolchain does NOT
 /// set it for examples, only for `[[bin]]` targets), else derived
@@ -653,4 +1078,100 @@ fn subprocess_smoke_example_binary_search_is_real_and_mutations_refused() {
         .expect("text content");
     assert!(text.contains("not available"), "{text}");
     assert!(text.contains("no execution performed"), "{text}");
+}
+
+/// Subprocess smoke test of the example binary's full variant:
+/// it advertises prompts+resources, serves its one real
+/// `dabi-search` prompt (system-prompt text verbatim as a user
+/// message), and serves the `dabi://catalog` resource containing
+/// all 21 tools. Reuses the scratch-root/example-binary harness
+/// of the tools smoke test above; piped stdio only.
+#[test]
+fn subprocess_smoke_example_binary_prompts_and_catalog_resource() {
+    let root = scratch_root();
+    let binary = example_binary();
+    assert!(
+        binary.is_file(),
+        "example binary must be built at {}",
+        binary.display()
+    );
+    let mut child = Command::new(&binary)
+        .arg(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp_bridge example");
+    let text = input(&[
+        request(json!(1), "initialize", initialize_params("2025-11-25")),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        request(json!(2), "prompts/list", json!({})),
+        request(json!(3), "prompts/get", json!({ "name": "dabi-search" })),
+        request(json!(4), "resources/list", json!({})),
+        request(
+            json!(5),
+            "resources/read",
+            json!({ "uri": "dabi://catalog" }),
+        ),
+    ]);
+    {
+        let mut stdin = child.stdin.take().expect("child stdin");
+        stdin.write_all(text.as_bytes()).expect("write requests");
+        // Dropping stdin here is the MCP stdio shutdown signal.
+    }
+    let output = child.wait_with_output().expect("wait for mcp_bridge");
+    let _ = fs::remove_dir_all(&root);
+    assert!(
+        output.status.success(),
+        "binary must exit 0 on EOF: {:?}",
+        output.status
+    );
+    let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8 protocol lines");
+    let responses: Vec<Value> = stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str(line).expect("each stdout line is one JSON-RPC message"))
+        .collect();
+    assert_eq!(
+        responses.len(),
+        5,
+        "notification gets no response: {stdout}"
+    );
+    assert_eq!(
+        responses[0]["result"]["capabilities"],
+        json!({ "tools": {}, "prompts": {}, "resources": {} }),
+        "example advertises tools + prompts + resources"
+    );
+    let prompts = responses[1]["result"]["prompts"]
+        .as_array()
+        .expect("prompts array");
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["name"], "dabi-search");
+    assert_eq!(prompts[0]["title"], "dabi-search");
+    assert_eq!(prompts[0]["arguments"], json!([]));
+    let message = &responses[2]["result"]["messages"][0];
+    assert_eq!(message["role"], "user");
+    let prompt_text = message["content"]["text"].as_str().expect("prompt text");
+    assert!(
+        prompt_text.contains("project.search"),
+        "demo prompt instructs via the real tool: {prompt_text}"
+    );
+    let resources = responses[3]["result"]["resources"]
+        .as_array()
+        .expect("resources array");
+    assert_eq!(resources.len(), 1);
+    assert_eq!(resources[0]["uri"], "dabi://catalog");
+    let catalog_text = responses[4]["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("catalog text");
+    let catalog_json: Value =
+        serde_json::from_str(catalog_text).expect("catalog resource text parses as JSON");
+    let tools = catalog_json["tools"]
+        .as_array()
+        .expect("catalog tools array");
+    assert_eq!(
+        tools.len(),
+        21,
+        "example catalog resource lists the full catalog"
+    );
 }

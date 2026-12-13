@@ -2,12 +2,15 @@
 //!
 //! Coordinates are `(x, y)` cell indices, `x` in `0..width` and `y` in
 //! `0..height` (conceptually the XZ plane: `x` -> world `X`, `y` -> world
-//! `Z`). Movement is 4-connected in v1 — the four axis neighbours, generated
-//! in the fixed order `(1, 0)`, `(0, 1)`, `(-1, 0)`, `(0, -1)` — with unit
-//! step cost and a Manhattan heuristic. Diagonal / 8-connected variants are
-//! a follow-up, not v1 behaviour. [`GridNav::find_path`] still returns every
-//! cell step; [`GridNav::smooth_path`], driven by
-//! [`GridNav::has_line_of_sight`], is the separate optional smoothing step.
+//! `Z`). [`GridNav::find_path`] is 4-connected — the four axis neighbours,
+//! generated in the fixed order `(1, 0)`, `(0, 1)`, `(-1, 0)`, `(0, -1)` —
+//! with unit step cost and a Manhattan heuristic.
+//! [`GridNav::find_path_diag`] is the additive 8-connected variant: axis
+//! and diagonal steps at costs `1` / `√2` with an octile heuristic and a
+//! corner-cutting rule matching the line-of-sight corner rule. Both return
+//! every cell step; [`GridNav::smooth_path`], driven by
+//! [`GridNav::has_line_of_sight`], is the separate optional smoothing step
+//! and works unchanged on paths from either search.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -208,6 +211,145 @@ impl GridNav {
         None
     }
 
+    /// Finds a shortest 8-connected path from `start` to `goal` (both
+    /// inclusive), or `None` when no such path exists.
+    ///
+    /// A* over the four axis neighbours plus the four diagonal neighbours,
+    /// generated in the fixed clockwise-from-east order `(1, 0)`, `(1, 1)`,
+    /// `(0, 1)`, `(-1, 1)`, `(-1, 0)`, `(-1, -1)`, `(0, -1)`, `(1, -1)`.
+    /// Axis steps cost `1` and diagonal steps `√2`; the heuristic is the
+    /// octile distance `max(dx, dy) + (√2 − 1) · min(dx, dy)`, which is
+    /// exact on an open grid and therefore admissible and consistent for
+    /// this cost model. The open set orders entries by `(f, h, counter)`
+    /// ascending exactly as [`GridNav::find_path`] does — lowest estimated
+    /// total cost, then lowest heuristic, then earliest insertion — so
+    /// among equal-cost paths the winner is fixed by the neighbour order
+    /// above and the insertion counter, and equal inputs reproduce the
+    /// identical path bit-for-bit. (`f`/`h` are `f32` scores keyed in the
+    /// heap by their order-preserving bit transform — equivalent to
+    /// `total_cmp` — mirroring the integer entry's reversed `Ord`.)
+    ///
+    /// Corner-cutting rule: a diagonal step from `(x, y)` to
+    /// `(x + dx, y + dy)` is allowed only when both orthogonal side cells
+    /// `(x + dx, y)` and `(x, y + dy)` are free. This is exactly the
+    /// conservative corner rule of [`GridNav::has_line_of_sight`]: the
+    /// segment between the centres of diagonally adjacent cells passes
+    /// precisely through the grid corner shared by the two side cells,
+    /// and that rule counts a blocked side cell as blocking the segment.
+    /// Every diagonal step of a `find_path_diag` path therefore has line
+    /// of sight, so [`GridNav::smooth_path`] keeps its consecutive-pair
+    /// guarantee unchanged on these paths.
+    ///
+    /// Returns `None` when `start` or `goal` is out of bounds or blocked, or
+    /// when the goal is unreachable (including unreachable purely because
+    /// every diagonal approach is corner-blocked). `start == goal` on a
+    /// free in-bounds cell yields `Some(vec![start])`, matching
+    /// [`GridNav::find_path`]. No smoothing is applied here: the returned
+    /// path contains every cell step.
+    ///
+    /// Prefer this over `find_path` when diagonal movement is legal for
+    /// the actor: paths are shorter under the Euclidean-flavoured
+    /// `1` / `√2` cost model (e.g. five cells rather than nine from
+    /// `(0, 0)` to `(4, 4)` on an open grid). Keep `find_path` when only
+    /// axis-aligned cell moves are meaningful.
+    #[must_use]
+    pub fn find_path_diag(
+        &self,
+        start: (usize, usize),
+        goal: (usize, usize),
+    ) -> Option<Vec<(usize, usize)>> {
+        if self.is_blocked(start) || self.is_blocked(goal) {
+            return None;
+        }
+        if start == goal {
+            return Some(vec![start]);
+        }
+
+        let cell_count = self.blocked.len();
+        let mut g_score = vec![f32::INFINITY; cell_count];
+        let mut came_from: Vec<Option<usize>> = vec![None; cell_count];
+        let mut closed = vec![false; cell_count];
+
+        let mut insertion_counter: u64 = 1;
+        let mut open = BinaryHeap::new();
+        let start_index = self.index(start);
+        g_score[start_index] = 0.0;
+        let start_h = octile(start, goal);
+        open.push(OpenEntryDiag {
+            f: ordered_float_bits(start_h),
+            g_bits: 0.0f32.to_bits(),
+            h: ordered_float_bits(start_h),
+            counter: 0,
+            cell: start,
+        });
+
+        while let Some(entry) = open.pop() {
+            let index = self.index(entry.cell);
+            // Stale entries carry a `g` superseded by a strictly better
+            // one; compare bit patterns so the check is exact `f32`
+            // equality without an epsilon.
+            if closed[index] || entry.g_bits != g_score[index].to_bits() {
+                continue;
+            }
+            let entry_g = f32::from_bits(entry.g_bits);
+            if entry.cell == goal {
+                return Some(reconstruct(&came_from, index, self.width));
+            }
+            closed[index] = true;
+
+            let (x, y) = entry.cell;
+            for (dx, dy) in DIAG_NEIGHBOUR_DIRS {
+                // `checked_add_signed` keeps the stepping in `usize`
+                // arithmetic: a step off the west/north edge is `None`.
+                let (Some(nx), Some(ny)) = (x.checked_add_signed(dx), y.checked_add_signed(dy))
+                else {
+                    continue;
+                };
+                let neighbour = (nx, ny);
+                if neighbour.0 >= self.width || neighbour.1 >= self.height {
+                    continue;
+                }
+                if self.is_blocked(neighbour) {
+                    continue;
+                }
+                let step_cost = if dx != 0 && dy != 0 {
+                    DIAGONAL_COST
+                } else {
+                    1.0
+                };
+                if dx != 0 && dy != 0 {
+                    // Corner rule: both orthogonal side cells must be
+                    // free. They are in bounds whenever the diagonal
+                    // neighbour is.
+                    let side_x = (neighbour.0, y);
+                    let side_y = (x, neighbour.1);
+                    if self.is_blocked(side_x) || self.is_blocked(side_y) {
+                        continue;
+                    }
+                }
+                let neighbour_index = self.index(neighbour);
+                if closed[neighbour_index] {
+                    continue;
+                }
+                let tentative_g = entry_g + step_cost;
+                if tentative_g < g_score[neighbour_index] {
+                    g_score[neighbour_index] = tentative_g;
+                    came_from[neighbour_index] = Some(index);
+                    let h = octile(neighbour, goal);
+                    open.push(OpenEntryDiag {
+                        f: ordered_float_bits(tentative_g + h),
+                        g_bits: tentative_g.to_bits(),
+                        h: ordered_float_bits(h),
+                        counter: insertion_counter,
+                        cell: neighbour,
+                    });
+                    insertion_counter += 1;
+                }
+            }
+        }
+        None
+    }
+
     /// True when the straight segment between the centres of `from` and
     /// `to` passes through no blocked cell.
     ///
@@ -327,11 +469,14 @@ impl GridNav {
     ///   the result is a subsequence of the input no longer than it.
     /// * For a path whose consecutive points already have line of sight —
     ///   in particular any [`GridNav::find_path`] result, whose steps join
-    ///   adjacent free cells — every consecutive pair in the result also
-    ///   has line of sight.
+    ///   adjacent free cells, and any [`GridNav::find_path_diag`] result,
+    ///   whose diagonal steps obey the same corner rule as the traversal
+    ///   below — every consecutive pair in the result also has line of
+    ///   sight.
     /// * Empty, single-point, and two-point paths are returned unchanged.
     ///
-    /// The input is expected to be a [`GridNav::find_path`] result; it is
+    /// The input is expected to be a [`GridNav::find_path`] or
+    /// [`GridNav::find_path_diag`] result; it is
     /// not validated. For arbitrary input the procedure is still purely
     /// mechanical (line-of-sight checks only, never panicking): a pair
     /// involving an out-of-bounds or blocked cell never has line of sight,
@@ -391,6 +536,39 @@ fn cell_count(width: usize, height: usize) -> Result<usize, GridNavError> {
 /// 4-connected grid, hence an admissible and consistent A* heuristic.
 fn manhattan(a: (usize, usize), b: (usize, usize)) -> usize {
     a.0.abs_diff(b.0) + a.1.abs_diff(b.1)
+}
+
+/// Cost of a diagonal step in the 8-connected cost model.
+const DIAGONAL_COST: f32 = std::f32::consts::SQRT_2;
+
+/// The eight neighbour directions of [`GridNav::find_path_diag`] in their
+/// fixed generation order (clockwise from east in `(x, y)` index space).
+/// The order is part of the determinism contract: it fixes insertion
+/// counters, which break heap ties.
+const DIAG_NEIGHBOUR_DIRS: [(isize, isize); 8] = [
+    (1, 0),
+    (1, 1),
+    (0, 1),
+    (-1, 1),
+    (-1, 0),
+    (-1, -1),
+    (0, -1),
+    (1, -1),
+];
+
+/// Octile distance between two cells: `max(dx, dy) + (√2 − 1) · min(dx, dy)`.
+/// This is the exact optimal cost on an open 8-connected grid under the
+/// `1` / `√2` cost model (take `min(dx, dy)` diagonal steps, then the
+/// remaining axis steps), hence an admissible and consistent heuristic.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "deltas are bounded by the dimensions of an allocated grid, \
+              where f32 precision is ample for a heuristic"
+)]
+fn octile(a: (usize, usize), b: (usize, usize)) -> f32 {
+    let dx = a.0.abs_diff(b.0) as f32;
+    let dy = a.1.abs_diff(b.1) as f32;
+    dx.max(dy) + (std::f32::consts::SQRT_2 - 1.0) * dx.min(dy)
 }
 
 /// One coordinate step toward the traversal target. `Ordering::Equal`
@@ -461,6 +639,51 @@ impl Ord for OpenEntry {
 }
 
 impl PartialOrd for OpenEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Maps an `f32` score to a `u32` whose natural order is the float's
+/// total order: sign-bit floats are bit-flipped, non-negative floats get
+/// the sign bit set. Comparing these keys with `u32::cmp` is exactly
+/// `f32::total_cmp`, but keeps the heap entry `Eq`-capable (`f32` itself
+/// is not `Eq`, which `Ord` requires).
+fn ordered_float_bits(value: f32) -> u32 {
+    let bits = value.to_bits();
+    if bits & 0x8000_0000 != 0 {
+        !bits
+    } else {
+        bits | 0x8000_0000
+    }
+}
+
+/// One open-set entry for the 8-connected search. Mirrors [`OpenEntry`]:
+/// `f`/`h` are the `f32` search scores keyed by
+/// [`ordered_float_bits`], `g_bits` is the raw bit pattern of the `f32`
+/// `g` score (for exact stale-entry detection). [`BinaryHeap`] is a
+/// max-heap, so `Ord` is reversed: the entry popped first is the one
+/// with the smallest `(f, h, counter)`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OpenEntryDiag {
+    f: u32,
+    g_bits: u32,
+    h: u32,
+    counter: u64,
+    cell: (usize, usize),
+}
+
+impl Ord for OpenEntryDiag {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .f
+            .cmp(&self.f)
+            .then_with(|| other.h.cmp(&self.h))
+            .then_with(|| other.counter.cmp(&self.counter))
+    }
+}
+
+impl PartialOrd for OpenEntryDiag {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
@@ -974,5 +1197,303 @@ mod tests {
         // wall is likewise kept rather than panicking.
         let through_wall = vec![(0, 0), (1, 0), (2, 0)];
         assert_eq!(grid.smooth_path(&through_wall), through_wall);
+    }
+
+    /// Total `1` / `√2` cost of walking `path` step by step.
+    fn diag_path_cost(path: &[(usize, usize)]) -> f32 {
+        path.windows(2)
+            .map(|window| {
+                let (a, b) = (window[0], window[1]);
+                if a.0.abs_diff(b.0) != 0 && a.1.abs_diff(b.1) != 0 {
+                    std::f32::consts::SQRT_2
+                } else {
+                    1.0
+                }
+            })
+            .sum()
+    }
+
+    /// Asserts `path` is a legal 8-connected walk: consecutive cells are
+    /// king moves, diagonal steps respect the corner-cutting rule (both
+    /// orthogonal side cells free), every cell is free, and no cell
+    /// repeats.
+    fn assert_valid_walk_diag(grid: &GridNav, path: &[(usize, usize)]) {
+        for window in path.windows(2) {
+            let (a, b) = (window[0], window[1]);
+            let dx = a.0.abs_diff(b.0);
+            let dy = a.1.abs_diff(b.1);
+            assert!(
+                dx.max(dy) == 1,
+                "consecutive path cells must be king moves: {a:?} -> {b:?}"
+            );
+            if dx == 1 && dy == 1 {
+                let side_x = (b.0, a.1);
+                let side_y = (a.0, b.1);
+                assert!(
+                    !grid.is_blocked(side_x) && !grid.is_blocked(side_y),
+                    "diagonal step {a:?} -> {b:?} must not cut the corner \
+                     past {side_x:?} / {side_y:?}"
+                );
+            }
+        }
+        for cell in path {
+            assert!(!grid.is_blocked(*cell), "path cell {cell:?} must be free");
+        }
+        let mut sorted = path.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), path.len(), "path must not repeat cells");
+    }
+
+    #[test]
+    fn diag_open_grid_diagonal_optimal_exact_path_and_cost() {
+        let grid = GridNav::open(5, 5).expect("5x5 grid is valid");
+        let path = grid
+            .find_path_diag((0, 0), (4, 4))
+            .expect("open grid is connected");
+        // Four diagonal steps are the unique optimum: any axis step would
+        // force an extra step somewhere and cost strictly more.
+        assert_eq!(path, vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)]);
+        let expected_cost = 4.0 * std::f32::consts::SQRT_2;
+        let cost = diag_path_cost(&path);
+        assert!(
+            (cost - expected_cost).abs() < 1e-6,
+            "diag cost {cost} must equal 4*√2 = {expected_cost}"
+        );
+        assert_valid_walk_diag(&grid, &path);
+
+        // The 4-connected search needs twice the cells for the same trip.
+        let axis_path = grid.find_path((0, 0), (4, 4)).expect("connected");
+        assert_eq!(axis_path.len(), 9, "8 Manhattan steps + start cell");
+        assert_eq!(diag_path_cost(&axis_path), 8.0);
+
+        // The anti-diagonal is likewise a straight king-move line, and an
+        // axis-aligned trip stays axis-aligned (no diagonal detour wins).
+        let anti = grid
+            .find_path_diag((0, 4), (4, 0))
+            .expect("open grid is connected");
+        assert_eq!(anti, vec![(0, 4), (1, 3), (2, 2), (3, 1), (4, 0)]);
+        let straight = grid
+            .find_path_diag((0, 4), (4, 4))
+            .expect("open grid is connected");
+        assert_eq!(straight, vec![(0, 4), (1, 4), (2, 4), (3, 4), (4, 4)]);
+    }
+
+    #[test]
+    fn diag_tie_break_pins_diagonal_first_step_order() {
+        // Each query below admits several equal-cost orderings of its steps
+        // (e.g. one diagonal + two axis steps in any order all cost
+        // √2 + 2). The `(f, h, counter)` tie-break with the fixed clockwise
+        // neighbour order resolves every one of them diagonal-first; pin
+        // the exact cell lists so any drift in generation order, heap
+        // ordering, or float keying fails loudly here.
+        struct TieCase {
+            start: (usize, usize),
+            goal: (usize, usize),
+            expected: Vec<(usize, usize)>,
+            expected_cost: f32,
+        }
+        let grid = GridNav::open(5, 5).expect("5x5 grid is valid");
+        let cases = [
+            TieCase {
+                start: (0, 0),
+                goal: (3, 1),
+                expected: vec![(0, 0), (1, 1), (2, 1), (3, 1)],
+                expected_cost: 2.0 + std::f32::consts::SQRT_2,
+            },
+            TieCase {
+                start: (0, 0),
+                goal: (1, 3),
+                expected: vec![(0, 0), (1, 1), (1, 2), (1, 3)],
+                expected_cost: 2.0 + std::f32::consts::SQRT_2,
+            },
+            TieCase {
+                start: (0, 2),
+                goal: (4, 4),
+                expected: vec![(0, 2), (1, 3), (2, 4), (3, 4), (4, 4)],
+                expected_cost: 2.0 + 2.0 * std::f32::consts::SQRT_2,
+            },
+        ];
+        for case in &cases {
+            let path = grid
+                .find_path_diag(case.start, case.goal)
+                .expect("open grid is connected");
+            assert_eq!(
+                &path, &case.expected,
+                "tie-break winner for {:?} -> {:?}",
+                case.start, case.goal
+            );
+            let cost = diag_path_cost(&path);
+            assert!(
+                (cost - case.expected_cost).abs() < 1e-6,
+                "cost {cost} must equal optimal {}",
+                case.expected_cost
+            );
+            assert_valid_walk_diag(&grid, &path);
+        }
+    }
+
+    #[test]
+    fn diag_corner_cutting_forbidden_when_either_side_cell_blocked() {
+        // 2x2, both side cells free: the direct diagonal step is legal.
+        let open = grid_from_rows(&["..", ".."]);
+        let direct = open.find_path_diag((0, 0), (1, 1)).expect("connected");
+        assert_eq!(direct, vec![(0, 0), (1, 1)]);
+        assert!(
+            open.has_line_of_sight((0, 0), (1, 1)),
+            "open diagonal has line of sight"
+        );
+
+        // One side cell blocked, either way round: the diagonal step is
+        // forbidden and the path detours through the free side cell —
+        // exactly the cells the segment between the centres would touch.
+        let east_side_blocked = grid_from_rows(&[".#", ".."]);
+        let detour = east_side_blocked
+            .find_path_diag((0, 0), (1, 1))
+            .expect("connected via the south side cell");
+        assert_eq!(detour, vec![(0, 0), (0, 1), (1, 1)]);
+        assert!(
+            !east_side_blocked.has_line_of_sight((0, 0), (1, 1)),
+            "blocked side cell (1, 0) blocks the diagonal segment too"
+        );
+
+        let south_side_blocked = grid_from_rows(&["..", "#."]);
+        let detour = south_side_blocked
+            .find_path_diag((0, 0), (1, 1))
+            .expect("connected via the east side cell");
+        assert_eq!(detour, vec![(0, 0), (1, 0), (1, 1)]);
+        assert!(
+            !south_side_blocked.has_line_of_sight((0, 0), (1, 1)),
+            "blocked side cell (0, 1) blocks the diagonal segment too"
+        );
+
+        // Both side cells blocked: the only route was the diagonal step,
+        // for the 8-connected search exactly as for the 4-connected one.
+        let pinched = grid_from_rows(&[".#", "#."]);
+        assert_eq!(pinched.find_path_diag((0, 0), (1, 1)), None);
+        assert_eq!(pinched.find_path((0, 0), (1, 1)), None);
+
+        // Same rule around a wall foot: (3, 2) is wall, so the diagonal
+        // (3, 3) -> (4, 2) pinches past it and the path takes the
+        // axis-aligned way around the foot instead.
+        let walled = grid_from_rows(&["...#...", "...#...", "...#...", ".......", "......."]);
+        let around = walled
+            .find_path_diag((2, 3), (4, 2))
+            .expect("connected under the wall foot");
+        assert_eq!(around, vec![(2, 3), (3, 3), (4, 3), (4, 2)]);
+        assert_valid_walk_diag(&walled, &around);
+    }
+
+    #[test]
+    fn diag_endpoints_and_unreachable_parity_with_find_path() {
+        let open = GridNav::open(3, 3).expect("3x3 grid is valid");
+        assert_eq!(
+            open.find_path_diag((1, 1), (1, 1)),
+            Some(vec![(1, 1)]),
+            "start == goal on a free cell is a singleton, as in find_path"
+        );
+
+        let blocked = grid_from_rows(&[".#.", "...", "..."]);
+        assert_eq!(blocked.find_path_diag((0, 0), (1, 0)), None, "blocked goal");
+        assert_eq!(
+            blocked.find_path_diag((1, 0), (2, 2)),
+            None,
+            "blocked start"
+        );
+        assert_eq!(
+            blocked.find_path_diag((0, 0), (3, 0)),
+            None,
+            "goal out of bounds"
+        );
+        assert_eq!(
+            blocked.find_path_diag((9, 9), (0, 0)),
+            None,
+            "start out of bounds"
+        );
+        let blocked_start = grid_from_rows(&["#..", "...", "..."]);
+        assert_eq!(
+            blocked_start.find_path_diag((0, 0), (0, 0)),
+            None,
+            "start == goal on a blocked cell"
+        );
+
+        // Goal enclosed on all eight sides: unreachable diagonally too.
+        let enclosed = grid_from_rows(&[".....", ".###.", ".#.#.", ".###.", "....."]);
+        assert_eq!(enclosed.find_path_diag((0, 0), (2, 2)), None);
+        assert_eq!(enclosed.find_path((0, 0), (2, 2)), None);
+    }
+
+    #[test]
+    fn diag_equal_cost_queries_reproduce_identical_path() {
+        let grid = GridNav::open(8, 8).expect("8x8 grid is valid");
+        let first = grid.find_path_diag((0, 7), (7, 0)).expect("connected");
+        let second = grid.find_path_diag((0, 7), (7, 0)).expect("connected");
+        assert_eq!(first, second, "same query must reproduce the same path");
+        assert_eq!(
+            first,
+            vec![
+                (0, 7),
+                (1, 6),
+                (2, 5),
+                (3, 4),
+                (4, 3),
+                (5, 2),
+                (6, 1),
+                (7, 0)
+            ]
+        );
+        let expected_cost = 7.0 * std::f32::consts::SQRT_2;
+        assert!((diag_path_cost(&first) - expected_cost).abs() < 1e-6);
+        assert_valid_walk_diag(&grid, &first);
+    }
+
+    #[test]
+    fn diag_smooth_open_grid_collapses_to_endpoints() {
+        let grid = GridNav::open(5, 5).expect("5x5 grid is valid");
+        let path = grid
+            .find_path_diag((0, 0), (4, 4))
+            .expect("open grid is connected");
+        assert_eq!(grid.smooth_path(&path), vec![(0, 0), (4, 4)]);
+        assert_smooth_guarantees(&grid, &path);
+    }
+
+    #[test]
+    fn diag_around_wall_exact_path_and_smoothing_guarantees() {
+        // Wall at x=3 for y=0..=2. The diagonal search threads the same
+        // gap as the 4-connected one, but the corner rule keeps it off
+        // the wall foot: no step pinches past (3, 2).
+        let walled = grid_from_rows(&["...#...", "...#...", "...#...", ".......", "......."]);
+        let path = walled
+            .find_path_diag((0, 0), (6, 0))
+            .expect("connected under the wall");
+        assert_eq!(
+            path,
+            vec![
+                (0, 0),
+                (1, 1),
+                (2, 2),
+                (2, 3),
+                (3, 3),
+                (4, 3),
+                (5, 2),
+                (6, 1),
+                (6, 0),
+            ]
+        );
+        assert_valid_walk_diag(&walled, &path);
+        assert_eq!(
+            walled.smooth_path(&path),
+            vec![(0, 0), (2, 3), (4, 3), (6, 0)]
+        );
+        assert_smooth_guarantees(&walled, &path);
+
+        // Single-width snake corridor: every diagonal shortcut is
+        // corner-blocked, so the 8-connected result is the same cell
+        // sequence the 4-connected search returns.
+        let snake = grid_from_rows(&["..#..", "#.#.#", "#.#.#", "#...#"]);
+        let diag = snake.find_path_diag((0, 0), (4, 0)).expect("connected");
+        assert_eq!(diag, snake.find_path((0, 0), (4, 0)).expect("connected"));
+        assert_valid_walk_diag(&snake, &diag);
+        assert_smooth_guarantees(&snake, &diag);
     }
 }

@@ -70,7 +70,7 @@
 | 44 | Vehicles (raycast vehicle) + PIE vehicle + drive sample | §8 | VERIFIED (scoped) / windowed UNVERIFIED | `crates/dabi_physics/tests/vehicle.rs` (9+ tests, steer-sign fix PROGRESS:383); `samples/vehicle_drive`; editor `pie_vehicle.rs`; PROGRESS:334,569 | Drive *feel* in windowed PIE pending (checklist C5); not persisted, not script-attached |
 | 45 | Ragdolls | §8 | VERIFIED (scoped) | `crates/dabi_physics/tests/ragdoll.rs` (7 tests: validation atomicity, chain+tree settle measured, impulse response, cascade remove, bit-determinism); cuboid segments + spherical joints (facade has no Capsule shape) | Physics-only v1: no skeleton/mesh binding, joint limits, motors/muscles, or capsule segments (documented follow-ups in crate docs) |
 | 46 | Animation: sampling/pose/skin playback + editor transport | §8 | VERIFIED (scoped) | `crates/dabi_anim/tests/{world_transforms,skin_worlds}.rs`; editor `anim_transport.rs`; PROGRESS:145,629 | — |
-| 47 | Animation: blend trees, state machines, IK, retargeting, root motion | §8 | PARTIAL | `crates/dabi_anim/tests/blend1d.rs` (1D blend tree, 11 tests) + `tests/ik.rs` (analytic two-bone IK, 10 tests) + `tests/ik_apply.rs` (pose application along parent-child chains, rotation-only, 8 tests) + `tests/state_machine.rs` (hard-transition state machine: event/param/after-seconds conditions, scaled time, 15 tests) | Retargeting, root motion, FABRIK/>2-bone chains, crossfades: still MISSING; blend tree same-time sampling, IK twist/uniform-scale limits documented in rustdoc |
+| 47 | Animation: blend trees, state machines, IK, retargeting, root motion | §8 | VERIFIED (scoped) | `crates/dabi_anim/tests/blend1d.rs` (1D blend tree, 11 tests) + `tests/state_machine.rs` (event/param/after-seconds transitions + wall-clock crossfades with frozen from-pose, 27 tests) + `tests/ik.rs` (analytic two-bone IK, 10 tests) + `tests/ik_apply.rs` (pose application, 8 tests) + `tests/retarget.rs` (name-matched world-delta retarget + root-motion/yaw deltas, 10 tests; identity retarget bit-equal) | FABRIK/>2-bone chains still MISSING; blend same-time sampling, IK twist/uniform-scale limits, retarget rotation+root-translation only (documented in rustdoc) |
 | 48 | Audio: decode (symphonia) + mixer/buses/pan + ring | §8 | VERIFIED (scoped) | `crates/dabi_audio/{decode,mixer,ring}.rs`, `tests/{audio_decode_mix,buses_metering,buses_pan}.rs`; PROGRESS:163,165 | 9-channel cap Err (documented) |
 | 49 | Audio: cpal sink playback | §8 | IMPLEMENTED-UNVERIFIED | `crates/dabi_audio/src/sink.rs`; PROGRESS:165,184 ("never played a sound in tests") | Checklist C3 (audible playback on user desktop) |
 | 50 | Audio: spatial pan/gain + graded occlusion | §8 | PARTIAL | `crates/dabi_runtime/src/lib.rs:944-1245` (`spatial_pan_gain_occluded`, `OCCLUDED_GAIN=0.25`); `crates/dabi_runtime/tests/audio_occlusion.rs`; PROGRESS:394,480 | Pan inert for mono/stereo in v1 mixer-rate design (documented L1030); no HRTF/EQ/reverb/compression (`dabi_audio/src/lib.rs:18` defers them) |
@@ -122,9 +122,9 @@
 
 | Status | Count |
 |---|---|
-| VERIFIED (incl. scoped/headless-qualified) | 65 |
+| VERIFIED (incl. scoped/headless-qualified) | 66 |
 | IMPLEMENTED-UNVERIFIED (primary status) | 2 |
-| PARTIAL | 20 |
+| PARTIAL | 19 |
 | BLOCKED (primary status) | 2 |
 | MISSING | 4 |
 | **Total matrix items** | **93** |

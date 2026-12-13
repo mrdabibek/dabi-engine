@@ -959,3 +959,747 @@ fn determinism_else_repeat_generate_twice_identical() {
     assert!(first.contains("        for _i = 1, 2 do\n"));
     assert!(graph.validate().is_ok());
 }
+
+// ---------------------------------------------------------------------------
+// RepeatWhile / SetRotation / Vec3Expr::Scale slice (appended additive
+// tests; the 25 tests above are unchanged).
+//
+// Note on constructing rotation values below: `QuatExpr` is defined
+// in `dabi_script`'s `visual` module but is not (yet) re-exported at
+// the crate root — `src/lib.rs` is outside this slice's allowed
+// files, so the type cannot be named from an integration test. The
+// tests therefore build its values through the documented `From`
+// conversions (`[f32; 4]` for a constant xyzw quat, an
+// `(x, y, z)` scalar triple for Euler degrees), which produce
+// exactly `QuatExpr::Const` / `QuatExpr::EulerDegrees`. Adding
+// `QuatExpr` to the crate-root `pub use visual::{...}` list in
+// `lib.rs` (one line) makes the direct variant spellings nameable.
+// ---------------------------------------------------------------------------
+
+const LOG_ROTATION: &str = "dabi.log(tostring(__dabi_entity.rotation.x) \
+.. \",\" .. tostring(__dabi_entity.rotation.y) .. \",\" \
+.. tostring(__dabi_entity.rotation.z) .. \",\" .. tostring(__dabi_entity.rotation.w))";
+
+fn nested_repeat_while(depth: usize) -> VNode {
+    let mut node = VNode::Log {
+        message: "leaf".to_string(),
+    };
+    for _ in 0..depth {
+        node = VNode::RepeatWhile {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::Const(0.0),
+            },
+            body: vec![node],
+            max_iterations: 1,
+        };
+    }
+    node
+}
+
+#[test]
+fn golden_repeat_while_counter_and_condition() {
+    let graph = VisualGraph::new(vec![
+        VNode::EventOnStart,
+        VNode::RepeatWhile {
+            // `1 > position.x`, i.e. the only v1 comparison shape
+            // spelling "while x < 1".
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::PositionComponent(Axis::X),
+            },
+            body: vec![
+                VNode::AddToPosition {
+                    delta: Vec3Expr::Const([0.25, 0.0, 0.0]),
+                },
+                VNode::Log {
+                    message: "step".to_string(),
+                },
+            ],
+            max_iterations: 10,
+        },
+    ]);
+    let source = graph.generate().expect("test graph must generate");
+    let expected = r#"function on_start(entity)
+    local _dabi_rep_0 = 0
+    while 1 > entity.position.x and _dabi_rep_0 < 10 do
+        entity.position.x = entity.position.x + 0.25
+        entity.position.y = entity.position.y + 0
+        entity.position.z = entity.position.z + 0
+        dabi.log("step")
+        _dabi_rep_0 = _dabi_rep_0 + 1
+    end
+end
+"#;
+    assert_eq!(source, expected);
+    // Counter naming restarts deterministically per generate call.
+    assert_eq!(graph.generate().expect("second generate"), source);
+}
+
+#[test]
+fn golden_repeat_while_nested_counter_names() {
+    let source = generate_ok(vec![
+        VNode::EventOnStart,
+        VNode::RepeatWhile {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::PositionComponent(Axis::X),
+            },
+            body: vec![
+                VNode::RepeatWhile {
+                    condition: CondExpr::Greater {
+                        left: ScalarExpr::Const(1.0),
+                        right: ScalarExpr::Const(0.0),
+                    },
+                    body: vec![VNode::Log {
+                        message: "inner".to_string(),
+                    }],
+                    max_iterations: 2,
+                },
+                VNode::Log {
+                    message: "outer".to_string(),
+                },
+            ],
+            max_iterations: 5,
+        },
+    ]);
+    // Emission-order indices: outer occurrence is _0, the nested
+    // one (emitted inside the outer body) is _1.
+    let expected = r#"function on_start(entity)
+    local _dabi_rep_0 = 0
+    while 1 > entity.position.x and _dabi_rep_0 < 5 do
+        local _dabi_rep_1 = 0
+        while 1 > 0 and _dabi_rep_1 < 2 do
+            dabi.log("inner")
+            _dabi_rep_1 = _dabi_rep_1 + 1
+        end
+        dabi.log("outer")
+        _dabi_rep_0 = _dabi_rep_0 + 1
+    end
+end
+"#;
+    assert_eq!(source, expected);
+}
+
+#[test]
+fn golden_set_rotation_const_normalized() {
+    let source = generate_ok(vec![
+        VNode::EventOnStart,
+        VNode::SetRotation {
+            value: [1.0, 1.0, 1.0, 1.0].into(),
+        },
+    ]);
+    // [1, 1, 1, 1] normalised in Rust at codegen: length 2, so
+    // every emitted component is 0.5.
+    let expected = r"function on_start(entity)
+    entity.rotation.x = 0.5
+    entity.rotation.y = 0.5
+    entity.rotation.z = 0.5
+    entity.rotation.w = 0.5
+end
+";
+    assert_eq!(source, expected);
+    assert!(
+        !source.contains("_dabi_euler_to_quat"),
+        "constant rotations emit no Euler helper"
+    );
+    assert!(
+        !source.contains("_dabi_rot"),
+        "constant rotations emit no Euler temporary"
+    );
+}
+
+#[test]
+fn golden_set_rotation_euler_helper_emitted_once() {
+    let source = generate_ok(vec![
+        VNode::EventOnStart,
+        VNode::SetRotation {
+            value: (
+                ScalarExpr::Const(0.0),
+                ScalarExpr::Const(90.0),
+                ScalarExpr::Const(0.0),
+            )
+                .into(),
+        },
+        VNode::SetRotation {
+            value: (
+                ScalarExpr::Const(90.0),
+                ScalarExpr::Const(0.0),
+                ScalarExpr::Const(0.0),
+            )
+                .into(),
+        },
+    ]);
+    let expected = r"local function _dabi_euler_to_quat(x_deg, y_deg, z_deg)
+    local hx = math.rad(x_deg) * 0.5
+    local hy = math.rad(y_deg) * 0.5
+    local hz = math.rad(z_deg) * 0.5
+    local sx = math.sin(hx)
+    local cx = math.cos(hx)
+    local sy = math.sin(hy)
+    local cy = math.cos(hy)
+    local sz = math.sin(hz)
+    local cz = math.cos(hz)
+    return {
+        x = sx * cy * cz - cx * sy * sz,
+        y = cx * sy * cz + sx * cy * sz,
+        z = cx * cy * sz - sx * sy * cz,
+        w = cx * cy * cz + sx * sy * sz,
+    }
+end
+function on_start(entity)
+    local _dabi_rot_0 = _dabi_euler_to_quat(0, 90, 0)
+    entity.rotation.x = _dabi_rot_0.x
+    entity.rotation.y = _dabi_rot_0.y
+    entity.rotation.z = _dabi_rot_0.z
+    entity.rotation.w = _dabi_rot_0.w
+    local _dabi_rot_1 = _dabi_euler_to_quat(90, 0, 0)
+    entity.rotation.x = _dabi_rot_1.x
+    entity.rotation.y = _dabi_rot_1.y
+    entity.rotation.z = _dabi_rot_1.z
+    entity.rotation.w = _dabi_rot_1.w
+end
+";
+    assert_eq!(source, expected);
+    assert_eq!(
+        source.matches("local function _dabi_euler_to_quat").count(),
+        1,
+        "helper is emitted exactly once even for two Euler nodes"
+    );
+}
+
+#[test]
+fn golden_scale_by_dt() {
+    let source = generate_ok(vec![
+        VNode::EventOnUpdate,
+        VNode::AddToPosition {
+            delta: Vec3Expr::Scale {
+                value: Box::new(Vec3Expr::Const([1.0, 0.0, 0.0])),
+                scalar: Box::new(ScalarExpr::Dt),
+            },
+        },
+    ]);
+    let expected = r"local _dabi_elapsed = 0
+function on_update(entity, dt)
+    _dabi_elapsed = _dabi_elapsed + dt
+    entity.position.x = entity.position.x + (1 * dt)
+    entity.position.y = entity.position.y + (0 * dt)
+    entity.position.z = entity.position.z + (0 * dt)
+end
+";
+    assert_eq!(source, expected);
+}
+
+#[test]
+fn execution_repeat_while_counts_to_condition() {
+    let source = generate_ok(vec![
+        VNode::EventOnStart,
+        VNode::RepeatWhile {
+            // `1 > position.x`: iterate while x < 1.
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::PositionComponent(Axis::X),
+            },
+            body: vec![
+                VNode::AddToPosition {
+                    delta: Vec3Expr::Const([0.25, 0.0, 0.0]),
+                },
+                VNode::Log {
+                    message: "step".to_string(),
+                },
+            ],
+            max_iterations: 10,
+        },
+    ]);
+    let mut host = dabi_script::ScriptHost::new().expect("host");
+    run_ok(&mut host, "visual-repeatwhile", &source);
+
+    // The condition is re-evaluated against the live position:
+    // x goes 0 -> 0.25 -> 0.5 -> 0.75 -> 1.0, so the body runs
+    // exactly 4 times (well under the cap of 10) and stops when
+    // `1 > x` first fails at x == 1.
+    let logs = wrap_call(
+        &mut host,
+        "wrap-repeatwhile",
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        "on_start(__dabi_entity)",
+        LOG_POSITION,
+    );
+    assert_eq!(logs, ["step", "step", "step", "step", "1,0,0"]);
+    let position: [f32; 3] = parse_numbers(&logs[4])
+        .try_into()
+        .unwrap_or_else(|v: Vec<f32>| panic!("expected 3 position numbers, got {v:?}"));
+    assert_eq!(position, [1.0, 0.0, 0.0]);
+}
+
+#[test]
+fn execution_repeat_while_cap_terminates_infinite_condition() {
+    let source = generate_ok(vec![
+        VNode::EventOnStart,
+        VNode::RepeatWhile {
+            // Always true: only the generated cap can stop this.
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::Const(0.0),
+            },
+            body: vec![
+                VNode::AddToPosition {
+                    delta: Vec3Expr::Const([1.0, 0.0, 0.0]),
+                },
+                VNode::Log {
+                    message: "tick".to_string(),
+                },
+            ],
+            max_iterations: 3,
+        },
+    ]);
+    let mut host = dabi_script::ScriptHost::new().expect("host");
+    run_ok(&mut host, "visual-repeatwhile-cap", &source);
+
+    // Exactly max_iterations (3) executions: 3 logs, x == 3, and
+    // the call returns (a missing cap would hang/error the host).
+    let logs = wrap_call(
+        &mut host,
+        "wrap-repeatwhile-cap",
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        "on_start(__dabi_entity)",
+        LOG_POSITION,
+    );
+    assert_eq!(logs, ["tick", "tick", "tick", "3,0,0"]);
+}
+
+#[test]
+fn execution_nested_repeat_while_counter_resets_per_outer_entry() {
+    let source = generate_ok(vec![
+        VNode::EventOnStart,
+        VNode::RepeatWhile {
+            // `2 > position.x`: two outer iterations.
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(2.0),
+                right: ScalarExpr::PositionComponent(Axis::X),
+            },
+            body: vec![
+                VNode::RepeatWhile {
+                    // Always true, capped at 2: the inner counter
+                    // must reset on the second outer entry or the
+                    // inner body would run 0 times there.
+                    condition: CondExpr::Greater {
+                        left: ScalarExpr::Const(1.0),
+                        right: ScalarExpr::Const(0.0),
+                    },
+                    body: vec![
+                        VNode::AddToPosition {
+                            delta: Vec3Expr::Const([0.0, 1.0, 0.0]),
+                        },
+                        VNode::Log {
+                            message: "i".to_string(),
+                        },
+                    ],
+                    max_iterations: 2,
+                },
+                VNode::AddToPosition {
+                    delta: Vec3Expr::Const([1.0, 0.0, 0.0]),
+                },
+                VNode::Log {
+                    message: "o".to_string(),
+                },
+            ],
+            max_iterations: 10,
+        },
+    ]);
+    let mut host = dabi_script::ScriptHost::new().expect("host");
+    run_ok(&mut host, "visual-repeatwhile-nested", &source);
+
+    let logs = wrap_call(
+        &mut host,
+        "wrap-repeatwhile-nested",
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        "on_start(__dabi_entity)",
+        LOG_POSITION,
+    );
+    assert_eq!(logs, ["i", "i", "o", "i", "i", "o", "2,4,0"]);
+}
+
+#[test]
+fn execution_set_rotation_euler_yaw90() {
+    let source = generate_ok(vec![
+        VNode::EventOnStart,
+        VNode::SetRotation {
+            value: (
+                ScalarExpr::Const(0.0),
+                ScalarExpr::Const(90.0),
+                ScalarExpr::Const(0.0),
+            )
+                .into(),
+        },
+    ]);
+    let mut host = dabi_script::ScriptHost::new().expect("host");
+    run_ok(&mut host, "visual-setrotation-euler", &source);
+
+    let logs = wrap_call(
+        &mut host,
+        "wrap-setrotation-euler",
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        "on_start(__dabi_entity)",
+        LOG_ROTATION,
+    );
+    assert_eq!(logs.len(), 1, "only the rotation read-back logs");
+    let rotation = parse_numbers(&logs[0]);
+    assert_eq!(rotation.len(), 4, "expected xyzw, got {rotation:?}");
+    // Half-angle 45 degrees about y: (0, sin45, 0, cos45).
+    let sin45 = std::f64::consts::FRAC_PI_4.sin();
+    let cos45 = std::f64::consts::FRAC_PI_4.cos();
+    let expected = [0.0, sin45, 0.0, cos45];
+    for (component, want) in rotation.iter().zip(expected.iter()) {
+        assert!(
+            (f64::from(*component) - want).abs() < 1e-6,
+            "rotation {rotation:?}: {component} differs from {want} by more than 1e-6"
+        );
+    }
+    let length = rotation
+        .iter()
+        .map(|value| f64::from(*value) * f64::from(*value))
+        .sum::<f64>()
+        .sqrt();
+    assert!((length - 1.0).abs() < 1e-6, "unit length, got {length}");
+}
+
+#[test]
+fn execution_set_rotation_const_normalizes_through_host() {
+    let source = generate_ok(vec![
+        VNode::EventOnStart,
+        VNode::SetRotation {
+            value: [0.0, 0.0, 0.0, 2.0].into(),
+        },
+    ]);
+    let mut host = dabi_script::ScriptHost::new().expect("host");
+    run_ok(&mut host, "visual-setrotation-const", &source);
+
+    let logs = wrap_call(
+        &mut host,
+        "wrap-setrotation-const",
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        "on_start(__dabi_entity)",
+        LOG_ROTATION,
+    );
+    assert_eq!(logs, ["0,0,0,1"]);
+}
+
+#[test]
+fn execution_dt_scaled_add_to_position() {
+    let source = generate_ok(vec![
+        VNode::EventOnUpdate,
+        VNode::AddToPosition {
+            delta: Vec3Expr::Scale {
+                value: Box::new(Vec3Expr::Const([1.0, 0.0, 0.0])),
+                scalar: Box::new(ScalarExpr::Dt),
+            },
+        },
+    ]);
+    let mut host = dabi_script::ScriptHost::new().expect("host");
+    run_ok(&mut host, "visual-dt-scale", &source);
+
+    // dt = 0.1 per tick, delta (1, 0, 0) * dt: x advances by 0.1
+    // per tick, 0.3 after three ticks (tolerance covers the
+    // f32 read-back round-trip; Luau accumulates in f64).
+    let mut position = [0.0_f32, 0.0, 0.0];
+    for index in 0..3 {
+        let name = format!("wrap-dt-scale-{index}");
+        let logs = wrap_call(
+            &mut host,
+            &name,
+            position,
+            [1.0, 1.0, 1.0],
+            "on_update(__dabi_entity, 0.1)",
+            LOG_POSITION,
+        );
+        assert_eq!(logs.len(), 1, "tick {}", index + 1);
+        position = parse_numbers(&logs[0])
+            .try_into()
+            .unwrap_or_else(|v: Vec<f32>| panic!("expected 3 position numbers, got {v:?}"));
+        assert_eq!(position[1], 0.0, "y untouched after tick {}", index + 1);
+        assert_eq!(position[2], 0.0, "z untouched after tick {}", index + 1);
+    }
+    assert!(
+        (f64::from(position[0]) - 0.3).abs() < 1e-6,
+        "x should be 0.3 after 3 ticks of dt=0.1, got {}",
+        position[0]
+    );
+}
+
+#[test]
+fn validation_repeat_while_zero_max_rejected() {
+    let text = generate_err_text(vec![
+        VNode::EventOnStart,
+        VNode::RepeatWhile {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::Const(0.0),
+            },
+            body: vec![VNode::Log {
+                message: "x".to_string(),
+            }],
+            max_iterations: 0,
+        },
+    ]);
+    assert!(text.contains("max_iterations"), "error text: {text}");
+    assert!(text.contains("at least 1"), "error text: {text}");
+
+    // Zero is rejected anywhere in the tree, not only at the top.
+    let text = generate_err_text(vec![
+        VNode::EventOnUpdate,
+        VNode::Conditional {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::Const(0.0),
+            },
+            then: vec![],
+            else_: vec![VNode::RepeatWhile {
+                condition: CondExpr::Greater {
+                    left: ScalarExpr::Const(1.0),
+                    right: ScalarExpr::Const(0.0),
+                },
+                body: vec![],
+                max_iterations: 0,
+            }],
+        },
+    ]);
+    assert!(text.contains("max_iterations"), "error text: {text}");
+}
+
+#[test]
+fn validation_event_inside_repeat_while_rejected() {
+    let text = generate_err_text(vec![
+        VNode::EventOnStart,
+        VNode::RepeatWhile {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::Const(0.0),
+            },
+            body: vec![VNode::EventOnUpdate],
+            max_iterations: 2,
+        },
+    ]);
+    assert!(text.contains("top level"), "error text: {text}");
+
+    // Nested inside a repeat body within a repeat-while likewise.
+    let text = generate_err_text(vec![
+        VNode::EventOnUpdate,
+        VNode::RepeatWhile {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::Const(0.0),
+            },
+            body: vec![VNode::Repeat {
+                times: 1,
+                body: vec![VNode::EventOnStart],
+            }],
+            max_iterations: 2,
+        },
+    ]);
+    assert!(text.contains("top level"), "error text: {text}");
+}
+
+#[test]
+fn validation_repeat_while_nesting_depth_cap() {
+    // Repeat-while chains: exactly at the cap generates, one
+    // deeper is rejected (repeat-while counts as a level).
+    let ok = VisualGraph::new(vec![
+        VNode::EventOnStart,
+        nested_repeat_while(MAX_VISUAL_NESTING_DEPTH),
+    ]);
+    assert!(
+        ok.generate()
+            .expect("at-cap repeat-while graph generates")
+            .contains("\"leaf\"")
+    );
+    let text = generate_err_text(vec![
+        VNode::EventOnStart,
+        nested_repeat_while(MAX_VISUAL_NESTING_DEPTH + 1),
+    ]);
+    assert!(text.contains("nesting"), "error text: {text}");
+
+    // Repeat-while levels add together with conditional levels.
+    let wrap_in_conditional = |body: VNode| VNode::Conditional {
+        condition: CondExpr::Greater {
+            left: ScalarExpr::Const(1.0),
+            right: ScalarExpr::Const(0.0),
+        },
+        then: vec![body],
+        else_: vec![],
+    };
+    assert!(
+        VisualGraph::new(vec![
+            VNode::EventOnStart,
+            wrap_in_conditional(nested_repeat_while(MAX_VISUAL_NESTING_DEPTH - 1)),
+        ])
+        .validate()
+        .is_ok()
+    );
+    let text = generate_err_text(vec![
+        VNode::EventOnStart,
+        wrap_in_conditional(nested_repeat_while(MAX_VISUAL_NESTING_DEPTH)),
+    ]);
+    assert!(text.contains("nesting"), "error text: {text}");
+}
+
+#[test]
+fn validation_repeat_while_and_scale_time_reads_follow_event_context() {
+    // Time reads in the repeat-while *condition* follow the
+    // enclosing event, exactly as in a repeat body.
+    for expr in [ScalarExpr::Elapsed, ScalarExpr::Dt] {
+        let text = generate_err_text(vec![
+            VNode::EventOnStart,
+            VNode::RepeatWhile {
+                condition: CondExpr::Greater {
+                    left: expr.clone(),
+                    right: ScalarExpr::Const(0.0),
+                },
+                body: vec![VNode::Log {
+                    message: "x".to_string(),
+                }],
+                max_iterations: 2,
+            },
+        ]);
+        assert!(text.contains("on_update"), "error text: {text}");
+
+        assert!(
+            VisualGraph::new(vec![
+                VNode::EventOnUpdate,
+                VNode::RepeatWhile {
+                    condition: CondExpr::Greater {
+                        left: expr,
+                        right: ScalarExpr::Const(0.0),
+                    },
+                    body: vec![VNode::Log {
+                        message: "x".to_string(),
+                    }],
+                    max_iterations: 2,
+                },
+            ])
+            .validate()
+            .is_ok()
+        );
+    }
+
+    // `Dt` inside a `Vec3Expr::Scale` scalar is walked: rejected
+    // in `on_start` (both at statement level and inside a
+    // repeat-while body), accepted in `on_update`.
+    let dt_scaled = || VNode::AddToPosition {
+        delta: Vec3Expr::Scale {
+            value: Box::new(Vec3Expr::Const([1.0, 0.0, 0.0])),
+            scalar: Box::new(ScalarExpr::Dt),
+        },
+    };
+    let text = generate_err_text(vec![VNode::EventOnStart, dt_scaled()]);
+    assert!(text.contains("on_update"), "error text: {text}");
+
+    let text = generate_err_text(vec![
+        VNode::EventOnStart,
+        VNode::RepeatWhile {
+            condition: CondExpr::Greater {
+                left: ScalarExpr::Const(1.0),
+                right: ScalarExpr::Const(0.0),
+            },
+            body: vec![dt_scaled()],
+            max_iterations: 2,
+        },
+    ]);
+    assert!(text.contains("on_update"), "error text: {text}");
+
+    assert!(
+        VisualGraph::new(vec![
+            VNode::EventOnUpdate,
+            VNode::RepeatWhile {
+                condition: CondExpr::Greater {
+                    left: ScalarExpr::Dt,
+                    right: ScalarExpr::Const(0.0),
+                },
+                body: vec![dt_scaled()],
+                max_iterations: 2,
+            },
+        ])
+        .validate()
+        .is_ok()
+    );
+}
+
+#[test]
+fn validation_quaternion_const_rejected_when_zero_or_nonfinite() {
+    let text = generate_err_text(vec![
+        VNode::EventOnStart,
+        VNode::SetRotation {
+            value: [0.0, 0.0, 0.0, 0.0].into(),
+        },
+    ]);
+    assert!(text.contains("quaternion"), "error text: {text}");
+    assert!(text.contains("zero"), "error text: {text}");
+
+    for components in [
+        [f32::NAN, 0.0, 0.0, 1.0],
+        [0.0, f32::NEG_INFINITY, 0.0, 1.0],
+    ] {
+        let text = generate_err_text(vec![
+            VNode::EventOnStart,
+            VNode::SetRotation {
+                value: components.into(),
+            },
+        ]);
+        assert!(text.contains("finite"), "error text: {text}");
+    }
+}
+
+#[test]
+fn validation_euler_angles_validated_as_scalars() {
+    // A non-finite Euler constant fails through the shared scalar
+    // validation (same "finite" rejection as `ScalarExpr::Const`).
+    let text = generate_err_text(vec![
+        VNode::EventOnStart,
+        VNode::SetRotation {
+            value: (
+                ScalarExpr::Const(f32::NAN),
+                ScalarExpr::Const(0.0),
+                ScalarExpr::Const(0.0),
+            )
+                .into(),
+        },
+    ]);
+    assert!(text.contains("finite"), "error text: {text}");
+
+    // Euler angles follow the enclosing event context for time
+    // reads: `Dt` in `on_start` is rejected, `Elapsed` in
+    // `on_update` is accepted.
+    let text = generate_err_text(vec![
+        VNode::EventOnStart,
+        VNode::SetRotation {
+            value: (
+                ScalarExpr::Const(0.0),
+                ScalarExpr::Dt,
+                ScalarExpr::Const(0.0),
+            )
+                .into(),
+        },
+    ]);
+    assert!(text.contains("on_update"), "error text: {text}");
+
+    assert!(
+        VisualGraph::new(vec![
+            VNode::EventOnUpdate,
+            VNode::SetRotation {
+                value: (
+                    ScalarExpr::Const(0.0),
+                    ScalarExpr::Const(0.0),
+                    ScalarExpr::Elapsed,
+                )
+                    .into(),
+            },
+        ])
+        .validate()
+        .is_ok()
+    );
+}

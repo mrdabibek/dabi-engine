@@ -166,7 +166,7 @@ mod stub;
 
 pub use input::InputSnapshot;
 pub use visual::{
-    Axis, CondExpr, MAX_VISUAL_NESTING_DEPTH, ScalarExpr, VNode, Vec3Expr, VisualGraph,
+    Axis, CondExpr, MAX_VISUAL_NESTING_DEPTH, QuatExpr, ScalarExpr, VNode, Vec3Expr, VisualGraph,
     VisualScriptError, generate_visual,
 };
 

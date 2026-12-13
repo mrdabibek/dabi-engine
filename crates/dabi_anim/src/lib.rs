@@ -971,12 +971,41 @@ pub struct AnimTransition {
     pub to: usize,
     /// Firing condition.
     pub cond: TransitionCond,
+    /// Crossfade duration in tick-`dt` units (wall-clock seconds):
+    /// the fade clock accumulates raw `dt`, *not* scaled clip time,
+    /// so the duration is stable across speed changes in either
+    /// state. `0.0` is a hard cut (no fade, exactly the pre-fade
+    /// behavior). Must be finite and `>= 0.0` (validated by
+    /// [`AnimStateMachine::new`]). Weighting is linear in v1.
+    pub fade_seconds: f32,
+}
+
+/// Crossfade in progress on an [`AnimTick`], produced when the
+/// transition that fired (or an earlier one still fading) has
+/// `fade_seconds > 0.0`. Feed a tick carrying this through
+/// [`state_machine_locals`] to sample the blended pose.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FadeInfo {
+    /// Clip index (into the caller's clip list) of the state that
+    /// was left when this fade started.
+    pub from_clip: usize,
+    /// Scaled clip time of the source state at the transition
+    /// instant (its accumulated `state_time` before the reset).
+    /// Frozen for the whole fade in v1: the from-pose is held
+    /// static while the destination pose advances.
+    pub from_time: f32,
+    /// Linear fade progress in `[0.0, 1.0]`: `elapsed / fade_seconds`
+    /// clamped, where `elapsed` sums tick `dt` from the transition
+    /// tick inclusive. The tick that reaches `1.0` still carries
+    /// `Some` weight `1.0`; subsequent ticks carry `None`.
+    pub weight: f32,
 }
 
 /// Output of one successful [`AnimStateMachine::tick`]: the
 /// (possibly just-entered) state index, its clip index into the
 /// caller's clip list, and the scaled clip time to sample that clip
-/// at (feed straight into [`posed_local_matrices`]).
+/// at (feed straight into [`posed_local_matrices`] or, when `fade`
+/// is present, [`state_machine_locals`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AnimTick {
     /// State index after this tick.
@@ -985,6 +1014,9 @@ pub struct AnimTick {
     pub clip: usize,
     /// Scaled clip time in the current state.
     pub time: f32,
+    /// Crossfade in progress after this tick, or `None` when no
+    /// fade is running (hard-cut transitions never produce one).
+    pub fade: Option<FadeInfo>,
 }
 
 /// Whether `cond` holds for a tick starting in a state that has
@@ -1009,13 +1041,13 @@ fn transition_cond_matches(
     }
 }
 
-/// A hard-cut animation state machine (v1): pure state logic over
-/// caller-owned clips, with no crossfade/blending on transitions
-/// (crossfade is a follow-up). Construct via
-/// [`AnimStateMachine::new`], drive via [`AnimStateMachine::tick`],
-/// and sample the returned clip/time with
-/// [`posed_local_matrices`] — the same caller-owns-the-clip-list
-/// split as [`BlendTree1D`].
+/// An animation state machine (v1): pure state logic over
+/// caller-owned clips, with optional linear crossfades on
+/// transitions. Construct via [`AnimStateMachine::new`], drive via
+/// [`AnimStateMachine::tick`], and sample the returned clip/time
+/// with [`posed_local_matrices`] (no fade) or
+/// [`state_machine_locals`] (fade-aware) — the same
+/// caller-owns-the-clip-list split as [`BlendTree1D`].
 ///
 /// Semantics, pinned by `crates/dabi_anim/tests/state_machine.rs`:
 ///
@@ -1029,9 +1061,14 @@ fn transition_cond_matches(
 /// | Events | per-tick slice only; the machine stores no queue |
 /// | Parameters | missing or non-finite values never fire `ParamGreater`/`ParamLess`; unknown parameter names are not a construction error (parameters are dynamic) |
 /// | No wrap | returned time may exceed the clip duration; samplers clamp to the end pose ([`AnimClip`] carries no loop flag — duration is derived via [`clip_duration`]) |
-/// | `None` ticks | invalid `dt`, an out-of-range clip index for the state that would be returned, or a non-finite advanced time: `tick` returns `None` and leaves the machine completely unchanged |
+/// | Fade clock | wall-clock: `fade_seconds` is measured in accumulated raw tick `dt` (unscaled by either state's speed), starting with the transition tick's own `dt` |
+/// | Fade weight | linear `min(elapsed / fade_seconds, 1.0)`; the tick reaching `1.0` still carries `Some(FadeInfo)` with weight `1.0`, subsequent ticks carry `None`; `fade_seconds == 0.0` never produces a fade |
+/// | Frozen from-pose | `FadeInfo::from_time` is the source state's scaled time at the transition instant, held constant for the whole fade (v1 limit: the from-pose does not advance) |
+/// | One fade at a time | a transition firing mid-fade replaces the fade: the new from-pose is the state being left (its clip at its current scaled time) and the previous from-pose is discarded, so a `fade_seconds == 0.0` transition also clears any running fade; no three-way blend |
+/// | `reset()` / `None` ticks | `reset` clears any fade; a `None` tick (invalid `dt`, an out-of-range clip index for the state that would be returned, or a non-finite advanced time) leaves the machine completely unchanged, including fade elapsed/from state — no fade is started or advanced by a failed tick |
 ///
-/// Non-goals (v1): crossfade/blend on transition, per-state blend
+/// Non-goals (v1): advancing the from-pose during a fade, eased
+/// (non-linear) fade weights, three-way blends, per-state blend
 /// trees, normalized exit-time conditions (exit time as a fraction
 /// of clip duration), any-state transitions, negative/reverse speed,
 /// and entry/exit hooks.
@@ -1041,6 +1078,12 @@ pub struct AnimStateMachine {
     transitions: Vec<AnimTransition>,
     current: usize,
     state_time: f32,
+    /// Wall-clock `dt` accumulated since the running fade started
+    /// (transition tick inclusive); `0.0` when no fade is running.
+    fade_elapsed: f32,
+    /// Running fade as `(from_clip, from_time, total_seconds)`;
+    /// `from_time` is frozen at the transition instant.
+    fade_from: Option<(usize, f32, f32)>,
 }
 
 impl AnimStateMachine {
@@ -1051,11 +1094,12 @@ impl AnimStateMachine {
     /// transition endpoint is out of range, a transition has
     /// `from == to` (self-transitions are rejected in v1 rather
     /// than given restart semantics), a parameter threshold is
-    /// non-finite, or an `AfterSeconds` duration is negative or
-    /// non-finite. Clip indices and parameter names are *not*
-    /// validated here: the clip list belongs to the caller (clip
-    /// indices are checked per tick against `clips_len`) and
-    /// parameters are dynamic per-tick values.
+    /// non-finite, an `AfterSeconds` duration is negative or
+    /// non-finite, or a `fade_seconds` is negative or non-finite
+    /// (`0.0`, a hard cut, is valid). Clip indices and parameter
+    /// names are *not* validated here: the clip list belongs to the
+    /// caller (clip indices are checked per tick against
+    /// `clips_len`) and parameters are dynamic per-tick values.
     #[must_use]
     pub fn new(states: Vec<AnimState>, transitions: Vec<AnimTransition>) -> Option<Self> {
         if states.is_empty()
@@ -1079,6 +1123,8 @@ impl AnimStateMachine {
             transition.from >= states.len()
                 || transition.to >= states.len()
                 || transition.from == transition.to
+                || !transition.fade_seconds.is_finite()
+                || transition.fade_seconds < 0.0
                 || !valid_cond(&transition.cond)
         }) {
             return None;
@@ -1088,6 +1134,8 @@ impl AnimStateMachine {
             transitions,
             current: 0,
             state_time: 0.0,
+            fade_elapsed: 0.0,
+            fade_from: None,
         })
     }
 
@@ -1125,10 +1173,13 @@ impl AnimStateMachine {
             .map_or("", |state| state.name.as_str())
     }
 
-    /// Back to state `0` at scaled time `0.0`.
+    /// Back to state `0` at scaled time `0.0`; any fade in progress
+    /// is cleared.
     pub fn reset(&mut self) {
         self.current = 0;
         self.state_time = 0.0;
+        self.fade_elapsed = 0.0;
+        self.fade_from = None;
     }
 
     /// Advance the machine by one tick and return the state/clip/time
@@ -1143,14 +1194,28 @@ impl AnimStateMachine {
     /// caller passes events for *this tick only* and owns the
     /// parameter map; the machine stores neither.
     ///
-    /// Returns `None` — leaving the machine completely unchanged —
-    /// when `dt` is non-finite or negative, when the clip index of
-    /// the state that would be returned is `>= clips_len` (a fired
-    /// transition to an out-of-range clip is rolled back, not
-    /// consumed), or when the advanced time would be non-finite.
-    /// The returned time is not wrapped or clamped to the clip
-    /// duration: sampling clamps per-clip key ranges, so a time
-    /// past the end holds the end pose.
+    /// Crossfade: when the fired transition has
+    /// `fade_seconds > 0.0`, the returned tick carries
+    /// `fade: Some(FadeInfo)` from the state being left — its clip
+    /// and its scaled time *before* the reset (frozen for the whole
+    /// fade) — with `weight` advancing by this tick's raw `dt`
+    /// (wall-clock, unscaled). A transition firing mid-fade
+    /// replaces the running fade (from the state being left at its
+    /// current scaled time; a hard-cut transition clears it), and
+    /// the tick reaching weight `1.0` still carries the fade while
+    /// subsequent ticks carry `None`. Sample such ticks with
+    /// [`state_machine_locals`].
+    ///
+    /// Returns `None` — leaving the machine completely unchanged,
+    /// including any fade state (a failed tick neither starts nor
+    /// advances a fade) — when `dt` is non-finite or negative, when
+    /// the clip index of the state that would be returned is
+    /// `>= clips_len` (a fired transition to an out-of-range clip
+    /// is rolled back, not consumed, and starts no fade), or when
+    /// the advanced time would be non-finite. The returned time is
+    /// not wrapped or clamped to the clip duration: sampling
+    /// clamps per-clip key ranges, so a time past the end holds the
+    /// end pose.
     #[must_use]
     pub fn tick(
         &mut self,
@@ -1165,21 +1230,21 @@ impl AnimStateMachine {
         // `current` is in range by construction and only ever moves
         // along validated edges; the `?` is defensive, not control
         // flow for reachable states.
-        self.states.get(self.current)?;
-        let fired_to = self
+        let current_clip = self.states.get(self.current)?.clip;
+        let fired = self
             .transitions
             .iter()
             .filter(|transition| transition.from == self.current)
             .find(|transition| {
                 transition_cond_matches(&transition.cond, self.state_time, events, params)
             })
-            .map(|transition| transition.to);
-        let next = fired_to.unwrap_or(self.current);
+            .map(|transition| (transition.to, transition.fade_seconds));
+        let (next, fade_seconds) = fired.unwrap_or((self.current, 0.0));
         let next_state = self.states.get(next)?;
         if next_state.clip >= clips_len {
             return None;
         }
-        let base = if fired_to.is_some() {
+        let base = if fired.is_some() {
             0.0
         } else {
             self.state_time
@@ -1188,14 +1253,113 @@ impl AnimStateMachine {
         if !new_time.is_finite() {
             return None;
         }
+        // All failure paths are behind us, so the fade bookkeeping
+        // below may commit: compute the candidate fade, then apply
+        // state, time, and fade together.
+        let from_time_before = self.state_time;
+        let (fade, new_fade_from, new_fade_elapsed) = if fired.is_some() {
+            let total = fade_seconds;
+            if total > 0.0 {
+                // The transition tick's own `dt` counts toward the
+                // fade (wall-clock); the from-pose is the source
+                // state at its pre-reset scaled time, frozen.
+                let elapsed = dt;
+                let weight = (elapsed / total).clamp(0.0, 1.0);
+                let fade = FadeInfo {
+                    from_clip: current_clip,
+                    from_time: from_time_before,
+                    weight,
+                };
+                if weight >= 1.0 {
+                    (Some(fade), None, 0.0)
+                } else {
+                    (
+                        Some(fade),
+                        Some((current_clip, from_time_before, total)),
+                        elapsed,
+                    )
+                }
+            } else {
+                // Hard cut: clears any fade that was running.
+                (None, None, 0.0)
+            }
+        } else if let Some((from_clip, from_time, total)) = self.fade_from {
+            let elapsed = self.fade_elapsed + dt;
+            let weight = (elapsed / total).clamp(0.0, 1.0);
+            let fade = FadeInfo {
+                from_clip,
+                from_time,
+                weight,
+            };
+            if weight >= 1.0 {
+                (Some(fade), None, 0.0)
+            } else {
+                (Some(fade), Some((from_clip, from_time, total)), elapsed)
+            }
+        } else {
+            (None, None, 0.0)
+        };
         self.current = next;
         self.state_time = new_time;
+        self.fade_from = new_fade_from;
+        self.fade_elapsed = new_fade_elapsed;
         Some(AnimTick {
             state: next,
             clip: next_state.clip,
             time: new_time,
+            fade,
         })
     }
+}
+
+/// Per-node local matrices for one [`AnimStateMachine::tick`] output
+/// — the fade-aware counterpart of [`posed_local_matrices`]:
+/// parallel to `scene.nodes`, sampled from the tick's `clips` list.
+///
+/// Without a fade (`tick.fade` is `None`) this is exactly
+/// `posed_local_matrices(scene, clips[tick.clip], tick.time)`. With
+/// a fade, the destination clip is sampled at `tick.time` and the
+/// from-clip at the frozen `FadeInfo::from_time`, and each node
+/// pair is blended with the crate's TRS decompose-blend helper
+/// (`blend_local_pair`: translation/scale lerp, rotation slerp) at
+/// `FadeInfo::weight` on the destination. Both poses are sampled
+/// against the same `scene`, so their lengths are equal by
+/// construction and every node blends. The from-pose is held at
+/// `from_time` for the whole fade (v1 frozen semantics: only the
+/// weight moves), while the destination advances normally; a node
+/// a clip does not animate keeps its base pose in that clip's
+/// sample, as in [`posed_local_matrices`].
+///
+/// Returns `None` when `tick.clip` or `FadeInfo::from_clip` is out
+/// of range for `clips`, or when a fade weight is non-finite. A
+/// finite weight outside `[0.0, 1.0]` (only reachable on a
+/// hand-built `AnimTick`; machine-produced weights are always in
+/// range) is clamped. A non-finite `tick.time`/`from_time` is not
+/// special-cased: it flows into [`posed_local_matrices`], where
+/// channels sample to base poses, mirroring
+/// [`blended_local_matrices`].
+#[must_use]
+pub fn state_machine_locals(
+    scene: &CanonicalScene,
+    clips: &[AnimClip],
+    tick: &AnimTick,
+) -> Option<Vec<Mat4>> {
+    let to_locals = posed_local_matrices(scene, clips.get(tick.clip)?, tick.time);
+    let Some(fade) = tick.fade else {
+        return Some(to_locals);
+    };
+    if !fade.weight.is_finite() {
+        return None;
+    }
+    let from_locals = posed_local_matrices(scene, clips.get(fade.from_clip)?, fade.from_time);
+    let weight = fade.weight.clamp(0.0, 1.0);
+    Some(
+        from_locals
+            .iter()
+            .zip(&to_locals)
+            .map(|(&from_local, &to_local)| blend_local_pair(from_local, to_local, weight))
+            .collect(),
+    )
 }
 
 /// Whether every component of `value` is finite (IK input guard).
@@ -1681,6 +1845,491 @@ pub fn apply_two_bone_ik(
         locals[chain.mid] = new_mid_local;
     }
     Some(())
+}
+
+// ---------------------------------------------------------------------
+// Pose retargeting + root motion (v1: name-matched, rotation-delta)
+// ---------------------------------------------------------------------
+
+/// World-space root-motion delta of `root_node` under `clip` between
+/// times `t0` and `t1`: the world position of the node (its world
+/// matrix origin) sampled at `t1` minus the position sampled at
+/// `t0`, where each sample is [`posed_local_matrices`] composed with
+/// [`world_transforms`] exactly as the viewport/skin paths pose a
+/// frame. This is the full 3D delta (translation, plus any position
+/// change a rotating ancestor induces on a non-root node); for a
+/// heading-only delta see [`root_motion_yaw_delta`]. Times clamp to
+/// each sampler's key range (the usual segment-clamp semantics
+/// inside the samplers), so a delta spanning past a clip end
+/// saturates at the end poses. Pure and deterministic.
+///
+/// `t1 < t0` yields the negated delta (symmetric), and `t0 == t1`
+/// yields exactly zero. Returns `None` when `root_node` is out of
+/// range for `scene`, when either time is non-finite (NaN or
+/// infinite), or when the computed delta is non-finite (overflow at
+/// extreme translations).
+#[must_use]
+pub fn root_motion_delta(
+    scene: &CanonicalScene,
+    clip: &AnimClip,
+    t0: f32,
+    t1: f32,
+    root_node: usize,
+) -> Option<Vec3> {
+    if scene.nodes.get(root_node).is_none() || !t0.is_finite() || !t1.is_finite() {
+        return None;
+    }
+    let start = posed_world_at(scene, clip, t0, root_node)?.transform_point3(Vec3::ZERO);
+    let end = posed_world_at(scene, clip, t1, root_node)?.transform_point3(Vec3::ZERO);
+    let delta = end - start;
+    if ik_vec3_is_finite(delta) {
+        Some(delta)
+    } else {
+        None
+    }
+}
+
+/// Heading (yaw) change of `root_node` under `clip` between times
+/// `t0` and `t1`, in radians about world `+Y` (right-handed, Y-up,
+/// `-Z` forward): the node's world forward (`world_quat * -Z` under
+/// the posed world at each time) projected onto the XZ plane, yawed
+/// as `atan2(-forward.x, -forward.z)` (so identity rotation is yaw
+/// `0` and a `+90°` rotation about `+Y` is `+π/2`), with the
+/// difference wrapped to `[-π, π]` via `atan2(sin Δ, cos Δ)`. A
+/// pure pitch/roll that keeps the horizontal heading still returns
+/// `0`; use [`root_motion_delta`] for position motion.
+///
+/// Returns `None` when `root_node` is out of range, either time is
+/// non-finite, the node's world quaternion cannot be normalized, the
+/// horizontal forward is degenerate (`forward.x² + forward.z² ≤
+/// 1e-12`, i.e. the node looks straight up or down and has no
+/// heading), or the wrapped delta is non-finite. `t1 < t0` negates
+/// the delta (modulo the wrap); `t0 == t1` yields `0`.
+#[must_use]
+pub fn root_motion_yaw_delta(
+    scene: &CanonicalScene,
+    clip: &AnimClip,
+    t0: f32,
+    t1: f32,
+    root_node: usize,
+) -> Option<f32> {
+    if scene.nodes.get(root_node).is_none() || !t0.is_finite() || !t1.is_finite() {
+        return None;
+    }
+    let heading = |time: f32| -> Option<f32> {
+        let world = posed_world_at(scene, clip, time, root_node)?;
+        let quat = ik_normalized_quat(world.to_scale_rotation_translation().1)?;
+        let forward = quat * Vec3::NEG_Z;
+        let horizontal_squared = forward.x * forward.x + forward.z * forward.z;
+        if !horizontal_squared.is_finite() || horizontal_squared <= 1e-12 {
+            return None;
+        }
+        Some((-forward.x).atan2(-forward.z))
+    };
+    let delta = heading(t1)? - heading(t0)?;
+    if !delta.is_finite() {
+        return None;
+    }
+    Some(delta.sin().atan2(delta.cos()))
+}
+
+/// World matrix of `node` under `clip` sampled at `time` (posed
+/// locals composed root-first), or `None` when `node` is out of
+/// range. Shared by the root-motion functions above.
+fn posed_world_at(scene: &CanonicalScene, clip: &AnimClip, time: f32, node: usize) -> Option<Mat4> {
+    let locals = posed_local_matrices(scene, clip, time);
+    world_transforms(scene, &locals).get(node).copied()
+}
+
+/// Bitwise quaternion equality (retarget fast-path conditions only;
+/// `-0.0` and `0.0` compare unequal here, deliberately).
+fn retarget_quat_bits_eq(a: Quat, b: Quat) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.z.to_bits() == b.z.to_bits()
+        && a.w.to_bits() == b.w.to_bits()
+}
+
+/// Bitwise vector equality (retarget fast-path conditions only).
+fn retarget_vec3_bits_eq(a: Vec3, b: Vec3) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.z.to_bits() == b.z.to_bits()
+}
+
+/// Exact-identity check on quaternion bits (`(0, 0, 0, 1)`), the
+/// same test [`apply_two_bone_ik`] uses for its identity arcs.
+fn retarget_quat_is_identity_bits(quat: Quat) -> bool {
+    quat.x.to_bits() == 0
+        && quat.y.to_bits() == 0
+        && quat.z.to_bits() == 0
+        && quat.w.to_bits() == 1.0f32.to_bits()
+}
+
+/// Scale equality within decompose/recompose round-trip tolerance
+/// (relative `1e-6`, the same order as the blend tolerance):
+/// `Mat4::to_scale_rotation_translation` recovers scale from column
+/// lengths of a quaternion-built matrix, which differs from the
+/// authored scale by a few ulps on rotated nodes.
+fn retarget_scale_close(a: Vec3, b: Vec3) -> bool {
+    (a.x - b.x).abs() <= 1e-6 * (1.0 + b.x.abs())
+        && (a.y - b.y).abs() <= 1e-6 * (1.0 + b.y.abs())
+        && (a.z - b.z).abs() <= 1e-6 * (1.0 + b.z.abs())
+}
+
+/// Name-match table for [`retarget_locals`]: per destination node,
+/// the first source node with an exactly equal name (`None` when
+/// unmatched; empty names never match).
+fn retarget_name_matches(
+    src_scene: &CanonicalScene,
+    dst_scene: &CanonicalScene,
+) -> Vec<Option<usize>> {
+    dst_scene
+        .nodes
+        .iter()
+        .map(|dst_node| {
+            if dst_node.name.is_empty() {
+                None
+            } else {
+                src_scene
+                    .nodes
+                    .iter()
+                    .position(|src_node| src_node.name == dst_node.name)
+            }
+        })
+        .collect()
+}
+
+/// Pre-resolved per-node data shared by every node resolution in
+/// [`retarget_locals`]: rest/pose world quaternions and world
+/// positions for both scenes, destination rest TRS decompositions,
+/// and both parent maps. Computed once in `retarget_locals` and
+/// borrowed immutably by each per-node resolution.
+struct RetargetContext<'a> {
+    src_parent: &'a [Option<usize>],
+    dst_parent: &'a [Option<usize>],
+    src_rest_world_quat: &'a [Option<Quat>],
+    src_pose_world_quat: &'a [Option<Quat>],
+    dst_rest_world_quat: &'a [Option<Quat>],
+    dst_rest_trs: &'a [(Vec3, Option<Quat>, Vec3)],
+    src_locals: &'a [Mat4],
+    dst_rest_locals: &'a [Mat4],
+    src_rest_positions: &'a [Vec3],
+    src_pose_positions: &'a [Vec3],
+}
+
+impl RetargetContext<'_> {
+    /// Resolve destination node `index` (matched to `src_index`, or
+    /// unmatched when `None`) against its already-retargeted parent
+    /// world quaternion `parent_world_quat`, returning its output
+    /// local matrix and its retargeted world quaternion.
+    fn resolve_node(
+        &self,
+        index: usize,
+        src_index: Option<usize>,
+        parent_world_quat: Quat,
+    ) -> Option<(Mat4, Quat)> {
+        let (dst_scale, dst_rest_local_quat, dst_rest_translation) = self.dst_rest_trs[index];
+        match src_index {
+            None => {
+                // Unmatched: rest local stays bit-for-bit; only its
+                // world quaternion is resolved, for its children.
+                let rest_local_quat = dst_rest_local_quat?;
+                let world_quat = ik_normalized_quat(parent_world_quat * rest_local_quat)?;
+                Some((self.dst_rest_locals[index], world_quat))
+            }
+            Some(src_index) => {
+                let src_rest_quat = self.src_rest_world_quat[src_index]?;
+                let src_pose_quat = self.src_pose_world_quat[src_index]?;
+                let dst_rest_quat = self.dst_rest_world_quat[index]?;
+                let delta_quat = ik_normalized_quat(src_pose_quat * src_rest_quat.conjugate())?;
+                let root_transfer =
+                    self.dst_parent[index].is_none() && self.src_parent[src_index].is_none();
+                let out_translation = if root_transfer {
+                    let translation = (dst_rest_translation - self.src_rest_positions[src_index])
+                        + self.src_pose_positions[src_index];
+                    if !ik_vec3_is_finite(translation) {
+                        return None;
+                    }
+                    translation
+                } else {
+                    dst_rest_translation
+                };
+                let dst_rest_parent_world_quat = match self.dst_parent[index] {
+                    None => Quat::IDENTITY,
+                    Some(parent) => self.dst_rest_world_quat[parent]?,
+                };
+                if retarget_quat_is_identity_bits(delta_quat)
+                    && retarget_quat_bits_eq(parent_world_quat, dst_rest_parent_world_quat)
+                    && retarget_vec3_bits_eq(out_translation, dst_rest_translation)
+                {
+                    // Exact-identity delta with an unchanged parent:
+                    // the destination rest local is already the
+                    // retarget result; keep it bit-for-bit.
+                    Some((self.dst_rest_locals[index], dst_rest_quat))
+                } else {
+                    let src_pose_parent_world_quat = match self.src_parent[src_index] {
+                        None => Quat::IDENTITY,
+                        Some(parent) => self.src_pose_world_quat[parent]?,
+                    };
+                    let (src_pose_scale, src_pose_rotation, src_pose_translation) =
+                        self.src_locals[src_index].to_scale_rotation_translation();
+                    let reproduces_src_local = retarget_quat_bits_eq(dst_rest_quat, src_rest_quat)
+                        && retarget_quat_bits_eq(parent_world_quat, src_pose_parent_world_quat)
+                        && retarget_vec3_bits_eq(src_pose_translation, out_translation)
+                        && retarget_scale_close(src_pose_scale, dst_scale)
+                        && ik_normalized_quat(src_pose_rotation).is_some();
+                    if reproduces_src_local {
+                        // Algebraically identical to the recomposed
+                        // result (see `retarget_locals` docs);
+                        // copying the source local verbatim avoids
+                        // decompose/recompose bit drift.
+                        Some((self.src_locals[src_index], src_pose_quat))
+                    } else {
+                        let desired_world_quat = ik_normalized_quat(delta_quat * dst_rest_quat)?;
+                        let local_quat =
+                            ik_normalized_quat(parent_world_quat.conjugate() * desired_world_quat)?;
+                        let local_matrix = Transform3 {
+                            translation: out_translation,
+                            rotation: local_quat,
+                            scale: dst_scale,
+                        }
+                        .to_matrix();
+                        Some((local_matrix, desired_world_quat))
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl RetargetContext<'_> {
+    /// Next parent-before-child resolution candidate: the
+    /// lowest-index unresolved destination node whose parent has
+    /// resolved (roots resolve against the identity), returned
+    /// with that parent's retargeted world quaternion. When no
+    /// unresolved node has a resolved parent (a hierarchy cycle),
+    /// the lowest-index unresolved node is returned against its
+    /// *rest* parent world quaternion instead (see
+    /// [`retarget_locals`]). `None` when every node is resolved, or
+    /// the cycle fallback's rest parent quaternion is degenerate.
+    fn next_candidate(&self, resolved_world_quat: &[Option<Quat>]) -> Option<(usize, Quat)> {
+        for index in 0..resolved_world_quat.len() {
+            if resolved_world_quat[index].is_some() {
+                continue;
+            }
+            match self.dst_parent[index] {
+                None => return Some((index, Quat::IDENTITY)),
+                Some(parent) => {
+                    if let Some(parent_quat) = resolved_world_quat[parent] {
+                        return Some((index, parent_quat));
+                    }
+                }
+            }
+        }
+        let index = (0..resolved_world_quat.len())
+            .find(|&candidate_index| resolved_world_quat[candidate_index].is_none())?;
+        let parent_world_quat = match self.dst_parent[index] {
+            Some(parent) => self.dst_rest_world_quat[parent]?,
+            None => Quat::IDENTITY,
+        };
+        Some((index, parent_world_quat))
+    }
+}
+
+/// Retarget a pose from `src_scene` onto `dst_scene` (v1:
+/// name-matched, rotation-delta), returning per-node local matrices
+/// parallel to `dst_scene.nodes`. `src_locals` is the source pose
+/// (parallel to `src_scene.nodes`, typically from
+/// [`posed_local_matrices`]); it is borrowed, never modified, and
+/// the result is computed into a fresh vector returned only on
+/// success (atomicity: a `None` return produces no partial pose).
+/// Pure and deterministic: identical inputs give bit-identical
+/// outputs.
+///
+/// # Name matching
+///
+/// Each destination node matches the **first** source node (in
+/// source node order) with an exactly equal name; duplicate source
+/// names therefore all resolve to that first source node, and
+/// duplicate destination names each match that same source node.
+/// Names compare verbatim (no prefix/alias stripping — e.g.
+/// `mixamorig:Hips` vs `Hips` do not match in v1). Empty names never
+/// match: an unnamed destination node is unmatched even when the
+/// source has unnamed nodes. Unmatched destination nodes keep their
+/// rest local matrix ([`node_local_matrix`] of the destination
+/// node) bit-for-bit; unmatched source nodes are ignored. Their
+/// *world* rotation still propagates: an unmatched node's
+/// retargeted world quaternion (its rest local rotation under its
+/// already-retargeted parent chain) is what its children convert
+/// against, so matched descendants under unmatched ancestors still
+/// land correctly.
+///
+/// # Method (rotation-delta, per matched node)
+///
+/// From each scene's rest pose (`node_local_matrix` per node,
+/// composed with [`world_transforms`]) and the source pose:
+///
+/// 1. World-space delta rotation of the matched source node:
+///    `delta = src_pose_world_quat * src_rest_world_quat⁻¹`.
+/// 2. Desired destination world quaternion:
+///    `delta * dst_rest_world_quat` — the source's rotation *change
+///    from its own rest pose*, applied on top of the destination's
+///    rest orientation (so a constant rest-orientation offset
+///    between skeletons is preserved, not erased).
+/// 3. Destination local quaternion:
+///    `dst_parent_world_quat⁻¹ * desired`, where the parent world
+///    quaternion is the **already-retargeted** destination parent.
+///
+/// Destination nodes resolve parent-before-child regardless of node
+/// order: a node is only resolved once its [`parent_map`] parent
+/// has been (level order; roots resolve against the identity). The
+/// scan is one node at a time (`O(n²)` worst case in node count —
+/// fine for v1 skeletons; the three world resolutions themselves
+/// are linear). A destination hierarchy cycle has no
+/// parent-before-child order: the lowest-index unresolved node then
+/// resolves against its *rest* parent world quaternion
+/// (deterministic best-effort fallback for an invalid hierarchy;
+/// acyclic scenes — everything importers produce — never take it).
+///
+/// Two exact fast paths skip recomposition when the algebra proves
+/// the result identical (mirroring [`apply_two_bone_ik`]'s
+/// identity-arc skip): an exact-identity delta with an unchanged
+/// parent world and unchanged translation keeps the destination
+/// rest local bit-for-bit, and when the destination rest world
+/// quaternion, the retargeted parent world quaternion, the output
+/// translation (bitwise), and the scale (within a 1e-6 relative
+/// decompose tolerance) all provably reproduce the
+/// source posed local, that local is copied verbatim. The second
+/// makes same-skeleton retargeting (source scene == destination
+/// scene, rotation/root-translation clip) a bit-exact pass-through,
+/// unit-tested below.
+///
+/// # Translation and scale policy
+///
+/// Destination local scale is always the destination rest scale:
+/// source scale animation does not transfer in v1. Destination
+/// local translation is the destination rest translation for every
+/// non-root node: source bone translations do not transfer, so
+/// bone lengths are exactly the destination's (end-effector
+/// positions therefore differ from the source's whenever bone
+/// lengths differ — a documented v1 limit, unit-tested).
+///
+/// The one exception is a destination **root** matched to a source
+/// **root** (both parentless): its local translation becomes
+/// `dst_rest_translation + (src_pose_world_pos −
+/// src_rest_world_pos)`, written `(dst_rest − src_rest_pos) +
+/// src_pose_pos` so coinciding rests reproduce the posed position
+/// without a delta round-trip. The delta applies 1:1 — no
+/// height/bone-length scaling in v1. A destination root matched to
+/// a non-root source node (or vice versa) transfers rotation only.
+///
+/// Sound for the poses this crate produces: `src_locals` are
+/// expected TRS-generated ([`posed_local_matrices`] /
+/// [`node_local_matrix`] / [`apply_two_bone_ik`] outputs), so the
+/// world-quaternion decompositions are exact up to float noise;
+/// a sheared source local would lose its shear through the world
+/// decompose, as in the blend path.
+///
+/// # Returns `None` (no partial pose) when
+///
+/// - `src_locals` is not parallel to `src_scene.nodes`;
+/// - any element of `src_locals`, any source rest local, or any
+///   destination rest local is non-finite;
+/// - no destination node matches any source node by name;
+/// - a needed world/local quaternion decomposes to a
+///   zero-length/non-finite value (degenerate matrix), or a
+///   root-transferred translation is non-finite.
+///
+/// # Non-goals (v1)
+///
+/// IK after retargeting and foot planting/contact solving,
+/// mirror retargeting (handedness flips, negated-scale skeletons),
+/// non-root translation and scale transfer, root height-ratio
+/// scaling, twist/roll correction beyond the delta composition,
+/// and name-alias normalization.
+#[must_use]
+pub fn retarget_locals(
+    src_scene: &CanonicalScene,
+    src_locals: &[Mat4],
+    dst_scene: &CanonicalScene,
+) -> Option<Vec<Mat4>> {
+    if src_locals.len() != src_scene.nodes.len() {
+        return None;
+    }
+    let matrices_finite = |matrices: &[Mat4]| {
+        matrices
+            .iter()
+            .all(|matrix| matrix.to_cols_array().iter().all(|c| c.is_finite()))
+    };
+    if !matrices_finite(src_locals) {
+        return None;
+    }
+    let src_rest_locals: Vec<Mat4> = src_scene.nodes.iter().map(node_local_matrix).collect();
+    let dst_rest_locals: Vec<Mat4> = dst_scene.nodes.iter().map(node_local_matrix).collect();
+    if !matrices_finite(&src_rest_locals) || !matrices_finite(&dst_rest_locals) {
+        return None;
+    }
+    let src_of_dst = retarget_name_matches(src_scene, dst_scene);
+    if !src_of_dst.iter().any(Option::is_some) {
+        return None;
+    }
+    let src_parent = parent_map(src_scene);
+    let dst_parent = parent_map(dst_scene);
+    let src_rest_worlds = world_transforms(src_scene, &src_rest_locals);
+    let src_pose_worlds = world_transforms(src_scene, src_locals);
+    let dst_rest_worlds = world_transforms(dst_scene, &dst_rest_locals);
+    let world_quats = |worlds: &[Mat4]| -> Vec<Option<Quat>> {
+        worlds
+            .iter()
+            .map(|world| ik_normalized_quat(world.to_scale_rotation_translation().1))
+            .collect()
+    };
+    let src_rest_world_quat = world_quats(&src_rest_worlds);
+    let src_pose_world_quat = world_quats(&src_pose_worlds);
+    let dst_rest_world_quat = world_quats(&dst_rest_worlds);
+    let dst_rest_trs: Vec<(Vec3, Option<Quat>, Vec3)> = dst_rest_locals
+        .iter()
+        .map(|local| {
+            let (scale, rotation, translation) = local.to_scale_rotation_translation();
+            (scale, ik_normalized_quat(rotation), translation)
+        })
+        .collect();
+    let world_positions = |worlds: &[Mat4]| -> Vec<Vec3> {
+        worlds
+            .iter()
+            .map(|world| world.transform_point3(Vec3::ZERO))
+            .collect()
+    };
+    let src_rest_positions = world_positions(&src_rest_worlds);
+    let src_pose_positions = world_positions(&src_pose_worlds);
+    let context = RetargetContext {
+        src_parent: &src_parent,
+        dst_parent: &dst_parent,
+        src_rest_world_quat: &src_rest_world_quat,
+        src_pose_world_quat: &src_pose_world_quat,
+        dst_rest_world_quat: &dst_rest_world_quat,
+        dst_rest_trs: &dst_rest_trs,
+        src_locals,
+        dst_rest_locals: &dst_rest_locals,
+        src_rest_positions: &src_rest_positions,
+        src_pose_positions: &src_pose_positions,
+    };
+
+    let dst_node_count = dst_scene.nodes.len();
+    let mut out_locals = dst_rest_locals.clone();
+    let mut resolved_world_quat: Vec<Option<Quat>> = vec![None; dst_node_count];
+    let mut remaining = dst_node_count;
+    while remaining > 0 {
+        // Parent-before-child resolution (see `next_candidate`).
+        let (index, parent_world_quat) = context.next_candidate(&resolved_world_quat)?;
+        let (local_matrix, world_quat) =
+            context.resolve_node(index, src_of_dst[index], parent_world_quat)?;
+        out_locals[index] = local_matrix;
+        resolved_world_quat[index] = Some(world_quat);
+        remaining -= 1;
+    }
+    Some(out_locals)
 }
 
 #[cfg(test)]

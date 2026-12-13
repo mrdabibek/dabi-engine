@@ -1024,3 +1024,47 @@ still needs user-desktop confirmation.
   Lead fixed stale crate-doc + mobile_casual doc link.
 - Coverage matrix: 65 VERIFIED / 2 IMPLEMENTED-UNVERIFIED /
   20 PARTIAL / 2 BLOCKED / 4 MISSING (93 items).
+
+## 2026-08 (joint gate) — retarget/root-motion, shader-graph PBR mode, visual-script repeat-while/rotation/dt-scale, diagonal A*, MCP prompts/resources, state-machine crossfades
+- Status: VERIFIED (gate below, lead-run via tools/gate.sh).
+- VERIFIED FULL GATE (lead-run): ./tools/gate.sh exit 0 — fmt,
+  clippy, test, check, wasm-check, doc PASS; audit/sbom SKIP by
+  design; 2018 tests passed.
+- Retargeting (dabi_anim): name-matched world-delta rotation
+  transfer with level-order parent resolution, dst-root
+  translation delta 1:1, identity retarget bit-equal, atomic
+  None on invalid inputs. Root-motion + yaw deltas from posed
+  worlds. 10 tests (end-effector rotation tol 1e-5, lengths
+  preserved per dst skeleton).
+- Shader-graph PBR mode: generate_fragment_pbr + offscreen render
+  with GGX/Smith-Schlick/Fresnel-Schlick, Narkowicz ACES, one
+  directional light via fragment group-0 binding after textures/
+  time; legacy albedo mode byte-identical (goldens unmodified).
+  Measured centres: diffuse [222,146,146] vs metallic [145,57,57]
+  vs normal-override blackout. 29 shader_graph tests.
+- Visual scripting extensions: RepeatWhile (generated counter,
+  per-entry reset, cap terminates infinite conditions), SetRotation
+  (Const normalized at codegen; EulerDegrees via once-emitted
+  Luau quat helper), Vec3Expr::Scale (dt-scaled deltas executed:
+  x += 0.3 over 3x0.1s). 42 visual tests; lead added the missing
+  QuatExpr crate re-export.
+- Diagonal A*: find_path_diag 8-connected octile with corner-cut
+  prevention matching the LOS supercover rule; tie-break pinned
+  exactly. Open 5x5: 5 cells cost 4*sqrt2 vs 9 cells/8.0 (4-conn).
+  find_path results bit-identical (existing tests unmodified).
+- MCP prompts/resources: run_mcp_bridge_full adds conditional
+  capabilities (prompts only with skills, resources always in
+  full variant), skill prompts/list+get (system prompt verbatim
+  as user-role message — documented mapping), dabi://catalog
+  resource (all 21 tools JSON). Legacy run_mcp_bridge byte-
+  compatible (-32601 for new methods). 28 mcp tests.
+- State-machine crossfades: AnimTransition.fade_seconds (wall-
+  clock, linear), frozen from-pose, one fade at a time with
+  replacement chaining, failure-atomic ticks. Midpoint pose
+  exact (1,0,0); progression 0.25/0.5/0.75/1.0 pinned. 27 tests.
+- Coverage matrix: 66 VERIFIED / 2 IMPLEMENTED-UNVERIFIED /
+  19 PARTIAL / 2 BLOCKED / 4 MISSING (93 items). Remaining
+  MISSING: dabi_vfs, clustered/deferred lighting, plugin/WASM
+  host (ADR-0016 decision), Tier-5 crates. All other items are
+  implemented (scoped) or blocked on user/hardware/upstream/
+  toolchain decisions recorded in the matrix.
