@@ -39,10 +39,10 @@
 //!
 //! # `--serve` NDJSON mode (background import loop)
 //!
-//! `--serve` (as the sole argument) switches the binary from the
-//! one-shot conversion CLI above to a long-lived stdin/stdout job loop
-//! implemented in the library (`dabi_import_worker::serve::run_worker`):
-//! each non-blank stdin line is one JSON job
+//! `--serve` (optionally with `--root <dir>`) switches the binary from
+//! the one-shot conversion CLI above to a long-lived stdin/stdout job loop
+//! implemented in the library (`dabi_import_worker::serve::run_worker` /
+//! `run_worker_in`): each non-blank stdin line is one JSON job
 //! `{"path": "...", "format": "glb|gltf|fbx|obj|usda|usd|wav"}`
 //! (`format` optional — extension dispatch mirrors `dabi_cli`'s
 //! `run_inspect`, including the OBJ sibling-MTL heuristic), and each job
@@ -52,6 +52,14 @@
 //! line, never fatal; EOF on stdin exits 0. Jobs run sequentially in
 //! v1 (an async pool behind the same protocol is a follow-up). This
 //! mode consumes only `dabi_import` and never invokes Blender.
+//!
+//! With `--serve --root <dir>` (or `--root=<dir>`), the root directory
+//! must exist and every job path is confined to it through `dabi_vfs`:
+//! relative paths resolve against the root, absolute paths must lie
+//! lexically under the canonical root, and traversal or any symlink
+//! component under the root is a per-job error line (the loop continues).
+//! Without `--root` job paths are used verbatim (historic behavior).
+//! An invalid root is a startup failure (exit 1, diagnostic on stderr).
 //!
 //! # Blender detection (seed of the future `dabi doctor` logic)
 //!
@@ -166,6 +174,7 @@ const BLENDER_TAIL_LINES: usize = 50;
 /// (stderr, exit 2).
 const USAGE: &str = "\
 Usage: dabi_import_worker <input> <output.glb> [--blender <path>] [--timeout <secs>]
+       dabi_import_worker --serve [--root <dir>]
 
 Convert a Blender-readable 3D scene (.blend, .fbx, .usd, .usdc, .usdz) to
 glTF-Binary (.glb) by running a user-installed Blender headless with an
@@ -177,10 +186,16 @@ Arguments:
   <output.glb>       Output glTF-Binary path; suffix must be .glb (case-insensitive)
 
 Options:
-  --serve            NDJSON job mode (sole argument): read path/format job
-                     lines from stdin, write one ok/result-or-error JSON line
-                     per job to stdout, exit 0 at EOF. Sequential v1;
-                     never invokes Blender (background import-inspect loop)
+  --serve            NDJSON job mode (sole argument, optionally with
+                     --root): read path/format job lines from stdin, write
+                     one ok/result-or-error JSON line per job to stdout,
+                     exit 0 at EOF. Sequential v1; never invokes Blender
+                     (background import-inspect loop)
+  --root <dir>       With --serve only: confine every job path to this
+                     existing directory through dabi_vfs (relative paths
+                     resolve against root; absolute paths must lie inside
+                     root; traversal and symlink components are rejected
+                     as per-job errors)
   --blender <path>   Blender executable (highest-priority detection source)
   --timeout <secs>   Wall-clock timeout in seconds, 1..=600 (default 60);
                      Blender is killed when it expires
@@ -340,6 +355,9 @@ enum ParseOutcome {
     Convert(Box<ConvertArgs>),
     /// `--serve` was the sole argument: run the NDJSON job loop.
     Serve,
+    /// `--serve --root <dir>`: run the NDJSON job loop confined to the
+    /// given serve root.
+    ServeWithRoot(PathBuf),
 }
 
 /// A usage error (printed with the usage text to stderr, exit 2). The
@@ -363,6 +381,8 @@ enum UsageError {
     /// `--serve` was combined with conversion arguments; it must be the
     /// sole argument. The payload names the conflicting kind.
     ServeWithOtherArgs(&'static str),
+    /// `--root` was given without `--serve`.
+    RootRequiresServe,
 }
 
 impl fmt::Display for UsageError {
@@ -389,6 +409,7 @@ impl fmt::Display for UsageError {
             Self::ServeWithOtherArgs(kind) => {
                 write!(f, "flag --serve cannot be combined with {kind}")
             }
+            Self::RootRequiresServe => write!(f, "flag --root requires --serve"),
         }
     }
 }
@@ -408,6 +429,7 @@ where
     let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
     let mut timeout_set = false;
     let mut serve = false;
+    let mut root: Option<PathBuf> = None;
     let mut only_positional = false;
     let mut iter = args.into_iter().peekable();
     while let Some(arg) = iter.next() {
@@ -423,18 +445,22 @@ where
         match text.as_str() {
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             "--serve" => serve = true,
-            "--blender" | "--timeout" => {
+            "--blender" | "--timeout" | "--root" => {
                 let flag: &'static str = if text == "--blender" {
                     "--blender"
-                } else {
+                } else if text == "--timeout" {
                     "--timeout"
+                } else {
+                    "--root"
                 };
                 let value = iter.next().ok_or(UsageError::MissingFlagValue(flag))?;
                 if flag == "--blender" {
                     blender = Some(value.to_string_lossy().into_owned());
-                } else {
+                } else if flag == "--timeout" {
                     timeout_secs = parse_timeout(&value.to_string_lossy())?;
                     timeout_set = true;
+                } else {
+                    root = Some(PathBuf::from(value));
                 }
             }
             _ if text.starts_with("--blender=") => {
@@ -443,6 +469,9 @@ where
             _ if text.starts_with("--timeout=") => {
                 timeout_secs = parse_timeout(&text["--timeout=".len()..])?;
                 timeout_set = true;
+            }
+            _ if text.starts_with("--root=") => {
+                root = Some(PathBuf::from(&text["--root=".len()..]));
             }
             _ if text.starts_with('-') && text.len() > 1 => {
                 return Err(UsageError::UnknownFlag(text));
@@ -463,7 +492,13 @@ where
         if timeout_set {
             return Err(UsageError::ServeWithOtherArgs("--timeout"));
         }
-        return Ok(ParseOutcome::Serve);
+        return Ok(match root {
+            Some(dir) => ParseOutcome::ServeWithRoot(dir),
+            None => ParseOutcome::Serve,
+        });
+    }
+    if root.is_some() {
+        return Err(UsageError::RootRequiresServe);
     }
     if positionals.len() < 2 {
         return Err(UsageError::MissingArgs);
@@ -902,6 +937,24 @@ fn convert(args: &ConvertArgs, blender: &Path, kind: InputKind) -> Result<Succes
     })
 }
 
+/// Runs the NDJSON `--serve` loop with an optional confinement root and
+/// maps its outcome to the process exit code.
+fn run_serve_loop(root: Option<PathBuf>) -> ExitCode {
+    // NDJSON background loop (see crate docs): stdin jobs, stdout
+    // responses, exit 0 at EOF. Per-job failures are response lines, not
+    // process failures; an invalid root is a startup failure.
+    let stdin = std::io::stdin().lock();
+    let stdout = std::io::stdout().lock();
+    let options = dabi_import_worker::serve::WorkerOptions { root };
+    match dabi_import_worker::serve::run_worker_in(stdin, stdout, options) {
+        Ok(_jobs) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("dabi_import_worker: serve loop failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let parsed = match parse_args(args) {
@@ -910,20 +963,8 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok(ParseOutcome::Convert(args)) => args,
-        Ok(ParseOutcome::Serve) => {
-            // NDJSON background loop (see crate docs): stdin jobs,
-            // stdout responses, exit 0 at EOF. Per-job failures are
-            // response lines, not process failures.
-            let stdin = std::io::stdin().lock();
-            let stdout = std::io::stdout().lock();
-            return match dabi_import_worker::serve::run_worker(stdin, stdout) {
-                Ok(_jobs) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("dabi_import_worker: serve loop failed: {err}");
-                    ExitCode::FAILURE
-                }
-            };
-        }
+        Ok(ParseOutcome::Serve) => return run_serve_loop(None),
+        Ok(ParseOutcome::ServeWithRoot(root)) => return run_serve_loop(Some(root)),
         Err(err) => {
             eprintln!("dabi_import_worker: {err}");
             eprintln!();
@@ -1235,6 +1276,45 @@ mod tests {
         assert_eq!(
             parse_args(os_args(&["--serve", "--timeout=5"])),
             Err(UsageError::ServeWithOtherArgs("--timeout"))
+        );
+    }
+
+    #[test]
+    fn parse_serve_with_root_space_and_equals_forms() {
+        assert_eq!(
+            parse_args(os_args(&["--serve", "--root", "/tmp/vfs-root"])),
+            Ok(ParseOutcome::ServeWithRoot(PathBuf::from("/tmp/vfs-root")))
+        );
+        assert_eq!(
+            parse_args(os_args(&["--root=/tmp/other", "--serve"])),
+            Ok(ParseOutcome::ServeWithRoot(PathBuf::from("/tmp/other")))
+        );
+        // Duplicate flags: last one wins.
+        assert_eq!(
+            parse_args(os_args(&["--serve", "--root=/a", "--root", "/b"])),
+            Ok(ParseOutcome::ServeWithRoot(PathBuf::from("/b")))
+        );
+    }
+
+    #[test]
+    fn parse_root_requires_serve_and_needs_a_value() {
+        assert_eq!(
+            parse_args(os_args(&["--serve", "--root"])),
+            Err(UsageError::MissingFlagValue("--root"))
+        );
+        assert_eq!(
+            parse_args(os_args(&["--root", "/tmp/x"])),
+            Err(UsageError::RootRequiresServe)
+        );
+        assert_eq!(
+            parse_args(os_args(&["in.fbx", "out.glb", "--root=/tmp/x"])),
+            Err(UsageError::RootRequiresServe)
+        );
+        assert_eq!(
+            parse_args(os_args(&[
+                "--serve", "--root", "/tmp/x", "in.fbx", "out.glb"
+            ])),
+            Err(UsageError::ServeWithOtherArgs("positional arguments"))
         );
     }
 

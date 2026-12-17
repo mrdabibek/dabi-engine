@@ -1102,3 +1102,49 @@ still needs user-desktop confirmation.
   2 IMPLEMENTED-UNVERIFIED / 19 PARTIAL / 2 BLOCKED / 4 MISSING
   (93 items; row 47 flip offset by row 37/53 recount in the same
   refresh — see matrix summary).
+
+## 2026-12 (joint gate) — clustered Forward+ lighting, dabi_vfs + worker sandbox, audio DSP + occlusion muffling
+- Status: VERIFIED (gate below, lead-run via tools/gate.sh; an
+  earlier gate attempt stalled under another session's host-wide
+  GPU load — load ~104/94 D-state — and was re-run cleanly once
+  the host was idle; tree was intact).
+- VERIFIED FULL GATE (lead-run): ./tools/gate.sh exit 0 — fmt,
+  clippy, test, check, wasm-check, doc PASS; audit/sbom SKIP by
+  design; 2117 tests passed (was 2054).
+- Clustered Forward+ multi-light (dabi_render, 18 new tests in
+  tests/clustered.rs): CPU deterministic light grid
+  build_clusters (log-depth slice formula shared with WGSL; 64
+  point lights + optional directional; conservative corner
+  bounds; ClusterOverflow guard; stats) + WGSL storage-buffer
+  cluster lookup PBR path (BRDF/ACES copied from existing PBR).
+  RTX 3070 pixel proofs: single red [222,0,12], two lights
+  left/right/center blend, radius-out black, 32-ring determinism,
+  tile+slice boundary agreement, overlap-cluster refs. Limits:
+  fixed dielectric material, no deferred path, no point shadows,
+  helper-level API not yet wired into runtime/editor scenes.
+- dabi_vfs Tier-1 crate (10 unit + 1 doctest): VfsPath (rejects
+  absolute/drive/backslash/NUL/.. outright, drop "."),
+  FsVfs/MemVfs behind object-safe Vfs trait, symlink components
+  under root rejected (deterministic containment), write_atomic
+  tmp+sync+rename, list_dir/walk_files (target/.git skipped),
+  shared edge tests. Adoption: import worker `--serve --root <dir>`
+  (WorkerOptions; run_worker_in; per-job containment errors
+  `path outside serve root` / `invalid serve path`, OBJ MTL probe
+  contained; no --root = byte-identical old behavior). ARCHITECTURE
+  Tier-1 row + docs/api updated (29 crates + 7 samples).
+- Audio DSP (dabi_audio::dsp, 21 new tests): Biquad RBJ
+  low/high/peaking (measured -3.0103 dB at fc Butterworth,
+  peaking ±6.0000 dB, DC -155 dB-ish tail), Freeverb-style
+  Reverb (8 combs + 4 allpasses/channel, decay RMSe 2.66e-3 ->
+  2.5e-5 over 1s, room 0.1 vs 0.9 5.8x tail, dry bit-exact,
+  width 0 identical channels), stereo-linked Compressor
+  (4:1 / 12 dB over -> 8.8 dB GR, attack/release trajectories,
+  soft knee). Runtime occlusion muffling: SpatialOcclusionFilter
+  20 kHz -> 800 Hz log map off blocked fraction (f=0 bypass
+  bit-exact), 4 kHz -28.35 dB vs 200 Hz -0.017 dB under full
+  block; patch 4-sample startup adjustment documented. Reverb/
+  compressor not yet wired as runtime per-bus chains (follow-up).
+- Coverage matrix: 69 VERIFIED / 2 IMPLEMENTED-UNVERIFIED /
+  18 PARTIAL / 2 BLOCKED / 2 MISSING (93 items). Remaining
+  MISSING: plugin/WASM host (ADR-0016 decision), Tier-5 crates
+  (copilot/skill_host/export-svc) — deferred/decision items.

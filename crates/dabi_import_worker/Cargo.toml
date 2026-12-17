@@ -12,5 +12,6 @@ workspace = true
 
 [dependencies]
 dabi_import = { path = "../dabi_import" }
+dabi_vfs = { path = "../dabi_vfs" }
 serde.workspace = true
 serde_json.workspace = true

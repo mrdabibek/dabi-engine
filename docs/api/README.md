@@ -8,12 +8,11 @@ each purpose is condensed from that crate's `Cargo.toml` `description`
 and/or the first scope line of its `src/lib.rs` crate doc. Entry points in
 §3 name only `pub` items spot-checked by grep in `src/lib.rs`.
 
-Note on a count discrepancy in the tree: `ARCHITECTURE.md` says "28 crates
-plus 5 samples" and lists five samples, but the root `Cargo.toml` workspace
-members — the source used here — contain 28 crates plus **7** samples (35
-members total): `mobile_casual` and `ai_game_builder` are members with a
-`Cargo.toml` and `src/lib.rs` in the tree but are absent from that
-ARCHITECTURE.md list.
+Note on a count discrepancy in the tree: `ARCHITECTURE.md`'s samples list
+names five samples, but the root `Cargo.toml` workspace members — the source
+used here — contain 29 crates plus **7** samples (36 members total):
+`mobile_casual` and `ai_game_builder` are members with a `Cargo.toml` and
+`src/lib.rs` in the tree but are absent from that ARCHITECTURE.md list.
 
 ## 1. Generating the full API docs
 
@@ -52,6 +51,7 @@ documents workspace members only, not their external dependencies.
 | `dabi_jobs` | 1 | Scoped, reusable thread pool | `target/doc/dabi_jobs/index.html` |
 | `dabi_platform` | 1 | Windowing and wgpu instance/adapter/device capability | `target/doc/dabi_platform/index.html` |
 | `dabi_reflect` | 1 | Runtime type/field registry for reflection-driven tooling | `target/doc/dabi_reflect/index.html` |
+| `dabi_vfs` | 1 | Contained relative paths with filesystem and in-memory backends | `target/doc/dabi_vfs/index.html` |
 | `dabi_asset_types` | 2a | Canonical, importer-neutral asset data contracts | `target/doc/dabi_asset_types/index.html` |
 | `dabi_commands` | 2a | Typed command registry and transaction journal contracts | `target/doc/dabi_commands/index.html` |
 | `dabi_render_graph` | 2a | Render-graph seed: pass/resource declarations, CPU topological ordering and hazard validation | `target/doc/dabi_render_graph/index.html` |
@@ -77,7 +77,7 @@ documents workspace members only, not their external dependencies.
 Tier 3b is the ADR-0012 ordered subtier: `dabi_ui` sits after `dabi_render`
 in Tier 3 (`ARCHITECTURE.md`). Tiers 2a/2b are the ADR-0018 ordered
 subtiers. PLANNED crates named in `ARCHITECTURE.md`/`AGENTS.md` (e.g.
-`dabi_vfs`, `dabi_engine`) are not workspace members and have no row here.
+`dabi_engine`) are not workspace members and have no row here.
 
 ### Samples (Tier 6 apps)
 
@@ -103,6 +103,7 @@ crate's `src/lib.rs`:
 - `dabi_platform`: `GpuDevice`, `AdapterReport`, `enumerate_adapters`, `run_windowed`
 - `dabi_jobs`: `JobPool`, `Scope`, `JobHandle`
 - `dabi_input`: `InputMap`, `InputState`, `InputEvent`
+- `dabi_vfs`: `VfsPath`, `Vfs`, `FsVfs`, `MemVfs`, `VfsError`, `DirEntry`, `EntryKind`
 - `dabi_physics`: `PhysicsWorld`, `BodyDesc`, `FIXED_DT`
 - `dabi_import`: `import_glb`, `import_gltf`, `import_obj`, `import_fbx`, `import_usd`, `import_usda`, `import_stl`, `import_ply`, `import_ply_bytes`, `import_wav`; `ImportOutcome`, `ImportReport`, `ImportError`
 - `dabi_game_ai`: `GridNav`, `perceive`, `visible_to`, and the steering functions re-exported from its `steering` module (e.g. `seek`)
@@ -119,7 +120,7 @@ crate's `src/lib.rs`:
 ## 4. Conventions the generated docs rely on
 
 - Unsafe code: the root `Cargo.toml` sets `[workspace.lints.rust]
-  unsafe_code = "forbid"`. Verified against this tree: 33 of the 34
+  unsafe_code = "forbid"`. Verified against this tree: 34 of the 35
   members with a `src/lib.rs` carry `#![forbid(unsafe_code)]` at the crate
   root; `dabi_runtime` carries `#![deny(unsafe_code)]` instead (its
   Android `android_main` entry needs `#[unsafe(no_mangle)]`, documented in

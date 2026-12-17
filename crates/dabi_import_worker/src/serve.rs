@@ -46,10 +46,38 @@
 //! Blank lines are skipped (no output, not counted). EOF ends the loop
 //! normally. Output is flushed after every job so an interactive caller
 //! (the editor) receives results without buffering delay.
+//!
+//! # Serve root confinement (`--root`)
+//!
+//! The binary accepts `--serve --root <dir>` (or `--root=<dir>`). When a
+//! root is supplied, [`run_worker_in`] mounts it with `dabi_vfs::FsVfs`
+//! and every job's `path` is resolved through containment before any
+//! reader runs:
+//!
+//! - a relative `path` is interpreted relative to the serve root (not
+//!   the process cwd) and must be a valid portable virtual path
+//!   (`dabi_vfs::VfsPath`: no `..`, no leading `/`, no drive prefix, no
+//!   backslash, no NUL);
+//! - an absolute `path` is accepted only when it lies lexically under
+//!   the canonical serve root; anything else fails with a per-job
+//!   `path outside serve root: <path>` error line;
+//! - any symbolic-link component under the root — escaping or contained
+//!   — is rejected as a per-job error; symlinks are never followed;
+//! - the resolved absolute path is what the readers open and what the
+//!   response summary's `path` field displays. The OBJ sibling-MTL probe
+//!   is also resolved through the same containment check.
+//!
+//! Without a root (the default [`WorkerOptions`]) job paths are used
+//! verbatim, byte-identical to the historic behavior. Root confinement
+//! covers the primary job path and the OBJ sibling-MTL probe; v1 does
+//! not confine transitive external resource loads performed inside
+//! importers (e.g. a glTF external buffer resolved by `import_gltf`),
+//! and the same TOCTOU local-trust caveat as `dabi_vfs` applies.
 
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use dabi_vfs::{FsVfs, VfsError};
 use serde::{Deserialize, Serialize};
 
 /// One import job, as sent by the caller on one stdin line.
@@ -115,6 +143,21 @@ pub struct WorkerSummary {
     pub diagnostics: Vec<String>,
 }
 
+/// Options controlling one `--serve` run.
+///
+/// The default matches the historic unconfined behavior (`root: None`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkerOptions {
+    /// Optional serve root directory. When `Some`, the directory must
+    /// exist and be a directory at loop start (otherwise [`run_worker_in`]
+    /// returns an I/O error before processing any job), and every job path
+    /// is resolved inside it with `dabi_vfs::FsVfs` containment: relative
+    /// paths are taken relative to the root, absolute paths must lie
+    /// lexically under the canonical root, and traversal or any symlink
+    /// component under the root is rejected as a per-job error.
+    pub root: Option<PathBuf>,
+}
+
 /// Runs the NDJSON serve loop: reads job lines from `input` until EOF,
 /// writes one JSON response line per non-blank job to `output` (flushed
 /// after every job), and returns the number of jobs processed (successful
@@ -128,7 +171,31 @@ pub struct WorkerSummary {
 /// The loop is strictly sequential in v1: jobs run one at a time on the
 /// caller's thread. A parallel pool queued behind this same protocol is
 /// the documented follow-up; the wire format does not change.
-pub fn run_worker<R: BufRead, W: Write>(input: R, mut output: W) -> io::Result<usize> {
+pub fn run_worker<R: BufRead, W: Write>(input: R, output: W) -> io::Result<usize> {
+    run_worker_in(input, output, WorkerOptions::default())
+}
+
+/// Runs the NDJSON serve loop with [`WorkerOptions`] (same per-job
+/// contract as [`run_worker`]). With `options.root` set, the root is
+/// mounted once at loop start with `dabi_vfs::FsVfs`; an invalid root
+/// returns an `io::Error` with `ErrorKind::InvalidInput` and no jobs are
+/// processed. Per-job containment failures are ordinary `ok: false`
+/// lines and the loop continues.
+pub fn run_worker_in<R: BufRead, W: Write>(
+    input: R,
+    mut output: W,
+    options: WorkerOptions,
+) -> io::Result<usize> {
+    let WorkerOptions { root } = options;
+    let root = match root {
+        Some(root) => Some(FsVfs::new(&root).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid serve root {}: {error}", root.display()),
+            )
+        })?),
+        None => None,
+    };
     let mut processed = 0_usize;
     for line in input.lines() {
         let line = line?;
@@ -136,7 +203,7 @@ pub fn run_worker<R: BufRead, W: Write>(input: R, mut output: W) -> io::Result<u
             continue;
         }
         processed += 1;
-        let response = process_line(&line);
+        let response = process_line(&line, root.as_ref());
         output.write_all(response.as_bytes())?;
         output.write_all(b"\n")?;
         output.flush()?;
@@ -146,18 +213,14 @@ pub fn run_worker<R: BufRead, W: Write>(input: R, mut output: W) -> io::Result<u
 
 /// Processes one job line into its single-line JSON response. Never
 /// panics on malformed input: bad JSON becomes an `ok: false` line.
-fn process_line(line: &str) -> String {
+fn process_line(line: &str, root: Option<&FsVfs>) -> String {
     let job: JobRequest = match serde_json::from_str(line) {
         Ok(job) => job,
         Err(error) => {
             return error_line(&format!("invalid job: {error}"));
         }
     };
-    match inspect_path(
-        Path::new(&job.path),
-        job.format.as_deref(),
-        job.include_scene,
-    ) {
+    match inspect_path(&job.path, job.format.as_deref(), job.include_scene, root) {
         Ok((summary, scene)) => {
             if job.include_scene {
                 match scene {
@@ -241,8 +304,49 @@ fn wav_summary(path: &Path, format: String) -> Result<WorkerSummary, String> {
     })
 }
 
-/// Imports the asset at `path` and summarizes the canonical result,
-/// mirroring `dabi_cli::run_inspect`'s dispatch:
+/// Resolves one job's path through the optional serve root.
+fn resolve_job_path(raw: &str, root: Option<&FsVfs>) -> Result<PathBuf, String> {
+    let Some(vfs) = root else {
+        return Ok(PathBuf::from(raw));
+    };
+    vfs.resolve_host(Path::new(raw))
+        .map_err(|error| serve_vfs_error(raw, &error))
+}
+
+/// Formats a `dabi_vfs` resolution error as a per-job serve error string.
+fn serve_vfs_error(raw: &str, error: &VfsError) -> String {
+    match error {
+        VfsError::OutsideRoot(_) => format!("path outside serve root: {raw}"),
+        other => format!("invalid serve path {raw}: {other}"),
+    }
+}
+
+/// Reads the sibling `<stem>.mtl` beside an OBJ input when it exists
+/// (the `run_inspect` heuristic: `<stem>.mtl` always, never an
+/// `mtllib`-parsed name). Under a serve root the sibling path also goes
+/// through containment so a symlinked MTL cannot escape the root.
+fn obj_sibling_mtl(path: &Path, root: Option<&FsVfs>) -> Result<Option<String>, String> {
+    if path.file_stem().is_none() {
+        return Ok(None);
+    }
+    let mtl_path = path.with_extension("mtl");
+    if !mtl_path.is_file() {
+        return Ok(None);
+    }
+    let mut resolved = mtl_path.clone();
+    if let Some(vfs) = root {
+        let raw = mtl_path.display().to_string();
+        resolved = vfs
+            .resolve_host(&mtl_path)
+            .map_err(|error| serve_vfs_error(&raw, &error))?;
+    }
+    std::fs::read_to_string(&resolved)
+        .map(Some)
+        .map_err(|error| format!("failed to read {}: {error}", resolved.display()))
+}
+
+/// Imports the asset at the job's path and summarizes the canonical
+/// result, mirroring `dabi_cli::run_inspect`'s dispatch:
 ///
 /// - `wav`: read bytes, `dabi_import::import_wav`, single-clip summary;
 /// - `glb`/`fbx`/`usda`/`usd`/`stl`: read bytes, call the matching
@@ -259,10 +363,13 @@ fn wav_summary(path: &Path, format: String) -> Result<WorkerSummary, String> {
 ///   `mtllib`-parsed name);
 /// - anything else (or no extension): `unsupported inspect format: ...`.
 fn inspect_path(
-    path: &Path,
+    raw_path: &str,
     format_override: Option<&str>,
     include_scene: bool,
+    root: Option<&FsVfs>,
 ) -> Result<(WorkerSummary, Option<serde_json::Value>), String> {
+    let resolved_path = resolve_job_path(raw_path, root)?;
+    let path = resolved_path.as_path();
     let (format, from_extension) = match format_override {
         Some(raw) => (normalize_format(raw), false),
         None => (
@@ -297,21 +404,7 @@ fn inspect_path(
         "obj" => {
             let obj_text = std::fs::read_to_string(path)
                 .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-            // Sibling-MTL heuristic, identical to run_inspect:
-            // `<stem>.mtl` beside the OBJ, if it exists, is passed
-            // explicitly (no `mtllib` parsing).
-            let mtl_text = if path.file_stem().is_some() {
-                let mtl_path = path.with_extension("mtl");
-                if mtl_path.is_file() {
-                    Some(std::fs::read_to_string(&mtl_path).map_err(|error| {
-                        format!("failed to read {}: {error}", mtl_path.display())
-                    })?)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let mtl_text = obj_sibling_mtl(path, root)?;
             dabi_import::import_obj(&obj_text, mtl_text.as_deref())
         }
         "usda" | "usd" => {
@@ -395,6 +488,19 @@ mod tests {
     fn run_loop(input: &str) -> (usize, Vec<serde_json::Value>) {
         let mut out: Vec<u8> = Vec::new();
         let count = run_worker(Cursor::new(input.as_bytes()), &mut out)
+            .expect("loop over in-memory streams must not io-fail");
+        let text = String::from_utf8(out).expect("responses are utf8");
+        let values = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("each response line is JSON"))
+            .collect();
+        (count, values)
+    }
+
+    /// Runs the loop with explicit [`WorkerOptions`] over `input`.
+    fn run_loop_with(input: &str, options: WorkerOptions) -> (usize, Vec<serde_json::Value>) {
+        let mut out: Vec<u8> = Vec::new();
+        let count = run_worker_in(Cursor::new(input.as_bytes()), &mut out, options)
             .expect("loop over in-memory streams must not io-fail");
         let text = String::from_utf8(out).expect("responses are utf8");
         let values = text
@@ -695,6 +801,193 @@ mod tests {
         );
         assert_eq!(responses[1]["ok"], true, "second: {}", responses[1]);
         assert_eq!(responses[1]["result"]["triangles"], 12);
+    }
+
+    #[test]
+    fn serve_root_relative_and_absolute_paths_resolve_inside_root() {
+        let root = temp_dir("root_ok");
+        std::fs::copy(fixture("glb/Box.glb"), root.join("Box.glb")).expect("copy fixture");
+        let canonical_root = std::fs::canonicalize(&root).expect("canonical root");
+        let nested_dir = canonical_root.join("nested");
+        std::fs::create_dir_all(&nested_dir).expect("create nested dir");
+        std::fs::copy(fixture("glb/Box.glb"), nested_dir.join("scene.glb"))
+            .expect("copy nested fixture");
+        let absolute_inside = canonical_root.join("Box.glb");
+        let absolute_inside_text = absolute_inside.display().to_string();
+        // Relative job paths resolve against the serve root, not the test
+        // process cwd; absolute paths inside the root are accepted.
+        let input = format!(
+            "{{\"path\": \"Box.glb\"}}\n{{\"path\": \"nested/scene.glb\"}}\n{{\"path\": \"{absolute_inside_text}\"}}\n"
+        );
+        let (count, responses) = run_loop_with(
+            &input,
+            WorkerOptions {
+                root: Some(root.clone()),
+            },
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(count, 3);
+        for (index, response) in responses.iter().enumerate() {
+            assert_eq!(response["ok"], true, "response {index}: {response}");
+            let result = &response["result"];
+            assert_eq!(result["format"], "glb");
+            assert_eq!(result["meshes"], 1);
+            assert_eq!(result["triangles"], 12);
+        }
+        let expected_path = canonical_root.join("Box.glb").display().to_string();
+        assert_eq!(
+            responses[0]["result"]["path"].as_str(),
+            Some(expected_path.as_str())
+        );
+        assert_eq!(
+            responses[2]["result"]["path"].as_str(),
+            Some(expected_path.as_str())
+        );
+        let expected_nested = canonical_root
+            .join("nested/scene.glb")
+            .display()
+            .to_string();
+        assert_eq!(
+            responses[1]["result"]["path"].as_str(),
+            Some(expected_nested.as_str())
+        );
+    }
+
+    #[test]
+    fn serve_root_rejects_traversal_and_absolute_outside_and_loop_continues() {
+        let base = temp_dir("root_escape");
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::copy(fixture("glb/Box.glb"), root.join("Box.glb")).expect("copy inside");
+        let outside = base.join("outside.glb");
+        std::fs::copy(fixture("glb/Box.glb"), &outside).expect("copy outside");
+        let canonical_outside = std::fs::canonicalize(&outside).expect("canonical outside");
+        let input = format!(
+            "{{\"path\": \"../outside.glb\"}}\n{{\"path\": \"{}\"}}\n{{\"path\": \"Box.glb\"}}\n",
+            canonical_outside.display()
+        );
+        let (count, responses) = run_loop_with(
+            &input,
+            WorkerOptions {
+                root: Some(root.clone()),
+            },
+        );
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(count, 3);
+        assert_eq!(responses[0]["ok"], false, "traversal: {}", responses[0]);
+        let traversal_error = responses[0]["error"].as_str().expect("error string");
+        assert!(
+            traversal_error.contains("invalid serve path ../outside.glb"),
+            "error: {traversal_error}"
+        );
+        assert!(
+            traversal_error.contains("\"..\""),
+            "error must name the traversal component: {traversal_error}"
+        );
+        assert_eq!(
+            responses[1]["ok"], false,
+            "absolute outside: {}",
+            responses[1]
+        );
+        let outside_error = responses[1]["error"].as_str().expect("error string");
+        assert!(
+            outside_error.starts_with("path outside serve root: "),
+            "error: {outside_error}"
+        );
+        assert!(
+            outside_error.contains("outside.glb"),
+            "error: {outside_error}"
+        );
+        assert_eq!(
+            responses[2]["ok"], true,
+            "good job after errors: {}",
+            responses[2]
+        );
+        assert_eq!(responses[2]["result"]["triangles"], 12);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_root_rejects_symlink_escape_and_contained_symlink() {
+        use std::os::unix::fs::symlink;
+        let base = temp_dir("root_symlink");
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::copy(fixture("glb/Box.glb"), root.join("Box.glb")).expect("copy inside");
+        let outside = base.join("outside.glb");
+        std::fs::copy(fixture("glb/Box.glb"), &outside).expect("copy outside");
+        symlink(&outside, root.join("escape.glb")).expect("create escaping symlink");
+        symlink(root.join("Box.glb"), root.join("alias.glb")).expect("create contained symlink");
+        let input =
+            "{\"path\": \"escape.glb\"}\n{\"path\": \"alias.glb\"}\n{\"path\": \"Box.glb\"}\n";
+        let (count, responses) = run_loop_with(
+            input,
+            WorkerOptions {
+                root: Some(root.clone()),
+            },
+        );
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(count, 3);
+        for (index, response) in responses.iter().take(2).enumerate() {
+            assert_eq!(response["ok"], false, "symlink {index}: {response}");
+            let error = response["error"].as_str().expect("error string");
+            assert!(error.contains("symlink"), "error: {error}");
+            assert!(error.contains("invalid serve path"), "error: {error}");
+        }
+        assert_eq!(
+            responses[2]["ok"], true,
+            "good job continues: {}",
+            responses[2]
+        );
+        assert_eq!(responses[2]["result"]["triangles"], 12);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_root_rejects_symlink_obj_mtl_sibling() {
+        use std::os::unix::fs::symlink;
+        let base = temp_dir("root_mtl");
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::copy(fixture("obj/triangle.obj"), root.join("tri.obj")).expect("copy obj");
+        let outside_mtl = base.join("outside.mtl");
+        std::fs::write(&outside_mtl, "newmtl steal\n").expect("write outside mtl");
+        symlink(&outside_mtl, root.join("tri.mtl")).expect("create mtl symlink");
+        let input = "{\"path\": \"tri.obj\"}\n{\"path\": \"tri.obj\", \"format\": \"obj\"}\n";
+        let (count, responses) = run_loop_with(
+            input,
+            WorkerOptions {
+                root: Some(root.clone()),
+            },
+        );
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(count, 2);
+        for (index, response) in responses.iter().enumerate() {
+            assert_eq!(response["ok"], false, "obj mtl symlink {index}: {response}");
+            let error = response["error"].as_str().expect("error string");
+            assert!(error.contains("symlink"), "error: {error}");
+        }
+    }
+
+    #[test]
+    fn serve_root_missing_directory_is_io_error_before_jobs() {
+        let base = temp_dir("root_missing");
+        let missing = base.join("does-not-exist");
+        let mut out: Vec<u8> = Vec::new();
+        let job = format!("{{\"path\": \"{}\"}}\n", fixture("glb/Box.glb"));
+        let error = run_worker_in(
+            Cursor::new(job.as_bytes()),
+            &mut out,
+            WorkerOptions {
+                root: Some(missing),
+            },
+        )
+        .expect_err("missing root must fail the loop");
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        let message = error.to_string();
+        assert!(message.contains("invalid serve root"), "message: {message}");
+        assert!(out.is_empty(), "no job responses before root failure");
     }
 
     #[test]

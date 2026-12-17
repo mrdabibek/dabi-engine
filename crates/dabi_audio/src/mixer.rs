@@ -1,5 +1,7 @@
 //! Deterministic offline pull mixer (ADR-0011 Decision 3, slice-1 scope;
-//! buses + pan added by the AU2 slice — EQ/reverb/spatial remain deferred).
+//! buses + pan added by the AU2 slice; in-house filter/reverb/compressor
+//! primitives now live in [`crate::dsp`] — per-bus effect inserts and
+//! spatial/HRTF remain deferred, and this mixer still sums dry signals).
 //!
 //! Semantics (exact and testable with no audio device):
 //! - Voices sum in registration order at their gain into an output buffer

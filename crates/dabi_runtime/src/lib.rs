@@ -66,8 +66,17 @@
 //!   scene also has physics bodies, that gain is graded-occluded
 //!   by a 3-ray penumbra fan (×[`occlusion_gain_graded`], from
 //!   `1.0` down to ×[`OCCLUDED_GAIN`] when every ray is blocked;
-//!   [`update_spatial_occluded`] — pan unaffected). Running the
-//!   windowed player on a scene with audio therefore starts real
+//!   [`update_spatial_occluded`] — pan unaffected). Occlusion also
+//!   muffles the rendered voice: the latest blocked fraction drives a
+//!   persistent second-order low-pass ([`SpatialOcclusionFilter`], one
+//!   `dabi_audio::Biquad` per channel) with cutoff
+//!   [`occlusion_lowpass_cutoff`] mapped in log-frequency from
+//!   [`OCCLUSION_LOWPASS_OPEN_HZ`] (20 kHz) at fraction 0 down to
+//!   [`OCCLUSION_LOWPASS_CLOSED_HZ`] (800 Hz) at fraction 1, applied
+//!   in [`render_audio_chunk`] before spatial gain staging. Fraction
+//!   `0` bypasses the filter completely, keeping the unoccluded render
+//!   path bit-identical to the gain-only pre-filter pipeline. Running
+//!   the windowed player on a scene with audio therefore starts real
 //!   audible playback — that is the intended product behaviour. The
 //!   headless smoke never opens a sink: it renders 0.5 s offline
 //!   (identity spatial gain — no `update_spatial` call) and reports
@@ -81,7 +90,9 @@
 //! camera the editor viewport uses.
 //! Audio limits: first clip only, no volume/mute UI, no buses,
 //! spatialization is the single voice's camera-relative pan/gain
-//! only (no HRTF/convolution/reverb; gain is staged post-mix at the
+//! plus the occlusion low-pass only (no HRTF/convolution; the
+//! `dabi_audio::dsp` reverb/compressor primitives are library-level and
+//! not wired into the runtime loop yet; gain is staged post-mix at the
 //! runtime layer, not a true bus/voice gain — see
 //! [`update_spatial`]), no resampling (clip rate/channels must match the
 //! output device or playback falls back to silence), looping
@@ -866,6 +877,20 @@ pub struct RuntimeAudio {
     /// voice-gain setter, so this is a runtime-layer post-scale,
     /// not a true bus/voice gain.
     pub spatial_gain: f32,
+    /// Latest occluded fraction of the penumbra fan in `[0.0, 1.0]`
+    /// (`0.0` = clear or no world, `1.0` = every ray blocked), set by
+    /// [`update_spatial_occluded`] and consumed by [`render_audio_chunk`]
+    /// through [`occlusion_lowpass_cutoff`]. Fraction `0.0` bypasses the
+    /// occlusion filter bit-exactly.
+    pub occlusion_blocked_fraction: f32,
+    /// Persistent per-channel occlusion low-pass state, driven from
+    /// `occlusion_blocked_fraction` in [`render_audio_chunk`]. Its
+    /// channel count must match `mixer.channels` (prepared audio builds
+    /// it from `source_channels == mixer.channels`; manually built
+    /// states pass the mixer channel count to
+    /// [`SpatialOcclusionFilter::new`]). Filter state persists across
+    /// chunks so muffling has no per-chunk reset click.
+    pub occlusion_filter: SpatialOcclusionFilter,
 }
 
 /// Prepare runtime audio for `scene` (first-audio-only v1):
@@ -928,6 +953,8 @@ pub fn prepare_audio(
     let loop_pcm = pcm.clone();
     let mut mixer = dabi_audio::Mixer::new(source_rate, source_channels);
     let voice_id = mixer.add_voice(pcm, 1.0);
+    let occlusion_filter =
+        SpatialOcclusionFilter::new(source_rate, usize::from(source_channels.max(1)));
     Ok(Some(RuntimeAudio {
         mixer,
         source_rate,
@@ -938,6 +965,8 @@ pub fn prepare_audio(
         voice_id: Some(voice_id),
         spatial_pan: 0.0,
         spatial_gain: 1.0,
+        occlusion_blocked_fraction: 0.0,
+        occlusion_filter,
     }))
 }
 
@@ -1133,14 +1162,182 @@ pub fn occlusion_gain(hit_distance: Option<f32>, source_distance: f32) -> f32 {
 /// `total_rays == 0` → `1.0` (no rays, no occlusion decision);
 /// `blocked_rays > total_rays` clamps `f` to `1.0`, i.e.
 /// [`OCCLUDED_GAIN`].
+/// Blocked fraction `f = min(blocked_rays, total_rays) / total_rays` in
+/// `[0.0, 1.0]` for the penumbra fan (`0.0` when `total_rays == 0` or
+/// no ray is blocked). [`occlusion_gain_graded`] turns this fraction
+/// into the gain multiplier `1 - f·(1 - OCCLUDED_GAIN)`, and
+/// [`occlusion_lowpass_cutoff`] turns the same fraction into the
+/// occlusion filter cutoff — one shared fraction drives both loudness
+/// and muffling.
 #[must_use]
 #[allow(clippy::cast_precision_loss)] // ray counts are ≤ 3 by construction; exact in f32
+pub fn occlusion_blocked_fraction(blocked_rays: u32, total_rays: u32) -> f32 {
+    if total_rays == 0 {
+        return 0.0;
+    }
+    blocked_rays.min(total_rays) as f32 / total_rays as f32
+}
+
+#[must_use]
 pub fn occlusion_gain_graded(blocked_rays: u32, total_rays: u32) -> f32 {
     if total_rays == 0 {
         return 1.0;
     }
-    let fraction = blocked_rays.min(total_rays) as f32 / total_rays as f32;
+    let fraction = occlusion_blocked_fraction(blocked_rays, total_rays);
     1.0 - fraction * (1.0 - OCCLUDED_GAIN)
+}
+
+/// Cutoff in Hz of the occlusion low-pass when nothing blocks the
+/// listener → source path (`blocked_fraction == 0`): 20 kHz, i.e. at or
+/// above the top of normal hearing — and the filter is *bypassed*
+/// entirely at fraction `0` so the open path is bit-exact.
+pub const OCCLUSION_LOWPASS_OPEN_HZ: f32 = 20_000.0;
+
+/// Cutoff in Hz of the occlusion low-pass when every penumbra ray is
+/// blocked (`blocked_fraction == 1`): 800 Hz. Combined with the
+/// [`OCCLUDED_GAIN`] loudness factor this makes a wall-blocked source
+/// both quieter and muffled (a 4 kHz tone is attenuated ~28 dB by the
+/// second-order lowpass on top of the 0.25 gain, while a 200 Hz tone
+/// passes the filter at ~0 dB).
+pub const OCCLUSION_LOWPASS_CLOSED_HZ: f32 = 800.0;
+
+/// Pure cutoff mapping for the occlusion low-pass: `None` when
+/// `blocked_fraction <= 0.0` or non-finite (bypass — no filtering at
+/// all), otherwise a cutoff interpolated in log2 frequency between
+/// [`OCCLUSION_LOWPASS_OPEN_HZ`] and [`OCCLUSION_LOWPASS_CLOSED_HZ`]:
+///
+/// `cutoff(f) = OPEN * (CLOSED / OPEN)^f` for `f = clamp(f, 0, 1)`,
+/// with exact endpoints `f >= 1` → `Some(CLOSED)` (800 Hz) and
+/// monotonic decreasing in between (`f = 0.5` → 4 kHz). Fraction `0`
+/// returns `None` so callers bypass the filter bit-exactly rather than
+/// running a near-transparent 20 kHz section.
+#[must_use]
+pub fn occlusion_lowpass_cutoff(blocked_fraction: f32) -> Option<f32> {
+    if !blocked_fraction.is_finite() || blocked_fraction <= 0.0 {
+        return None;
+    }
+    if blocked_fraction >= 1.0 {
+        return Some(OCCLUSION_LOWPASS_CLOSED_HZ);
+    }
+    let ratio = OCCLUSION_LOWPASS_CLOSED_HZ / OCCLUSION_LOWPASS_OPEN_HZ;
+    Some(OCCLUSION_LOWPASS_OPEN_HZ * ratio.powf(blocked_fraction))
+}
+
+/// Persistent per-channel occlusion low-pass for [`RuntimeAudio`],
+/// wrapping one [`dabi_audio::Biquad`] (Butterworth `Q = 1/√2`) per
+/// channel. [`SpatialOcclusionFilter::configure`] recomputes the RBJ
+/// coefficients when the mapped cutoff changes (per chunk — coefficient
+/// update is per-chunk, state is preserved across coefficient changes
+/// so changing occlusion does not click/restart the filter); the
+/// steady-state render path allocates nothing.
+///
+/// Bypass contract: when [`occlusion_lowpass_cutoff`] is `None`
+/// (`blocked_fraction <= 0` or non-finite), or when the filter cannot be
+/// built (e.g. a manually built zero-rate [`RuntimeAudio`]),
+/// [`SpatialOcclusionFilter::is_active`] is `false`,
+/// [`SpatialOcclusionFilter::process_interleaved`] leaves samples
+/// bit-identical, and the coefficient filters are reset to exact
+/// identity with zeroed state — so re-enabling occlusion starts from a
+/// clean filter and the clear path stays bit-exact.
+///
+/// Channel layout: `channels` is the interleaved frame width; batches
+/// are processed as whole frames and a trailing partial frame is left
+/// untouched (matching the mixer's floor-frame convention).
+#[derive(Clone, Debug)]
+pub struct SpatialOcclusionFilter {
+    sample_rate: u32,
+    channels: usize,
+    active_cutoff_hz: Option<f32>,
+    filters: Vec<dabi_audio::Biquad>,
+}
+
+impl SpatialOcclusionFilter {
+    /// Create an inactive (exact identity, zero-state) filter for
+    /// `sample_rate` Hz and `channels` interleaved channels
+    /// (`channels.max(1)`).
+    #[must_use]
+    pub fn new(sample_rate: u32, channels: usize) -> Self {
+        let channels = channels.max(1);
+        Self {
+            sample_rate,
+            channels,
+            active_cutoff_hz: None,
+            filters: vec![dabi_audio::Biquad::identity(); channels],
+        }
+    }
+
+    /// Whether the filter is currently active (a non-bypassed cutoff is
+    /// configured). When `false`, processing is a bit-exact no-op.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.active_cutoff_hz.is_some()
+    }
+
+    /// Cutoff currently configured in Hz, or `None` when bypassed
+    /// (mirrors [`occlusion_lowpass_cutoff`]).
+    #[must_use]
+    pub const fn active_cutoff_hz(&self) -> Option<f32> {
+        self.active_cutoff_hz
+    }
+
+    /// Reconfigure from the latest `blocked_fraction` (per-chunk update;
+    /// same-target calls are a no-op so coefficient bits and state stay
+    /// untouched across chunks). Changing to another active cutoff
+    /// replaces coefficients on every channel while preserving each
+    /// channel's filter state; switching to bypass resets every channel
+    /// to exact identity with zeroed state.
+    pub fn configure(&mut self, blocked_fraction: f32) {
+        let target = occlusion_lowpass_cutoff(blocked_fraction);
+        match (target, self.active_cutoff_hz) {
+            (None, None) => return,
+            (Some(new_cutoff), Some(old_cutoff))
+                if new_cutoff.to_bits() == old_cutoff.to_bits() =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        let Some(cutoff) = target else {
+            self.active_cutoff_hz = None;
+            for filter in &mut self.filters {
+                *filter = dabi_audio::Biquad::identity();
+            }
+            return;
+        };
+        if let Ok(fresh) =
+            dabi_audio::Biquad::lowpass(self.sample_rate, cutoff, std::f32::consts::FRAC_1_SQRT_2)
+        {
+            let coeffs = fresh.coeffs();
+            for filter in &mut self.filters {
+                filter.set_coeffs(coeffs);
+            }
+            self.active_cutoff_hz = Some(cutoff);
+        } else {
+            // Invalid construction rate (e.g. manually built 0 Hz):
+            // degrade to bit-exact bypass, never corrupt the mix.
+            self.active_cutoff_hz = None;
+            for filter in &mut self.filters {
+                *filter = dabi_audio::Biquad::identity();
+            }
+        }
+    }
+
+    /// Filter an interleaved buffer in place through the per-channel
+    /// low-pass. Bypassed (inactive) calls leave `buffer` bit-identical;
+    /// a trailing partial frame (`buffer.len() % channels`) is untouched.
+    pub fn process_interleaved(&mut self, buffer: &mut [f32]) {
+        if self.active_cutoff_hz.is_none() {
+            return;
+        }
+        let channels = self.channels;
+        let frames = buffer.len() / channels;
+        let usable = &mut buffer[..frames * channels];
+        for frame in usable.chunks_exact_mut(channels) {
+            for (sample, filter) in frame.iter_mut().zip(&mut self.filters) {
+                *sample = filter.process_sample(*sample);
+            }
+        }
+    }
 }
 
 /// [`spatial_pan_gain`] plus graded physics occlusion: when
@@ -1156,9 +1353,12 @@ pub fn occlusion_gain_graded(blocked_rays: u32, total_rays: u32) -> f32 {
 /// multiplied by [`occlusion_gain_graded`] of the blocked count:
 /// fully blocked (3/3) is exactly the v1 `×OCCLUDED_GAIN`, an
 /// edge blocker covering one or two rays gives the intermediate
-/// `0.75` / `0.5` steps. The pan is returned unchanged —
-/// occlusion affects loudness only (no pan shift, no low-pass
-/// muffling).
+/// `0.75` / `0.5` steps. The pan is returned unchanged — occlusion
+/// never shifts pan. This pure gain function returns only `(pan,
+/// gain)`; the same blocked fraction also drives the runtime
+/// low-pass muffling ([`occlusion_lowpass_cutoff`],
+/// [`SpatialOcclusionFilter`]) staged by [`update_spatial_occluded`]
+/// and [`render_audio_chunk`].
 ///
 /// Lateral axis: the component of `listener_right` perpendicular
 /// to the listener → source direction, renormalized — only that
@@ -1191,23 +1391,40 @@ pub fn spatial_pan_gain_occluded(
     source_pos: [f32; 3],
     world: Option<&dabi_physics::PhysicsWorld>,
 ) -> (f32, f32) {
+    let (pan, gain, _fraction) =
+        spatial_pan_gain_occluded_parts(listener_pos, listener_right, source_pos, world);
+    (pan, gain)
+}
+
+/// Shared penumbra fan: returns `(pan, occluded_gain, blocked_fraction)`
+/// where `blocked_fraction` is [`occlusion_blocked_fraction`] of the
+/// fan rays (`0.0` on every degraded/no-world path). [`spatial_pan_gain_occluded`]
+/// discards the fraction (its public `(pan, gain)` contract is
+/// unchanged); [`update_spatial_occluded`] stores it so the render path
+/// can low-pass filter with the same fraction that scaled the gain.
+fn spatial_pan_gain_occluded_parts(
+    listener_pos: [f32; 3],
+    listener_right: [f32; 3],
+    source_pos: [f32; 3],
+    world: Option<&dabi_physics::PhysicsWorld>,
+) -> (f32, f32, f32) {
     let (pan, gain) = spatial_pan_gain(listener_pos, listener_right, source_pos);
     let Some(world) = world else {
-        return (pan, gain);
+        return (pan, gain, 0.0);
     };
     if !listener_pos
         .iter()
         .chain(source_pos.iter())
         .all(|v| v.is_finite())
     {
-        return (pan, gain);
+        return (pan, gain, 0.0);
     }
     let listener = Vec3::from(listener_pos);
     let source = Vec3::from(source_pos);
     let to_source = source - listener;
     let dist = to_source.length();
     if !dist.is_finite() || dist < 1e-6 {
-        return (pan, gain);
+        return (pan, gain, 0.0);
     }
     let dir = to_source / dist;
     // Penumbra origins: centre first, then the ± lateral pair
@@ -1242,7 +1459,12 @@ pub fn spatial_pan_gain_occluded(
             blocked_rays += 1;
         }
     }
-    (pan, gain * occlusion_gain_graded(blocked_rays, total_rays))
+    let fraction = occlusion_blocked_fraction(blocked_rays, total_rays);
+    (
+        pan,
+        gain * occlusion_gain_graded(blocked_rays, total_rays),
+        fraction,
+    )
 }
 
 /// Unit lateral axis for the penumbra fan: the component of
@@ -1266,13 +1488,21 @@ fn penumbra_lateral(listener_right: [f32; 3], dir: Vec3) -> Option<Vec3> {
     Some(lateral / len)
 }
 
-/// [`update_spatial`] with physics occlusion: compute
-/// `(pan, gain)` with [`spatial_pan_gain_occluded`] (pass `None`
-/// for exactly the [`update_spatial`] behaviour), store them on
-/// `audio`, and push the pan into the mixer as usual. The stored
-/// `spatial_gain` therefore already includes the occlusion factor
-/// when a world is supplied; [`render_audio_chunk`]'s post-scale
-/// applies the combined gain unchanged.
+/// [`update_spatial`] with physics occlusion: compute `(pan, gain)`
+/// with [`spatial_pan_gain_occluded`] (pass `None` for exactly the
+/// [`update_spatial`] behaviour), store them on `audio`, and push the
+/// pan into the mixer as usual. The stored `spatial_gain` therefore
+/// already includes the occlusion factor when a world is supplied;
+/// [`render_audio_chunk`]'s post-scale applies the combined gain
+/// unchanged.
+///
+/// Also stores the fan's blocked fraction on
+/// `audio.occlusion_blocked_fraction` (`0.0` for no world / open path,
+/// clamped `blocked / total` otherwise); [`render_audio_chunk`] maps
+/// that fraction through [`occlusion_lowpass_cutoff`] and configures
+/// the persistent [`SpatialOcclusionFilter`], so the fully blocked
+/// case gets both the `×0.25` gain and an 800 Hz low-pass, while fully
+/// clear audio bypasses the filter bit-exactly.
 pub fn update_spatial_occluded(
     audio: &mut RuntimeAudio,
     listener_pos: [f32; 3],
@@ -1280,9 +1510,11 @@ pub fn update_spatial_occluded(
     source_pos: [f32; 3],
     world: Option<&dabi_physics::PhysicsWorld>,
 ) {
-    let (pan, gain) = spatial_pan_gain_occluded(listener_pos, listener_right, source_pos, world);
+    let (pan, gain, blocked_fraction) =
+        spatial_pan_gain_occluded_parts(listener_pos, listener_right, source_pos, world);
     audio.spatial_pan = pan;
     audio.spatial_gain = gain;
+    audio.occlusion_blocked_fraction = blocked_fraction;
     apply_spatial_pan(audio);
 }
 
@@ -1318,22 +1550,42 @@ fn spatial_source_pos(loaded: &LoadedRuntimeScene, draws: &[MeshDraw]) -> Option
 /// exact loop points are future work. A zero-frame clip re-voices
 /// every chunk and renders silence.
 ///
-/// Spatial gain staging: after the mix, every rendered sample is
-/// scaled by `audio.spatial_gain` (see [`update_spatial`]; the
-/// default `1.0` leaves the mix bit-identical and is skipped).
-/// Only the returned frames' samples are scaled — a trailing
-/// partial frame keeps the mixer's untouched-tail value.
+/// Occlusion low-pass + spatial gain staging: after the mix, the
+/// rendered frames are filtered by `audio.occlusion_filter` when the
+/// latest `occlusion_blocked_fraction` maps to a cutoff (coefficients
+/// are updated per chunk by [`SpatialOcclusionFilter::configure`],
+/// state persists across chunks; fraction `0` or non-finite bypasses
+/// the filter and resets it, leaving the mix untouched), then every
+/// rendered sample is scaled by `audio.spatial_gain` (see
+/// [`update_spatial`]; the default `1.0` leaves the mix bit-identical
+/// and is skipped). Only the returned frames' samples are filtered or
+/// scaled — a trailing partial frame keeps the mixer's untouched-tail
+/// value. The filter-to-gain order (filter first, then gain post-scale)
+/// matches the pipeline's `voice → occlusion low-pass → distance ×
+/// occlusion gain`.
 pub fn render_audio_chunk(audio: &mut RuntimeAudio, out: &mut [f32]) -> usize {
     if audio.mixer.active_voices() == 0 {
         audio.voice_id = Some(audio.mixer.add_voice(audio.loop_pcm.clone(), 1.0));
         apply_spatial_pan(audio);
     }
     let frames = audio.mixer.render_into(out);
+    let channels = usize::from(audio.mixer.channels.max(1));
+    let rendered_samples = frames.saturating_mul(channels);
+    // Configure from the stored fraction on every chunk: identical
+    // cutoffs are a no-op, cutoff changes update coefficients while
+    // preserving per-channel state, and fraction 0/None returns samples
+    // bit-identically (exact bypass).
+    audio
+        .occlusion_filter
+        .configure(audio.occlusion_blocked_fraction);
+    if audio.occlusion_filter.is_active() {
+        audio
+            .occlusion_filter
+            .process_interleaved(&mut out[..rendered_samples]);
+    }
     // Bit comparison: skip the scale only for the exact identity
     // gain (the default), keeping the default path bit-identical.
     if audio.spatial_gain.to_bits() != 1.0_f32.to_bits() {
-        let channels = usize::from(audio.mixer.channels.max(1));
-        let rendered_samples = frames.saturating_mul(channels);
         for sample in &mut out[..rendered_samples] {
             *sample *= audio.spatial_gain;
         }
@@ -6066,6 +6318,8 @@ mod tests {
             voice_id: Some(voice_id),
             spatial_pan: 0.0,
             spatial_gain: 1.0,
+            occlusion_blocked_fraction: 0.0,
+            occlusion_filter: SpatialOcclusionFilter::new(8000, 2),
         };
         let bits = |v: &[f32]| v.iter().map(|s| s.to_bits()).collect::<Vec<u32>>();
 
@@ -6127,6 +6381,8 @@ mod tests {
             voice_id: Some(voice_id),
             spatial_pan: 0.0,
             spatial_gain: 1.0,
+            occlusion_blocked_fraction: 0.0,
+            occlusion_filter: SpatialOcclusionFilter::new(8000, 2),
         };
         let bits = |v: &[f32]| v.iter().map(|s| s.to_bits()).collect::<Vec<u32>>();
 

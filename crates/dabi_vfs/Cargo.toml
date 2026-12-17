@@ -1,0 +1,13 @@
+[package]
+name = "dabi_vfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine virtual filesystem: contained relative paths with filesystem and in-memory backends (Tier 1)"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true

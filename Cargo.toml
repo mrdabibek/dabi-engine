@@ -5,6 +5,7 @@ members = [
     "crates/dabi_math",
     "crates/dabi_ecs",
     "crates/dabi_platform",
+    "crates/dabi_vfs",
     "crates/dabi_asset_types",
     "crates/dabi_render_graph",
     "crates/dabi_import",

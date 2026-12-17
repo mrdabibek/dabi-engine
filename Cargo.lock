@@ -1075,6 +1075,7 @@ name = "dabi_import_worker"
 version = "0.1.0"
 dependencies = [
  "dabi_import",
+ "dabi_vfs",
  "serde",
  "serde_json",
 ]
@@ -1231,6 +1232,13 @@ dependencies = [
  "taffy",
  "thiserror 2.0.21",
  "wgpu",
+]
+
+[[package]]
+name = "dabi_vfs"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]

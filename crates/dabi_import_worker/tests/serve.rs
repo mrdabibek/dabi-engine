@@ -33,8 +33,15 @@ fn job_line(path: &Path, format: Option<&str>) -> String {
 /// Spawns `--serve`, writes `input` to its stdin, closes stdin, and
 /// collects output with a hard deadline.
 fn run_serve(input: &str) -> Output {
+    run_serve_args(&["--serve"], input)
+}
+
+/// Spawns the worker with `args` (normally `--serve` plus optional
+/// `--root`), writes `input` to its stdin, and collects output with the
+/// same 15s hard deadline as [`run_serve`].
+fn run_serve_args(args: &[&str], input: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_dabi_import_worker"))
-        .arg("--serve")
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -242,6 +249,96 @@ fn serve_with_conversion_positionals_is_usage_error() {
     assert_eq!(output.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("--serve cannot be combined"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn serve_root_confines_relative_and_absolute_job_paths() {
+    let base = temp_dir("root_cli");
+    let root = base.join("root");
+    std::fs::create_dir_all(&root).expect("create root dir");
+    std::fs::copy(fixture("glb/Box.glb"), root.join("Box.glb")).expect("copy inside fixture");
+    let outside = base.join("outside.glb");
+    std::fs::copy(fixture("glb/Box.glb"), &outside).expect("copy outside fixture");
+    let canonical_outside = std::fs::canonicalize(&outside).expect("canonical outside");
+    let root_arg = root.display().to_string();
+    let outside_arg = canonical_outside.display().to_string();
+    let input = format!(
+        "{{\"path\": \"Box.glb\"}}\n\
+         {{\"path\": \"../outside.glb\"}}\n\
+         {{\"path\": \"{outside_arg}\"}}\n\
+         {{\"path\": \"Box.glb\"}}\n"
+    );
+    let output = run_serve_args(&["--serve", "--root", &root_arg], &input);
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(output.status.code(), Some(0));
+    let lines = responses(&output);
+    assert_eq!(lines.len(), 4, "stdout lines: {lines:?}");
+    assert_eq!(lines[0]["ok"], true, "relative inside: {}", lines[0]);
+    assert_eq!(lines[0]["result"]["meshes"], 1);
+    assert_eq!(lines[0]["result"]["triangles"], 12);
+    assert_eq!(lines[1]["ok"], false, "traversal: {}", lines[1]);
+    assert!(
+        lines[1]["error"]
+            .as_str()
+            .is_some_and(|m| m.contains("invalid serve path ../outside.glb")),
+        "traversal error: {}",
+        lines[1]
+    );
+    assert_eq!(lines[2]["ok"], false, "absolute outside: {}", lines[2]);
+    assert!(
+        lines[2]["error"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("path outside serve root: ")),
+        "outside error: {}",
+        lines[2]
+    );
+    assert_eq!(lines[3]["ok"], true, "good job continues: {}", lines[3]);
+    assert_eq!(lines[3]["result"]["triangles"], 12);
+}
+
+#[test]
+fn serve_root_usage_errors_and_missing_root_exit_nonzero() {
+    // `--serve --root` missing value -> usage error exit 2.
+    let output = Command::new(env!("CARGO_BIN_EXE_dabi_import_worker"))
+        .args(["--serve", "--root"])
+        .output()
+        .expect("spawn worker");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("flag --root requires a value"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // `--root` without `--serve` -> usage error exit 2.
+    let output = Command::new(env!("CARGO_BIN_EXE_dabi_import_worker"))
+        .args(["--root", "/tmp/not-used"])
+        .output()
+        .expect("spawn worker");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("flag --root requires --serve"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Nonexistent serve root -> startup failure exit 1, no job output.
+    let base = temp_dir("root_missing_bin");
+    let missing = base.join("does-not-exist");
+    let missing_arg = missing.display().to_string();
+    let output = run_serve_args(&["--serve", "--root", &missing_arg], "");
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stdout.is_empty(),
+        "stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid serve root"),
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );

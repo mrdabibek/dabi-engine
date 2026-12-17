@@ -118,6 +118,48 @@
 //! upload; non-finite values and a negative/non-finite exposure
 //! are rejected.
 //!
+//! Clustered Forward+ lighting slice (additive, v1): the standalone
+//! [`render_clustered_pbr_offscreen`] helper pairs the same
+//! Cook-Torrance GGX/Smith/Fresnel direct-light math and ACES
+//! filmic tonemapping with a CPU-built, GPU-consumed light cluster
+//! grid ([`build_clusters`] / [`ClusteredLightGrid`] /
+//! [`CLUSTERED_PBR_WGSL`]). It draws one world-space mesh (no model
+//! matrix, textures, skinning or depth buffer) with up to
+//! [`MAX_CLUSTERED_POINT_LIGHTS`] (64) radius-bounded point lights
+//! plus at most one optional directional light; the material is
+//! fixed to a white dielectric (`metallic = 0.0`,
+//! `roughness = 0.9`, `exposure = 1.0`). The view is divided into a
+//! [`ClusterConfig`] grid of screen tiles (`tiles_x` x `tiles_y`,
+//! default `16` x `9`) and logarithmic depth slices
+//! (`slices_z`, default `24`) spanning fixed cluster near/far
+//! planes [`CLUSTER_NEAR`] (`0.1`) and [`CLUSTER_FAR`] (`100.0`):
+//! a view depth `d` maps to slice
+//! `floor(ln(clamp(d, near, far)) * slice_scale + slice_bias)`
+//! clamped to `0..slices_z - 1`, where
+//! `slice_scale = slices_z / ln(far / near)` and
+//! `slice_bias = -slice_scale * ln(near)`; screen tile indices are
+//! `floor((ndc * 0.5 + 0.5) * tiles)` clamped to
+//! `0..tiles - 1` (in the shader fed from pixel coordinates as
+//! `floor(pixel.x * tiles_x / width)` and
+//! `floor((height - pixel.y) * tiles_y / height)`, Y counted up from
+//! the bottom NDC edge to match the CPU builder). The CPU builder and WGSL use
+//! the same formulas and the same slice-major cluster index
+//! `(slice * tiles_y + tile_y) * tiles_x + tile_x`, exchanging flat
+//! read-only storage buffers (`cluster_meta` `array<vec2<u32>>` of
+//! `(offset, count)`, `light_indices` `array<u32>`, and `light_data`
+//! `array<vec4<f32>>` holding `(position, radius)` /
+//! `(colour, intensity)` pairs). Point-light attenuation is
+//! `clamp(1 - (d / radius)^2, 0, 1)^2` multiplied by
+//! `intensity * color`; there is no point-light shadowing (and no
+//! shadowing of the optional directional light) and no IBL or
+//! ambient term in this v1 path, so unlit drawn fragments are black
+//! after ACES. Cluster membership is conservative (a light is
+//! referenced by every cluster its projected AABB/depth range
+//! overlaps), references are sorted ascending by light index, and
+//! exceeding [`MAX_CLUSTER_LIGHT_REFS`] returns
+//! [`RenderError::ClusterOverflow`] instead of truncating. The
+//! existing PBR pipeline and its tests are unchanged.
+//!
 //! Shader validation / fallback (spec §7, Phase 1 gate slice): every
 //! pipeline is built from a shader module compiled through
 //! `compile_shader_checked`, which merges **both** wgpu diagnostic
@@ -291,6 +333,34 @@ pub enum RenderError {
     /// non-finite constant (see [`ShaderGraph::validate`]).
     #[error("invalid shader graph: {0}")]
     InvalidShaderGraph(String),
+    /// A point-light or directional-light input to the clustered
+    /// Forward+ path is invalid: more than
+    /// [`MAX_CLUSTERED_POINT_LIGHTS`] point lights, a non-finite
+    /// component, a non-positive/non-finite radius, a negative
+    /// intensity/colour, or a zero/non-finite directional travel
+    /// direction (see [`validate_point_lights`] and
+    /// [`PointLight::validate`]).
+    #[error("invalid lights: {0}")]
+    InvalidLights(&'static str),
+    /// A [`ClusterConfig`] or a clustering input is invalid: a zero
+    /// or oversized grid axis, a grid whose cluster count exceeds
+    /// [`MAX_CLUSTER_CLUSTERS`], a zero target extent, or a
+    /// non-finite `view_proj`/`camera_pos`.
+    #[error("invalid cluster configuration: {0}")]
+    InvalidClusterConfig(&'static str),
+    /// The clustered Forward+ light reference list would exceed
+    /// [`MAX_CLUSTER_LIGHT_REFS`] entries; the request is rejected
+    /// rather than truncated.
+    #[error("clustered light references exceed limit {limit}")]
+    ClusterOverflow {
+        /// Maximum allowed reference count (`MAX_CLUSTER_LIGHT_REFS`).
+        limit: usize,
+    },
+    /// Checked compilation or pipeline validation of a renderer's
+    /// embedded shader failed (only used by paths without a magenta
+    /// fallback pipeline).
+    #[error("shader compilation failed: {0}")]
+    ShaderCompile(String),
 }
 
 /// A tightly packed RGBA8 image produced by
@@ -7169,6 +7239,1417 @@ impl PbrRenderer {
 
         Ok(texture)
     }
+}
+
+// ===========================================================================
+// Clustered Forward+ lighting (v1)
+// ===========================================================================
+
+/// Maximum number of point lights accepted by the clustered Forward+
+/// path. The GPU `light_data` storage buffer holds two `vec4<f32>`
+/// per light and is always padded to this many entries (2048 bytes =
+/// 64 * 2 * 16).
+pub const MAX_CLUSTERED_POINT_LIGHTS: usize = 64;
+
+/// Near plane (metres) of the fixed clustered logarithmic depth
+/// range. Clustering spans [`CLUSTER_NEAR`]..[`CLUSTER_FAR`]. The
+/// clustered path expects a standard perspective `view_proj` (as
+/// produced by `dabi_math::perspective_rh`) whose clip-space `w`
+/// equals view-forward depth (`w = -z_view`): the CPU builder reads
+/// corner `w`s and the vertex shader forwards `clip.w` as the
+/// fragment's view depth.
+pub const CLUSTER_NEAR: f32 = 0.1;
+/// Far plane (metres) of the fixed clustered logarithmic depth range.
+pub const CLUSTER_FAR: f32 = 100.0;
+/// Default number of screen tiles along X for [`ClusterConfig`].
+pub const DEFAULT_CLUSTER_TILES_X: u32 = 16;
+/// Default number of screen tiles along Y for [`ClusterConfig`].
+pub const DEFAULT_CLUSTER_TILES_Y: u32 = 9;
+/// Default number of logarithmic depth slices for [`ClusterConfig`].
+pub const DEFAULT_CLUSTER_SLICES_Z: u32 = 24;
+/// Largest accepted value of any [`ClusterConfig`] axis.
+pub const MAX_CLUSTER_AXIS: u32 = 256;
+/// Largest accepted total cluster count
+/// (`tiles_x * tiles_y * slices_z`).
+pub const MAX_CLUSTER_CLUSTERS: u32 = 1 << 20;
+/// Maximum number of light references a [`ClusteredLightGrid`] may
+/// contain; exceeding it makes [`build_clusters`] return
+/// [`RenderError::ClusterOverflow`] instead of truncating.
+pub const MAX_CLUSTER_LIGHT_REFS: usize = 1 << 20;
+/// Fixed metallic factor of the clustered Forward+ helper material.
+pub const CLUSTERED_PBR_METALLIC: f32 = 0.0;
+/// Fixed roughness factor of the clustered Forward+ helper material.
+pub const CLUSTERED_PBR_ROUGHNESS: f32 = 0.9;
+/// Fixed exposure multiplier of the clustered Forward+ helper material.
+pub const CLUSTERED_PBR_EXPOSURE: f32 = 1.0;
+
+/// One radius-bounded point light for the clustered Forward+ path.
+///
+/// Range is bounded by `radius`: the shader uses linear-squared
+/// falloff `clamp(1 - (d / radius)^2, 0, 1)^2`, so the light
+/// contributes zero at distance `>= radius` (no infinite tail).
+/// Validation ([`Self::validate`]) rejects non-finite fields, a
+/// non-positive/non-finite radius, negative colour components and a
+/// negative intensity with [`RenderError::InvalidLights`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointLight {
+    /// World-space position (metres, right-handed Y-up, `-Z` forward).
+    pub position: [f32; 3],
+    /// Influence radius in metres; must be finite and `> 0.0`.
+    pub radius: f32,
+    /// Linear RGB colour; each component must be finite and
+    /// non-negative (values above `1.0` are allowed).
+    pub color: [f32; 3],
+    /// Radiant intensity multiplier; must be finite and
+    /// non-negative. The shader multiplies `color * intensity`
+    /// before attenuation.
+    pub intensity: f32,
+}
+
+impl PointLight {
+    /// Validates this light's fields, returning
+    /// [`RenderError::InvalidLights`] for non-finite position,
+    /// colour or intensity, a non-finite or non-positive radius,
+    /// negative colour components, or a negative intensity.
+    pub fn validate(&self) -> Result<(), RenderError> {
+        if self.position.iter().any(|c| !c.is_finite()) {
+            return Err(RenderError::InvalidLights(
+                "point light position must be finite",
+            ));
+        }
+        if !self.radius.is_finite() || self.radius <= 0.0 {
+            return Err(RenderError::InvalidLights(
+                "point light radius must be finite and positive",
+            ));
+        }
+        if self.color.iter().any(|c| !c.is_finite() || *c < 0.0) {
+            return Err(RenderError::InvalidLights(
+                "point light color must be finite and non-negative",
+            ));
+        }
+        if !self.intensity.is_finite() || self.intensity < 0.0 {
+            return Err(RenderError::InvalidLights(
+                "point light intensity must be finite and non-negative",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validates a point-light slice for the clustered Forward+ path:
+/// at most [`MAX_CLUSTERED_POINT_LIGHTS`] entries and every light
+/// passes [`PointLight::validate`]. Any failure returns
+/// [`RenderError::InvalidLights`].
+pub fn validate_point_lights(lights: &[PointLight]) -> Result<(), RenderError> {
+    if lights.len() > MAX_CLUSTERED_POINT_LIGHTS {
+        return Err(RenderError::InvalidLights(
+            "at most 64 point lights are supported",
+        ));
+    }
+    for light in lights {
+        light.validate()?;
+    }
+    Ok(())
+}
+
+/// GPU-ready point light: exactly 32 bytes, matching two
+/// `vec4<f32>` entries in the WGSL `light_data` storage array:
+/// `light_data[2 * i] = (position.xyz, radius)` and
+/// `light_data[2 * i + 1] = (color.rgb, intensity)`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuPointLight {
+    /// World-space position `xyz`.
+    pub position: [f32; 3],
+    /// Influence radius in metres (`light_data[2*i].w`).
+    pub radius: f32,
+    /// Linear RGB colour (`light_data[2*i+1].xyz`).
+    pub color: [f32; 3],
+    /// Intensity multiplier (`light_data[2*i+1].w`).
+    pub intensity: f32,
+}
+
+const _: () = assert!(core::mem::size_of::<GpuPointLight>() == 32);
+
+impl From<PointLight> for GpuPointLight {
+    fn from(light: PointLight) -> Self {
+        Self {
+            position: light.position,
+            radius: light.radius,
+            color: light.color,
+            intensity: light.intensity,
+        }
+    }
+}
+
+/// Cluster grid dimensions for the clustered Forward+ builder and
+/// shader: screen tiles in X/Y and logarithmic depth slices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterConfig {
+    /// Number of screen-space tiles along X (`1..=MAX_CLUSTER_AXIS`).
+    pub tiles_x: u32,
+    /// Number of screen-space tiles along Y (`1..=MAX_CLUSTER_AXIS`).
+    pub tiles_y: u32,
+    /// Number of logarithmic view-depth slices (`1..=MAX_CLUSTER_AXIS`).
+    pub slices_z: u32,
+}
+
+impl ClusterConfig {
+    /// Default `16 x 9` screen tiles with `24` logarithmic depth
+    /// slices (`16 * 9 * 24 = 3456` clusters).
+    pub const DEFAULT: Self = Self {
+        tiles_x: DEFAULT_CLUSTER_TILES_X,
+        tiles_y: DEFAULT_CLUSTER_TILES_Y,
+        slices_z: DEFAULT_CLUSTER_SLICES_Z,
+    };
+
+    /// Validates the grid: every axis must be in
+    /// `1..=MAX_CLUSTER_AXIS` and `tiles_x * tiles_y * slices_z`
+    /// must not exceed `MAX_CLUSTER_CLUSTERS`. Returns the total
+    /// cluster count on success; invalid grids return
+    /// [`RenderError::InvalidClusterConfig`].
+    pub fn validate(&self) -> Result<u32, RenderError> {
+        if self.tiles_x == 0 || self.tiles_y == 0 || self.slices_z == 0 {
+            return Err(RenderError::InvalidClusterConfig(
+                "cluster grid dimensions must be non-zero",
+            ));
+        }
+        if self.tiles_x > MAX_CLUSTER_AXIS
+            || self.tiles_y > MAX_CLUSTER_AXIS
+            || self.slices_z > MAX_CLUSTER_AXIS
+        {
+            return Err(RenderError::InvalidClusterConfig(
+                "cluster grid dimension exceeds MAX_CLUSTER_AXIS (256)",
+            ));
+        }
+        let count = self
+            .tiles_x
+            .checked_mul(self.tiles_y)
+            .and_then(|n| n.checked_mul(self.slices_z));
+        match count {
+            Some(count) if count <= MAX_CLUSTER_CLUSTERS => Ok(count),
+            _ => Err(RenderError::InvalidClusterConfig(
+                "cluster grid exceeds MAX_CLUSTER_CLUSTERS (1048576)",
+            )),
+        }
+    }
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Conservative cluster-coordinate range for one point light:
+/// inclusive tile X/Y ranges and inclusive logarithmic depth-slice
+/// range. Produced by the private per-light projection helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClusterTileRange {
+    tile_x_min: u32,
+    tile_x_max: u32,
+    tile_y_min: u32,
+    tile_y_max: u32,
+    slice_min: u32,
+    slice_max: u32,
+}
+
+/// One per-cluster light-reference range: `count` global light
+/// indices starting at `offset` in [`ClusteredLightGrid::light_indices`].
+/// `#[repr(C)]` + `Pod` so the slice uploads directly as WGSL
+/// `array<vec2<u32>>` (8-byte stride).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ClusterRefRange {
+    /// Start index into [`ClusteredLightGrid::light_indices`].
+    pub offset: u32,
+    /// Number of light indices for this cluster (`0` = unlit).
+    pub count: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<ClusterRefRange>() == 8);
+
+/// Flat header of a [`ClusteredLightGrid`]: grid dimensions, target
+/// extent, fixed depth range, and the precomputed logarithmic slice
+/// constants shared with the WGSL shader.
+///
+/// Formula (identical in [`ClusteredGridHeader::slice_for_depth`]
+/// and `CLUSTERED_PBR_WGSL`): with
+/// `slice_scale = slices_z / ln(far / near)` and
+/// `slice_bias = -slice_scale * ln(near)`, the slice of a view depth
+/// `d` is
+/// `clamp(floor(ln(clamp(d, near, far)) * slice_scale + slice_bias), 0, slices_z - 1)`.
+/// Screen tile indices are
+/// `clamp(floor((ndc * 0.5 + 0.5) * tiles), 0, tiles - 1)` for X and
+/// Y (Y up), so the shader computes the same from pixel coordinates
+/// as `floor(pixel.x * tiles_x / width)` and
+/// `floor((height - pixel.y) * tiles_y / height)` (flipping the
+/// top-down framebuffer row). Cluster index is
+/// `(slice * tiles_y + tile_y) * tiles_x + tile_x`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClusteredGridHeader {
+    /// Screen tiles along X.
+    pub tiles_x: u32,
+    /// Screen tiles along Y (index 0 is the bottom NDC `y = -1` row).
+    pub tiles_y: u32,
+    /// Logarithmic depth slices along view depth.
+    pub slices_z: u32,
+    /// Target width in pixels (fragment tile mapping uses
+    /// `floor(pixel.x * tiles_x / width)`).
+    pub width: u32,
+    /// Target height in pixels (fragment tile mapping uses
+    /// `floor((height - pixel.y) * tiles_y / height)`).
+    pub height: u32,
+    /// Near depth of the clustering domain ([`CLUSTER_NEAR`]).
+    pub near: f32,
+    /// Far depth of the clustering domain ([`CLUSTER_FAR`]).
+    pub far: f32,
+    /// `slices_z / ln(far / near)`.
+    pub slice_scale: f32,
+    /// `-slice_scale * ln(near)`.
+    pub slice_bias: f32,
+    /// World-space camera position recorded from the builder input.
+    pub camera_pos: [f32; 3],
+}
+
+impl ClusteredGridHeader {
+    /// Screen tile `(tile_x, tile_y)` containing viewport NDC
+    /// `(ndc_x, ndc_y)` (NDC x/y in `-1..=1`, Y up):
+    /// `floor((ndc * 0.5 + 0.5) * tiles)` clamped to `0..tiles - 1`.
+    /// Matches the WGSL tile lookup at pixel centres, where
+    /// `ndc.x = (pixel.x / width) * 2 - 1` gives
+    /// `floor(pixel.x * tiles_x / width)` and
+    /// `ndc.y = 1 - (pixel.y / height) * 2` gives
+    /// `floor((height - pixel.y) * tiles_y / height)`.
+    #[must_use]
+    pub fn tile_for_ndc(&self, ndc_x: f32, ndc_y: f32) -> (u32, u32) {
+        let tile_x = tile_from_unit_coord(ndc_x * 0.5 + 0.5, self.tiles_x);
+        let tile_y = tile_from_unit_coord(ndc_y * 0.5 + 0.5, self.tiles_y);
+        (tile_x, tile_y)
+    }
+
+    /// Logarithmic depth slice containing view-linear `depth`:
+    /// `clamp(floor(ln(clamp(depth, near, far)) * slice_scale + slice_bias), 0, slices_z - 1)`.
+    /// Matches the WGSL slice formula exactly (documented in the
+    /// struct docs). Degenerate manually constructed headers
+    /// (`slices_z == 0` or invalid near/far constants) return `0`.
+    #[must_use]
+    pub fn slice_for_depth(&self, depth: f32) -> u32 {
+        if self.slices_z == 0 {
+            return 0;
+        }
+        if !self.near.is_finite()
+            || !self.far.is_finite()
+            || self.near <= 0.0
+            || self.far <= self.near
+        {
+            return 0;
+        }
+        let clamped = depth.clamp(self.near, self.far).max(self.near);
+        let ideal = (clamped.ln() * self.slice_scale + self.slice_bias).floor();
+        // f32::max with NaN yields the non-NaN `near`; clamp to
+        // `0..=slices_z - 1` before the integer conversion.
+        let last = u32_to_f32(self.slices_z.saturating_sub(1));
+        f32_to_u32_clamped(ideal.max(0.0).min(last))
+    }
+
+    /// Cluster index for `(tile_x, tile_y, slice)`:
+    /// `(slice * tiles_y + tile_y) * tiles_x + tile_x`, or `None`
+    /// when any coordinate is out of bounds.
+    #[must_use]
+    pub fn cluster_index(&self, tile_x: u32, tile_y: u32, slice: u32) -> Option<usize> {
+        if tile_x >= self.tiles_x || tile_y >= self.tiles_y || slice >= self.slices_z {
+            return None;
+        }
+        let grid_x = usize::try_from(self.tiles_x).ok()?;
+        let grid_y = usize::try_from(self.tiles_y).ok()?;
+        let tx = usize::try_from(tile_x).ok()?;
+        let ty = usize::try_from(tile_y).ok()?;
+        let sz = usize::try_from(slice).ok()?;
+        sz.checked_mul(grid_y)?
+            .checked_add(ty)?
+            .checked_mul(grid_x)?
+            .checked_add(tx)
+    }
+}
+
+/// Flat, POD-friendly clustered light grid returned by
+/// [`build_clusters`] and consumed by
+/// [`render_clustered_pbr_offscreen`]. All fields are deterministic
+/// functions of the builder inputs (fixed corner/light loop order,
+/// no hash-map iteration, light indices ascending within every
+/// cluster).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClusteredLightGrid {
+    /// Grid header and shared log-slice constants.
+    pub header: ClusteredGridHeader,
+    /// One `(offset, count)` range per cluster in slice-major
+    /// cluster-index order; uploaded as `array<vec2<u32>>`
+    /// (`cluster_meta`, 8 bytes per cluster).
+    pub clusters: Vec<ClusterRefRange>,
+    /// Concatenated global light indices (into [`Self::light_data`]
+    /// and the input `lights` slice), ascending within each cluster;
+    /// uploaded as `array<u32>` (`light_indices`).
+    pub light_indices: Vec<u32>,
+    /// One 32-byte [`GpuPointLight`] per input light in input order;
+    /// the GPU helper pads this to
+    /// [`MAX_CLUSTERED_POINT_LIGHTS`] entries before upload.
+    pub light_data: Vec<GpuPointLight>,
+}
+
+/// Debug/statistics summary returned by
+/// [`ClusteredLightGrid::stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClusteredGridStats {
+    /// Total number of clusters in the grid (`tiles_x * tiles_y * slices_z`).
+    pub cluster_count: usize,
+    /// Total number of light references across all clusters
+    /// (`light_indices.len()`).
+    pub total_references: usize,
+    /// Largest reference count in any single cluster (`0` when there
+    /// are no references).
+    pub max_references_per_cluster: u32,
+    /// Number of input lights referenced by no cluster (culled as
+    /// outside the depth range or frustum tiles).
+    pub lights_culled: u32,
+}
+
+impl ClusteredLightGrid {
+    /// Computes the debug summary: cluster count, total references,
+    /// maximum references in any cluster, and number of culled
+    /// (unreferenced) input lights.
+    #[must_use]
+    pub fn stats(&self) -> ClusteredGridStats {
+        let max_references_per_cluster = self
+            .clusters
+            .iter()
+            .map(|cluster| cluster.count)
+            .max()
+            .unwrap_or(0);
+        let mut referenced = vec![false; self.light_data.len()];
+        for &light_index in &self.light_indices {
+            if let Ok(index) = usize::try_from(light_index)
+                && let Some(slot) = referenced.get_mut(index)
+            {
+                *slot = true;
+            }
+        }
+        let culled = referenced.iter().filter(|&&hit| !hit).count();
+        let lights_culled = u32::try_from(culled).unwrap_or(u32::MAX);
+        ClusteredGridStats {
+            cluster_count: self.clusters.len(),
+            total_references: self.light_indices.len(),
+            max_references_per_cluster,
+            lights_culled,
+        }
+    }
+
+    /// Light indices referenced by cluster `(tile_x, tile_y, slice)`
+    /// in ascending order, or `None` when the coordinate is out of
+    /// bounds or the stored range is malformed.
+    #[must_use]
+    pub fn cluster_light_indices(&self, tile_x: u32, tile_y: u32, slice: u32) -> Option<&[u32]> {
+        let cluster_index = self.header.cluster_index(tile_x, tile_y, slice)?;
+        let range = *self.clusters.get(cluster_index)?;
+        let start = usize::try_from(range.offset).ok()?;
+        let count = usize::try_from(range.count).ok()?;
+        let end = start.checked_add(count)?;
+        self.light_indices.get(start..end)
+    }
+}
+
+/// `u32 -> f32` helper for the small cluster axes/device extents
+/// used by the clustered path (values here are `<= MAX_CLUSTER_AXIS`
+/// or within the device texture limit, well below `2^24`, so the
+/// conversion is exact).
+#[allow(clippy::cast_precision_loss)]
+fn u32_to_f32(value: u32) -> f32 {
+    value as f32
+}
+
+/// Saturating `f64 -> u32` conversion for values already clamped
+/// into a finite non-negative `u32` range by the caller.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn f64_to_u32_clamped(value: f64) -> u32 {
+    value as u32
+}
+
+/// Saturating `f32 -> u32` conversion for values already clamped
+/// into a finite non-negative `u32` range by the caller.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn f32_to_u32_clamped(value: f32) -> u32 {
+    value as u32
+}
+
+/// `f64 -> f32` conversion for depth values already clamped into the
+/// cluster near/far range (`0.1..=100.0`), where only precision is
+/// reduced.
+#[allow(clippy::cast_possible_truncation)]
+fn depth_f64_to_f32(value: f64) -> f32 {
+    value as f32
+}
+
+/// Maps a unit-screen coordinate `u in 0..=1` (NDC mapped to
+/// `[0, 1]`) to a tile index in `0..tiles - 1`:
+/// `clamp(floor(u * tiles), 0, tiles - 1)`.
+fn tile_from_unit_coord(u: f32, tiles: u32) -> u32 {
+    if tiles == 0 {
+        return 0;
+    }
+    let last = u32_to_f32(tiles.saturating_sub(1));
+    let ideal = (u * u32_to_f32(tiles)).floor();
+    f32_to_u32_clamped(ideal.clamp(0.0, last))
+}
+
+/// Maps an NDC coordinate in the conservative `f64` projection to a
+/// tile index in `0..tiles - 1` using the same formula as
+/// [`ClusteredGridHeader::tile_for_ndc`].
+fn ndc_to_tile(ndc: f64, tiles: u32) -> u32 {
+    if tiles == 0 {
+        return 0;
+    }
+    let last = f64::from(tiles.saturating_sub(1));
+    let ideal = ((ndc * 0.5 + 0.5) * f64::from(tiles)).floor();
+    f64_to_u32_clamped(ideal.clamp(0.0, last))
+}
+
+/// Computes the conservative cluster tile/slice range for one point
+/// light from the 8 corners of its world-space bounding cube (centre
+/// +/- radius on each axis), transformed by `view_proj` in `f64`.
+///
+/// * Depth range: `clip.w` of the corners bounds the light's
+///   view-forward depth range under the standard perspective
+///   convention (`w = -z_view`; linear in world position, so its
+///   extrema over the bounding cube are corner values).
+/// * XY tile range: for corners with `w > 0`, NDC `(x/w, y/w)`
+///   extrema over the cube are corner values (fractional-linear
+///   extrema over a polytope with positive denominator); if any
+///   corner has `w <= 0` the cube crosses the camera/near plane and
+///   the tile range conservatively spans every screen tile.
+/// * Culled (`None`) when entirely behind/outside the near/far
+///   domain or entirely outside the NDC X/Y frustum.
+#[allow(clippy::similar_names)]
+fn light_cluster_range(
+    light: &PointLight,
+    view_proj: &Mat4,
+    header: &ClusteredGridHeader,
+) -> Option<ClusterTileRange> {
+    let columns = view_proj.to_cols_array().map(f64::from);
+    let center_x = f64::from(light.position[0]);
+    let center_y = f64::from(light.position[1]);
+    let center_z = f64::from(light.position[2]);
+    let radius = f64::from(light.radius);
+
+    let mut min_ndc_x = f64::INFINITY;
+    let mut max_ndc_x = f64::NEG_INFINITY;
+    let mut min_ndc_y = f64::INFINITY;
+    let mut max_ndc_y = f64::NEG_INFINITY;
+    let mut min_w = f64::INFINITY;
+    let mut max_w = f64::NEG_INFINITY;
+    let mut crosses_camera_plane = false;
+    for sx in [-1.0_f64, 1.0] {
+        for sy in [-1.0_f64, 1.0] {
+            for sz in [-1.0_f64, 1.0] {
+                let px = center_x + sx * radius;
+                let py = center_y + sy * radius;
+                let pz = center_z + sz * radius;
+                let clip_x = columns[0] * px + columns[4] * py + columns[8] * pz + columns[12];
+                let clip_y = columns[1] * px + columns[5] * py + columns[9] * pz + columns[13];
+                let clip_w = columns[3] * px + columns[7] * py + columns[11] * pz + columns[15];
+                min_w = min_w.min(clip_w);
+                max_w = max_w.max(clip_w);
+                if clip_w > 0.0 {
+                    let ndc_x = clip_x / clip_w;
+                    let ndc_y = clip_y / clip_w;
+                    min_ndc_x = min_ndc_x.min(ndc_x);
+                    max_ndc_x = max_ndc_x.max(ndc_x);
+                    min_ndc_y = min_ndc_y.min(ndc_y);
+                    max_ndc_y = max_ndc_y.max(ndc_y);
+                } else {
+                    crosses_camera_plane = true;
+                }
+            }
+        }
+    }
+
+    let near = f64::from(header.near);
+    let far = f64::from(header.far);
+    if !min_w.is_finite() || !max_w.is_finite() || max_w < near || min_w > far {
+        // Entirely behind/closer than near, or beyond far.
+        return None;
+    }
+
+    let (tile_x_min, tile_x_max, tile_y_min, tile_y_max) = if crosses_camera_plane {
+        (
+            0,
+            header.tiles_x.saturating_sub(1),
+            0,
+            header.tiles_y.saturating_sub(1),
+        )
+    } else {
+        if min_ndc_x > 1.0 || max_ndc_x < -1.0 || min_ndc_y > 1.0 || max_ndc_y < -1.0 {
+            // Entirely outside the NDC frustum on at least one axis.
+            return None;
+        }
+        (
+            ndc_to_tile(min_ndc_x, header.tiles_x),
+            ndc_to_tile(max_ndc_x, header.tiles_x),
+            ndc_to_tile(min_ndc_y, header.tiles_y),
+            ndc_to_tile(max_ndc_y, header.tiles_y),
+        )
+    };
+
+    let depth_min = depth_f64_to_f32(min_w.clamp(near, far));
+    let depth_max = depth_f64_to_f32(max_w.clamp(near, far));
+    let slice_min = header.slice_for_depth(depth_min);
+    let slice_max = header.slice_for_depth(depth_max);
+    Some(ClusterTileRange {
+        tile_x_min,
+        tile_x_max,
+        tile_y_min,
+        tile_y_max,
+        slice_min,
+        slice_max,
+    })
+}
+
+/// Builds the clustered Forward+ light grid on the CPU (pure,
+/// deterministic, headless-testable).
+///
+/// Inputs: up to [`MAX_CLUSTERED_POINT_LIGHTS`] validated
+/// [`PointLight`]s, a standard perspective `view_proj` (see
+/// [`CLUSTER_NEAR`]), a finite `camera_pos` (validated and recorded
+/// in the header), target pixel `width`/`height` (non-zero), and a
+/// validated [`ClusterConfig`].
+///
+/// Algorithm: for each light in input order, take the 8 corners of
+/// its world-space bounding cube `center +/- radius` and transform
+/// them by `view_proj`. The corner `clip.w` extremes bound its
+/// view-forward depth range; when all corners have `w > 0`, the
+/// corner NDC `(x/w, y/w)` extremes bound its projected footprint
+/// (a cube crossing the camera plane conservatively spans every
+/// screen tile). The light index is appended to every cluster in
+/// the resulting inclusive `(tile_x, tile_y, slice)` range; depth
+/// slices use the documented logarithmic formula from
+/// [`ClusteredGridHeader`] (identical to the WGSL shader). Because
+/// lights are visited in input order, each cluster's reference list
+/// is ascending; flattening follows slice-major cluster-index order.
+///
+/// Errors (all CPU-side, before any GPU work): [`RenderError::InvalidSize`]
+/// for zero target dimensions, [`RenderError::InvalidClusterConfig`]
+/// for invalid grid config or non-finite `view_proj`/`camera_pos`,
+/// [`RenderError::InvalidLights`] for invalid lights / more than 64
+/// lights, and [`RenderError::ClusterOverflow`] when more than
+/// [`MAX_CLUSTER_LIGHT_REFS`] references would be produced (the
+/// request is rejected, never truncated).
+#[allow(clippy::too_many_lines)]
+pub fn build_clusters(
+    lights: &[PointLight],
+    view_proj: &Mat4,
+    camera_pos: Vec3,
+    width: u32,
+    height: u32,
+    config: &ClusterConfig,
+) -> Result<ClusteredLightGrid, RenderError> {
+    if width == 0 || height == 0 {
+        return Err(RenderError::InvalidSize { width, height });
+    }
+    let cluster_count = config.validate()?;
+    if view_proj.to_cols_array().iter().any(|c| !c.is_finite())
+        || camera_pos.to_array().iter().any(|c| !c.is_finite())
+    {
+        return Err(RenderError::InvalidClusterConfig(
+            "view_proj and camera_pos must be finite",
+        ));
+    }
+    validate_point_lights(lights)?;
+
+    let slice_scale = u32_to_f32(config.slices_z) / (CLUSTER_FAR / CLUSTER_NEAR).ln();
+    let slice_bias = -slice_scale * CLUSTER_NEAR.ln();
+    let header = ClusteredGridHeader {
+        tiles_x: config.tiles_x,
+        tiles_y: config.tiles_y,
+        slices_z: config.slices_z,
+        width,
+        height,
+        near: CLUSTER_NEAR,
+        far: CLUSTER_FAR,
+        slice_scale,
+        slice_bias,
+        camera_pos: camera_pos.to_array(),
+    };
+    let cluster_count_usize = usize::try_from(cluster_count)
+        .map_err(|_| RenderError::InvalidClusterConfig("cluster count exceeds usize range"))?;
+    let mut per_cluster: Vec<Vec<u32>> = vec![Vec::new(); cluster_count_usize];
+    let mut total_refs: usize = 0;
+
+    for (light_index, light) in lights.iter().enumerate() {
+        let Some(range) = light_cluster_range(light, view_proj, &header) else {
+            continue;
+        };
+        let light_index_u32 = u32::try_from(light_index)
+            .map_err(|_| RenderError::InvalidLights("light index exceeds u32 range"))?;
+        for slice in range.slice_min..=range.slice_max {
+            for tile_y in range.tile_y_min..=range.tile_y_max {
+                for tile_x in range.tile_x_min..=range.tile_x_max {
+                    let cluster_index = header.cluster_index(tile_x, tile_y, slice).ok_or(
+                        RenderError::InvalidClusterConfig("computed cluster index out of bounds"),
+                    )?;
+                    let Some(list) = per_cluster.get_mut(cluster_index) else {
+                        return Err(RenderError::InvalidClusterConfig(
+                            "computed cluster index out of bounds",
+                        ));
+                    };
+                    if total_refs >= MAX_CLUSTER_LIGHT_REFS {
+                        return Err(RenderError::ClusterOverflow {
+                            limit: MAX_CLUSTER_LIGHT_REFS,
+                        });
+                    }
+                    list.push(light_index_u32);
+                    total_refs += 1;
+                }
+            }
+        }
+    }
+
+    let mut clusters = Vec::with_capacity(cluster_count_usize);
+    let mut light_indices = Vec::with_capacity(total_refs);
+    for list in per_cluster {
+        let offset =
+            u32::try_from(light_indices.len()).map_err(|_| RenderError::ClusterOverflow {
+                limit: MAX_CLUSTER_LIGHT_REFS,
+            })?;
+        let count = u32::try_from(list.len()).map_err(|_| {
+            RenderError::InvalidClusterConfig("cluster reference count exceeds u32 range")
+        })?;
+        light_indices.extend(list);
+        clusters.push(ClusterRefRange { offset, count });
+    }
+    let light_data = lights.iter().copied().map(GpuPointLight::from).collect();
+
+    Ok(ClusteredLightGrid {
+        header,
+        clusters,
+        light_indices,
+        light_data,
+    })
+}
+
+/// Uniform block for `CLUSTERED_PBR_WGSL` (176 bytes; every field is
+/// 16-byte aligned in both `#[repr(C)]` and WGSL uniform layout):
+/// `view_proj` (world -> clip for the single world-space mesh),
+/// `cam_pos` (`xyz` = camera position, `w` padding), `params`
+/// (`x` = metallic, `y` = roughness, `z` = exposure, `w` =
+/// directional enabled flag `0.0`/`1.0`), `dir_dir` (`xyz` =
+/// directional light travel direction, `w` padding), `dir_color`
+/// (`xyz` = directional linear radiance, `w` padding),
+/// `cluster_dims` (`tiles_x`, `tiles_y`, `slices_z`, `0`),
+/// `cluster_log` (`slice_scale`, `slice_bias`, `near`, `far`), and
+/// `cluster_screen` (`width`, `height` as `f32`, `0`, `0`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct ClusteredUniforms {
+    view_proj: [f32; 16],
+    cam_pos: [f32; 4],
+    params: [f32; 4],
+    dir_dir: [f32; 4],
+    dir_color: [f32; 4],
+    cluster_dims: [u32; 4],
+    cluster_log: [f32; 4],
+    cluster_screen: [f32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<ClusteredUniforms>() == 176);
+
+/// `min_binding_size` for the clustered Forward+ uniform entry
+/// (176 bytes, asserted above).
+const CLUSTERED_UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(176) {
+    Some(size) => size,
+    None => NonZeroU64::MIN,
+};
+
+/// Embedded `WGSL` for the clustered Forward+ PBR pipeline (v1,
+/// single world-space mesh draw).
+///
+/// Bindings (`@group(0)`): `@binding(0)` uniform block
+/// `ClusteredUniforms` (176 bytes, vertex + fragment);
+/// `@binding(1)` read-only storage `cluster_meta: array<vec2<u32>>`
+/// (`(offset, count)` per cluster, cluster index
+/// `(slice * tiles_y + tile_y) * tiles_x + tile_x`); `@binding(2)`
+/// read-only storage `light_indices: array<u32>` (global indices
+/// into the light array); `@binding(3)` read-only storage
+/// `light_data: array<vec4<f32>>` with two `vec4`s per light:
+/// `(position.xyz, radius)` and `(color.rgb, intensity)` (padded to
+/// [`MAX_CLUSTERED_POINT_LIGHTS`] = 64 lights / 2048 bytes by the
+/// render helper).
+///
+/// Vertex stage: `position`/`normal`/`uv` at `@location(0/1/2)`
+/// (same 32-byte `PbrVertex` layout as the PBR path), world
+/// position is the input position (no model matrix), clip position
+/// is `view_proj * position`, and `view_depth = clip.w` (forward
+/// depth under the standard perspective convention documented on
+/// [`CLUSTER_NEAR`]) is forwarded to the fragment stage.
+///
+/// Fragment stage: tile X/Y are computed from
+/// `@builtin(position).xy` pixel coordinates as
+/// `clamp(floor(pixel.x * tiles_x / width), 0, tiles_x - 1)` and
+/// `clamp(floor((height - pixel.y) * tiles_y / height), 0, tiles_y - 1)`
+/// (Y is flipped because framebuffer row 0 is the top of the screen
+/// while CPU tile Y counts up with NDC `+Y`); the
+/// cluster slice is
+/// `clamp(floor(ln(clamp(view_depth, near, far)) * slice_scale + slice_bias), 0, slices_z - 1)`
+/// — the exact CPU formulas from [`ClusteredGridHeader`] — and the
+/// cluster index is used to read `(offset, count)` from
+/// `cluster_meta`. The loop over `count` references indexes
+/// `light_indices` and then `light_data`, proving multi-light
+/// per-cluster indexing.
+///
+/// The BRDF and tonemapping functions are copied from [`PBR_WGSL`]
+/// (Cook-Torrance GGX distribution, Schlick-GGX geometry,
+/// Fresnel-Schlick, ACES filmic fitted approximation). Material is
+/// fixed: white dielectric albedo `vec3(1.0)`, metallic
+/// `CLUSTERED_PBR_METALLIC` (`0.0`), roughness
+/// `CLUSTERED_PBR_ROUGHNESS` (`0.9`, floored at `0.045` in-shader),
+/// exposure `CLUSTERED_PBR_EXPOSURE` (`1.0`), alpha `1.0`. The
+/// optional directional light (enabled by `params.w > 0.5`) uses
+/// travel direction `-normalize(dir_dir.xyz)` and radiance
+/// `dir_color.rgb`. Each referenced point light contributes
+/// `direct_light(...)` with direction `normalize(position -
+/// world_pos)`, radiance `color * intensity * atten`, and
+/// `atten = clamp(1 - (d / radius)^2, 0, 1)^2`, only when `d < radius`
+/// (the light's cluster reference is conservative, so the radius
+/// test is authoritative). There is no ambient term, no IBL and no
+/// point/directional shadowing in v1: unlit drawn fragments map to
+/// black through ACES. The linear lighting sum times exposure goes
+/// through `aces_filmic` and writes to the `Rgba8UnormSrgb` target,
+/// which applies the sRGB encode.
+pub const CLUSTERED_PBR_WGSL: &str = r"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    cam_pos: vec4<f32>,
+    params: vec4<f32>,
+    dir_dir: vec4<f32>,
+    dir_color: vec4<f32>,
+    cluster_dims: vec4<u32>,
+    cluster_log: vec4<f32>,
+    cluster_screen: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@group(0) @binding(1) var<storage, read> cluster_meta: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read> light_indices: array<u32>;
+@group(0) @binding(3) var<storage, read> light_data: array<vec4<f32>>;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) view_depth: f32,
+};
+
+@vertex
+fn vs_main(input: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    let clip = uniforms.view_proj * vec4<f32>(input.position, 1.0);
+    out.position = clip;
+    out.world_pos = input.position;
+    out.world_normal = input.normal;
+    out.view_depth = clip.w;
+    return out;
+}
+
+const PI: f32 = 3.141592653589793;
+
+// GGX distribution: D = a^2 / (PI * (NdotH^2 * (a^2 - 1) + 1)^2)
+// with a = roughness^2 (copied from PBR_WGSL).
+fn distribution_ggx(ndh: f32, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / (PI * denom * denom);
+}
+
+// Schlick-GGX geometry term for one direction (copied from PBR_WGSL).
+fn geometry_schlick_ggx(ndx: f32, roughness: f32) -> f32 {
+    let k = roughness * roughness * 0.5;
+    return ndx / (ndx * (1.0 - k) + k);
+}
+
+// Fresnel-Schlick (copied from PBR_WGSL).
+fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    let m = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let m5 = m * m * m * m * m;
+    return f0 + (vec3<f32>(1.0) - f0) * m5;
+}
+
+// One light's (diffuse + specular) * radiance * NdotL (copied from
+// PBR_WGSL).
+fn direct_light(
+    l_dir: vec3<f32>,
+    radiance: vec3<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    albedo: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    f0: vec3<f32>,
+) -> vec3<f32> {
+    let ndl = max(dot(n, l_dir), 0.0);
+    if (ndl <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let h = normalize(v + l_dir);
+    let ndh = max(dot(n, h), 0.0);
+    let ndv = max(dot(n, v), 0.0);
+    let d = distribution_ggx(ndh, roughness);
+    let g = geometry_schlick_ggx(ndv, roughness) * geometry_schlick_ggx(ndl, roughness);
+    let f = fresnel_schlick(max(dot(h, v), 0.0), f0);
+    let specular = (d * g * f) / max(4.0 * ndv * ndl, 0.001);
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+    let diffuse = kd * albedo / PI;
+    return (diffuse + specular) * radiance * ndl;
+}
+
+// ACES filmic fitted approximation (copied from PBR_WGSL; Stephen
+// Hill's fit as popularised by Krzysztof Narkowicz — approximation
+// only, not the full ACES stack).
+fn aces_filmic(color: vec3<f32>) -> vec3<f32> {
+    let input_mat = mat3x3<f32>(
+        vec3<f32>(0.59719, 0.07600, 0.02840),
+        vec3<f32>(0.35458, 0.90834, 0.13383),
+        vec3<f32>(0.04823, 0.01566, 0.83777),
+    );
+    let output_mat = mat3x3<f32>(
+        vec3<f32>(1.60475, -0.10208, -0.00327),
+        vec3<f32>(-0.53108, 1.10813, -0.07276),
+        vec3<f32>(-0.07367, -0.00605, 1.07602),
+    );
+    let x = input_mat * color;
+    let y = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+    let clamped = clamp(y, vec3<f32>(0.0), vec3<f32>(1.0));
+    return output_mat * clamped;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let n_len = length(input.world_normal);
+    var n = select(vec3<f32>(0.0, 0.0, 1.0), input.world_normal / n_len, n_len > 0.0);
+    n = normalize(n);
+    let metallic = clamp(uniforms.params.x, 0.0, 1.0);
+    let roughness = clamp(max(uniforms.params.y, 0.045), 0.0, 1.0);
+    let albedo = vec3<f32>(1.0);
+    let to_cam = uniforms.cam_pos.xyz - input.world_pos;
+    let v_len = length(to_cam);
+    var v = select(vec3<f32>(0.0, 0.0, 1.0), to_cam / v_len, v_len > 0.0);
+    v = normalize(v);
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+
+    var lo = vec3<f32>(0.0);
+    if (uniforms.params.w > 0.5) {
+        let travel = uniforms.dir_dir.xyz;
+        let travel_len = length(travel);
+        var dir_l = vec3<f32>(0.0, 0.0, 1.0);
+        if (travel_len > 0.0) {
+            dir_l = -travel / travel_len;
+        }
+        lo += direct_light(
+            dir_l,
+            uniforms.dir_color.rgb,
+            n,
+            v,
+            albedo,
+            metallic,
+            roughness,
+            f0,
+        );
+    }
+
+    // Cluster lookup: pixel -> tile (Y flipped: framebuffer row 0
+    // is the top, NDC +Y; CPU tile Y counts up from the bottom),
+    // view_depth -> log slice, then the shared slice-major cluster
+    // index.
+    let dims = uniforms.cluster_dims;
+    let tile_x_f = floor(input.position.x * f32(dims.x) / uniforms.cluster_screen.x);
+    let tile_y_f = floor(
+        (uniforms.cluster_screen.y - input.position.y) * f32(dims.y) / uniforms.cluster_screen.y,
+    );
+    let tile_x = u32(clamp(tile_x_f, 0.0, f32(dims.x - 1u)));
+    let tile_y = u32(clamp(tile_y_f, 0.0, f32(dims.y - 1u)));
+    let depth = clamp(input.view_depth, uniforms.cluster_log.z, uniforms.cluster_log.w);
+    let slice_f = floor(log(depth) * uniforms.cluster_log.x + uniforms.cluster_log.y);
+    let slice_z = u32(clamp(slice_f, 0.0, f32(dims.z - 1u)));
+    let cluster_index = (slice_z * dims.y + tile_y) * dims.x + tile_x;
+
+    let cluster_range = cluster_meta[cluster_index];
+    let start = cluster_range.x;
+    let count = cluster_range.y;
+    for (var ref_i = 0u; ref_i < count; ref_i = ref_i + 1u) {
+        let light_index = light_indices[start + ref_i];
+        let pos_radius = light_data[light_index * 2u];
+        let color_intensity = light_data[light_index * 2u + 1u];
+        let to_light = pos_radius.xyz - input.world_pos;
+        let distance = length(to_light);
+        let radius = pos_radius.w;
+        if (distance < radius) {
+            let light_dir = select(
+                n,
+                to_light * (1.0 / max(distance, 0.00001)),
+                distance > 0.00001,
+            );
+            let ratio = distance / radius;
+            let falloff = clamp(1.0 - ratio * ratio, 0.0, 1.0);
+            let radiance = color_intensity.rgb * color_intensity.w * falloff * falloff;
+            lo += direct_light(
+                light_dir,
+                radiance,
+                n,
+                v,
+                albedo,
+                metallic,
+                roughness,
+                f0,
+            );
+        }
+    }
+
+    let exposure = uniforms.params.z;
+    let mapped = aces_filmic(lo * exposure);
+    return vec4<f32>(mapped, 1.0);
+}
+";
+
+/// Shared clustered Forward+ pipeline plus its four-entry
+/// `@group(0)` bind-group layout (uniform + three read-only storage
+/// buffers), mirroring the crate's other pipeline structs.
+struct ClusteredPbrPipeline {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+}
+
+/// Builds the clustered PBR pipeline for `format` from `wgsl` with
+/// the crate's checked-compilation contract (shader compilation info
+/// and validation scope around module and pipeline creation): a
+/// four-entry layout (`@binding(0)` uniform vertex+fragment at
+/// [`CLUSTERED_UNIFORM_BUFFER_SIZE`] bytes, `@bindings(1..=3)`
+/// fragment-only read-only storage buffers for `cluster_meta`,
+/// `light_indices`, `light_data` with runtime-sized arrays and no
+/// minimum binding size), and the 32-byte [`PBR_VERTEX_LAYOUT`].
+/// Triangle list, `cull_mode: None`, blend `REPLACE`.
+fn create_clustered_pbr_pipeline_from(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    wgsl: &str,
+) -> (ClusteredPbrPipeline, ShaderDiagnostics) {
+    let (shader, mut diagnostics) = compile_shader_checked(device, wgsl);
+
+    let entries = [
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: Some(CLUSTERED_UNIFORM_BUFFER_SIZE),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+    ];
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("dabi clustered pbr layout"),
+        entries: &entries,
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("dabi clustered pbr layout"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+
+    let pipeline_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("dabi clustered pbr pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(PBR_VERTEX_LAYOUT)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    match poll_future_blocking(device, pipeline_scope.pop()) {
+        Some(Some(error)) => {
+            diagnostics
+                .errors
+                .push(format!("pipeline validation error: {error}"));
+        }
+        Some(None) => {}
+        None => diagnostics.errors.push(
+            "pipeline validation error scope could not be resolved on this backend".to_owned(),
+        ),
+    }
+
+    (
+        ClusteredPbrPipeline {
+            pipeline,
+            bind_group_layout,
+        },
+        diagnostics,
+    )
+}
+
+/// Validates the optional directional light tuple
+/// `(travel_direction, linear_radiance)` for
+/// [`render_clustered_pbr_offscreen`]: direction components must be
+/// finite with non-zero length, radiance components finite and
+/// non-negative. Returns [`RenderError::InvalidLights`] on failure.
+fn validate_directional(directional: Option<([f32; 3], [f32; 3])>) -> Result<(), RenderError> {
+    let Some((direction, radiance)) = directional else {
+        return Ok(());
+    };
+    if direction.iter().any(|c| !c.is_finite()) {
+        return Err(RenderError::InvalidLights(
+            "directional direction must be finite",
+        ));
+    }
+    let length_squared: f64 = direction
+        .iter()
+        .map(|&component| {
+            let value = f64::from(component);
+            value * value
+        })
+        .sum();
+    if !length_squared.is_finite() || length_squared <= 0.0 {
+        return Err(RenderError::InvalidLights(
+            "directional direction must be non-zero",
+        ));
+    }
+    if radiance.iter().any(|c| !c.is_finite() || *c < 0.0) {
+        return Err(RenderError::InvalidLights(
+            "directional radiance must be finite and non-negative",
+        ));
+    }
+    Ok(())
+}
+
+/// Renders one world-space mesh offscreen with clustered Forward+
+/// PBR lighting and reads the result back on the CPU (synchronous,
+/// mirroring [`render_shader_graph_offscreen_pbr`]).
+///
+/// Scope (v1): single mesh draw in world space (no model matrix, no
+/// depth buffer, no textures/normal maps/skinning), up to
+/// [`MAX_CLUSTERED_POINT_LIGHTS`] (64) radius-bounded point lights
+/// plus at most one optional directional light. Uses the default
+/// cluster grid [`ClusterConfig::DEFAULT`] (`16 x 9 x 24`), fixed
+/// depth range [`CLUSTER_NEAR`]..[`CLUSTER_FAR`], and
+/// [`CLUSTERED_PBR_WGSL`] (same BRDF/ACES math as [`PBR_WGSL`],
+/// fixed white dielectric material constants
+/// [`CLUSTERED_PBR_METALLIC`] / [`CLUSTERED_PBR_ROUGHNESS`] /
+/// [`CLUSTERED_PBR_EXPOSURE`], no ambient/IBL, no shadows).
+///
+/// `view_proj` must be a standard perspective projection (see
+/// [`CLUSTER_NEAR`]: clip `w` = view-forward depth) and
+/// `camera_pos` the matching world-space camera position; both must
+/// be finite. `directional` is `Some((travel_direction,
+/// linear_radiance))`, where `travel_direction` points the way the
+/// light propagates (the shader shades with
+/// `L = -normalize(travel_direction)`, the same convention as
+/// `PBR_WGSL`'s key/fill rigs). The CPU grid is built with
+/// [`build_clusters`] before any GPU work; the uploaded storage
+/// buffers are `cluster_meta` (one `(offset, count)` pair per
+/// cluster), `light_indices` (padded with one zero word when empty),
+/// and `light_data` (padded to 64 lights / 2048 bytes).
+///
+/// An empty mesh (no vertices or no indices) produces a pure
+/// [`CLEAR_COLOR`] image via a clear-only pass; `width`/`height` are
+/// validated as in the other offscreen helpers.
+///
+/// # Errors
+///
+/// [`RenderError::InvalidSize`] for zero/oversized target dimensions,
+/// [`RenderError::InvalidLights`] for invalid point/directional
+/// lights or more than 64 point lights,
+/// [`RenderError::InvalidClusterConfig`] for non-finite
+/// `view_proj`/`camera_pos`, [`RenderError::ClusterOverflow`] when
+/// the light references exceed [`MAX_CLUSTER_LIGHT_REFS`],
+/// [`RenderError::InvalidMesh`] for an invalid mesh (via
+/// `build_pbr_vertices`), and [`RenderError::ShaderCompile`] if
+/// the checked embedded shader/pipeline fails validation (there is
+/// no magenta fallback on this standalone path).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn render_clustered_pbr_offscreen(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mesh: &MeshData,
+    view_proj: Mat4,
+    camera_pos: [f32; 3],
+    lights: &[PointLight],
+    directional: Option<([f32; 3], [f32; 3])>,
+    width: u32,
+    height: u32,
+) -> Result<RenderedImage, RenderError> {
+    validate_image_size(device, width, height)?;
+    let grid = build_clusters(
+        lights,
+        &view_proj,
+        Vec3::from_array(camera_pos),
+        width,
+        height,
+        &ClusterConfig::DEFAULT,
+    )?;
+    validate_directional(directional)?;
+    let vertices = build_pbr_vertices(mesh)?;
+
+    let (pipeline, diagnostics) =
+        create_clustered_pbr_pipeline_from(device, TARGET_FORMAT, CLUSTERED_PBR_WGSL);
+    if diagnostics.has_errors() {
+        return Err(RenderError::ShaderCompile(format!(
+            "clustered pbr shader failed validation: {}",
+            diagnostics.errors.join("; ")
+        )));
+    }
+
+    let (directional_enabled, direction, directional_color) = match directional {
+        Some((direction, color)) => (1.0_f32, direction, color),
+        None => (0.0_f32, [0.0; 3], [0.0; 3]),
+    };
+    let uniforms = ClusteredUniforms {
+        view_proj: view_proj.to_cols_array(),
+        cam_pos: [camera_pos[0], camera_pos[1], camera_pos[2], 0.0],
+        params: [
+            CLUSTERED_PBR_METALLIC,
+            CLUSTERED_PBR_ROUGHNESS,
+            CLUSTERED_PBR_EXPOSURE,
+            directional_enabled,
+        ],
+        dir_dir: [direction[0], direction[1], direction[2], 0.0],
+        dir_color: [
+            directional_color[0],
+            directional_color[1],
+            directional_color[2],
+            0.0,
+        ],
+        cluster_dims: [
+            grid.header.tiles_x,
+            grid.header.tiles_y,
+            grid.header.slices_z,
+            0,
+        ],
+        cluster_log: [
+            grid.header.slice_scale,
+            grid.header.slice_bias,
+            grid.header.near,
+            grid.header.far,
+        ],
+        cluster_screen: [u32_to_f32(width), u32_to_f32(height), 0.0, 0.0],
+    };
+
+    let uniform_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi clustered pbr uniforms",
+        bytemuck::bytes_of(&uniforms),
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let cluster_meta_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi clustered pbr metadata",
+        bytemuck::cast_slice(&grid.clusters),
+        wgpu::BufferUsages::STORAGE,
+    );
+    // Runtime-sized storage arrays must bind a non-zero buffer; one
+    // unused zero word is bound when the grid has no references.
+    let padded_indices: Vec<u32> = if grid.light_indices.is_empty() {
+        vec![0]
+    } else {
+        grid.light_indices.clone()
+    };
+    let light_index_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi clustered pbr light indices",
+        bytemuck::cast_slice(&padded_indices),
+        wgpu::BufferUsages::STORAGE,
+    );
+    let empty_gpu_light = GpuPointLight {
+        position: [0.0; 3],
+        radius: 0.0,
+        color: [0.0; 3],
+        intensity: 0.0,
+    };
+    let mut padded_lights = vec![empty_gpu_light; MAX_CLUSTERED_POINT_LIGHTS];
+    let copy_len = grid.light_data.len().min(MAX_CLUSTERED_POINT_LIGHTS);
+    padded_lights[..copy_len].copy_from_slice(&grid.light_data[..copy_len]);
+    let light_data_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi clustered pbr light data",
+        bytemuck::cast_slice(&padded_lights),
+        wgpu::BufferUsages::STORAGE,
+    );
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("dabi clustered pbr bind group"),
+        layout: &pipeline.bind_group_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform_buffer,
+                    offset: 0,
+                    size: Some(CLUSTERED_UNIFORM_BUFFER_SIZE),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &cluster_meta_buffer,
+                    offset: 0,
+                    size: None,
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &light_index_buffer,
+                    offset: 0,
+                    size: None,
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &light_data_buffer,
+                    offset: 0,
+                    size: None,
+                }),
+            },
+        ],
+    });
+
+    let has_draw = !vertices.is_empty() && !mesh.indices.is_empty();
+    let draw_buffers = if has_draw {
+        let vertex_buffer = upload_buffer(
+            device,
+            queue,
+            "dabi clustered pbr vertices",
+            bytemuck::cast_slice(&vertices),
+            wgpu::BufferUsages::VERTEX,
+        );
+        let mesh_index_buffer = upload_buffer(
+            device,
+            queue,
+            "dabi clustered pbr indices",
+            bytemuck::cast_slice(&mesh.indices),
+            wgpu::BufferUsages::INDEX,
+        );
+        let index_count = u32::try_from(mesh.indices.len())
+            .map_err(|_| RenderError::InvalidMesh("index count exceeds u32 range"))?;
+        Some((vertex_buffer, mesh_index_buffer, index_count))
+    } else {
+        None
+    };
+
+    let output = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("dabi clustered pbr offscreen target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: TARGET_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = output.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("dabi clustered pbr offscreen encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("dabi clustered pbr offscreen pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if let Some((vertex_buffer, mesh_index_buffer, index_count)) = &draw_buffers {
+            pass.set_pipeline(&pipeline.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+            pass.set_index_buffer(mesh_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..*index_count, 0, 0..1);
+        }
+    }
+
+    readback_texture(device, queue, encoder, &output, width, height)
 }
 
 /// One mesh draw in a multi-mesh batch ([`draw_meshes`] /
