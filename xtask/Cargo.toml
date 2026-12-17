@@ -1,0 +1,14 @@
+# Standalone tool crate: opts out of the parent Dabi Engine workspace so
+# `cargo` workspace commands never build xtask as a library/workspace member.
+[workspace]
+
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Developer automation for Dabi Engine (dependency DAG tier check)"
+
+[dependencies]
+serde_json = "1.0.157"

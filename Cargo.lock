@@ -1232,6 +1232,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dabi_copilot"
+version = "0.1.0"
+dependencies = [
+ "dabi_ai_protocol",
+ "dabi_asset_types",
+ "dabi_commands",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "dabi_core"
 version = "0.1.0"
 dependencies = [
@@ -1267,6 +1279,7 @@ dependencies = [
  "dabi_scene",
  "dabi_scene_types",
  "dabi_script",
+ "dabi_ui",
  "egui",
  "egui-wgpu",
  "egui-winit",
@@ -1455,6 +1468,17 @@ dependencies = [
  "dabi_input",
  "dabi_math",
  "mlua",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "dabi_skill_host"
+version = "0.1.0"
+dependencies = [
+ "dabi_ai_protocol",
+ "dabi_vfs",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

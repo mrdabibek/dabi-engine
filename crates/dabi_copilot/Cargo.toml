@@ -1,0 +1,18 @@
+[package]
+name = "dabi_copilot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Headless Copilot service: scene planning/apply/undo over the AI tool protocol and command journal (Tier 5)"
+
+[lints]
+workspace = true
+
+[dependencies]
+dabi_ai_protocol = { path = "../dabi_ai_protocol" }
+dabi_asset_types = { path = "../dabi_asset_types" }
+dabi_commands = { path = "../dabi_commands" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

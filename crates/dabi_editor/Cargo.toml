@@ -55,6 +55,11 @@ dabi_script = { path = "../dabi_script" }
 # tests construct providers but never make network calls.
 dabi_ai_protocol = { path = "../dabi_ai_protocol", features = ["provider-ureq"] }
 dabi_input = { path = "../dabi_input", features = ["winit"] }
+# Tier 6 -> Tier 3b (`dabi_ui`, ADR-0012 ordered subtier): the editor
+# localization layer reuses `dabi_ui::i18n` (`LocaleId`, `Translator`,
+# starter `en`/`uz-Latn` tables) rather than duplicating string-table
+# logic in the editor crate.
+dabi_ui = { path = "../dabi_ui" }
 serde.workspace = true
 serde_json.workspace = true
 wgpu.workspace = true

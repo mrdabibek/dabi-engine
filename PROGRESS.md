@@ -1198,3 +1198,53 @@ still needs user-desktop confirmation.
   Blocked on user/hardware: windowed C1-C9 sign-off, physical ARM64,
   macOS host, ADR-0016/0017 acceptance, Chromium WebGPU swapchain,
   nightly fuzz + cargo-audit/sbom tool installation.
+
+## 2026-12 (joint gate) — xtask arch check, Tier-5 copilot + skill host, deferred lighting, editor i18n wiring
+- Status: VERIFIED (gate below, lead-run via tools/gate.sh).
+- VERIFIED FULL GATE (lead-run): ./tools/gate.sh exit 0 — fmt,
+  clippy, test, check, arch, wasm-check, doc PASS; audit/sbom SKIP
+  by design; 2238 tests passed (was 2188). New `arch` stage.
+- xtask + DAG enforcement: standalone xtask/ crate (`cargo xtask
+  check-architecture` via .cargo/config.toml); parses `cargo
+  metadata` normal edges, checks TIER_TABLE (39 members, subtiers
+  2a/2b/3a/3b, unknown/missing member errors), 95 live edges PASS;
+  wired as default-on `arch` gate stage; 20 tests; docs/research/
+  xtask-architecture-check.md; ARCHITECTURE updated.
+- dabi_copilot (Tier 5, 14 tests): Copilot service over AiRunner
+  with Box<dyn AiProvider>, ApprovalPolicy table (DenyAll/
+  ReadOnlyOnly default/AllowMutations/AllowAll mapped to ToolRisk),
+  scene.plan/transaction.preview/apply/undo executor backed by
+  dabi_commands journal (ops add_node/set_translation/set_scale,
+  atomic validation before journal, revision checks, stale-plan
+  rejection), system preamble + scene summary, transcript history;
+  measured apply rev 0->1 nodes 1->2, rollback untouched, undo
+  rev 2 restores scene. No editor/CLI wiring yet.
+- dabi_skill_host (Tier 5, 16+1 tests): VFS-backed discovery of
+  `<dir>/skill.json` (MemVfs + FsVfs), hidden/target/nested dirs
+  skipped, inline system_prompt or contained system_prompt_file,
+  deny_unknown_fields, aggregated sorted SkillIssue list,
+  SkillRegistry::register catalog validation, source paths,
+  skill_config(active) bridge; symlink escape rejected.
+- Deferred lighting path (dabi_render, 10 tests): render_deferred_
+  offscreen — MRT G-buffer (RGBA8 albedo+metal / normal+rough) +
+  Depth32Float, fullscreen light pass reconstructing world position
+  from depth (inverse view_proj), per-draw material, 16 point
+  lights + directional, GGX/ACES; RTX 3070 pixel proofs: depth
+  occlusion (near red over far green), per-draw albedo + point
+  lights, metallic 0 vs 1, empty -> clear, determinism. Limits:
+  RGBA8 G-buffer precision, no shadows/IBL/SSAO/MSAA, helper-level
+  not wired into scene renderer.
+- Editor i18n wiring (dabi_editor, 9 tests + 3 mechanical settings
+  literals): EN <-> uz-Latn translator state from settings.language
+  (legacy JSON -> en, unknown -> en, uz* -> uz-Latn), 47
+  supplemental keys (EN byte-identical to old labels), wired dock
+  tab titles/hub/viewport/Inspector/Assets/AI labels, live EN/O'z
+  toggle in hub + viewport toolbar persisted via settings JSON.
+  Existing editor tests unmodified (English default unchanged).
+- Coverage matrix: 70 VERIFIED / 2 IMPLEMENTED-UNVERIFIED /
+  19 PARTIAL / 2 BLOCKED / 0 MISSING (93 items). Row 82 -> PARTIAL
+  (dabi_copilot/dabi_skill_host landed; dabi_export service,
+  dabi_engine, dabi_reflect_derive still PLANNED). Blocked on
+  user/hardware/decision: windowed C1-C9, physical ARM64, macOS,
+  ADR-0016/0017 acceptance, Chromium WebGPU swapchain, nightly fuzz
+  + cargo-audit/sbom tools.

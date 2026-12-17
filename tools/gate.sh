@@ -15,14 +15,18 @@
 #   test       cargo test --workspace --locked [-- --test-threads N]
 #              (flake-aware single retry, see below)
 #   check      cargo check --workspace --locked
+#   arch       cargo run --quiet --manifest-path xtask/Cargo.toml --locked -- check-architecture
 #   wasm-check cargo check -p dabi_runtime --target wasm32-unknown-unknown --locked
 #   doc        RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 #   audit      cargo audit                     (OPT-IN, default OFF — see below)
 #   sbom       cargo sbom --output-format spdx_json_2_3 > $GATE_SBOM_OUT
 #              (OPT-IN, default OFF — see below)
 #
-# The first four stages are exactly the AGENTS.md commands. wasm-check
-# and doc extend them (the manual lead sequence). The AGENTS.md bench
+# The first four stages are exactly the AGENTS.md commands. arch
+# (standalone xtask crate: `cargo run --quiet --manifest-path
+# xtask/Cargo.toml --locked -- check-architecture`) enforces the
+# dependency DAG tier table from ARCHITECTURE.md; wasm-check and doc
+# extend them (the manual lead sequence). The AGENTS.md bench
 # (`cargo bench -p dabi_ecs ...`) is intentionally NOT a gate stage:
 # it is a manual perf probe, not a correctness gate.
 #
@@ -116,7 +120,7 @@ set -uo pipefail
 
 CARGO="${CARGO:-cargo}"
 
-STAGE_ORDER=(fmt clippy test check wasm-check doc audit sbom)
+STAGE_ORDER=(fmt clippy test check arch wasm-check doc audit sbom)
 
 # Temp files created by main(), removed by the EXIT trap. Kept at top
 # level (not function-local) so the trap still sees the list after
@@ -293,6 +297,9 @@ EOF
   check_selected sbom-env-yes-off sbom "fmt" "yes" skipped
   check_selected core-default-fmt fmt "" "" wanted
   check_selected core-skipped-by-only fmt "audit" "" skipped
+  check_selected arch-default-on arch "" "" wanted
+  check_selected arch-only arch "arch" "" wanted
+  check_selected arch-skipped-by-fmt-only arch "fmt" "" skipped
   check_selected wasm-alias wasm-check "wasm" "" wanted
 
   echo "[gate] self-test: $pass passed, $fail failed"
@@ -307,9 +314,12 @@ Usage:
   tools/gate.sh --self-test        test the log classifier + stage selection
   tools/gate.sh --help             this text
 
-Stages, in order: fmt, clippy, test, check, wasm-check, doc, audit,
-sbom. The first four are the AGENTS.md canonical commands; wasm-check
-and doc extend them. audit and sbom are OPT-IN / default OFF (louder
+Stages, in order: fmt, clippy, test, check, arch, wasm-check, doc,
+audit, sbom. The first four are the AGENTS.md canonical commands; arch
+(standalone xtask: `cargo run --quiet --manifest-path
+xtask/Cargo.toml --locked -- check-architecture`) enforces the
+dependency DAG tier rules; wasm-check and doc extend them. audit and
+sbom are OPT-IN / default OFF (louder
 SKIP when not selected): select them via ONLY=audit|sbom,
 --only audit|sbom, GATE_AUDIT=1, or GATE_SBOM=1. If selected but the
 tool (cargo-audit / cargo-sbom) is unavailable, the stage FAILs loudly
@@ -537,6 +547,13 @@ main() {
     skip_stage check "not in ONLY=$only"
   else
     run_simple check "$CARGO" check --workspace --locked
+  fi
+
+  # ================= arch =================
+  if ! stage_selected arch; then
+    skip_stage arch "not in ONLY=$only"
+  else
+    run_simple arch "$CARGO" run --quiet --manifest-path xtask/Cargo.toml --locked -- check-architecture
   fi
 
   # ================= wasm-check =================

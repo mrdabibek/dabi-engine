@@ -30,7 +30,7 @@ spec §4 is the intended graph it is measured against:
 | 2b | `dabi_scene_types`, `dabi_ai_protocol`: stable composite contracts over 2a (ADR-0018) | `dabi_scene_types` VERIFIED (`.dabiscene` v1 envelope); `dabi_ai_protocol` VERIFIED (scoped contracts/state machine; provider loopback-stub) |
 | 3 | `dabi_assets`, `dabi_import`, `dabi_render`, `dabi_physics`, `dabi_audio`, `dabi_anim`, `dabi_game_ai`, `dabi_ui`, `dabi_net`, `dabi_script`, `dabi_plugin`: independent subsystem implementations | `dabi_assets` VERIFIED (scoped cache + `.dabipak` pack); `dabi_import` VERIFIED (scoped GLB/glTF/OBJ/FBX/USD); `dabi_render` VERIFIED (offscreen/PBR/sprite slices); `dabi_physics` VERIFIED (scoped Rapier facade); `dabi_audio` VERIFIED (scoped decode/mixer/ring; cpal sink runtime UNVERIFIED); `dabi_anim` VERIFIED (sampling/pose/skin); `dabi_net` VERIFIED (scoped UDP transport/PacketSim/reliable lane); `dabi_script` VERIFIED (scoped sandboxed Luau host); `dabi_plugin` VERIFIED (scoped v1 manifest/capability contract + off-by-default `wasm` feature hosting Wasmtime 51.0.1 core-Wasm guests with fuel/memory caps and capability-gated `log`/`emit_command` imports; default builds contain zero Wasmtime code; ADR-0016 remains PROPOSED; evidence `docs/research/plugin-host-probe.md`); `dabi_ui` is Tier 3b (ADR-0012 subtier after `dabi_render` 3a): VERIFIED headless / windowed IMPLEMENTED-UNVERIFIED; `dabi_game_ai` VERIFIED (scoped grid A*/steering/perception v1) |
 | 4 | `dabi_scene`, `dabi_cook`, `dabi_engine`: integration, resource lifecycle, runtime scheduling (split into ordered subtiers, e.g. scene/cook before engine) | `dabi_scene` VERIFIED (atomic save/load); `dabi_cook` VERIFIED (scoped KTX2 uncompressed/BC7/ASTC cook; ASTC GPU upload UNVERIFIED — no ASTC device); `dabi_engine` PLANNED — not created |
-| 5 | `dabi_copilot`, `dabi_skill_host`, `dabi_export`: tool services consuming earlier interfaces | All PLANNED — no crates created (note: the `dabi export` command lives in `dabi_cli`, VERIFIED) |
+| 5 | `dabi_copilot`, `dabi_skill_host`, `dabi_export`: tool services consuming earlier interfaces | `dabi_skill_host` VERIFIED (scoped: VFS-contained `skill.json` discovery and catalog-validated registry over `dabi_vfs`/`dabi_ai_protocol`; `FsVfs`/`MemVfs` tests; evidence `docs/research/skill-host-probe.md`); `dabi_copilot` VERIFIED (headless Copilot service: deterministic preamble/history, policy-gated `scene.plan`/`transaction.preview`/`transaction.apply`/`transaction.undo` over `CanonicalScene` + `CommandJournal`, atomic rollback and undo tests over a stub provider); `dabi_export` PLANNED — no crate created (note: the `dabi export` command lives in `dabi_cli`, VERIFIED) |
 | 6 | `dabi_editor`, `dabi_runtime`, `dabi_cli`, `dabi_import_worker`: applications and isolation executables; runtime links only required gameplay tiers | `dabi_editor` VERIFIED (headless) / windowed IMPLEMENTED-UNVERIFIED (egui shell); `dabi_runtime` VERIFIED (headless) / windowed IMPLEMENTED-UNVERIFIED (standalone player, no `dabi_editor` dependency); `dabi_cli` VERIFIED (`doctor`/`inspect`/`new`/`export`/`run`/`validate`/`formats`/`open`); `dabi_import_worker` VERIFIED (Blender converter binary + `--serve` NDJSON inspect loop consumed by the editor's long-lived worker session) |
 
 Ordered subtiers (tree-verified 2026-12-12): Tier-2 `2b` → `2a` edges
@@ -45,17 +45,26 @@ Samples are workspace members outside this table's crates-only scope:
 `asset_gallery`, `action_3d`, `platformer_2d`, `arena_mp`, `vehicle_drive`
 (each declared Tier 6 in its `Cargo.toml`; statuses in `PROGRESS.md`).
 PLANNED crates have no crate directory: `dabi_reflect_derive`,
-`dabi_engine`, `dabi_copilot`, `dabi_skill_host`, `dabi_export`.
+`dabi_engine`, `dabi_export`.
 
-Intended check (later phase, PLANNED): dependency direction verified by
-`cargo metadata` plus an `xtask check-architecture` (spec §4). Not present yet.
+Dependency direction is machine-checked by `cargo xtask check-architecture`
+(standalone `xtask/` crate, spec §4; also the gate `arch` stage): it
+reads `cargo metadata --no-deps --locked` and checks every workspace
+member (the crates above plus the Tier-6 samples) against `TIER_TABLE` in
+`xtask/src/lib.rs`. Every workspace member must be registered (unknown
+members fail loudly), every table entry must exist in the workspace, and
+every normal workspace dependency must point to a strictly earlier tier
+(ordered subtiers count as earlier; same-tier and self edges fail).
+Details and limitations: `docs/research/xtask-architecture-check.md`.
+Adding or re-tiering a workspace member requires updating `TIER_TABLE` in
+the same change.
 
 ## Current reality
 
 Tree-verified 2026-12-12: workspace `Cargo.toml` (resolver 3, edition 2024),
 `Cargo.lock`, and `rust-toolchain.toml` (channel `stable`) exist; `git` on
 branch `main` with commit history. The tier table above is the crate
-inventory: 30 crates plus 7 samples are workspace members (root `Cargo.toml`
+inventory: 32 crates plus 7 samples are workspace members (root `Cargo.toml`
 `members`). Per-slice verification status lives in `PROGRESS.md` (latest
 joint gate recorded there; fmt/clippy `-D warnings`/doc clean — see its
 2026-08 joint-gate sections); windowed/GUI paths remain

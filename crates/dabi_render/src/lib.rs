@@ -160,6 +160,40 @@
 //! [`RenderError::ClusterOverflow`] instead of truncating. The
 //! existing PBR pipeline and its tests are unchanged.
 //!
+//! Deferred shading slice (additive, v1): [`render_deferred_offscreen`]
+//! renders a multi-object scene into an MRT G-buffer and then shades it
+//! in a separate fullscreen light pass (no runtime toggle in the
+//! existing scene renderer yet — callers opt in by calling this helper).
+//! The G-buffer pass draws `&[DeferredDraw]` (each with an
+//! `Arc<MeshData>`, a model `Mat4`, and a per-draw
+//! [`DeferredMaterial`]) into two `Rgba8Unorm` colour attachments —
+//! `@location(0)` = linear albedo RGB + metallic A, `@location(1)` =
+//! encoded world normal `xyz * 0.5 + 0.5` + roughness A — plus a
+//! `Depth32Float` depth buffer (depth write/test `Less`, clear `1.0`).
+//! The light pass draws a vertex-buffer-free fullscreen triangle; it
+//! loads the G-buffer texels with `textureLoad`, reconstructs world
+//! position from the depth texel via `inverse(view_proj) * clip(ndc.xy,
+//! depth, 1)` (depth is WebGPU clip-space `z/w` in `0..=1`), and applies
+//! the same Cook-Torrance GGX/Smith/Fresnel direct-light BRDF and ACES
+//! filmic tonemapping as [`PBR_WGSL`] for at most one optional
+//! directional light plus up to [`MAX_DEFERRED_POINT_LIGHTS`] (16)
+//! radius-bounded point lights (same `clamp(1 - (d/r)^2, 0, 1)^2`
+//! attenuation as the clustered path), written to the
+//! `Rgba8UnormSrgb` target. Background texels (`depth >= 1.0`) emit the
+//! linear [`CLEAR_COLOR`] components, which sRGB-encode to the same
+//! bytes as a clear pass; an empty `draws` slice takes a clear-only
+//! fast path. Limits, stated honestly: 8-bit `Rgba8Unorm` G-buffer
+//! precision (documented), max 16 point lights + 1 directional light,
+//! no shadows, no IBL/ambient, no transparency, no normal maps/textures,
+//! no MSAA, fixed exposure [`DEFERRED_PBR_EXPOSURE`] (`1.0`), normal
+//! transform uses the inverse-transpose of the draw's model matrix,
+//! finite material values are clamped (base colour to `0..=1`,
+//! metallic to `0..=1`, roughness to `0.045..=1`), and the pipelines,
+//! bind groups and per-draw vertex/index/uniform buffers are recreated
+//! on every call (v1 per-call cost, no persistent cache). Validation is
+//! exposed CPU-only through [`validate_deferred_scene`] (and
+//! [`DeferredDraw::validate`] / [`DeferredMaterial::validate`]).
+//!
 //! Instancing / CPU frustum culling / automatic LOD selection slice
 //! (additive, v1): [`LodChain`] / [`LodLevel`] validate 1..=4 owned
 //! mesh levels (`Arc<MeshData>`) with strictly increasing finite
@@ -252,6 +286,7 @@
 
 use std::future::Future;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::sync::mpsc::TryRecvError;
 use std::task::{Context, Poll};
@@ -9912,6 +9947,1190 @@ pub fn render_instanced_offscreen(
 
     let image = readback_texture(device, queue, encoder, &output, width, height)?;
     Ok((image, stats))
+}
+
+// ---------------------------------------------------------------------------
+// Deferred shading slice (additive, v1): MRT G-buffer + fullscreen light pass
+// ---------------------------------------------------------------------------
+
+/// Maximum number of radius-bounded point lights accepted by
+/// [`render_deferred_offscreen`]. The light-pass uniform block has a
+/// fixed `array<vec4<f32>, 32>` (two `vec4`s per light: position+radius,
+/// colour+intensity); requesting more than 16 lights returns
+/// [`RenderError::InvalidLights`] instead of truncating.
+pub const MAX_DEFERRED_POINT_LIGHTS: usize = 16;
+
+/// Fixed exposure multiplier used by the deferred light pass (the v1
+/// material uniform has no per-draw exposure field).
+pub const DEFERRED_PBR_EXPOSURE: f32 = 1.0;
+
+/// Format of G-buffer target 0 (linear albedo RGB + metallic A):
+/// [`wgpu::TextureFormat::Rgba8Unorm`] (8 bits per channel, linear
+/// values; no sRGB decode on `textureLoad`).
+pub const DEFERRED_GBUFFER_ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Format of G-buffer target 1 (encoded world normal `xyz * 0.5 + 0.5`,
+/// plus roughness A): [`wgpu::TextureFormat::Rgba8Unorm`] (8 bits per
+/// channel; normals are decoded to `v * 2 - 1` and renormalised in the
+/// light pass).
+pub const DEFERRED_GBUFFER_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Per-draw material for the deferred G-buffer pass (linear RGB, no
+/// textures in v1). Non-finite values are rejected by
+/// [`Self::validate`]; finite values are clamped when packed into the
+/// G-buffer/uniform (`base_color` components to `0..=1`, `metallic` to
+/// `0..=1`, `roughness` to `0.045..=1`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeferredMaterial {
+    /// Linear RGB albedo (clamped to `0..=1` on upload).
+    pub base_color: [f32; 3],
+    /// Surface roughness; finite values are clamped to `0.045..=1`
+    /// (matching `PBR_WGSL`'s floor).
+    pub roughness: f32,
+    /// Metalness; finite values are clamped to `0..=1`.
+    pub metallic: f32,
+}
+
+impl DeferredMaterial {
+    /// Rejects non-finite `base_color`, `roughness` or `metallic`
+    /// components with [`RenderError::InvalidMesh`]. Finite values
+    /// outside their ranges are accepted and clamped at upload.
+    pub fn validate(&self) -> Result<(), RenderError> {
+        if self.base_color.iter().any(|c| !c.is_finite()) {
+            return Err(RenderError::InvalidMesh(
+                "deferred material base_color must be finite",
+            ));
+        }
+        if !self.roughness.is_finite() || !self.metallic.is_finite() {
+            return Err(RenderError::InvalidMesh(
+                "deferred material roughness and metallic must be finite",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One mesh draw into the deferred G-buffer: the shared mesh, its model
+/// transform and its material. The mesh must be non-empty and pass
+/// `validate_mesh`; the transform must be finite and invertible (its
+/// inverse-transpose drives the normal matrix).
+#[derive(Debug, Clone)]
+pub struct DeferredDraw {
+    /// Mesh to rasterise into the G-buffer.
+    pub mesh: Arc<MeshData>,
+    /// Model matrix (world = transform * local position); finite and
+    /// invertible.
+    pub transform: Mat4,
+    /// Per-draw material packed into the G-buffer.
+    pub material: DeferredMaterial,
+}
+
+impl DeferredDraw {
+    /// Validates the draw before any GPU work: the mesh must pass
+    /// `validate_mesh` and have non-empty positions and indices, the
+    /// transform must be finite and invertible, and the material must
+    /// pass [`DeferredMaterial::validate`]. All failures return
+    /// [`RenderError::InvalidMesh`].
+    pub fn validate(&self) -> Result<(), RenderError> {
+        validate_mesh(&self.mesh)?;
+        if self.mesh.positions.is_empty() || self.mesh.indices.is_empty() {
+            return Err(RenderError::InvalidMesh(
+                "deferred draw mesh must have positions and indices",
+            ));
+        }
+        if self
+            .transform
+            .to_cols_array()
+            .iter()
+            .any(|component| !component.is_finite())
+        {
+            return Err(RenderError::InvalidMesh(
+                "deferred draw transform must be finite",
+            ));
+        }
+        let inverse = self.transform.inverse();
+        if inverse
+            .to_cols_array()
+            .iter()
+            .any(|component| !component.is_finite())
+        {
+            return Err(RenderError::InvalidMesh(
+                "deferred draw transform must be invertible",
+            ));
+        }
+        self.material.validate()
+    }
+}
+
+/// Pure CPU validation for [`render_deferred_offscreen`], callable
+/// without a GPU device. Checks target dimensions (non-zero and
+/// non-overflowing readback row size, [`RenderError::InvalidSize`]),
+/// point-light count (at most [`MAX_DEFERRED_POINT_LIGHTS`]) and each
+/// light via [`PointLight::validate`] plus the optional directional
+/// light ([`RenderError::InvalidLights`]), `view_proj`/`camera_pos`
+/// finiteness and invertibility of `view_proj`
+/// ([`RenderError::InvalidMesh`]), and every draw via
+/// [`DeferredDraw::validate`] ([`RenderError::InvalidMesh`]).
+///
+/// [`render_deferred_offscreen`] calls this before touching the GPU,
+/// then applies the extra device-limit check through
+/// `validate_image_size`.
+///
+/// # Errors
+///
+/// As listed above; errors reuse the existing [`RenderError`]
+/// variants (`InvalidSize`, `InvalidLights`, `InvalidMesh`).
+#[allow(clippy::too_many_arguments)]
+pub fn validate_deferred_scene(
+    draws: &[DeferredDraw],
+    view_proj: Mat4,
+    camera_pos: [f32; 3],
+    directional: Option<([f32; 3], [f32; 3])>,
+    point_lights: &[PointLight],
+    width: u32,
+    height: u32,
+) -> Result<(), RenderError> {
+    if width == 0 || height == 0 {
+        return Err(RenderError::InvalidSize { width, height });
+    }
+    let readback_bytes = aligned_bytes_per_row(width)
+        .and_then(|bytes| u64::from(bytes).checked_mul(u64::from(height)));
+    if readback_bytes.is_none() {
+        return Err(RenderError::InvalidSize { width, height });
+    }
+    if point_lights.len() > MAX_DEFERRED_POINT_LIGHTS {
+        return Err(RenderError::InvalidLights(
+            "at most 16 point lights are supported",
+        ));
+    }
+    for light in point_lights {
+        light.validate()?;
+    }
+    validate_directional(directional)?;
+    if view_proj
+        .to_cols_array()
+        .iter()
+        .any(|component| !component.is_finite())
+    {
+        return Err(RenderError::InvalidMesh(
+            "deferred view_proj must be finite",
+        ));
+    }
+    if camera_pos.iter().any(|component| !component.is_finite()) {
+        return Err(RenderError::InvalidMesh(
+            "deferred camera_pos must be finite",
+        ));
+    }
+    if view_proj
+        .inverse()
+        .to_cols_array()
+        .iter()
+        .any(|component| !component.is_finite())
+    {
+        return Err(RenderError::InvalidMesh(
+            "deferred view_proj must be invertible",
+        ));
+    }
+    for draw in draws {
+        draw.validate()?;
+    }
+    Ok(())
+}
+
+/// G-buffer vertex-stage shared uniform block: the caller's world ->
+/// clip matrix (64 bytes, column-major).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct DeferredViewUniforms {
+    view_proj: [f32; 16],
+}
+
+const _: () = assert!(core::mem::size_of::<DeferredViewUniforms>() == 64);
+
+/// `min_binding_size` for the G-buffer view uniform (64 bytes).
+const DEFERRED_VIEW_UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(64) {
+    Some(size) => size,
+    None => NonZeroU64::MIN,
+};
+
+/// G-buffer per-draw uniform block (160 bytes, every field 16-byte
+/// aligned in Rust and WGSL uniform layout): `model` (world = model *
+/// local), `normal_matrix` (inverse-transpose of `model`, upper 3x3
+/// used via `mat4 * vec4(normal, 0)`), `base_metal` (linear albedo RGB,
+/// metallic), `material` (`x` = roughness, `yzw` padding).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct DeferredDrawUniforms {
+    model: [f32; 16],
+    normal_matrix: [f32; 16],
+    base_metal: [f32; 4],
+    material: [f32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<DeferredDrawUniforms>() == 160);
+
+/// `min_binding_size` for the G-buffer per-draw uniform (160 bytes).
+const DEFERRED_DRAW_UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(160) {
+    Some(size) => size,
+    None => NonZeroU64::MIN,
+};
+
+/// Light-pass uniform block (656 bytes): `inv_view_proj` (inverse of
+/// the caller's `view_proj`), `camera_pos` (`xyz`, `w` padding),
+/// `screen` (`width`, `height` as `f32`, `0`, `0`), `dir_dir` (travel
+/// direction `xyz`, `w` = directional enabled `0.0`/`1.0`), `dir_color`
+/// (linear radiance `xyz`, `w` padding), `light_count` (`x` = active
+/// point lights, `yzw` zero) and `lights` (32 `vec4`s: per light
+/// `(position.xyz, radius)` then `(color.rgb, intensity)`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct DeferredLightUniforms {
+    inv_view_proj: [f32; 16],
+    camera_pos: [f32; 4],
+    screen: [f32; 4],
+    dir_dir: [f32; 4],
+    dir_color: [f32; 4],
+    light_count: [u32; 4],
+    lights: [[f32; 4]; MAX_DEFERRED_POINT_LIGHTS * 2],
+}
+
+const _: () = assert!(core::mem::size_of::<DeferredLightUniforms>() == 656);
+
+/// `min_binding_size` for the light-pass uniform (656 bytes).
+const DEFERRED_LIGHT_UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(656) {
+    Some(size) => size,
+    None => NonZeroU64::MIN,
+};
+
+/// Embedded `WGSL` for the deferred G-buffer pass (MRT, depth-tested).
+///
+/// Bindings: `@group(0) @binding(0)` uniform `ViewUniforms` (64 bytes,
+/// shared `view_proj`, vertex-only); `@group(1) @binding(0)` uniform
+/// `DrawUniforms` (160 bytes, per-draw `model`, `normal_matrix`,
+/// `base_metal`, `material`, vertex + fragment). Vertex inputs
+/// `@location(0)` position and `@location(1)` normal use the crate's
+/// 24-byte `Vertex` / `VERTEX_LAYOUT` (the same `build_vertices`
+/// validation and `+Z` empty-normal fallback as the lambert path).
+///
+/// Fragment outputs two colour targets: `@location(0)` =
+/// `(clamp(albedo), clamp(metallic))` and `@location(1)` =
+/// `(normalize(world_normal) * 0.5 + 0.5, clamp(roughness, 0.045, 1.0))`.
+/// Both targets are `Rgba8Unorm`; the pass writes depth with
+/// `CompareFunction::Less` into a `Depth32Float` attachment cleared to
+/// `1.0`, so closer draws occlude farther ones independent of draw
+/// order.
+pub const DEFERRED_GBUFFER_WGSL: &str = r"
+struct ViewUniforms {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> view: ViewUniforms;
+
+struct DrawUniforms {
+    model: mat4x4<f32>,
+    normal_matrix: mat4x4<f32>,
+    base_metal: vec4<f32>,
+    material: vec4<f32>,
+};
+
+@group(1) @binding(0) var<uniform> draw: DrawUniforms;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world_normal: vec3<f32>,
+};
+
+@vertex
+fn vs_main(input: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    let world_pos = draw.model * vec4<f32>(input.position, 1.0);
+    out.position = view.view_proj * world_pos;
+    out.world_normal = (draw.normal_matrix * vec4<f32>(input.normal, 0.0)).xyz;
+    return out;
+}
+
+struct FragmentOutput {
+    @location(0) albedo_metal: vec4<f32>,
+    @location(1) normal_rough: vec4<f32>,
+};
+
+@fragment
+fn fs_main(input: VertexOutput) -> FragmentOutput {
+    let n_len = length(input.world_normal);
+    var n = select(vec3<f32>(0.0, 0.0, 1.0), input.world_normal / n_len, n_len > 0.0);
+    n = normalize(n);
+    let albedo = clamp(draw.base_metal.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let metallic = clamp(draw.base_metal.a, 0.0, 1.0);
+    let roughness = clamp(draw.material.x, 0.045, 1.0);
+    var out: FragmentOutput;
+    out.albedo_metal = vec4<f32>(albedo, metallic);
+    out.normal_rough = vec4<f32>(n * 0.5 + vec3<f32>(0.5), roughness);
+    return out;
+}
+";
+
+/// Embedded `WGSL` for the deferred fullscreen light pass.
+///
+/// Bindings: `@group(0) @binding(0)` uniform `LightUniforms` (656
+/// bytes), `@binding(1)` G-buffer albedo+metallic `texture_2d<f32>`,
+/// `@binding(2)` G-buffer normal+roughness `texture_2d<f32>`,
+/// `@binding(3)` `texture_depth_2d` depth buffer. No sampler is needed:
+/// all three textures are read with `textureLoad` at the fragment's
+/// integer pixel coordinate.
+///
+/// The vertex stage emits a vertex-buffer-free fullscreen triangle from
+/// `@builtin(vertex_index)`. The fragment stage loads the depth texel;
+/// `depth >= 1.0` (the cleared value) returns the linear
+/// [`CLEAR_COLOR`] RGB so background pixels match a clear pass after
+/// sRGB encoding. Otherwise it decodes albedo/metallic and the
+/// quantised normal/roughness, reconstructs the world position with
+/// `inverse(view_proj) * vec4(ndc.x, ndc.y, depth, 1)` normalised by
+/// `w` (`ndc` from the fragment pixel's screen UV; `depth` is WebGPU
+/// clip-space `z/w` in `0..=1`), and evaluates the same Cook-Torrance
+/// GGX/Smith/Fresnel `direct_light` and `aces_filmic` functions as
+/// [`PBR_WGSL`]. At most one optional directional light
+/// (`L = -normalize(dir_dir.xyz)`, radiance `dir_color.rgb`) plus
+/// `light_count.x <= 16` point lights (radius-bounded attenuation
+/// `clamp(1 - (d / radius)^2, 0, 1)^2` times `color * intensity`, same
+/// as [`CLUSTERED_PBR_WGSL`]). Fixed exposure [`DEFERRED_PBR_EXPOSURE`]
+/// (`1.0`); no ambient, IBL or shadows in v1. Unlit drawn fragments map
+/// to black through ACES.
+pub const DEFERRED_LIGHT_WGSL: &str = r"
+struct LightUniforms {
+    inv_view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    screen: vec4<f32>,
+    dir_dir: vec4<f32>,
+    dir_color: vec4<f32>,
+    light_count: vec4<u32>,
+    lights: array<vec4<f32>, 32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: LightUniforms;
+@group(0) @binding(1) var albedo_tex: texture_2d<f32>;
+@group(0) @binding(2) var normal_tex: texture_2d<f32>;
+@group(0) @binding(3) var depth_tex: texture_depth_2d;
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    var out: VertexOutput;
+    out.position = vec4<f32>(positions[vertex_index], 0.0, 1.0);
+    return out;
+}
+
+const PI: f32 = 3.141592653589793;
+const CLEAR_COLOR_LINEAR: vec3<f32> = vec3<f32>(0.05, 0.12, 0.32);
+
+// GGX distribution: D = a^2 / (PI * (NdotH^2 * (a^2 - 1) + 1)^2)
+// with a = roughness^2 (copied from PBR_WGSL).
+fn distribution_ggx(ndh: f32, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / (PI * denom * denom);
+}
+
+// Schlick-GGX geometry term for one direction (copied from PBR_WGSL).
+fn geometry_schlick_ggx(ndx: f32, roughness: f32) -> f32 {
+    let k = roughness * roughness * 0.5;
+    return ndx / (ndx * (1.0 - k) + k);
+}
+
+// Fresnel-Schlick (copied from PBR_WGSL).
+fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    let m = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let m5 = m * m * m * m * m;
+    return f0 + (vec3<f32>(1.0) - f0) * m5;
+}
+
+// One light's (diffuse + specular) * radiance * NdotL (copied from
+// PBR_WGSL).
+fn direct_light(
+    l_dir: vec3<f32>,
+    radiance: vec3<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    albedo: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    f0: vec3<f32>,
+) -> vec3<f32> {
+    let ndl = max(dot(n, l_dir), 0.0);
+    if (ndl <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let h = normalize(v + l_dir);
+    let ndh = max(dot(n, h), 0.0);
+    let ndv = max(dot(n, v), 0.0);
+    let d = distribution_ggx(ndh, roughness);
+    let g = geometry_schlick_ggx(ndv, roughness) * geometry_schlick_ggx(ndl, roughness);
+    let f = fresnel_schlick(max(dot(h, v), 0.0), f0);
+    let specular = (d * g * f) / max(4.0 * ndv * ndl, 0.001);
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+    let diffuse = kd * albedo / PI;
+    return (diffuse + specular) * radiance * ndl;
+}
+
+// ACES filmic fitted approximation (copied from PBR_WGSL; Stephen
+// Hill's fit as popularised by Krzysztof Narkowicz — approximation
+// only, not the full ACES stack).
+fn aces_filmic(color: vec3<f32>) -> vec3<f32> {
+    let input_mat = mat3x3<f32>(
+        vec3<f32>(0.59719, 0.07600, 0.02840),
+        vec3<f32>(0.35458, 0.90834, 0.13383),
+        vec3<f32>(0.04823, 0.01566, 0.83777),
+    );
+    let output_mat = mat3x3<f32>(
+        vec3<f32>(1.60475, -0.10208, -0.00327),
+        vec3<f32>(-0.53108, 1.10813, -0.07276),
+        vec3<f32>(-0.07367, -0.00605, 1.07602),
+    );
+    let x = input_mat * color;
+    let y = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+    let clamped = clamp(y, vec3<f32>(0.0), vec3<f32>(1.0));
+    return output_mat * clamped;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let max_pixel = vec2<i32>(
+        i32(uniforms.screen.x) - 1,
+        i32(uniforms.screen.y) - 1,
+    );
+    let pixel = clamp(
+        vec2<i32>(i32(input.position.x), i32(input.position.y)),
+        vec2<i32>(0, 0),
+        max_pixel,
+    );
+    let depth = textureLoad(depth_tex, pixel, 0);
+    if (depth >= 1.0) {
+        return vec4<f32>(CLEAR_COLOR_LINEAR, 1.0);
+    }
+
+    let albedo_metal = textureLoad(albedo_tex, pixel, 0);
+    let normal_rough = textureLoad(normal_tex, pixel, 0);
+    let albedo = albedo_metal.rgb;
+    let metallic = clamp(albedo_metal.a, 0.0, 1.0);
+    let roughness = clamp(max(normal_rough.a, 0.045), 0.0, 1.0);
+    let encoded_n = normal_rough.xyz * 2.0 - vec3<f32>(1.0);
+    let n_len = length(encoded_n);
+    var n = select(vec3<f32>(0.0, 0.0, 1.0), encoded_n / n_len, n_len > 0.0);
+    n = normalize(n);
+
+    let uv = input.position.xy / vec2<f32>(uniforms.screen.x, uniforms.screen.y);
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let world_h = uniforms.inv_view_proj * vec4<f32>(ndc.x, ndc.y, depth, 1.0);
+    let world_pos = world_h.xyz / world_h.w;
+
+    let to_cam = uniforms.camera_pos.xyz - world_pos;
+    let v_len = length(to_cam);
+    var v = select(vec3<f32>(0.0, 0.0, 1.0), to_cam / v_len, v_len > 0.0);
+    v = normalize(v);
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+
+    var lo = vec3<f32>(0.0);
+    if (uniforms.dir_dir.w > 0.5) {
+        let travel = uniforms.dir_dir.xyz;
+        let travel_len = length(travel);
+        var dir_l = vec3<f32>(0.0, 0.0, 1.0);
+        if (travel_len > 0.0) {
+            dir_l = -travel / travel_len;
+        }
+        lo += direct_light(
+            dir_l,
+            uniforms.dir_color.rgb,
+            n,
+            v,
+            albedo,
+            metallic,
+            roughness,
+            f0,
+        );
+    }
+
+    let light_count = uniforms.light_count.x;
+    for (var i = 0u; i < light_count; i = i + 1u) {
+        let pos_radius = uniforms.lights[i * 2u];
+        let color_intensity = uniforms.lights[i * 2u + 1u];
+        let to_light = pos_radius.xyz - world_pos;
+        let distance = length(to_light);
+        let radius = pos_radius.w;
+        if (distance < radius) {
+            let light_dir = select(
+                n,
+                to_light * (1.0 / max(distance, 0.00001)),
+                distance > 0.00001,
+            );
+            let ratio = distance / radius;
+            let falloff = clamp(1.0 - ratio * ratio, 0.0, 1.0);
+            let radiance = color_intensity.rgb * color_intensity.w * falloff * falloff;
+            lo += direct_light(
+                light_dir,
+                radiance,
+                n,
+                v,
+                albedo,
+                metallic,
+                roughness,
+                f0,
+            );
+        }
+    }
+
+    let mapped = aces_filmic(lo * 1.0);
+    return vec4<f32>(mapped, 1.0);
+}
+";
+
+/// G-buffer pipeline plus its two bind-group layouts: `@group(0)` is
+/// the shared view uniform and `@group(1)` is the per-draw uniform.
+struct DeferredGbufferPipeline {
+    pipeline: wgpu::RenderPipeline,
+    view_layout: wgpu::BindGroupLayout,
+    draw_layout: wgpu::BindGroupLayout,
+}
+
+/// Light-pass pipeline plus its single bind-group layout (uniform +
+/// albedo/normal/depth textures).
+struct DeferredLightPipeline {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+}
+
+/// Builds the deferred G-buffer pipeline from `DEFERRED_GBUFFER_WGSL`
+/// with the crate's checked-compilation contract: two colour targets
+/// (`DEFERRED_GBUFFER_ALBEDO_FORMAT`, `DEFERRED_GBUFFER_NORMAL_FORMAT`,
+/// blend `REPLACE`), a `Depth32Float` depth attachment (write enabled,
+/// compare `Less`), the 24-byte `VERTEX_LAYOUT`, triangle list,
+/// `cull_mode: None`, and two `@group(0)`/`@group(1)` uniform layouts.
+fn create_deferred_gbuffer_pipeline(
+    device: &wgpu::Device,
+) -> (DeferredGbufferPipeline, ShaderDiagnostics) {
+    let (shader, mut diagnostics) = compile_shader_checked(device, DEFERRED_GBUFFER_WGSL);
+
+    let view_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("dabi deferred gbuffer view layout"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: Some(DEFERRED_VIEW_UNIFORM_BUFFER_SIZE),
+            },
+            count: None,
+        }],
+    });
+    let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("dabi deferred gbuffer draw layout"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: Some(DEFERRED_DRAW_UNIFORM_BUFFER_SIZE),
+            },
+            count: None,
+        }],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("dabi deferred gbuffer pipeline layout"),
+        bind_group_layouts: &[Some(&view_layout), Some(&draw_layout)],
+        immediate_size: 0,
+    });
+
+    let pipeline_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("dabi deferred gbuffer pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(VERTEX_LAYOUT)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[
+                Some(wgpu::ColorTargetState {
+                    format: DEFERRED_GBUFFER_ALBEDO_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: DEFERRED_GBUFFER_NORMAL_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+            ],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    match poll_future_blocking(device, pipeline_scope.pop()) {
+        Some(Some(error)) => {
+            diagnostics
+                .errors
+                .push(format!("pipeline validation error: {error}"));
+        }
+        Some(None) => {}
+        None => diagnostics.errors.push(
+            "pipeline validation error scope could not be resolved on this backend".to_owned(),
+        ),
+    }
+
+    (
+        DeferredGbufferPipeline {
+            pipeline,
+            view_layout,
+            draw_layout,
+        },
+        diagnostics,
+    )
+}
+
+/// Builds the deferred fullscreen light pipeline from
+/// `DEFERRED_LIGHT_WGSL` with the crate's checked-compilation contract:
+/// no vertex buffers, one `Rgba8UnormSrgb` target, no depth attachment,
+/// and a four-entry `@group(0)` layout (uniform 656 bytes + albedo
+/// `texture_2d<f32>` + normal `texture_2d<f32>` + depth
+/// `texture_depth_2d`, fragment-only).
+fn create_deferred_light_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+) -> (DeferredLightPipeline, ShaderDiagnostics) {
+    let (shader, mut diagnostics) = compile_shader_checked(device, DEFERRED_LIGHT_WGSL);
+
+    let entries = [
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: Some(DEFERRED_LIGHT_UNIFORM_BUFFER_SIZE),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+    ];
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("dabi deferred light layout"),
+        entries: &entries,
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("dabi deferred light pipeline layout"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+
+    let pipeline_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("dabi deferred light pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    match poll_future_blocking(device, pipeline_scope.pop()) {
+        Some(Some(error)) => {
+            diagnostics
+                .errors
+                .push(format!("pipeline validation error: {error}"));
+        }
+        Some(None) => {}
+        None => diagnostics.errors.push(
+            "pipeline validation error scope could not be resolved on this backend".to_owned(),
+        ),
+    }
+
+    (
+        DeferredLightPipeline {
+            pipeline,
+            bind_group_layout,
+        },
+        diagnostics,
+    )
+}
+
+/// Per-draw GPU resources for the G-buffer pass (vertex/index buffers,
+/// per-draw uniform bind group, index count).
+struct DeferredDrawResources {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    index_count: u32,
+}
+
+/// Renders a multi-object scene offscreen with a two-pass deferred
+/// shading pipeline (MRT G-buffer pass + fullscreen light pass) and
+/// reads the result back on the CPU (synchronous, mirroring
+/// [`render_clustered_pbr_offscreen`]).
+///
+/// Inputs:
+/// * `draws` — scene draws (`Arc<MeshData>`, model `Mat4`, per-draw
+///   [`DeferredMaterial`]); empty slice renders the pure [`CLEAR_COLOR`]
+///   image through a clear-only fast path. Every non-empty draw must
+///   pass [`DeferredDraw::validate`] (non-empty valid mesh, finite
+///   invertible transform, finite material).
+/// * `view_proj` — world -> clip matrix; must be finite and invertible
+///   (the light pass reconstructs world positions with its inverse and
+///   treats the stored depth as WebGPU clip-space `z/w` in `0..=1`;
+///   e.g. the OpenGL-style projection from `perspective_rh` is valid
+///   for geometry with `z_ndc >= 0`).
+/// * `camera_pos` — matching world-space camera position (finite).
+/// * `directional` — `Some((travel_direction, linear_radiance))`, where
+///   `travel_direction` points the way the light propagates (the shader
+///   shades with `L = -normalize(travel_direction)`, same convention as
+///   the clustered helper); must be finite, non-zero direction with
+///   finite non-negative radiance.
+/// * `point_lights` — up to [`MAX_DEFERRED_POINT_LIGHTS`] (16)
+///   [`PointLight`]s validated with [`PointLight::validate`]; the light
+///   pass evaluates every light directly (no cluster grid) with the
+///   same radius falloff as the clustered path.
+/// * `width`, `height` — offscreen target dimensions (validated like
+///   the other offscreen helpers).
+///
+/// Pipeline (all resources recreated per call — documented v1 cost):
+/// 1. G-buffer pass: clears two `Rgba8Unorm` targets (albedo+metallic,
+///    normal+roughness) and a `Depth32Float` depth buffer to `1.0`,
+///    then draws each draw with `CompareFunction::Less` depth testing
+///    so near geometry occludes far geometry regardless of draw order
+///    (per-draw `@group(1)` uniform buffer + bind group).
+/// 2. Light pass: fullscreen triangle reading the G-buffer via
+///    `textureLoad`, reconstructing world position from depth through
+///    `inverse(view_proj)`, evaluating the copied PBR direct-light BRDF
+///    for the directional and point lights, ACES-tonemapping, and
+///    writing to the `Rgba8UnormSrgb` output (background
+///    `depth >= 1.0` emits the linear [`CLEAR_COLOR`] components so
+///    background bytes match a clear pass).
+///
+/// # Errors
+///
+/// [`RenderError::InvalidSize`] for zero/oversized target dimensions,
+/// [`RenderError::InvalidLights`] for invalid point/directional lights
+/// or more than [`MAX_DEFERRED_POINT_LIGHTS`] point lights,
+/// [`RenderError::InvalidMesh`] for invalid meshes, empty draw meshes,
+/// non-finite/singular transforms or `view_proj`, non-finite
+/// `camera_pos`, or non-finite material values (see
+/// [`validate_deferred_scene`]), and [`RenderError::ShaderCompile`] if
+/// the checked embedded shaders/pipelines fail validation (there is no
+/// magenta fallback on this standalone path).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn render_deferred_offscreen(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    draws: &[DeferredDraw],
+    view_proj: Mat4,
+    camera_pos: [f32; 3],
+    directional: Option<([f32; 3], [f32; 3])>,
+    point_lights: &[PointLight],
+    width: u32,
+    height: u32,
+) -> Result<RenderedImage, RenderError> {
+    validate_deferred_scene(
+        draws,
+        view_proj,
+        camera_pos,
+        directional,
+        point_lights,
+        width,
+        height,
+    )?;
+    validate_image_size(device, width, height)?;
+
+    let target_extent = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let output = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("dabi deferred offscreen target"),
+        size: target_extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: TARGET_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
+
+    if draws.is_empty() {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("dabi deferred clear-only encoder"),
+        });
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dabi deferred clear-only pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &output_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        return readback_texture(device, queue, encoder, &output, width, height);
+    }
+
+    let (gbuffer_pipeline, gbuffer_diagnostics) = create_deferred_gbuffer_pipeline(device);
+    let (light_pipeline, light_diagnostics) = create_deferred_light_pipeline(device, TARGET_FORMAT);
+    if gbuffer_diagnostics.has_errors() || light_diagnostics.has_errors() {
+        let mut errors = gbuffer_diagnostics.errors;
+        errors.extend(light_diagnostics.errors);
+        return Err(RenderError::ShaderCompile(format!(
+            "deferred shader failed validation: {}",
+            errors.join("; ")
+        )));
+    }
+
+    let gbuffer_texture = |label: &'static str, format: wgpu::TextureFormat| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: target_extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+    };
+    let albedo_texture = gbuffer_texture(
+        "dabi deferred albedo target",
+        DEFERRED_GBUFFER_ALBEDO_FORMAT,
+    );
+    let normal_texture = gbuffer_texture(
+        "dabi deferred normal target",
+        DEFERRED_GBUFFER_NORMAL_FORMAT,
+    );
+    let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("dabi deferred depth target"),
+        size: target_extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let albedo_view = albedo_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let normal_view = normal_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let view_uniforms = DeferredViewUniforms {
+        view_proj: view_proj.to_cols_array(),
+    };
+    let view_uniform_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi deferred view uniforms",
+        bytemuck::bytes_of(&view_uniforms),
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let view_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("dabi deferred view bind group"),
+        layout: &gbuffer_pipeline.view_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &view_uniform_buffer,
+                offset: 0,
+                size: Some(DEFERRED_VIEW_UNIFORM_BUFFER_SIZE),
+            }),
+        }],
+    });
+
+    let mut draw_resources = Vec::with_capacity(draws.len());
+    for draw in draws {
+        let vertices = build_vertices(&draw.mesh)?;
+        let index_count = u32::try_from(draw.mesh.indices.len())
+            .map_err(|_| RenderError::InvalidMesh("index count exceeds u32 range"))?;
+        let vertex_buffer = upload_buffer(
+            device,
+            queue,
+            "dabi deferred vertices",
+            bytemuck::cast_slice(&vertices),
+            wgpu::BufferUsages::VERTEX,
+        );
+        let index_buffer = upload_buffer(
+            device,
+            queue,
+            "dabi deferred indices",
+            bytemuck::cast_slice(&draw.mesh.indices),
+            wgpu::BufferUsages::INDEX,
+        );
+        let base_color = draw.material.base_color.map(|c| c.clamp(0.0, 1.0));
+        let draw_uniforms = DeferredDrawUniforms {
+            model: draw.transform.to_cols_array(),
+            normal_matrix: draw.transform.inverse().transpose().to_cols_array(),
+            base_metal: [
+                base_color[0],
+                base_color[1],
+                base_color[2],
+                draw.material.metallic.clamp(0.0, 1.0),
+            ],
+            material: [draw.material.roughness.clamp(0.045, 1.0), 0.0, 0.0, 0.0],
+        };
+        let draw_uniform_buffer = upload_buffer(
+            device,
+            queue,
+            "dabi deferred draw uniforms",
+            bytemuck::bytes_of(&draw_uniforms),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("dabi deferred draw bind group"),
+            layout: &gbuffer_pipeline.draw_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &draw_uniform_buffer,
+                    offset: 0,
+                    size: Some(DEFERRED_DRAW_UNIFORM_BUFFER_SIZE),
+                }),
+            }],
+        });
+        draw_resources.push(DeferredDrawResources {
+            vertex_buffer,
+            index_buffer,
+            bind_group,
+            index_count,
+        });
+    }
+
+    let (dir_dir, dir_color) = match directional {
+        Some((direction, radiance)) => (
+            [direction[0], direction[1], direction[2], 1.0],
+            [radiance[0], radiance[1], radiance[2], 0.0],
+        ),
+        None => ([0.0; 4], [0.0; 4]),
+    };
+    let mut light_data = [[0.0_f32; 4]; MAX_DEFERRED_POINT_LIGHTS * 2];
+    for (index, light) in point_lights
+        .iter()
+        .enumerate()
+        .take(MAX_DEFERRED_POINT_LIGHTS)
+    {
+        if let Some(pair) = light_data.get_mut(index * 2..index * 2 + 2) {
+            pair[0] = [
+                light.position[0],
+                light.position[1],
+                light.position[2],
+                light.radius,
+            ];
+            pair[1] = [
+                light.color[0],
+                light.color[1],
+                light.color[2],
+                light.intensity,
+            ];
+        }
+    }
+    let light_count = u32::try_from(point_lights.len())
+        .map_err(|_| RenderError::InvalidLights("point light count exceeds u32 range"))?;
+    let light_uniforms = DeferredLightUniforms {
+        inv_view_proj: view_proj.inverse().to_cols_array(),
+        camera_pos: [camera_pos[0], camera_pos[1], camera_pos[2], 0.0],
+        screen: [u32_to_f32(width), u32_to_f32(height), 0.0, 0.0],
+        dir_dir,
+        dir_color,
+        light_count: [light_count, 0, 0, 0],
+        lights: light_data,
+    };
+    let light_uniform_buffer = upload_buffer(
+        device,
+        queue,
+        "dabi deferred light uniforms",
+        bytemuck::bytes_of(&light_uniforms),
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let light_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("dabi deferred light bind group"),
+        layout: &light_pipeline.bind_group_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &light_uniform_buffer,
+                    offset: 0,
+                    size: Some(DEFERRED_LIGHT_UNIFORM_BUFFER_SIZE),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&albedo_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&normal_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&depth_view),
+            },
+        ],
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("dabi deferred offscreen encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("dabi deferred gbuffer pass"),
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &albedo_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &normal_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&gbuffer_pipeline.pipeline);
+        pass.set_bind_group(0, &view_bind_group, &[]);
+        for resources in &draw_resources {
+            pass.set_bind_group(1, &resources.bind_group, &[]);
+            pass.set_vertex_buffer(0, resources.vertex_buffer.slice(..));
+            pass.set_index_buffer(resources.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..resources.index_count, 0, 0..1);
+        }
+    }
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("dabi deferred light pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &output_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&light_pipeline.pipeline);
+        pass.set_bind_group(0, &light_bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    readback_texture(device, queue, encoder, &output, width, height)
 }
 
 #[cfg(test)]

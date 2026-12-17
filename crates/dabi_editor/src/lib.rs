@@ -503,6 +503,34 @@
 //!   session-only state — not persisted in scene v1 and discarded
 //!   with the `PieWorld` on Stop.
 //!
+//! - **Localization (EN/UZ, v1)**: [`EditorState::translator`] is
+//!   built at construction from [`EditorSettings::language`] through
+//!   [`editor_locale_from_setting`] / [`editor_translator`]. The
+//!   supported locale set is `en` (default) and `uz-Latn`: `en` and
+//!   `en-*` normalize to `en`; `uz`, `uz-Latn`, and any `uz-*` tag
+//!   normalize to `uz-Latn`; missing, invalid, or unsupported tags
+//!   (for example `fr`) fall back to `en`. Tables combine
+//!   `dabi_ui::i18n`'s 15-key `starter_english` /
+//!   `starter_uzbek_latin` vocabularies with the editor's supplemental
+//!   `en`/`uz-Latn` pairs ([`editor_extra_strings`], unique keys never
+//!   overriding starter keys); English values for existing labels are
+//!   byte-identical to the pre-i18n hardcoded strings. Wired labels:
+//!   dock tab titles, project hub (headings, recents note, open/create
+//!   buttons and hints, language selector), Viewport PIE/vehicle/
+//!   transport toolbar and unavailable label, Inspector Undo/Redo,
+//!   save scene/prefab buttons, TRS/material/terrain/script sections,
+//!   Hierarchy/Profiler empty states, Assets directory/script labels,
+//!   and AI tab actions. Language switches live in the hub and
+//!   Viewport tab top row (`EN` / `O‘z`), apply through
+//!   [`set_editor_language`] / [`cycle_language`], and persist the
+//!   additive `language` field best-effort to
+//!   [`EditorState::settings_path`]; the next drawn frame uses the new
+//!   labels. Remaining strings (some long hints/tooltips, error/status
+//!   messages, interpolated labels, Profiler statistic lines, and
+//!   never-loaded tabs' edge texts) stay English in v1 and are
+//!   incremental follow-up work; there are no RTL locale tables yet
+//!   (direction helpers are available from `dabi_ui::i18n`).
+//!
 //! The windowed runtime path (in `main.rs`) is
 //! IMPLEMENTED-UNVERIFIED: it compiles and shares the headless-verified
 //! pieces, but no GUI window was launched during development/testing.
@@ -557,6 +585,418 @@ use serde::{Deserialize, Serialize};
 /// resolution, and atomic save — see the module docs.
 pub mod settings;
 pub use settings::{EditorSettings, default_settings_path, settings_path_from};
+
+/// Localization primitives re-exported from `dabi_ui::i18n` so hosts
+/// and tests can name the editor's locale/translator contract without a
+/// second direct path into `dabi_ui`.
+pub use dabi_ui::i18n::{LocaleId, Translator};
+use dabi_ui::i18n::{starter_english, starter_uzbek_latin};
+
+/// Locale tag the editor normalizes to for English (the default and
+/// universal fallback).
+pub const EDITOR_DEFAULT_LOCALE: &str = "en";
+
+/// Locale tag the editor normalizes to for Uzbek Latin.
+pub const EDITOR_UZBEK_LATIN_LOCALE: &str = "uz-Latn";
+
+/// Static slice of `(key, message)` localization pairs.
+pub type EditorStringPairs = &'static [(&'static str, &'static str)];
+
+/// Supplemental editor vocabulary (English side, keyed exactly like
+/// `EDITOR_EXTRA_UZBEK_LATIN`).
+///
+/// These keys live in the editor crate (not in `dabi_ui`'s 15-key
+/// starter tables) and always use distinct keys: they never override
+/// or duplicate a starter key. English messages are byte-identical to
+/// the pre-i18n hardcoded editor labels so the default `en` UI is
+/// unchanged.
+pub fn editor_extra_strings() -> (EditorStringPairs, EditorStringPairs) {
+    (EDITOR_EXTRA_ENGLISH, EDITOR_EXTRA_UZBEK_LATIN)
+}
+
+/// Builds the [`LocaleId`] the editor supports from a persisted
+/// `language` setting (pure normalization policy):
+///
+/// - `None`, empty/whitespace-only, invalid tags, and unsupported
+///   locales (anything whose primary language is not `en` or `uz`)
+///   -> `en`;
+/// - any tag whose primary language is `uz` (`uz`, `uz-Latn`,
+///   `uz-UZ`, `uz_UZ`, …) -> `uz-Latn` (the one Uzbek table the editor
+///   ships; script/region subtags are collapsed to it in v1);
+/// - any tag whose primary language is `en` (`en`, `en-US`, `EN`,
+///   …) -> `en`.
+///
+/// Returns a normalized supported locale; unknown/invalid input never
+/// fails (falls back to English).
+#[must_use]
+pub fn editor_locale_from_setting(setting: Option<&str>) -> LocaleId {
+    let Some(parsed) = setting.and_then(LocaleId::parse) else {
+        return static_editor_locale(EDITOR_DEFAULT_LOCALE);
+    };
+    if parsed.language() == "uz" {
+        static_editor_locale(EDITOR_UZBEK_LATIN_LOCALE)
+    } else {
+        static_editor_locale(EDITOR_DEFAULT_LOCALE)
+    }
+}
+
+/// Parses a static editor locale tag (the literals below are
+/// compile-time constants known to be valid).
+fn static_editor_locale(tag: &str) -> LocaleId {
+    LocaleId::parse(tag).expect("static editor locale tag is valid")
+}
+
+/// Builds the editor [`Translator`] for `locale`: normalizes the
+/// locale through [`editor_locale_from_setting`] (unsupported ->
+/// `en`, `uz`/`uz-*` -> `uz-Latn`), installs the `dabi_ui` starter
+/// tables plus the editor supplemental strings in both `en` and
+/// `uz-Latn` slots, and sets the fallback chain so a missing Uzbek key
+/// falls back to English (`uz-Latn` primary -> `[en]`; `en` primary ->
+/// `[]`). The English starter values are never replaced.
+#[must_use]
+pub fn editor_translator(locale: &LocaleId) -> Translator {
+    let normalized = editor_locale_from_setting(Some(locale.as_str()));
+    let english = static_editor_locale(EDITOR_DEFAULT_LOCALE);
+    let uzbek = static_editor_locale(EDITOR_UZBEK_LATIN_LOCALE);
+    let mut translator = if normalized.language() == "uz" {
+        Translator::new(uzbek.clone()).with_fallbacks(vec![english.clone()])
+    } else {
+        Translator::new(english.clone())
+    };
+    let (extra_en, extra_uz) = editor_extra_strings();
+    let mut english_table = starter_english();
+    for &(key, message) in extra_en {
+        let _inserted = english_table.insert(key, message);
+    }
+    let mut uzbek_table = starter_uzbek_latin();
+    for &(key, message) in extra_uz {
+        let _inserted = uzbek_table.insert(key, message);
+    }
+    let _previous = translator.add_table(english, english_table);
+    let _previous = translator.add_table(uzbek, uzbek_table);
+    translator
+}
+
+/// Translates `key` through `translator`, returning `default_en`
+/// verbatim when the key is missing from the whole chain. Existing
+/// editor call sites pass their pre-i18n English label as `default_en`
+/// so `en` output is unchanged and untranslated fallbacks stay safe.
+#[must_use]
+pub fn editor_label(translator: &Translator, key: &str, default_en: &str) -> String {
+    translator.t_or(key, default_en)
+}
+
+/// Convenience wrapper around [`editor_label`] over an editor state's
+/// active [`EditorState::translator`] (the same lookup the draw code
+/// uses).
+#[must_use]
+pub fn editor_label_for(state: &EditorState, key: &str, default_en: &str) -> String {
+    editor_label(&state.translator, key, default_en)
+}
+
+/// Translated dock tab title for `tab`, falling back to the pre-i18n
+/// English title when a key is missing.
+#[must_use]
+pub fn editor_tab_title(translator: &Translator, tab: EditorTab) -> String {
+    let (key, default_en) = match tab {
+        EditorTab::Viewport => ("tab.viewport", "Viewport"),
+        EditorTab::Hierarchy => ("tab.hierarchy", "Hierarchy"),
+        EditorTab::Inspector => ("tab.inspector", "Inspector"),
+        EditorTab::Assets => ("tab.assets", "Assets"),
+        EditorTab::Ai => ("tab.ai", "AI"),
+        EditorTab::Profiler => ("tab.profiler", "Profiler"),
+    };
+    editor_label(translator, key, default_en)
+}
+
+/// Switches `state` to `locale` (normalized through
+/// [`editor_locale_from_setting`]: `en` or `uz-Latn`), rebuilds
+/// [`EditorState::translator`], persists the setting best-effort to
+/// [`EditorState::settings_path`] (same JSON schema as
+/// [`record_recent`], save failures ignored), and returns the
+/// normalized locale. The next drawn frame uses the new labels.
+pub fn set_editor_language(state: &mut EditorState, locale: &LocaleId) -> LocaleId {
+    let normalized = editor_locale_from_setting(Some(locale.as_str()));
+    state.translator = editor_translator(&normalized);
+    let settings = EditorSettings {
+        recent_projects: state.recent_projects.clone(),
+        language: Some(normalized.as_str().to_owned()),
+    };
+    let _saved = settings.save(&state.settings_path);
+    normalized
+}
+
+/// Toggles between English (`en`) and Uzbek Latin (`uz-Latn`) through
+/// [`set_editor_language`], returning the new normalized locale. Used
+/// by the hub and Viewport-tab language controls and testable without
+/// egui.
+pub fn cycle_language(state: &mut EditorState) -> LocaleId {
+    let next = if state.translator.primary_locale().language() == "uz" {
+        editor_locale_from_setting(Some(EDITOR_DEFAULT_LOCALE))
+    } else {
+        editor_locale_from_setting(Some(EDITOR_UZBEK_LATIN_LOCALE))
+    };
+    set_editor_language(state, &next)
+}
+
+/// English supplemental editor strings; keys must match
+/// [`EDITOR_EXTRA_UZBEK_LATIN`] one-to-one and must not duplicate any
+/// `dabi_ui` starter key.
+const EDITOR_EXTRA_ENGLISH: &[(&str, &str)] = &[
+    ("tab.viewport", "Viewport"),
+    ("tab.hierarchy", "Hierarchy"),
+    ("tab.inspector", "Inspector"),
+    ("tab.assets", "Assets"),
+    ("tab.ai", "AI"),
+    ("tab.profiler", "Profiler"),
+    ("hub.no_project_open", "No project is open."),
+    ("hub.recent_projects", "Recent projects"),
+    (
+        "hub.no_recents",
+        "No recent projects yet — recents are kept for this session only.",
+    ),
+    ("hub.open_project_label", "Open project"),
+    (
+        "hub.open_project_hint",
+        "project directory containing a .dabiproject manifest",
+    ),
+    ("hub.open_project_button", "Open project…"),
+    ("hub.create_project_button", "Create project"),
+    (
+        "hub.create_project_hint",
+        "use `dabi new <dir>` in a terminal — no in-editor create path in v1",
+    ),
+    (
+        "hub.tip",
+        "Tip: `dabi new <dir>` creates a project in a terminal.",
+    ),
+    ("language.label", "Language"),
+    (
+        "viewport.texture_unavailable",
+        "Viewport texture unavailable",
+    ),
+    ("viewport.play_pie", "Play (PIE physics)"),
+    ("viewport.spawn_vehicle", "Spawn vehicle"),
+    ("viewport.remove_vehicle", "Remove vehicle"),
+    (
+        "viewport.pie_running",
+        "PIE running — scene edits discarded on stop",
+    ),
+    (
+        "viewport.pie_controls",
+        "WASD drive, Space brake (PIE only, not saved)",
+    ),
+    ("viewport.no_animations", "No animation clips in this model"),
+    ("transport.pause", "Pause"),
+    ("inspector.no_scene_loaded", "No scene loaded"),
+    ("inspector.select_node_hint", "Select a node in Hierarchy"),
+    ("inspector.save_scene", "Save scene (.dabiscene)"),
+    ("inspector.save_prefab", "Save selected node as prefab"),
+    ("inspector.undo", "Undo"),
+    ("inspector.redo", "Redo"),
+    ("inspector.terrain_header", "Terrain"),
+    ("inspector.terrain_add", "Add terrain"),
+    ("inspector.terrain_remove", "Remove terrain"),
+    (
+        "inspector.terrain_note",
+        "terrain edits are not undo-journaled in v1",
+    ),
+    ("inspector.terrain_size", "terrain size"),
+    ("inspector.terrain_resolution", "terrain resolution"),
+    ("inspector.terrain_seed", "terrain seed "),
+    ("inspector.terrain_octaves", "terrain octaves"),
+    ("inspector.terrain_base_height", "terrain base height"),
+    ("inspector.terrain_amplitude", "terrain amplitude"),
+    ("inspector.scripts_header", "Scripts:"),
+    (
+        "inspector.scripts_empty",
+        "No scripts attached to this node.",
+    ),
+    ("inspector.script_attach", "Attach"),
+    ("inspector.script_remove", "Remove"),
+    ("inspector.translation_editable", "translation (editable):"),
+    (
+        "inspector.rotation_editable",
+        "rotation (degrees, editable):",
+    ),
+    ("inspector.scale_editable", "scale (editable):"),
+    (
+        "inspector.base_color_editable",
+        "base_color_factor (editable):",
+    ),
+    ("inspector.texture_none", "Texture: none"),
+    (
+        "inspector.texture_note",
+        "texture assignment deferred (read-only in v1)",
+    ),
+    (
+        "inspector.pie_translation_ro",
+        "translation (PIE running, read-only):",
+    ),
+    (
+        "inspector.pie_readonly_edits",
+        "Scene edits are disabled during PIE: the play world is an \
+         isolated clone and Stop discards its changes.",
+    ),
+    ("hierarchy.no_roots", "No root nodes (cycle?)"),
+    (
+        "profiler.empty",
+        "No frame samples yet — interact with the editor to record frames.",
+    ),
+    (
+        "assets.dir_hint",
+        "directory with .glb / .dabiscene / .dabiprefab / .luau files",
+    ),
+    ("assets.refresh", "Refresh"),
+    (
+        "assets.empty",
+        "No .glb, .dabiscene, .dabiprefab or .luau assets in this directory",
+    ),
+    ("assets.script_header", "Script"),
+    ("assets.script_none_selected", "Selected: none"),
+    ("assets.script_run", "Run"),
+    (
+        "assets.script_hint",
+        "script runs in its own world (v1) — separate from the editor scene and PIE",
+    ),
+    ("ai.heading", "AI assistant — ASK mode"),
+    ("ai.ask", "Ask"),
+    ("ai.approve", "Approve"),
+    ("ai.reject", "Reject"),
+];
+
+/// Uzbek Latin supplemental editor strings; key set matches
+/// [`EDITOR_EXTRA_ENGLISH`] exactly.
+const EDITOR_EXTRA_UZBEK_LATIN: &[(&str, &str)] = &[
+    ("tab.viewport", "Ko‘rinish oynasi"),
+    ("tab.hierarchy", "Ierarxiya"),
+    ("tab.inspector", "Inspektor"),
+    ("tab.assets", "Aktivlar"),
+    ("tab.ai", "Sun’iy intellekt"),
+    ("tab.profiler", "Ishlash profili"),
+    ("hub.no_project_open", "Hech qanday loyiha ochilmagan."),
+    ("hub.recent_projects", "So‘nggi loyihalar"),
+    (
+        "hub.no_recents",
+        "Hozircha so‘nggi loyihalar yo‘q — ular faqat shu sessiya uchun saqlanadi.",
+    ),
+    ("hub.open_project_label", "Loyihani ochish"),
+    (
+        "hub.open_project_hint",
+        ".dabiproject manifesti bor loyiha papkasi",
+    ),
+    ("hub.open_project_button", "Loyihani ochish…"),
+    ("hub.create_project_button", "Loyiha yaratish"),
+    (
+        "hub.create_project_hint",
+        "terminalda `dabi new <dir>` ishlating — v1 da muharrir ichida yaratish yo‘li yo‘q",
+    ),
+    (
+        "hub.tip",
+        "Maslahat: `dabi new <dir>` terminalda loyiha yaratadi.",
+    ),
+    ("language.label", "Til"),
+    (
+        "viewport.texture_unavailable",
+        "Ko‘rinish oynasi teksturasi mavjud emas",
+    ),
+    ("viewport.play_pie", "O‘ynash (PIE fizikasi)"),
+    ("viewport.spawn_vehicle", "Transport vositasini chiqarish"),
+    (
+        "viewport.remove_vehicle",
+        "Transport vositasini olib tashlash",
+    ),
+    (
+        "viewport.pie_running",
+        "PIE ishlamoqda — to‘xtatilganda sahna o‘zgarishlari bekor qilinadi",
+    ),
+    (
+        "viewport.pie_controls",
+        "WASD haydash, Space tormoz (faqat PIE, saqlanmaydi)",
+    ),
+    (
+        "viewport.no_animations",
+        "Bu modelda animatsiya klipilari yo‘q",
+    ),
+    ("transport.pause", "To‘xtatib turish"),
+    ("inspector.no_scene_loaded", "Sahna yuklanmagan"),
+    ("inspector.select_node_hint", "Ierarxiyadan tugunni tanlang"),
+    ("inspector.save_scene", "Sahnani saqlash (.dabiscene)"),
+    (
+        "inspector.save_prefab",
+        "Tanlangan tugunni prefab sifatida saqlash",
+    ),
+    ("inspector.undo", "Orqaga qaytarish"),
+    ("inspector.redo", "Qayta bajarish"),
+    ("inspector.terrain_header", "Relyef"),
+    ("inspector.terrain_add", "Relyef qo‘shish"),
+    ("inspector.terrain_remove", "Relyefni olib tashlash"),
+    (
+        "inspector.terrain_note",
+        "relyef o‘zgarishlari v1 da bekor qilish jurnaliga yozilmaydi",
+    ),
+    ("inspector.terrain_size", "relyef o‘lchami"),
+    ("inspector.terrain_resolution", "relyef aniqligi"),
+    ("inspector.terrain_seed", "relyef urug‘i "),
+    ("inspector.terrain_octaves", "relyef oktavalari"),
+    ("inspector.terrain_base_height", "relyef asosiy balandligi"),
+    ("inspector.terrain_amplitude", "relyef amplitudasi"),
+    ("inspector.scripts_header", "Skriptlar:"),
+    (
+        "inspector.scripts_empty",
+        "Bu tugunga skript biriktirilmagan.",
+    ),
+    ("inspector.script_attach", "Biriktirish"),
+    ("inspector.script_remove", "Olib tashlash"),
+    ("inspector.translation_editable", "siljish (tahrirlanadi):"),
+    (
+        "inspector.rotation_editable",
+        "aylanish (daraja, tahrirlanadi):",
+    ),
+    ("inspector.scale_editable", "masshtab (tahrirlanadi):"),
+    (
+        "inspector.base_color_editable",
+        "asosiy rang koeffitsiyenti (tahrirlanadi):",
+    ),
+    ("inspector.texture_none", "Tekstura: yo‘q"),
+    (
+        "inspector.texture_note",
+        "tekstura biriktirish keyinga qoldirilgan (v1 da faqat o‘qish uchun)",
+    ),
+    (
+        "inspector.pie_translation_ro",
+        "siljish (PIE ishlamoqda, faqat o‘qish uchun):",
+    ),
+    (
+        "inspector.pie_readonly_edits",
+        "PIE davomida sahna tahrirlari o‘chirilgan: o‘yin dunyosi ajratilgan nusxa va To‘xtatish uning o‘zgarishlarini bekor qiladi.",
+    ),
+    ("hierarchy.no_roots", "Ildiz tugunlar yo‘q (sikl?)"),
+    (
+        "profiler.empty",
+        "Hozircha kadr namunalari yo‘q — kadrlarni yozish uchun muharrir bilan ishlang.",
+    ),
+    (
+        "assets.dir_hint",
+        ".glb / .dabiscene / .dabiprefab / .luau fayllari bor papka",
+    ),
+    ("assets.refresh", "Yangilash"),
+    (
+        "assets.empty",
+        "Bu papkada .glb, .dabiscene, .dabiprefab yoki .luau aktivlari yo‘q",
+    ),
+    ("assets.script_header", "Skript"),
+    ("assets.script_none_selected", "Tanlangan: yo‘q"),
+    ("assets.script_run", "Ishga tushirish"),
+    (
+        "assets.script_hint",
+        "skript o‘z dunyosida ishlaydi (v1) — muharrir sahnasi va PIE dan alohida",
+    ),
+    ("ai.heading", "AI yordamchi — ASK rejimi"),
+    ("ai.ask", "So‘rash"),
+    ("ai.approve", "Tasdiqlash"),
+    ("ai.reject", "Rad etish"),
+];
 
 // Animation sampling/pose/skin-matrix math lives in `dabi_anim`
 // (Tier 3); the editor consumes it and re-exports the moved names so
@@ -1074,9 +1514,21 @@ pub struct EditorState {
     /// init; the hub button trims it and opens it through
     /// [`try_open_project`].
     pub hub_project_dir_text: String,
-    /// Settings file hub recents persist to (seeded at
-    /// construction from [`EditorSettings::load`], saved
-    /// best-effort by [`record_recent`]). Production location is
+    /// Active editor localization state, initialized from
+    /// [`EditorSettings::language`] at construction via
+    /// [`editor_locale_from_setting`] / [`editor_translator`]
+    /// (missing/invalid/unsupported -> `en`; `uz`/`uz-Latn`/`uz-*`
+    /// -> `uz-Latn`). Wired labels resolve through this translator
+    /// with the pre-i18n English label as the missing-key fallback;
+    /// the live hub/Viewport language controls rebuild it through
+    /// [`set_editor_language`] / [`cycle_language`] and persist the
+    /// `language` field best-effort to [`Self::settings_path`].
+    /// Default (fresh/legacy settings): English.
+    pub translator: Translator,
+    /// Settings file hub recents and the optional language preference
+    /// persist to (seeded at construction from [`EditorSettings::load`],
+    /// saved best-effort by [`record_recent`] and
+    /// [`set_editor_language`]). Production location is
     /// [`settings::default_settings_path`]; tests point it at a
     /// temp path via [`Self::new_with_settings_path`].
     pub settings_path: PathBuf,
@@ -1448,6 +1900,8 @@ impl EditorState {
     #[must_use]
     pub fn new_with_settings_path(settings_path: PathBuf) -> Self {
         let loaded_settings = EditorSettings::load(&settings_path);
+        let locale = editor_locale_from_setting(loaded_settings.language.as_deref());
+        let translator = editor_translator(&locale);
         let (pending_recovery, pending_recovery_info, autosave_load_error) =
             check_startup_autosave(&autosave_path_from(&settings_path));
         Self {
@@ -1502,6 +1956,7 @@ impl EditorState {
             recent_projects: loaded_settings.recent_projects,
             current_project_dir: None,
             hub_project_dir_text: String::new(),
+            translator,
             settings_path,
             autosave_elapsed: Duration::ZERO,
             autosave_baseline_revision: WorldRevision::default(),
@@ -8330,6 +8785,7 @@ pub fn record_recent(state: &mut EditorState, path: PathBuf) {
     push_recent(&mut state.recent_projects, path);
     let settings = EditorSettings {
         recent_projects: state.recent_projects.clone(),
+        language: Some(state.translator.primary_locale().as_str().to_owned()),
     };
     let _ = settings.save(&state.settings_path);
 }
@@ -9217,39 +9673,71 @@ fn restore_script_attachments(state: &mut EditorState, doc: &SceneDocument, scri
 /// edited here (preserved verbatim from load/default through
 /// saves); reflect-registry rows for the spec are follow-up work.
 fn draw_terrain_authoring_section(ui: &mut egui::Ui, state: &mut EditorState) {
-    ui.label("Terrain");
+    let header = editor_label(&state.translator, "inspector.terrain_header", "Terrain");
+    let add_label = editor_label(&state.translator, "inspector.terrain_add", "Add terrain");
+    let remove_label = editor_label(
+        &state.translator,
+        "inspector.terrain_remove",
+        "Remove terrain",
+    );
+    let note = editor_label(
+        &state.translator,
+        "inspector.terrain_note",
+        "terrain edits are not undo-journaled in v1",
+    );
+    let size_label = editor_label(&state.translator, "inspector.terrain_size", "terrain size");
+    let resolution_label = editor_label(
+        &state.translator,
+        "inspector.terrain_resolution",
+        "terrain resolution",
+    );
+    let seed_label = editor_label(&state.translator, "inspector.terrain_seed", "terrain seed ");
+    let octaves_label = editor_label(
+        &state.translator,
+        "inspector.terrain_octaves",
+        "terrain octaves",
+    );
+    let base_height_label = editor_label(
+        &state.translator,
+        "inspector.terrain_base_height",
+        "terrain base height",
+    );
+    let amplitude_label = editor_label(
+        &state.translator,
+        "inspector.terrain_amplitude",
+        "terrain amplitude",
+    );
+    ui.label(header);
     if state.terrain_spec.is_none() {
-        if ui.button("Add terrain").clicked() {
+        if ui.button(add_label).clicked() {
             add_terrain(state);
         }
         return;
     }
     let mut remove_clicked = false;
     if let Some(spec) = &mut state.terrain_spec {
-        ui.add(egui::Slider::new(&mut spec.size, 1.0..=1000.0).text("terrain size"));
+        ui.add(egui::Slider::new(&mut spec.size, 1.0..=1000.0).text(size_label));
         ui.add(
             egui::Slider::new(
                 &mut spec.resolution,
                 1..=dabi_render::MAX_TERRAIN_RESOLUTION,
             )
-            .text("terrain resolution"),
+            .text(resolution_label),
         );
-        ui.add(egui::DragValue::new(&mut spec.seed).prefix("terrain seed "));
+        ui.add(egui::DragValue::new(&mut spec.seed).prefix(seed_label));
         ui.add(
             egui::Slider::new(&mut spec.octaves, 1..=dabi_render::MAX_TERRAIN_OCTAVES)
-                .text("terrain octaves"),
+                .text(octaves_label),
         );
-        ui.add(
-            egui::Slider::new(&mut spec.base_height, -100.0..=100.0).text("terrain base height"),
-        );
-        ui.add(egui::Slider::new(&mut spec.amplitude, 0.0..=100.0).text("terrain amplitude"));
+        ui.add(egui::Slider::new(&mut spec.base_height, -100.0..=100.0).text(base_height_label));
+        ui.add(egui::Slider::new(&mut spec.amplitude, 0.0..=100.0).text(amplitude_label));
         sanitize_terrain_spec(spec);
-        remove_clicked = ui.button("Remove terrain").clicked();
+        remove_clicked = ui.button(remove_label).clicked();
     }
     if remove_clicked {
         remove_terrain(state);
     }
-    ui.label("terrain edits are not undo-journaled in v1");
+    ui.label(note);
 }
 
 /// Pre-order DFS worker for [`extract_prefab`]: records visit
@@ -10446,8 +10934,16 @@ impl PieScriptSession {
 /// stays visible during PIE (attaching mid-PIE affects only the
 /// next PIE start — the live session holds its own copies).
 fn draw_script_attachments_section(ui: &mut egui::Ui, state: &mut EditorState, node_index: usize) {
+    let header = editor_label(&state.translator, "inspector.scripts_header", "Scripts:");
+    let attach_label = editor_label(&state.translator, "inspector.script_attach", "Attach");
+    let remove_label = editor_label(&state.translator, "inspector.script_remove", "Remove");
+    let empty_label = editor_label(
+        &state.translator,
+        "inspector.scripts_empty",
+        "No scripts attached to this node.",
+    );
     ui.separator();
-    ui.label("Scripts:");
+    ui.label(header);
     let hint = ui.label(
         "Scripts run in PIE only and aren't saved in the scene yet \
          (session-only v1 — attachments won't persist in .dabiscene).",
@@ -10465,7 +10961,7 @@ fn draw_script_attachments_section(ui: &mut egui::Ui, state: &mut EditorState, n
             egui::TextEdit::singleline(&mut state.script_attach_text)
                 .hint_text("script path (.luau)"),
         );
-        if ui.button("Attach").clicked() {
+        if ui.button(attach_label).clicked() {
             let text = state.script_attach_text.trim().to_owned();
             if text.is_empty() {
                 state.script_attach_error = Some("attach failed: script path is empty".to_owned());
@@ -10487,13 +10983,13 @@ fn draw_script_attachments_section(ui: &mut egui::Ui, state: &mut EditorState, n
         .map(|(index, _attachment)| index)
         .collect();
     if positions.is_empty() {
-        ui.label("No scripts attached to this node.");
+        ui.label(empty_label);
     }
     for position in positions {
         let path = state.script_attachments[position].path.clone();
         ui.horizontal(|ui| {
             ui.label(path.display().to_string());
-            if ui.button("Remove").clicked() {
+            if ui.button(remove_label.clone()).clicked() {
                 let _removed = remove_script_attachment(state, node_index, &path);
             }
         });
@@ -11991,15 +12487,28 @@ pub fn node_label(scene: &CanonicalScene, index: usize) -> String {
 /// Draw the Hierarchy tab content: one recursive row per node under
 /// each root (see [`hierarchy_roots`]). Renders defensively — never
 /// panics on out-of-range children, cycles, or deep graphs.
-fn draw_hierarchy_tab(ui: &mut egui::Ui, scene: &CanonicalScene, selected: &mut Option<usize>) {
+fn draw_hierarchy_tab(
+    ui: &mut egui::Ui,
+    scene: &CanonicalScene,
+    selected: &mut Option<usize>,
+    translator: &Translator,
+) {
     let nodes = &scene.nodes;
     if nodes.is_empty() {
-        ui.label("No scene loaded");
+        ui.label(editor_label(
+            translator,
+            "inspector.no_scene_loaded",
+            "No scene loaded",
+        ));
         return;
     }
     let roots = hierarchy_roots(nodes);
     if roots.is_empty() {
-        ui.label("No root nodes (cycle?)");
+        ui.label(editor_label(
+            translator,
+            "hierarchy.no_roots",
+            "No root nodes (cycle?)",
+        ));
         return;
     }
     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -12027,11 +12536,15 @@ fn draw_hierarchy_tab(ui: &mut egui::Ui, scene: &CanonicalScene, selected: &mut 
 // representable; a hypothetical huge custom cap only makes the
 // bar width approximate, never wrong enough to misrender.
 #[allow(clippy::cast_precision_loss)]
-fn draw_profiler_tab(ui: &mut egui::Ui, profiler: &ProfilerState) {
-    ui.heading("Profiler");
+fn draw_profiler_tab(ui: &mut egui::Ui, profiler: &ProfilerState, translator: &Translator) {
+    ui.heading(editor_label(translator, "tab.profiler", "Profiler"));
     let stats = &profiler.stats;
     if stats.count() == 0 {
-        ui.label("No frame samples yet — interact with the editor to record frames.");
+        ui.label(editor_label(
+            translator,
+            "profiler.empty",
+            "No frame samples yet — interact with the editor to record frames.",
+        ));
         return;
     }
     ui.label(format!("frames recorded: {}", stats.count()));
@@ -12484,6 +12997,7 @@ fn draw_material_inspector(
     journal: &mut CommandJournal,
     color_session: &mut Option<ColorEditSession>,
     load_error: &mut Option<String>,
+    translator: &Translator,
 ) {
     let Some(material) = material_index else {
         *color_session = None;
@@ -12491,7 +13005,11 @@ fn draw_material_inspector(
     };
     let Some(name) = material_name else {
         ui.label(format!("Material: #{material} (missing)"));
-        ui.label("Texture: none");
+        ui.label(editor_label(
+            translator,
+            "inspector.texture_none",
+            "Texture: none",
+        ));
         *color_session = None;
         return;
     };
@@ -12513,7 +13031,11 @@ fn draw_material_inspector(
         match row.field_name.as_str() {
             "name" => {}
             "base_color_factor" => {
-                ui.label("base_color_factor (editable):");
+                ui.label(editor_label(
+                    translator,
+                    "inspector.base_color_editable",
+                    "base_color_factor (editable):",
+                ));
                 // Re-borrow the material mutably for the sliders; the
                 // frame-start snapshot comes from the live value before any
                 // slider ran this frame (rail-click jump guard, like
@@ -12561,7 +13083,11 @@ fn draw_material_inspector(
     if let Some(texture_label) = texture_label {
         ui.label(texture_label);
     }
-    ui.label("texture assignment deferred (read-only in v1)");
+    ui.label(editor_label(
+        translator,
+        "inspector.texture_note",
+        "texture assignment deferred (read-only in v1)",
+    ));
     let (Some(frame_start_color), Some(current_color)) = (frame_start_color, current_color) else {
         *color_session = None;
         return;
@@ -12792,6 +13318,7 @@ fn draw_selected_node_inspector(
     camera_target: &mut Option<[f32; 3]>,
     fit_centre_before_edit: Option<[f32; 3]>,
     load_error: &mut Option<String>,
+    translator: &Translator,
 ) {
     // Registry-driven property rows for this section (see
     // `inspector_rows_for_type`): computed from `registry` before
@@ -12830,7 +13357,11 @@ fn draw_selected_node_inspector(
         .as_mut()
         .and_then(|loaded| loaded.scene.nodes.get_mut(index))
     else {
-        ui.label("Select a node in Hierarchy");
+        ui.label(editor_label(
+            translator,
+            "inspector.select_node_hint",
+            "Select a node in Hierarchy",
+        ));
         return;
     };
     let name = if node.name.is_empty() {
@@ -12859,7 +13390,11 @@ fn draw_selected_node_inspector(
         *scale_session = None;
         *override_session = None;
         if node_rows.iter().any(|row| row.field_name == "translation") {
-            ui.label("translation (PIE running, read-only):");
+            ui.label(editor_label(
+                translator,
+                "inspector.pie_translation_ro",
+                "translation (PIE running, read-only):",
+            ));
             for (label, component) in ["translation X", "translation Y", "translation Z"]
                 .into_iter()
                 .zip(&mut node.translation)
@@ -12919,10 +13454,12 @@ fn draw_selected_node_inspector(
             }
             ui.label(texture.as_str());
         }
-        ui.label(
+        ui.label(editor_label(
+            translator,
+            "inspector.pie_readonly_edits",
             "Scene edits are disabled during PIE: the play world is an \
              isolated clone and Stop discards its changes.",
-        );
+        ));
         return;
     }
     // Registry-driven TRS sections: iterate the registered
@@ -12950,7 +13487,11 @@ fn draw_selected_node_inspector(
         match row.field_name.as_str() {
             "name" => {}
             "translation" => {
-                ui.label("translation (editable):");
+                ui.label(editor_label(
+                    translator,
+                    "inspector.translation_editable",
+                    "translation (editable):",
+                ));
                 for (label, component) in ["translation X", "translation Y", "translation Z"]
                     .into_iter()
                     .zip(&mut node.translation)
@@ -12980,7 +13521,11 @@ fn draw_selected_node_inspector(
                 // live-writes its components during the drag. The ±180° seam
                 // and 90° pitch jumps are the documented Euler v1 limitations.
                 let mut euler_degrees = quat_to_euler_degrees(frame_start_quat);
-                ui.label("rotation (degrees, editable):");
+                ui.label(editor_label(
+                    translator,
+                    "inspector.rotation_editable",
+                    "rotation (degrees, editable):",
+                ));
                 for (label, component) in ["rotation X", "rotation Y", "rotation Z"]
                     .into_iter()
                     .zip(&mut euler_degrees)
@@ -13002,7 +13547,11 @@ fn draw_selected_node_inspector(
                 // range. An edit therefore lands in the documented v1 range
                 // (avoiding a degenerate zero matrix) while stored data outside
                 // it survives untouched until edited.
-                ui.label("scale (editable):");
+                ui.label(editor_label(
+                    translator,
+                    "inspector.scale_editable",
+                    "scale (editable):",
+                ));
                 for (label, component) in ["scale X", "scale Y", "scale Z"]
                     .into_iter()
                     .zip(&mut node.scale)
@@ -13079,6 +13628,7 @@ fn draw_selected_node_inspector(
         journal,
         color_session,
         load_error,
+        translator,
     );
     // Prefab-override section (instance roots list/edit/remove;
     // descendants get the add-override capture) — see
@@ -13125,6 +13675,11 @@ fn draw_transport(ui: &mut egui::Ui, scene: &CanonicalScene, state: &mut EditorS
     state.playback.clip_index = state.playback.clip_index.min(last);
     let duration = clip_duration(&scene.animations[state.playback.clip_index]);
     set_anim_time(state, scene, state.playback.time);
+    let play_label = if state.playback.playing {
+        editor_label(&state.translator, "transport.pause", "Pause")
+    } else {
+        editor_label(&state.translator, "pie.play", "Play")
+    };
     ui.horizontal(|ui| {
         let selected = clip_display_label(
             &scene.animations[state.playback.clip_index],
@@ -13144,11 +13699,6 @@ fn draw_transport(ui: &mut egui::Ui, scene: &CanonicalScene, state: &mut EditorS
                     }
                 }
             });
-        let play_label = if state.playback.playing {
-            "Pause"
-        } else {
-            "Play"
-        };
         if ui.button(play_label).clicked() {
             state.playback.playing = !state.playback.playing;
         }
@@ -13568,8 +14118,35 @@ fn draw_viewport_image(
             finish_active_viewport_drag(state, document);
         }
     } else {
-        ui.label("Viewport texture unavailable");
+        ui.label(editor_label(
+            &state.translator,
+            "viewport.texture_unavailable",
+            "Viewport texture unavailable",
+        ));
         finish_active_viewport_drag(state, document);
+    }
+}
+
+/// Draw the compact language selector (English / Uzbek Latin) used
+/// by the hub and the Viewport tab's top row. Clicking either button
+/// calls [`set_editor_language`] (rebuilds [`EditorState::translator`]
+/// and persists the setting best-effort); the next drawn frame uses
+/// the new labels.
+fn draw_language_toggle(ui: &mut egui::Ui, state: &mut EditorState) {
+    let label = editor_label(&state.translator, "language.label", "Language");
+    let uzbek_active = state.translator.primary_locale().language() == "uz";
+    let mut chosen: Option<LocaleId> = None;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        if ui.selectable_label(!uzbek_active, "EN").clicked() {
+            chosen = Some(editor_locale_from_setting(Some(EDITOR_DEFAULT_LOCALE)));
+        }
+        if ui.selectable_label(uzbek_active, "O‘z").clicked() {
+            chosen = Some(editor_locale_from_setting(Some(EDITOR_UZBEK_LATIN_LOCALE)));
+        }
+    });
+    if let Some(locale) = chosen {
+        let _set = set_editor_language(state, &locale);
     }
 }
 
@@ -13585,17 +14162,58 @@ fn draw_viewport_image(
 /// directory-text pattern; no file dialog in v1), and the
 /// disabled "Create project" button with
 /// [`HUB_CREATE_PROJECT_HINT`] (no in-editor create path in
-/// v1 — honest, not faked).
+/// v1 — honest, not faked). A compact EN/O‘z language selector sits
+/// under the heading; its labels resolve through
+/// [`EditorState::translator`] (English default byte-identical to
+/// the pre-i18n strings).
 fn draw_hub_panel(ui: &mut egui::Ui, state: &mut EditorState, document: &mut SceneDocument) {
     ui.heading("Dabi Studio");
-    ui.label("No project is open.");
+    draw_language_toggle(ui, state);
+    let no_project = editor_label(
+        &state.translator,
+        "hub.no_project_open",
+        "No project is open.",
+    );
+    let recent_header = editor_label(&state.translator, "hub.recent_projects", "Recent projects");
+    let no_recents = editor_label(
+        &state.translator,
+        "hub.no_recents",
+        "No recent projects yet — recents are kept for this session only.",
+    );
+    let open_label = editor_label(&state.translator, "hub.open_project_label", "Open project");
+    let open_hint = editor_label(
+        &state.translator,
+        "hub.open_project_hint",
+        "project directory containing a .dabiproject manifest",
+    );
+    let open_button = editor_label(
+        &state.translator,
+        "hub.open_project_button",
+        "Open project…",
+    );
+    let create_button = editor_label(
+        &state.translator,
+        "hub.create_project_button",
+        "Create project",
+    );
+    let create_hint = editor_label(
+        &state.translator,
+        "hub.create_project_hint",
+        HUB_CREATE_PROJECT_HINT,
+    );
+    let tip = editor_label(
+        &state.translator,
+        "hub.tip",
+        "Tip: `dabi new <dir>` creates a project in a terminal.",
+    );
+    ui.label(no_project);
     if let Some(error) = &state.load_error {
         ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
     }
     ui.separator();
-    ui.label("Recent projects");
+    ui.label(recent_header);
     if state.recent_projects.is_empty() {
-        ui.label("No recent projects yet — recents are kept for this session only.");
+        ui.label(no_recents);
     } else {
         // Clicked path copied out first: the load below needs
         // `&mut state` while the entries borrow it (same
@@ -13614,21 +14232,18 @@ fn draw_hub_panel(ui: &mut egui::Ui, state: &mut EditorState, document: &mut Sce
         }
     }
     ui.separator();
-    ui.label("Open project");
-    ui.add(
-        egui::TextEdit::singleline(&mut state.hub_project_dir_text)
-            .hint_text("project directory containing a .dabiproject manifest"),
-    );
+    ui.label(open_label);
+    ui.add(egui::TextEdit::singleline(&mut state.hub_project_dir_text).hint_text(open_hint));
     let open_text = state.hub_project_dir_text.trim().to_owned();
-    if ui.button("Open project…").clicked() && !open_text.is_empty() {
+    if ui.button(open_button).clicked() && !open_text.is_empty() {
         try_open_project(state, document, Path::new(&open_text));
     }
     // Disabled in v1 (see `HUB_CREATE_PROJECT_HINT`): creating a
     // project is `dabi_cli::run_new`'s job and the editor does
     // not depend on `dabi_cli`.
-    ui.add_enabled(false, egui::Button::new("Create project"))
-        .on_hover_text(HUB_CREATE_PROJECT_HINT);
-    ui.label("Tip: `dabi new <dir>` creates a project in a terminal.");
+    ui.add_enabled(false, egui::Button::new(create_button))
+        .on_hover_text(create_hint);
+    ui.label(tip);
 }
 
 /// Draw the Inspector's "Save selected node as prefab" button:
@@ -13640,12 +14255,14 @@ fn draw_save_prefab_button(
     state: &mut EditorState,
     document: &mut SceneDocument,
 ) {
+    let label = editor_label(
+        &state.translator,
+        "inspector.save_prefab",
+        "Save selected node as prefab",
+    );
     let can_save_prefab = state.selected_node.is_some() && document.loaded.is_some();
     if ui
-        .add_enabled(
-            can_save_prefab,
-            egui::Button::new("Save selected node as prefab"),
-        )
+        .add_enabled(can_save_prefab, egui::Button::new(label))
         .clicked()
         && let (Some(index), Some(loaded)) = (state.selected_node, document.loaded.as_ref())
     {
@@ -13745,6 +14362,7 @@ impl EditorViewer<'_> {
             finish_active_viewport_drag(state, document);
             return;
         }
+        draw_language_toggle(ui, state);
         if let Some(error) = &state.load_error {
             ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
         }
@@ -13753,9 +14371,34 @@ impl EditorViewer<'_> {
         // after this UI pass via `handle_pie_requests` (1-frame
         // transition). Play needs a loaded scene; Stop is always
         // available while a session is active.
+        let stop_label = editor_label(&state.translator, "pie.stop", "Stop");
+        let spawn_label =
+            editor_label(&state.translator, "viewport.spawn_vehicle", "Spawn vehicle");
+        let remove_label = editor_label(
+            &state.translator,
+            "viewport.remove_vehicle",
+            "Remove vehicle",
+        );
+        let play_pie_label =
+            editor_label(&state.translator, "viewport.play_pie", "Play (PIE physics)");
+        let pie_running_label = editor_label(
+            &state.translator,
+            "viewport.pie_running",
+            "PIE running — scene edits discarded on stop",
+        );
+        let pie_controls_label = editor_label(
+            &state.translator,
+            "viewport.pie_controls",
+            "WASD drive, Space brake (PIE only, not saved)",
+        );
+        let no_animations_label = editor_label(
+            &state.translator,
+            "viewport.no_animations",
+            "No animation clips in this model",
+        );
         ui.horizontal(|ui| {
             if state.pie_active {
-                if ui.button("Stop").clicked() {
+                if ui.button(stop_label).clicked() {
                     state.pie_wants_stop = true;
                 }
                 // PIE vehicle (v1, session-only — see
@@ -13764,20 +14407,20 @@ impl EditorViewer<'_> {
                 // them to the host `PieWorld` next frame. Spawn
                 // replaces a live vehicle; Remove is enabled
                 // only while one is live in the session.
-                if ui.button("Spawn vehicle").clicked() {
+                if ui.button(spawn_label).clicked() {
                     state.pie_vehicle_wants_spawn = true;
                 }
                 if ui
-                    .add_enabled(state.pie_vehicle_live, egui::Button::new("Remove vehicle"))
+                    .add_enabled(state.pie_vehicle_live, egui::Button::new(remove_label))
                     .clicked()
                 {
                     state.pie_vehicle_wants_remove = true;
                 }
-                ui.label("PIE running — scene edits discarded on stop");
+                ui.label(pie_running_label);
             } else {
                 let can_play = document.loaded.is_some();
                 if ui
-                    .add_enabled(can_play, egui::Button::new("Play (PIE physics)"))
+                    .add_enabled(can_play, egui::Button::new(play_pie_label))
                     .clicked()
                 {
                     state.pie_wants_start = true;
@@ -13786,14 +14429,14 @@ impl EditorViewer<'_> {
             }
         });
         if state.pie_active {
-            ui.label("WASD drive, Space brake (PIE only, not saved)");
+            ui.label(pie_controls_label);
         }
         if let Some(error) = &state.pie_error {
             ui.label(egui::RichText::new(format!("PIE failed: {error}")).color(egui::Color32::RED));
         }
         if let Some(loaded) = document.loaded.as_ref() {
             if loaded.scene.animations.is_empty() {
-                ui.label("No animation clips in this model");
+                ui.label(no_animations_label);
             } else {
                 draw_transport(ui, &loaded.scene, state);
             }
@@ -13845,17 +14488,19 @@ impl EditorViewer<'_> {
         // same `EditorState` journal applies as the keyboard
         // shortcuts, so generation/selection bookkeeping cannot
         // diverge between the two paths.
+        let undo_label = editor_label(&self.state.translator, "inspector.undo", "Undo");
+        let redo_label = editor_label(&self.state.translator, "inspector.redo", "Redo");
         ui.horizontal(|ui| {
             let can_undo = self.state.journal.can_undo();
             if ui
-                .add_enabled(can_undo, egui::Button::new("Undo"))
+                .add_enabled(can_undo, egui::Button::new(undo_label))
                 .clicked()
             {
                 let _result = self.state.apply_undo(self.document);
             }
             let can_redo = self.state.journal.can_redo();
             if ui
-                .add_enabled(can_redo, egui::Button::new("Redo"))
+                .add_enabled(can_redo, egui::Button::new(redo_label))
                 .clicked()
             {
                 let _result = self.state.apply_redo(self.document);
@@ -13888,11 +14533,21 @@ impl EditorViewer<'_> {
             let Self {
                 state, document, ..
             } = self;
+            let save_label = editor_label(
+                &state.translator,
+                "inspector.save_scene",
+                "Save scene (.dabiscene)",
+            );
+            let no_scene_label = editor_label(
+                &state.translator,
+                "inspector.no_scene_loaded",
+                "No scene loaded",
+            );
             match document.loaded.as_ref() {
                 Some(loaded_scene) => {
                     let target = scene_save_path_for(&loaded_scene.source_path);
                     ui.label(format!("Save target: {}", target.display()));
-                    if ui.button("Save scene (.dabiscene)").clicked() {
+                    if ui.button(save_label).clicked() {
                         // Outcome is recorded in `state`
                         // (last_saved_path / save_error) and rendered
                         // below; the return value is the same
@@ -13901,7 +14556,7 @@ impl EditorViewer<'_> {
                     }
                 }
                 None => {
-                    ui.label("No scene loaded");
+                    ui.label(no_scene_label);
                 }
             }
             if let Some(saved) = &state.last_saved_path {
@@ -13956,10 +14611,15 @@ impl EditorViewer<'_> {
                     &mut state.camera_target,
                     fit_centre_before_edit,
                     &mut state.load_error,
+                    &state.translator,
                 );
             }
             None => {
-                ui.label("Select a node in Hierarchy");
+                ui.label(editor_label(
+                    &state.translator,
+                    "inspector.select_node_hint",
+                    "Select a node in Hierarchy",
+                ));
             }
         }
         if let Some(index) = selected {
@@ -13985,7 +14645,16 @@ impl EditorViewer<'_> {
     /// [`ai_env_config`] logic is unit-tested with an injected
     /// getter separately).
     fn draw_ai_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("AI assistant — ASK mode");
+        let heading = editor_label(
+            &self.state.translator,
+            "ai.heading",
+            "AI assistant — ASK mode",
+        );
+        let ask_label = editor_label(&self.state.translator, "ai.ask", "Ask");
+        let cancel_label = editor_label(&self.state.translator, "dialog.cancel", "Cancel");
+        let approve_label = editor_label(&self.state.translator, "ai.approve", "Approve");
+        let reject_label = editor_label(&self.state.translator, "ai.reject", "Reject");
+        ui.heading(heading);
         let cfg = ai_env_config(|name| std::env::var(name).ok());
         ui.label(ai_env_summary(&cfg));
         ui.add(
@@ -13995,7 +14664,7 @@ impl EditorViewer<'_> {
         ui.horizontal(|ui| {
             let ask_enabled = can_ask(&self.state.ai);
             if ui
-                .add_enabled(ask_enabled, egui::Button::new("Ask"))
+                .add_enabled(ask_enabled, egui::Button::new(ask_label))
                 .clicked()
             {
                 let prompt = self.state.ai.prompt_draft.trim().to_owned();
@@ -14004,7 +14673,7 @@ impl EditorViewer<'_> {
                 push_ai_output_line(&mut self.state.ai, format!("you: {prompt}"));
                 self.state.ai.spawn_request = Some(AiSpawnRequest { prompt });
             }
-            if self.state.ai.running && ui.button("Cancel").clicked() {
+            if self.state.ai.running && ui.button(cancel_label).clicked() {
                 if let Some(token) = &self.state.ai.cancel_token {
                     token.cancel();
                 }
@@ -14029,10 +14698,10 @@ impl EditorViewer<'_> {
                         .size(11.0),
                 );
                 ui.horizontal(|ui| {
-                    if ui.button("Approve").clicked() {
+                    if ui.button(approve_label).clicked() {
                         decision = Some(ApprovalDecision::Approve);
                     }
-                    if ui.button("Reject").clicked() {
+                    if ui.button(reject_label).clicked() {
                         decision = Some(ApprovalDecision::Reject);
                     }
                 });
@@ -14066,11 +14735,31 @@ impl EditorViewer<'_> {
         let Self {
             state, document, ..
         } = self;
-        ui.add(
-            egui::TextEdit::singleline(&mut state.asset_dir_text)
-                .hint_text("directory with .glb / .dabiscene / .dabiprefab / .luau files"),
+        let dir_hint = editor_label(
+            &state.translator,
+            "assets.dir_hint",
+            "directory with .glb / .dabiscene / .dabiprefab / .luau files",
         );
-        if ui.button("Refresh").clicked() {
+        let refresh_label = editor_label(&state.translator, "assets.refresh", "Refresh");
+        let empty_label = editor_label(
+            &state.translator,
+            "assets.empty",
+            "No .glb, .dabiscene, .dabiprefab or .luau assets in this directory",
+        );
+        let script_header = editor_label(&state.translator, "assets.script_header", "Script");
+        let script_none_selected = editor_label(
+            &state.translator,
+            "assets.script_none_selected",
+            "Selected: none",
+        );
+        let run_label = editor_label(&state.translator, "assets.script_run", "Run");
+        let script_hint = editor_label(
+            &state.translator,
+            "assets.script_hint",
+            "script runs in its own world (v1) — separate from the editor scene and PIE",
+        );
+        ui.add(egui::TextEdit::singleline(&mut state.asset_dir_text).hint_text(dir_hint));
+        if ui.button(refresh_label).clicked() {
             refresh_assets(state);
         }
         ui.label(format!("Directory: {}", state.asset_dir_text));
@@ -14078,7 +14767,7 @@ impl EditorViewer<'_> {
             ui.label(egui::RichText::new(error.clone()).color(egui::Color32::RED));
         }
         if state.asset_entries.is_empty() {
-            ui.label("No .glb, .dabiscene, .dabiprefab or .luau assets in this directory");
+            ui.label(empty_label);
         } else {
             // `.luau` clicks select the script (never load
             // it as a scene — `load_scene_file` rejects it);
@@ -14126,17 +14815,20 @@ impl EditorViewer<'_> {
         // executes it after this UI pass (see
         // `handle_script_run_request`).
         ui.separator();
-        ui.label("Script");
+        ui.label(script_header);
         match &state.selected_script {
             Some(path) => {
                 ui.label(format!("Selected: {}", path.display()));
             }
             None => {
-                ui.label("Selected: none");
+                ui.label(script_none_selected);
             }
         }
         let can_run = state.selected_script.is_some();
-        if ui.add_enabled(can_run, egui::Button::new("Run")).clicked() {
+        if ui
+            .add_enabled(can_run, egui::Button::new(run_label))
+            .clicked()
+        {
             state.script_run_request.clone_from(&state.selected_script);
         }
         if let Some(status) = &state.script_status {
@@ -14146,7 +14838,7 @@ impl EditorViewer<'_> {
                 ui.label(status.as_str());
             }
         }
-        ui.label("script runs in its own world (v1) — separate from the editor scene and PIE");
+        ui.label(script_hint);
         // Last 8 log lines, oldest first, monospace.
         let start = state.script_log_lines.len().saturating_sub(8);
         for line in &state.script_log_lines[start..] {
@@ -14166,14 +14858,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
     }
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
-        match *tab {
-            EditorTab::Viewport => "Viewport".into(),
-            EditorTab::Hierarchy => "Hierarchy".into(),
-            EditorTab::Inspector => "Inspector".into(),
-            EditorTab::Assets => "Assets".into(),
-            EditorTab::Ai => "AI".into(),
-            EditorTab::Profiler => "Profiler".into(),
-        }
+        editor_tab_title(&self.state.translator, *tab).into()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
@@ -14191,10 +14876,19 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
                 } = self;
                 match document.loaded.as_ref() {
                     Some(loaded) => {
-                        draw_hierarchy_tab(ui, &loaded.scene, &mut state.selected_node);
+                        draw_hierarchy_tab(
+                            ui,
+                            &loaded.scene,
+                            &mut state.selected_node,
+                            &state.translator,
+                        );
                     }
                     None => {
-                        ui.label("No scene loaded");
+                        ui.label(editor_label(
+                            &state.translator,
+                            "inspector.no_scene_loaded",
+                            "No scene loaded",
+                        ));
                     }
                 }
             }
@@ -14208,7 +14902,7 @@ impl egui_dock::TabViewer for EditorViewer<'_> {
                 self.draw_ai_tab(ui);
             }
             EditorTab::Profiler => {
-                draw_profiler_tab(ui, &self.state.profiler);
+                draw_profiler_tab(ui, &self.state.profiler, &self.state.translator);
             }
         }
     }

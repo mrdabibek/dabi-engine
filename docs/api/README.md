@@ -1,7 +1,7 @@
 # Dabi Engine — API documentation index
 
-Status: verified against the tree on 2026-12-17 (dabi_plugin row/count
-refresh). The in-repo map is this
+Status: verified against the tree on 2026-12-17 (dabi_plugin, dabi_skill_host, and
+dabi_copilot row/count refresh). The in-repo map is this
 file; the per-item reference is generated rustdoc HTML (see below), not
 committed pages. Crate list and tiers come from the root `Cargo.toml`
 workspace `members` and `ARCHITECTURE.md` (including subtiers 2a/2b/3b);
@@ -11,7 +11,7 @@ and/or the first scope line of its `src/lib.rs` crate doc. Entry points in
 
 Note on a count discrepancy in the tree: `ARCHITECTURE.md`'s samples list
 names five samples, but the root `Cargo.toml` workspace members — the source
-used here — contain 30 crates plus **7** samples (37 members total):
+used here — contain 32 crates plus **7** samples (39 members total):
 `mobile_casual` and `ai_game_builder` are members with a `Cargo.toml` and
 `src/lib.rs` in the tree but are absent from that ARCHITECTURE.md list.
 
@@ -71,6 +71,8 @@ documents workspace members only, not their external dependencies.
 | `dabi_ui` | 3b | Retained runtime UI: taffy layout and cosmic-text text behind own types | `target/doc/dabi_ui/index.html` |
 | `dabi_cook` | 4 | Texture cooking: decode, mip chain and KTX2 encode | `target/doc/dabi_cook/index.html` |
 | `dabi_scene` | 4 | Deterministic, atomic save/load of `.dabiscene` files | `target/doc/dabi_scene/index.html` |
+| `dabi_copilot` | 5 | Headless Copilot service: deterministic preamble/history and policy-gated AI tool loop over scene plans and the command journal | `target/doc/dabi_copilot/index.html` |
+| `dabi_skill_host` | 5 | Skill host service: VFS-contained `skill.json` discovery and catalog-validated registry | `target/doc/dabi_skill_host/index.html` |
 | `dabi_cli` | 6 | The `dabi` CLI: `doctor`, `inspect`, `new`, `export`, `run`, `validate`, `formats`, `open` | `target/doc/dabi_cli/index.html` |
 | `dabi_editor` | 6 | Dabi Studio editor: egui shell on the platform host | `target/doc/dabi_editor/index.html` |
 | `dabi_import_worker` | 6 | Converter worker: Blender CLI to glTF-Binary, plus a `--serve` NDJSON inspect loop | `target/doc/dabi_import_worker/index.html` |
@@ -108,10 +110,12 @@ crate's `src/lib.rs`:
 - `dabi_vfs`: `VfsPath`, `Vfs`, `FsVfs`, `MemVfs`, `VfsError`, `DirEntry`, `EntryKind`
 - `dabi_physics`: `PhysicsWorld`, `BodyDesc`, `FIXED_DT`
 - `dabi_plugin`: `PluginManifest`, `PluginCapability`, `PluginError`, `HostState`, `TickOutput` (always); `PluginHost`, `LoadedPlugin`, `PluginTickReport` (`wasm` feature only)
+- `dabi_skill_host`: `SkillHost`, `SkillHostError`, `SkillIssue`, `SkillSource`, `MANIFEST_FILE_NAME`
 - `dabi_import`: `import_glb`, `import_gltf`, `import_obj`, `import_fbx`, `import_usd`, `import_usda`, `import_stl`, `import_ply`, `import_ply_bytes`, `import_wav`; `ImportOutcome`, `ImportReport`, `ImportError`
 - `dabi_game_ai`: `GridNav`, `perceive`, `visible_to`, and the steering functions re-exported from its `steering` module (e.g. `seek`)
 - `dabi_assets`: `AssetCache`, `CookKey`
 - `dabi_scene`: `save_scene`, `load_scene`, `save_scene_file`, `load_scene_file_envelope`
+- `dabi_copilot`: `Copilot`, `CopilotConfig`, `ApprovalPolicy`, `CopilotApprover`, `CopilotReply`, `CopilotTurn`, `SceneSummary`, `CopilotError`, `approval_decision`, `system_preamble`
 - `dabi_render`: `OffscreenRenderer`, `PbrRenderer`, `SpriteRenderer`
 - `dabi_audio`: `PcmData`, `decode_audio`, `Mixer`, `SampleRing`
 - `dabi_net`: `Transport`, `UdpTransport`, `PacketSim`, `ReliableChannel`
@@ -123,9 +127,9 @@ crate's `src/lib.rs`:
 ## 4. Conventions the generated docs rely on
 
 - Unsafe code: the root `Cargo.toml` sets `[workspace.lints.rust]
-  unsafe_code = "forbid"`. Verified against this tree: 35 of the 36
+  unsafe_code = "forbid"`. Verified against this tree: 37 of the 38
   members with a `src/lib.rs` carry `#![forbid(unsafe_code)]` at the crate
-  root (`dabi_plugin` is the newest such member); `dabi_runtime` carries `#![deny(unsafe_code)]` instead (its
+  root (`dabi_skill_host` and `dabi_copilot` are the newest such members); `dabi_runtime` carries `#![deny(unsafe_code)]` instead (its
   Android `android_main` entry needs `#[unsafe(no_mangle)]`, documented in
   its `src/lib.rs`/`Cargo.toml`), and `asset_gallery` has no `src/lib.rs`.
   Narrow unsafe, if ever justified, needs `// SAFETY:` comments plus tests

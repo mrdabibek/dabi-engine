@@ -107,6 +107,7 @@ fn save_load_roundtrip_preserves_order_and_format() {
             PathBuf::from("/projects/middle"),
             PathBuf::from("/projects/oldest"),
         ],
+        language: None,
     };
     settings.save(&path).expect("save settings");
 
@@ -184,6 +185,7 @@ fn save_creates_parent_dirs_and_leaves_no_tmp_behind() {
 
     let settings = EditorSettings {
         recent_projects: vec![PathBuf::from("/projects/p1")],
+        language: None,
     };
     settings.save(&path).expect("save creates parents");
     assert!(path.is_file());
@@ -206,6 +208,7 @@ fn save_creates_parent_dirs_and_leaves_no_tmp_behind() {
     // A second save atomically replaces the first, still clean.
     let updated = EditorSettings {
         recent_projects: vec![PathBuf::from("/projects/p2"), PathBuf::from("/projects/p1")],
+        language: None,
     };
     updated.save(&path).expect("overwrite save");
     assert_eq!(EditorSettings::load(&path), updated);
