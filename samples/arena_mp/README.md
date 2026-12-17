@@ -109,14 +109,17 @@ port + clients 0 and 1, 120 ticks; repeated runs vary slightly):
 
 ```text
 real_socket: ticks_run=120 inputs_received=[120, 120, 0, 0, 0, 0, 0, 0] snapshots_sent=[21, 21, 0, 0, 0, 0, 0, 0] dropped_inputs=0
-real_socket client 0: snapshots_applied=21 decode_errors=0 divergence_client_vs_server=0.061084 divergence_client_vs_reference=0.061084 divergence_server_vs_reference=0.000000
-real_socket client 1: snapshots_applied=21 decode_errors=0 divergence_client_vs_server=0.112674 divergence_client_vs_reference=0.225460 divergence_server_vs_reference=0.331161
+real_socket client 0: snapshots_applied=21 decode_errors=0 divergence_client_vs_server=0.000047 divergence_client_vs_reference=0.000047 divergence_server_vs_reference=0.000000
+real_socket client 1: snapshots_applied=21 decode_errors=0 divergence_client_vs_server=0.000000 divergence_client_vs_reference=0.323811 divergence_server_vs_reference=0.323811
 ```
 
 All asserted divergences are below the headless sim's 0.5 m
 threshold (`REAL_MAX_DIVERGENCE_M`); server-vs-reference (printed,
 not asserted) additionally contains the input-consumption timing
-difference. A separate-process smoke run (`server --port 17877
+difference. With `PredictionBuffer` reconciliation, the final
+client-vs-server divergence shrinks to numerical zero in the measured run
+(was 0.061084 / 0.112674 before the prediction slice); client-vs-reference
+still reflects which server tick consumed each input. A separate-process smoke run (`server --port 17877
 --ticks 120` + `client --id 1 --ticks 120`) measured
 `divergence_vs_reference=0.163897`, `snapshots_applied=21`, and the
 server exited cleanly on its tick bound; a server started with no
@@ -140,10 +143,17 @@ first against the same gated server, then the good client):
 
 ```text
 client --id 1 --ticks 60 --token wrong:        snapshots_applied=0 divergence_vs_last_snapshot=none -> exit 1 ("real client divergence too large: vs_last_snapshot=inf")
-client --id 0 --ticks 120 --token arena-secret: snapshots_applied=21 divergence_vs_last_snapshot=0.169025 divergence_vs_reference=0.166099 -> exit 0
+client --id 0 --ticks 120 --token arena-secret: snapshots_applied=21 divergence_vs_last_snapshot=0.000000 divergence_vs_reference=0.328466 -> exit 0
 SERVER_OK ticks_run=120 clients_seen=1 ... dropped_inputs=0 hellos_accepted=1 hellos_rejected=1 dropped_not_admitted=60 admitted_peers=1
 --token "" on server and client: usage error, exit 2 (both)
 ```
+
+The good-client line is from a post-prediction-slice run: with
+`PredictionBuffer` reconciliation the final snapshot's ack clears pending
+inputs and the client converges to the authoritative snapshot position
+(`divergence_vs_last_snapshot=0.000000`; the earlier blend-only path
+measured `0.169025`; `divergence_vs_reference` still reflects input
+consumption timing and varies run to run).
 
 Note the wrong-token client's kinematic prediction coincidentally
 still tracks the reference (`divergence_vs_reference=0.026113` in the
@@ -250,9 +260,18 @@ PacketSim<FakeTransport> ◀─ paired queues ─▶ PacketSim<FakeTransport> �
   `decode_errors`, and leaves the baseline untouched until the
   next forced full — at most 9 further dropped broadcasts.
 - Clients: scripted inputs (ticks 0–199 `+X`, 200–399 forward/−Z,
-  400–599 idle), kinematic planar prediction, snapshot reconciliation
-  (snap if error > 0.25 m, else blend 10%), rendered interpolation
-  between the last two snapshots.
+  400–599 idle); every tick's planar input is applied through the generic
+  `dabi_net::PredictionBuffer` (`PredictionInput { axis_x, axis_z }`,
+  `predict_arena_step`: `pos += [axis_x, 0, -axis_z] * SPEED * dt`,
+  y untouched, `seq == client tick`, pending cap 128). Incoming snapshots
+  reconcile via `PredictionBuffer::reconcile`: ack = snapshot tick, drop
+  pending inputs with `seq <= ack`, replay the remaining pending inputs
+  from the authoritative own position, adopt the replay only if it differs
+  from the previous prediction by more than `PREDICTION_EPSILON`
+  (1e-4 m; otherwise keep the previous prediction). `rendered` interpolates
+  between the last two snapshots. The pure `reconcile_predicted`
+  snap/blend helper and one-shot `apply_snapshot` wrapper are retained for
+  callers/tests, but the client loops use the persistent buffer.
 - Virtual clock: `now_ms = tick * 1000 / 60`; a 500 ms settle drain
   after tick 600 flushes in-flight snapshots (no physics steps).
 
@@ -266,15 +285,65 @@ the kind-prefixed full length (393 B) for the same broadcasts —
 the no-delta cost on the same wire format.
 `decode_errors` counts payloads dropped at decode (baseline
 mismatch after a lost delta; packets lost inside `PacketSim`
-never reach decode).
+never reach decode). `prediction_corrections[i]` counts reconciles
+whose replayed state differed from the previous prediction beyond
+`PREDICTION_EPSILON`; `prediction_replays[i]` counts total pending
+inputs replayed from authoritative snapshot positions.
+
+## Client prediction and reconciliation (`dabi_net::PredictionBuffer`)
+
+The generic core lives in `crates/dabi_net/src/prediction.rs`
+(`pub mod prediction` + crate-root re-exports) and is world-type agnostic:
+
+```rust
+let mut prediction: PredictionBuffer<S, C> = PredictionBuffer::new(initial_state, max_pending);
+let (seq, predicted) = prediction.apply_local(command, &mut simulate)?; // Err(TooManyPending{..}) at cap
+let outcome = prediction.reconcile(server_state, server_ack_seq, epsilon, &mut simulate, difference);
+// outcome.state, outcome.replayed, outcome.acked, outcome.corrected, outcome.error_before
+```
+
+- `apply_local` runs `simulate(&state, &command)`, pushes `{ seq, command }`
+  with monotonic seqs starting at 0, and refuses with
+  `PredictionError::TooManyPending { pending, cap }` (no mutation, no silent
+  eviction) when the pending queue is full.
+- `reconcile` discards pending commands with `seq <= server_ack_seq`, replays
+  the rest from `server_state`, compares the replay with the previous
+  prediction via the caller's `difference` closure, and keeps the previous
+  state when the difference is finite and `<= epsilon` (`corrected == false`)
+  or adopts the replayed state otherwise (`corrected == true`). Duplicate /
+  older acks are idempotent; an ack beyond every sent seq clears pending.
+  `acknowledge(ack_seq)` trims/updates the ack watermark without replaying;
+  `pending_count`, `pending`, `last_ack_seq`, `state`, `reset(state)` are
+  exposed.
+- Limits (v1, honest): replay needs a deterministic `simulate`; only the
+  local predicted state is rolled back/replayed (remote entities keep their
+  snapshot interpolation); there is no per-seq predicted-state history,
+  no seq wrap-around window, and no input-ack wire field — `arena_mp`
+  therefore uses the snapshot tick as ack (client seqs equal client ticks),
+  so transient mispredictions around input-latency/phase changes are
+  corrected when later snapshots arrive.
+
+Measured on this host (headless, 600 ticks, before → after this slice):
+
+- Before (snapshot apply only): `max_divergence = 0.023163` m.
+- After (`PredictionBuffer` replay): `max_divergence = 0.000094` m,
+  corrections per client `[20, 21, 21, 19, 20, 21, 20, 23]` (165 total),
+  replayed pending inputs per client `[488, 472, 465, 458, 506, 494, 490, 493]`
+  (3866 total). `tests/prediction.rs` also runs a 120-tick local loop with
+  snapshots held back 2 ticks and one server-side bump: max divergence
+  0.060000 m (the unknown bump only), 1 correction at tick 32 when the
+  bumped snapshot arrives, 237 total replays, final divergence 0.00000000.
 
 ## Measured delta stats (this host)
 
 ```text
-SIM_OK max_divergence=0.023163 steps=600 snapshot_bytes_sent=271712 full_bytes_baseline=314400 ratio_permille=864 decode_errors=16
+SIM_OK max_divergence=0.000094 steps=600 snapshot_bytes_sent=271712 full_bytes_baseline=314400 ratio_permille=864 decode_errors=16
 ```
 
 Applied snapshots per client: 98, 93, 90, 92, 100, 99, 99, 99.
+(Before the prediction slice the same delta stats reported
+`max_divergence=0.023163`; delta bytes, applied snapshot counts, and
+decode errors are unchanged.)
 The whole saving (42688 B, ratio 0.864) comes from the idle
 phase: from tick ~450 translations stop changing, but 3 of the
 8 balls keep rolling in place, so their rotation changes every
@@ -296,7 +365,13 @@ interval, not by a resync request); the headless run's clients are
 in-process on a fake transport over virtual time (the real-socket
 mode above is wall-clock loopback with no simulated delay/loss,
 and its server ticks only clients that connect — the other players
-stay undriven); prediction does not model contacts/gravity/jumps;
+stay undriven); prediction is kinematic planar and does not model
+contacts/gravity/jumps; snapshots carry no input-ack field so
+reconciliation acknowledges with the snapshot tick (transient
+mispredictions are corrected by later snapshots); prediction replay
+rolls back/replays only the local player, remote entities remain
+snapshot-interpolated, and the pending queue cap (128) refuses new
+commands rather than silently dropping unacknowledged inputs;
 no interest management; the optional `--token` gate is a plaintext
 admission filter keyed by endpoint address, not authentication or
 encryption (see the token-gate security note above); the optional

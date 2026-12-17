@@ -1148,3 +1148,53 @@ still needs user-desktop confirmation.
   18 PARTIAL / 2 BLOCKED / 2 MISSING (93 items). Remaining
   MISSING: plugin/WASM host (ADR-0016 decision), Tier-5 crates
   (copilot/skill_host/export-svc) — deferred/decision items.
+
+## 2026-12 (joint gate) — instancing/LOD, net prediction, UI i18n, navmesh funnel, WASM plugin host
+- Status: VERIFIED (gate below, lead-run via tools/gate.sh).
+- VERIFIED FULL GATE (lead-run): ./tools/gate.sh exit 0 — fmt,
+  clippy, test, check, wasm-check, doc PASS; audit/sbom SKIP by
+  design; 2188 tests passed (was 2117). Optional feature path:
+  cargo test -p dabi_plugin --features wasm --locked = 22 tests
+  (wasmtime 51.0.1, minimized features cranelift/runtime/std;
+  default build without feature = 10 tests, zero wasmtime deps).
+- Renderer instancing/culling/LOD (dabi_render, 24 tests): LodChain
+  (1-4 levels, Arc<MeshData>, distance select), CPU 8-corner frustum
+  cull + per-LOD buckets, render_instanced_offscreen (transform +
+  tint per instance, VertexStepMode::Instance, 1 draw per non-empty
+  LOD bucket, RenderStats). RTX 3070: 100->90 visible culled,
+  LOD pixel footprints 100 vs 484 px, tint colour proofs,
+  byte-identical determinism. Limits: lambert only, CPU cull, no
+  Hi-Z/indirect/persistent cache.
+- Net prediction/reconciliation (dabi_net, 8 tests + arena 2):
+  PredictionBuffer<S,C> (apply_local seq, cap error, reconcile trims
+  acked + replays pending with epsilon, idempotent acks); arena_mp
+  client switches to it (headless + real socket): divergence
+  0.023163 m -> 0.000094 m; delayed-snapshot test 1 correction,
+  237 replays. Lobby/relay + QUIC remain follow-ups/decision.
+- UI i18n (dabi_ui, 7 tests): LocaleId normalization, StringTable,
+  Translator fallback chain (uz-Latn -> uz -> en), {placeholder}
+  interpolation, EN-style plurals, direction_for_locale RTL set,
+  starter English + Uzbek-Latin tables (15 keys). Editor label
+  wiring, CLDR plurals, ICU MessageFormat, IME remain deferred.
+- Navmesh (dabi_game_ai, 20 tests): convex CCW NavPolygon + NavMesh
+  validation (symmetric neighbor links, convexity, zero-length
+  edges), from_triangles, polygon_at, A* over polygon graph + SSFA
+  funnel (left=b, right=a derivation pinned); straight line 2 pts,
+  L-corridor length 3.162 vs centroid-chain 4.0, serpentine 12.23 vs
+  16.0. Limits: no off-mesh links/tiles/radius clearance.
+- WASM plugin host (new Tier-3 crate dabi_plugin, ADR-0016 direction;
+  status stays PROPOSED): manifest + capability model (log/
+  commands/state_read/state_write reserved), fuel per-call budget,
+  StoreLimits memory cap, host imports env.log/get_tick/emit_command
+  capability-gated, exports memory/on_tick/on_load, trap/fuel
+  poisoning; 12 handcrafted-wasm integration tests (fuel exhaustion,
+  memory grow refusal, missing exports, unknown imports, trap,
+  determinism). No journal wiring / no WASI / no Android probe yet.
+  ARCHITECTURE.md tier row + 30 crates + 7 samples; docs/api +
+  docs/research/plugin-host-probe.md + ADR-0016 addendum updated.
+- Coverage matrix: 69 VERIFIED / 2 IMPLEMENTED-UNVERIFIED /
+  19 PARTIAL / 2 BLOCKED / 1 MISSING (93 items). Remaining MISSING:
+  Tier-5 crates (dabi_copilot/dabi_skill_host/dabi_export).
+  Blocked on user/hardware: windowed C1-C9 sign-off, physical ARM64,
+  macOS host, ADR-0016/0017 acceptance, Chromium WebGPU swapchain,
+  nightly fuzz + cargo-audit/sbom tool installation.

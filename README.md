@@ -12,7 +12,7 @@ IMPLEMENTED-UNVERIFIED pending a desktop sign-off run.
 
 ## What exists
 
-29 crates + 7 samples (36 workspace members), Rust edition 2024, dual
+30 crates + 7 samples (37 workspace members), Rust edition 2024, dual
 MIT OR Apache-2.0.
 
 | Tier | Crates |
@@ -21,7 +21,7 @@ MIT OR Apache-2.0.
 | 1 | `dabi_ecs` (archetype ECS), `dabi_jobs` (scoped pool), `dabi_reflect` (type/field registry), `dabi_platform` (window/wgpu), `dabi_vfs` (path-contained VFS), `dabi_input` (actions/contexts/rebinding) |
 | 2a | `dabi_asset_types`, `dabi_render_graph`, `dabi_commands` (command registry + undo journal) |
 | 2b | `dabi_scene_types` (`.dabiscene` v1 envelope), `dabi_ai_protocol` (21-tool catalog, proposals/approvals, runner, retrieval, skills, MCP stdio bridge, evals) |
-| 3 | `dabi_assets` (content-addressed cache, `.dabipak`), `dabi_import` (GLB/glTF/FBX/OBJ/USDA/STL/PLY/XYZ/WAV), `dabi_render` (wgpu PBR/IBL/shadows/clustered Forward+/sprites/particles/terrain/shader-graph), `dabi_physics` (Rapier facade: bodies, character, vehicle, joints, heightfield, ragdolls), `dabi_audio` (decode, mixer, buses, metering, DSP: biquad/reverb/compressor), `dabi_anim` (sampling, skinning, 1D blend tree, state machine + crossfades, two-bone IK, FABRIK, retargeting, root motion), `dabi_game_ai` (grid A* 4/8-connected, LOS smoothing, steering, perception, behavior trees), `dabi_ui` (taffy layout + cosmic-text), `dabi_net` (UDP transport, reliability, packet sim, snapshots/deltas, session tokens), `dabi_script` (sandboxed Luau host + visual-script codegen) |
+| 3 | `dabi_assets` (content-addressed cache, `.dabipak`), `dabi_import` (GLB/glTF/FBX/OBJ/USDA/STL/PLY/XYZ/WAV), `dabi_render` (wgpu PBR/IBL/shadows/clustered Forward+/instancing + culling + LOD/sprites/particles/terrain/shader-graph), `dabi_physics` (Rapier facade: bodies, character, vehicle, joints, heightfield, ragdolls), `dabi_audio` (decode, mixer, buses, metering, DSP: biquad/reverb/compressor), `dabi_anim` (sampling, skinning, 1D blend tree, state machine + crossfades, two-bone IK, FABRIK, retargeting, root motion), `dabi_game_ai` (grid A* 4/8-connected, LOS smoothing, polygon navmesh + funnel, steering, perception, behavior trees), `dabi_ui` (taffy layout + cosmic-text + i18n string tables/RTL helpers), `dabi_net` (UDP transport, reliability, packet sim, snapshots/deltas, session tokens, prediction/reconciliation), `dabi_script` (sandboxed Luau host + visual-script codegen), `dabi_plugin` (manifest/capability contract + feature-gated Wasmtime WASM sandbox) |
 | 4 | `dabi_scene` (atomic save/load + envelope), `dabi_cook` (texture cook to KTX2: uncompressed/BC7/ASTC) |
 | 6 | `dabi_editor` (Dabi Studio egui shell: hub, dock tabs, viewport/gizmos, PIE vehicle & Luau scripts, terrain authoring, autosave/recovery, AI panel, worker import), `dabi_runtime` (player: desktop/Android/web, save slots, spatial audio with occlusion muffling), `dabi_cli` (`dabi`: doctor/inspect/new/export/run/validate/formats/open/import/cook), `dabi_import_worker` (Blender converter + `--serve` NDJSON worker, `--root` sandbox) |
 
@@ -55,8 +55,9 @@ Chromium (web verification scripts).
 
 ## Status snapshot
 
-- `cargo test --workspace --locked`: **2117 tests passing**, workspace gate green
+- `cargo test --workspace --locked`: **2188 tests passing**, workspace gate green
   (fmt, clippy `-D warnings`, test, check, wasm32 runtime check, rustdoc `-D warnings`).
+  Optional WASM plugin host: `cargo test -p dabi_plugin --features wasm --locked` (22 tests).
 - Verified headless: importers, texture cook, PBR/clustered/shadows/IBL/shaders,
   physics/vehicle/ragdoll, audio DSP, animation suite, game AI, networking,
   scripting, editor logic, runtime, CLI, Android emulator terrain render,

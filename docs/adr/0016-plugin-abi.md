@@ -316,3 +316,47 @@ loading needs its own future ADR.
 5. **Out-of-process native worker ADR (only if a named consumer
    needs native compute):** IPC/OS-sandbox design probe; in-process
    `cdylib` loading stays rejected regardless.
+
+## Implementation-status addendum (2026-12-17)
+
+**Status unchanged: PROPOSED.** This addendum records tree evidence only;
+acceptance is still a lead decision, and no UI/CLI claim of plugin hosting is
+made.
+
+- **Crate landed:** Tier-3 `crates/dabi_plugin` (workspace member count now
+  30 crates + 7 samples) with `default = []` and off-by-default
+  `wasm = ["dep:wasmtime"]`. Root `Cargo.toml` pins
+  `wasmtime = { version = "=51.0.1", default-features = false, features =
+  ["cranelift", "runtime", "std"] }` (`cargo info wasmtime@51.0.1`,
+  2026-12-17: Apache-2.0 WITH LLVM-exception, MSRV 1.97.0). Default builds
+  and the workspace default graph contain zero Wasmtime code.
+- **Pure contract (always compiled):** `PluginManifest` JSON parse/validate
+  (name `[a-z0-9_-]+`, semver-ish version, explicit capability list
+  `log`/`state_read`/`state_write`/`commands`, non-zero fuel and memory
+  limits), `HostState` queues/caps (`MAX_COMMANDS_PER_TICK = 64`,
+  `MAX_LOGS_PER_TICK = 256`, `MAX_LOG_BYTES = 4096`) and typed `PluginError`.
+- **Wasm host (`wasm` feature):** `PluginHost`/`LoadedPlugin` with fuel
+  metering (`consume_fuel(true)`, `memory_init_cow(false)`), `StoreLimits`
+  memory ceiling, import allowlist `env.log` / `env.get_tick` /
+  `env.emit_command` (all other imports incl. WASI rejected with
+  `ImportDenied`), required exports `memory` + `on_tick`,
+  optional `on_load`, per-call fuel reset, out-of-fuel →
+  `FuelExhausted`, traps poison the instance. No host state reads, no
+  filesystem/network/GPU/WASI/component-model/async/epochs; emitted commands
+  are opaque journal candidates not yet wired to `dabi_commands`.
+- **Verified locally (2026-12-17):** `cargo test -p dabi_plugin --locked`
+  10 tests; `cargo test -p dabi_plugin --features wasm --locked` 22 tests
+  (10 contract + 12 handcrafted-Wasm host tests covering logs/commands,
+  capability denial codes, deterministic replay including fuel, fuel
+  exhaustion, memory growth/initial limit, missing/wrong exports, denied
+  imports, invalid UTF-8, OOB trap, `unreachable` trap + poisoning); clippy
+  `-D warnings` and rustdoc `-D warnings` clean in both feature configs;
+  `cargo check --workspace --locked` exit 0. Handcrafted-core-Wasm test
+  evidence and build timings: `docs/research/plugin-host-probe.md`.
+- **Still unmet / unverified:** ADR triggers 1 (named third-party consumer),
+  2 (external manifest-sketch review), 4 (Android AVD/device probe; Apple
+  inherits ADR-0015), 5 (supply-chain/SBOM notice integration). Browser
+  `wasm32` plugin host remains structurally unavailable with Wasmtime
+  `runtime`. Cross-platform fuel identity, wrong `on_load` signature test,
+  and module `start`-function fuel test were not exercised. `PROGRESS.md`
+  and the coverage-matrix row 54 refresh are owned by the lead gate.

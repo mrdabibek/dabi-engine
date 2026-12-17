@@ -160,6 +160,31 @@
 //! [`RenderError::ClusterOverflow`] instead of truncating. The
 //! existing PBR pipeline and its tests are unchanged.
 //!
+//! Instancing / CPU frustum culling / automatic LOD selection slice
+//! (additive, v1): [`LodChain`] / [`LodLevel`] validate 1..=4 owned
+//! mesh levels (`Arc<MeshData>`) with strictly increasing finite
+//! positive `max_distance` thresholds, and [`select_lod`] picks the
+//! first level whose `max_distance >= distance` (`NaN`, `-infinity`
+//! and non-positive distances select level 0; `+infinity` or beyond
+//! the last threshold selects the last level). [`InstancedSet`] pairs
+//! a chain with [`Instance`] draws (`transform: Mat4`, linear RGBA
+//! `tint`); [`cull_and_bucket`] deterministically culls on the CPU by
+//! testing the eight transformed corners of the selected level's AABB
+//! against the six WebGPU clip-space half-spaces (conservative: boxes
+//! straddling a plane are kept) and groups visible instances into
+//! per-LOD buckets by Euclidean distance from `camera_pos` to the
+//! transformed union-bounds center. [`render_instanced_offscreen`]
+//! draws those buckets with [`INSTANCED_WGSL`] as one instanced
+//! `draw_indexed` per non-empty LOD level using step-mode-`Instance`
+//! vertex attributes (transform columns at `@location(2..=5)`, tint at
+//! `@location(6)`) and returns [`RenderStats`]. Limits, stated
+//! honestly: CPU frustum culling only (no Hi-Z occlusion queries / GPU
+//! culling), no indirect draw, no impostors, fixed lambert directional
+//! shading with per-instance tint (not PBR, no IBL/shadows/depth
+//! buffer), only visible instances uploaded, and the pipeline plus
+//! per-drawn-LOD vertex/index/instance/uniform buffers are recreated
+//! on every call (v1 per-call cost, no persistent cache).
+//!
 //! Shader validation / fallback (spec §7, Phase 1 gate slice): every
 //! pipeline is built from a shader module compiled through
 //! `compile_shader_checked`, which merges **both** wgpu diagnostic
@@ -361,6 +386,13 @@ pub enum RenderError {
     /// fallback pipeline).
     #[error("shader compilation failed: {0}")]
     ShaderCompile(String),
+    /// An instancing, culling or LOD input is invalid: a LOD chain
+    /// must have 1..=[`MAX_LOD_LEVELS`] levels with finite, strictly
+    /// increasing positive `max_distance` values and non-empty valid
+    /// meshes with finite ordered bounds; instance transforms/tints,
+    /// the render `view_proj` and `camera_pos` must be finite.
+    #[error("invalid instancing input: {0}")]
+    InvalidInstancing(&'static str),
 }
 
 /// A tightly packed RGBA8 image produced by
@@ -8970,6 +9002,916 @@ pub fn draw_meshes(
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Instancing, CPU frustum culling and automatic LOD selection (v1)
+// ---------------------------------------------------------------------
+
+/// Maximum number of LOD levels accepted in a [`LodChain`] (v1 bound:
+/// chains with `1..=MAX_LOD_LEVELS` levels are valid).
+pub const MAX_LOD_LEVELS: usize = 4;
+
+/// One LOD level of a [`LodChain`]: the mesh drawn while the
+/// instance's distance from the camera does not exceed `max_distance`.
+///
+/// The mesh is held as `Arc<MeshData>` so cloning a chain or sharing
+/// it across [`InstancedSet`]s does not copy vertex/index arrays.
+#[derive(Debug, Clone)]
+pub struct LodLevel {
+    /// Inclusive upper distance bound (meters; finite and `> 0`) for
+    /// this level: [`select_lod`] picks the first level whose
+    /// `max_distance >= distance`.
+    pub max_distance: f32,
+    /// Mesh geometry drawn at this level. Must be non-empty (positions
+    /// and indices) with finite, ordered bounds; enforced by
+    /// [`LodChain::new`] / [`LodChain::validate`].
+    pub mesh: std::sync::Arc<MeshData>,
+}
+
+impl LodLevel {
+    /// Convenience constructor wrapping `mesh` in an `Arc`.
+    #[must_use]
+    pub fn new(max_distance: f32, mesh: MeshData) -> Self {
+        Self {
+            max_distance,
+            mesh: std::sync::Arc::new(mesh),
+        }
+    }
+}
+
+/// Automatic level-of-detail chain: 1..=[`MAX_LOD_LEVELS`] levels with
+/// strictly increasing, finite, positive `max_distance` thresholds.
+///
+/// Construction via [`LodChain::new`] validates every level up front
+/// (level count, thresholds, non-empty valid meshes with finite ordered
+/// bounds) and caches the union of all levels' local bounds. The
+/// local-space union-bounds center is the reference point whose
+/// world-space distance from the camera drives [`LodChain::select_lod`]
+/// / [`cull_and_bucket`], so the LOD choice does not depend on which
+/// level is currently selected. Level 0 is the closest LOD; the last
+/// level also applies to every distance beyond its `max_distance`.
+#[derive(Debug, Clone)]
+pub struct LodChain {
+    levels: Vec<LodLevel>,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    center: Vec3,
+}
+
+impl LodChain {
+    /// Builds and validates a LOD chain from `levels`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderError::InvalidInstancing`] when `levels` is empty
+    /// or longer than [`MAX_LOD_LEVELS`], when a `max_distance` is not
+    /// finite/positive or is not strictly increasing, when a level mesh
+    /// has no positions or indices, or when its `bounds_min` /
+    /// `bounds_max` are non-finite or `min > max`; malformed meshes
+    /// (bad index count/range, non-finite positions/normals, normals
+    /// length mismatch) return [`RenderError::InvalidMesh`].
+    pub fn new(levels: Vec<LodLevel>) -> Result<Self, RenderError> {
+        let (bounds_min, bounds_max) = validate_lod_levels(&levels)?;
+        let center = (Vec3::from_array(bounds_min) + Vec3::from_array(bounds_max)) * 0.5;
+        Ok(Self {
+            levels,
+            bounds_min,
+            bounds_max,
+            center,
+        })
+    }
+
+    /// Re-runs the chain validation rules on the stored levels (a chain
+    /// built through [`Self::new`] always passes).
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`Self::new`].
+    pub fn validate(&self) -> Result<(), RenderError> {
+        validate_lod_levels(&self.levels).map(|_| ())
+    }
+
+    /// The LOD levels in ascending distance order.
+    #[must_use]
+    pub fn levels(&self) -> &[LodLevel] {
+        &self.levels
+    }
+
+    /// Number of LOD levels (always `1..=MAX_LOD_LEVELS` for a valid chain).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.levels.len()
+    }
+
+    /// Always `false` for a validated chain (a valid chain has at least
+    /// one level); provided for slice-like ergonomics alongside
+    /// [`Self::len`].
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.levels.is_empty()
+    }
+
+    /// Union of every level's local-space AABB: `(bounds_min, bounds_max)`.
+    #[must_use]
+    pub fn local_bounds(&self) -> ([f32; 3], [f32; 3]) {
+        (self.bounds_min, self.bounds_max)
+    }
+
+    /// Midpoint of the union local bounds (the local reference point
+    /// whose transformed world position is measured against the camera
+    /// for LOD distance selection).
+    #[must_use]
+    pub fn local_center(&self) -> Vec3 {
+        self.center
+    }
+
+    /// Selects a LOD level index for `distance`; see [`select_lod`] for
+    /// the exact rule.
+    #[must_use]
+    pub fn select_lod(&self, distance: f32) -> usize {
+        select_lod(self, distance)
+    }
+}
+
+/// Validates a slice of LOD levels and returns the union of their local
+/// AABBs. Shared by [`LodChain::new`] and [`LodChain::validate`].
+fn validate_lod_levels(levels: &[LodLevel]) -> Result<([f32; 3], [f32; 3]), RenderError> {
+    if levels.is_empty() {
+        return Err(RenderError::InvalidInstancing(
+            "LOD chain must have at least one level",
+        ));
+    }
+    if levels.len() > MAX_LOD_LEVELS {
+        return Err(RenderError::InvalidInstancing(
+            "LOD chain exceeds MAX_LOD_LEVELS (4)",
+        ));
+    }
+    let mut previous_max = 0.0_f32;
+    let mut union_min = [f32::INFINITY; 3];
+    let mut union_max = [f32::NEG_INFINITY; 3];
+    for (index, level) in levels.iter().enumerate() {
+        if !level.max_distance.is_finite() || level.max_distance <= 0.0 {
+            return Err(RenderError::InvalidInstancing(
+                "LOD max_distance must be finite and positive",
+            ));
+        }
+        if index > 0 && level.max_distance <= previous_max {
+            return Err(RenderError::InvalidInstancing(
+                "LOD max_distance must be strictly increasing",
+            ));
+        }
+        previous_max = level.max_distance;
+        let mesh = &level.mesh;
+        if mesh.positions.is_empty() {
+            return Err(RenderError::InvalidInstancing(
+                "LOD mesh must have at least one position",
+            ));
+        }
+        if mesh.indices.is_empty() {
+            return Err(RenderError::InvalidInstancing(
+                "LOD mesh must have at least one index",
+            ));
+        }
+        validate_mesh(mesh)?;
+        if mesh.bounds_min.iter().any(|c| !c.is_finite())
+            || mesh.bounds_max.iter().any(|c| !c.is_finite())
+        {
+            return Err(RenderError::InvalidInstancing(
+                "LOD mesh bounds must be finite",
+            ));
+        }
+        for axis in 0..3 {
+            if mesh.bounds_min[axis] > mesh.bounds_max[axis] {
+                return Err(RenderError::InvalidInstancing(
+                    "LOD mesh bounds_min must not exceed bounds_max",
+                ));
+            }
+            union_min[axis] = union_min[axis].min(mesh.bounds_min[axis]);
+            union_max[axis] = union_max[axis].max(mesh.bounds_max[axis]);
+        }
+    }
+    Ok((union_min, union_max))
+}
+
+/// Selects a level index for `distance`: the smallest index whose
+/// `max_distance >= distance`, else the last level.
+///
+/// Exact rule (pinned for determinism):
+///
+/// * `NaN`, `-infinity`, and any `distance <= 0.0` select level `0`;
+/// * a finite `distance` equal to a level's `max_distance` selects that
+///   level (inclusive boundary);
+/// * `+infinity` or any finite distance beyond the last `max_distance`
+///   selects the last level.
+#[must_use]
+pub fn select_lod(chain: &LodChain, distance: f32) -> usize {
+    if distance.is_nan() || distance <= 0.0 {
+        return 0;
+    }
+    for (index, level) in chain.levels.iter().enumerate() {
+        if distance <= level.max_distance {
+            return index;
+        }
+    }
+    chain.levels.len().saturating_sub(1)
+}
+
+/// One instanced draw: a local-to-world transform and a linear RGBA
+/// tint multiplied with the fixed lambert lighting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Instance {
+    /// Local-to-world transform (column-major [`Mat4`]), applied to mesh
+    /// positions and normals (`mat3(transform)` for normals — see
+    /// [`INSTANCED_WGSL`] for the non-uniform-scale caveat).
+    pub transform: Mat4,
+    /// Linear RGBA tint used as the draw's base color (default opaque
+    /// white). Components are used verbatim and must be finite.
+    pub tint: [f32; 4],
+}
+
+impl Default for Instance {
+    fn default() -> Self {
+        Self {
+            transform: Mat4::IDENTITY,
+            tint: [1.0; 4],
+        }
+    }
+}
+
+impl Instance {
+    /// Builds an instance from `transform` and `tint`.
+    #[must_use]
+    pub const fn new(transform: Mat4, tint: [f32; 4]) -> Self {
+        Self { transform, tint }
+    }
+}
+
+/// Validates one instance's finite transform/tint requirement. Shared
+/// by [`InstancedSet::validate`] and [`render_instanced_offscreen`].
+fn validate_instance(instance: &Instance) -> Result<(), RenderError> {
+    if instance
+        .transform
+        .to_cols_array()
+        .iter()
+        .any(|component| !component.is_finite())
+    {
+        return Err(RenderError::InvalidInstancing(
+            "instance transform must be finite",
+        ));
+    }
+    if instance.tint.iter().any(|component| !component.is_finite()) {
+        return Err(RenderError::InvalidInstancing(
+            "instance tint must be finite",
+        ));
+    }
+    Ok(())
+}
+
+/// A LOD chain plus the instances drawn with it.
+///
+/// The chain is validated at construction ([`LodChain::new`]);
+/// instance transforms/tints and the render-time `view_proj` /
+/// `camera_pos` are validated by [`Self::validate`] and
+/// [`render_instanced_offscreen`].
+#[derive(Debug, Clone)]
+pub struct InstancedSet {
+    /// LOD chain shared by every instance.
+    pub lod_chain: LodChain,
+    /// Instances in input order (visibility and bucket order preserve
+    /// this order).
+    pub instances: Vec<Instance>,
+}
+
+impl InstancedSet {
+    /// Builds a set from a validated chain and `instances`.
+    #[must_use]
+    pub fn new(lod_chain: LodChain, instances: Vec<Instance>) -> Self {
+        Self {
+            lod_chain,
+            instances,
+        }
+    }
+
+    /// Validates the chain and every instance transform/tint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderError::InvalidInstancing`] for an invalid chain
+    /// or an instance with a non-finite transform/tint component;
+    /// malformed LOD meshes surface as [`RenderError::InvalidMesh`].
+    pub fn validate(&self) -> Result<(), RenderError> {
+        self.lod_chain.validate()?;
+        for instance in &self.instances {
+            validate_instance(instance)?;
+        }
+        Ok(())
+    }
+}
+
+/// Result of [`cull_and_bucket`]: visible instances grouped by LOD
+/// level (`buckets.len() == chain.len()`, input order preserved within
+/// each bucket).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CulledInstances {
+    /// One bucket per LOD level; `buckets[level]` holds the visible
+    /// instances assigned to that level (each copied with its transform
+    /// and tint).
+    pub buckets: Vec<Vec<Instance>>,
+    /// Number of input instances considered (before culling).
+    pub instances_total: usize,
+    /// Total visible instances across all buckets.
+    pub instances_visible: usize,
+}
+
+impl CulledInstances {
+    /// The visible instances assigned to `level`, or `None` when
+    /// `level >= buckets.len()`.
+    #[must_use]
+    pub fn bucket(&self, level: usize) -> Option<&[Instance]> {
+        self.buckets.get(level).map(Vec::as_slice)
+    }
+
+    /// `true` when no instance passed culling.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.instances_visible == 0
+    }
+}
+
+/// Conservative eight-corner AABB test against the six WebGPU
+/// clip-space half-spaces (`-w <= x <= w`, `-w <= y <= w`,
+/// `0 <= z <= w`).
+///
+/// Returns `true` only when all eight transformed corners lie strictly
+/// outside a single half-space, which proves the whole convex box is
+/// outside that plane. Boundaries are inclusive (a corner exactly on a
+/// plane keeps the box) and boxes straddling a plane or enclosing the
+/// camera are kept, so the test never culls a primitive whose corners
+/// are inside. CPU frustum culling only — there is no occlusion test.
+fn aabb_outside_frustum(mvp: &Mat4, min: [f32; 3], max: [f32; 3]) -> bool {
+    let mut clip_corners = [[0.0_f32; 4]; 8];
+    let xs = [min[0], max[0]];
+    let ys = [min[1], max[1]];
+    let zs = [min[2], max[2]];
+    let mut corner_index = 0;
+    for &x in &xs {
+        for &y in &ys {
+            for &z in &zs {
+                let clip = *mvp * dabi_math::Vec4::new(x, y, z, 1.0);
+                clip_corners[corner_index] = [clip.x, clip.y, clip.z, clip.w];
+                corner_index += 1;
+            }
+        }
+    }
+    let outside_left = clip_corners.iter().all(|c| c[0] + c[3] < 0.0);
+    let outside_right = clip_corners.iter().all(|c| c[3] - c[0] < 0.0);
+    let outside_bottom = clip_corners.iter().all(|c| c[1] + c[3] < 0.0);
+    let outside_top = clip_corners.iter().all(|c| c[3] - c[1] < 0.0);
+    let outside_near = clip_corners.iter().all(|c| c[2] < 0.0);
+    let outside_far = clip_corners.iter().all(|c| c[3] - c[2] < 0.0);
+    outside_left || outside_right || outside_bottom || outside_top || outside_near || outside_far
+}
+
+/// Deterministic pure-CPU frustum culling + LOD bucketing for `set`.
+///
+/// For each instance:
+///
+/// 1. The LOD distance is the Euclidean distance from `camera_pos` to
+///    the instance transform applied to the chain's union-bounds local
+///    center ([`LodChain::local_center`]).
+/// 2. [`select_lod`] maps that distance to a level index.
+/// 3. The selected level mesh's local AABB (`bounds_min`/
+///    `bounds_max`) is transformed by the instance transform; its eight
+///    corners are tested conservatively against the six WebGPU
+///    clip-space half-spaces of `view_proj` (`-w <= x <= w`,
+///    `-w <= y <= w`, `0 <= z <= w`). If all eight corners lie strictly
+///    outside any one plane the instance is culled; otherwise it is
+///    kept (boundaries inclusive, conservative — no occlusion/Hi-Z
+///    queries).
+/// 4. Visible instances are appended to `buckets[level]` in input
+///    order, preserving their transform and tint.
+///
+/// Non-finite `view_proj`/`camera_pos` are not rejected here (this
+/// function returns no `Result`): NaN comparisons keep instances
+/// (conservative) and NaN distances select level 0. The GPU helper
+/// [`render_instanced_offscreen`] validates finiteness before calling.
+#[must_use]
+pub fn cull_and_bucket(
+    set: &InstancedSet,
+    view_proj: &Mat4,
+    camera_pos: [f32; 3],
+) -> CulledInstances {
+    let chain = &set.lod_chain;
+    let levels = chain.levels();
+    let mut buckets: Vec<Vec<Instance>> = vec![Vec::new(); levels.len()];
+    let camera = Vec3::from_array(camera_pos);
+    let mut instances_visible = 0_usize;
+    for &instance in &set.instances {
+        let world_center = instance.transform.transform_point3(chain.center);
+        let distance = (world_center - camera).length();
+        let level = chain.select_lod(distance);
+        let mvp = *view_proj * instance.transform;
+        let mesh = &levels[level].mesh;
+        if !aabb_outside_frustum(&mvp, mesh.bounds_min, mesh.bounds_max) {
+            buckets[level].push(instance);
+            instances_visible += 1;
+        }
+    }
+    CulledInstances {
+        buckets,
+        instances_total: set.instances.len(),
+        instances_visible,
+    }
+}
+
+/// Statistics returned with the image from [`render_instanced_offscreen`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RenderStats {
+    /// Total instances in the input [`InstancedSet`] (before CPU culling).
+    pub instances_total: u32,
+    /// Instances that passed CPU frustum culling and were drawn.
+    pub instances_drawn: u32,
+    /// Per LOD level: number of instances drawn with that level's mesh
+    /// (`per_lod_drawn.len() == chain.len()`).
+    pub per_lod_drawn: Vec<u32>,
+    /// Number of instanced draw calls recorded: one `draw_indexed` per
+    /// non-empty LOD bucket (`0` when no instance was visible).
+    pub draw_calls: u32,
+}
+
+/// Uniform block for the instanced pipeline: `view_proj` only (64
+/// bytes, column-major as WGSL `mat4x4<f32>` expects).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct InstancedUniforms {
+    view_proj: [f32; 16],
+}
+
+const _: () = assert!(core::mem::size_of::<InstancedUniforms>() == 64);
+
+/// `min_binding_size` for the instanced uniform entry (64 bytes,
+/// asserted above).
+const INSTANCED_UNIFORM_BUFFER_SIZE: wgpu::BufferSize = match NonZeroU64::new(64) {
+    Some(size) => size,
+    None => NonZeroU64::MIN,
+};
+
+/// Per-instance GPU vertex data: transform columns (64 bytes) followed
+/// by tint (16 bytes), 80 bytes total.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuInstance {
+    transform: [f32; 16],
+    tint: [f32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<GpuInstance>() == 80);
+
+/// Instance-step vertex attributes: the four columns of `transform`
+/// (`@location(2..=5)`) and `tint` (`@location(6)`), following the mesh
+/// vertex attributes at `@location(0)` (position) and `@location(1)`
+/// (normal).
+const INSTANCED_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 0,
+        shader_location: 2,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 16,
+        shader_location: 3,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 32,
+        shader_location: 4,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 48,
+        shader_location: 5,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: core::mem::offset_of!(GpuInstance, tint) as wgpu::BufferAddress,
+        shader_location: 6,
+    },
+];
+
+const INSTANCED_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: core::mem::size_of::<GpuInstance>() as wgpu::BufferAddress,
+    step_mode: wgpu::VertexStepMode::Instance,
+    attributes: &INSTANCED_VERTEX_ATTRIBUTES,
+};
+
+/// Embedded `WGSL` for the instanced render path.
+///
+/// Vertex stage inputs: mesh `position`/`normal` at `@location(0/1)`
+/// plus per-instance transform columns at `@location(2..=5)` and
+/// `tint` at `@location(6)` (step mode `Instance`). The transform
+/// column vectors build `model = mat4x4(model_0, model_1, model_2,
+/// model_3)`; world position is `model * position`, clip position is
+/// `uniforms.view_proj * world_position`, and the world normal is
+/// `(model * vec4(normal, 0.0)).xyz` — i.e. the upper 3x3 of the
+/// instance transform, normalized in the fragment stage (not the
+/// inverse-transpose, so non-uniform scale/shear rotates normals
+/// approximately).
+///
+/// Fragment stage: the same fixed directional lambert term as the
+/// crate's lambert-lite shader (`light_dir = normalize(vec3(0.3, 0.7,
+/// 0.6))`, `diffuse = max(dot(n, light_dir), 0.25)`, zero-length
+/// normal falls back to `+Z`) multiplied by the per-instance linear
+/// `tint.rgb`, with `tint.a` passed through to alpha. Not PBR; no
+/// textures, IBL, shadows or depth buffer. Compiled/validated through
+/// `compile_shader_checked` in `create_instanced_pipeline_from`.
+pub const INSTANCED_WGSL: &str = r"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) model_0: vec4<f32>,
+    @location(3) model_1: vec4<f32>,
+    @location(4) model_2: vec4<f32>,
+    @location(5) model_3: vec4<f32>,
+    @location(6) tint: vec4<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) tint: vec4<f32>,
+};
+
+@vertex
+fn vs_main(input: VertexInput) -> VertexOutput {
+    let model = mat4x4<f32>(input.model_0, input.model_1, input.model_2, input.model_3);
+    let world_position = model * vec4<f32>(input.position, 1.0);
+    var out: VertexOutput;
+    out.position = uniforms.view_proj * world_position;
+    out.normal = (model * vec4<f32>(input.normal, 0.0)).xyz;
+    out.tint = input.tint;
+    return out;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let n_len = length(input.normal);
+    let n = select(vec3<f32>(0.0, 0.0, 1.0), input.normal / n_len, n_len > 0.0);
+    let light_dir = normalize(vec3<f32>(0.3, 0.7, 0.6));
+    let diffuse = max(dot(n, light_dir), 0.25);
+    return vec4<f32>(diffuse * input.tint.rgb, input.tint.a);
+}
+";
+
+/// Shared instanced pipeline plus its one-entry `@group(0)` bind-group
+/// layout (uniform `view_proj`), mirroring the crate's other pipeline
+/// structs.
+struct InstancedPipeline {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+}
+
+/// Builds the instanced pipeline for `format` from `wgsl` with the
+/// crate's checked-compilation contract (shader compilation info and
+/// validation scope around module and pipeline creation): a one-entry
+/// layout (`@binding(0)` uniform at [`INSTANCED_UNIFORM_BUFFER_SIZE`]
+/// bytes), two vertex buffer slots (the 24-byte mesh
+/// [`VERTEX_LAYOUT`] at slot 0 and the 80-byte step-mode-`Instance`
+/// [`INSTANCED_VERTEX_LAYOUT`] at slot 1), triangle list, `cull_mode:
+/// None`, blend `REPLACE`.
+fn create_instanced_pipeline_from(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    wgsl: &str,
+) -> (InstancedPipeline, ShaderDiagnostics) {
+    let (shader, mut diagnostics) = compile_shader_checked(device, wgsl);
+
+    let entries = [wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: Some(INSTANCED_UNIFORM_BUFFER_SIZE),
+        },
+        count: None,
+    }];
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("dabi instanced layout"),
+        entries: &entries,
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("dabi instanced pipeline layout"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+
+    let pipeline_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("dabi instanced pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(VERTEX_LAYOUT), Some(INSTANCED_VERTEX_LAYOUT)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    match poll_future_blocking(device, pipeline_scope.pop()) {
+        Some(Some(error)) => {
+            diagnostics
+                .errors
+                .push(format!("pipeline validation error: {error}"));
+        }
+        Some(None) => {}
+        None => diagnostics.errors.push(
+            "pipeline validation error scope could not be resolved on this backend".to_owned(),
+        ),
+    }
+
+    (
+        InstancedPipeline {
+            pipeline,
+            bind_group_layout,
+        },
+        diagnostics,
+    )
+}
+
+/// Per-drawn-LOD GPU buffers kept alive until the readback submission
+/// completes: that level's mesh vertex/index buffers and the visible
+/// bucket's per-instance buffer.
+struct InstancedDrawBuffers {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    instance_buffer: wgpu::Buffer,
+    index_count: u32,
+    instance_count: u32,
+}
+
+/// Computes [`RenderStats`] from a [`CulledInstances`] result
+/// (validating that counts fit in `u32`).
+fn instanced_render_stats(culled: &CulledInstances) -> Result<RenderStats, RenderError> {
+    let count_u32 = |value: usize| {
+        u32::try_from(value)
+            .map_err(|_| RenderError::InvalidInstancing("instance count exceeds u32 range"))
+    };
+    let instances_total = count_u32(culled.instances_total)?;
+    let mut per_lod_drawn = Vec::with_capacity(culled.buckets.len());
+    let mut instances_drawn = 0_u32;
+    let mut draw_calls = 0_u32;
+    for bucket in &culled.buckets {
+        let count = count_u32(bucket.len())?;
+        per_lod_drawn.push(count);
+        instances_drawn =
+            instances_drawn
+                .checked_add(count)
+                .ok_or(RenderError::InvalidInstancing(
+                    "instance count exceeds u32 range",
+                ))?;
+        if count > 0 {
+            draw_calls = draw_calls
+                .checked_add(1)
+                .ok_or(RenderError::InvalidInstancing(
+                    "draw call count exceeds u32 range",
+                ))?;
+        }
+    }
+    Ok(RenderStats {
+        instances_total,
+        instances_drawn,
+        per_lod_drawn,
+        draw_calls,
+    })
+}
+
+/// Renders an [`InstancedSet`] offscreen with real GPU instancing, CPU
+/// frustum culling and per-LOD bucket draws, plus synchronous CPU
+/// readback (same readback tail as the other offscreen helpers).
+///
+/// Pipeline: [`INSTANCED_WGSL`] — fixed lambert-style directional
+/// shading of `instance.tint.rgb` (not PBR, no IBL/shadows/depth
+/// buffer), with mesh vertices/normals transformed by each instance's
+/// `Mat4` and tint supplied through a step-mode-`Instance` vertex
+/// buffer (`@location(2..=5)` transform columns, `@location(6)`
+/// tint). Pipeline and shader are compiled with the crate's checked
+/// compilation contract; validation failure returns
+/// [`RenderError::ShaderCompile`] (no magenta fallback on this
+/// standalone path).
+///
+/// Culling/LOD: the CPU runs [`cull_and_bucket`] before any GPU buffer
+/// is created for instances, so only visible instances are uploaded
+/// (culled instances produce no buffer bytes and no draw). Each
+/// non-empty LOD bucket records exactly one instanced `draw_indexed` of
+/// that level's mesh (`draw_calls == number of non-empty buckets`), in
+/// ascending LOD order; empty buckets record nothing. An empty set or a
+/// set whose instances are all culled still records one clear pass and
+/// returns a pure [`CLEAR_COLOR`] image with zero draw calls.
+///
+/// # Errors
+///
+/// [`RenderError::InvalidSize`] for zero/oversized target dimensions,
+/// [`RenderError::InvalidInstancing`] for non-finite `view_proj` or
+/// `camera_pos`, a non-finite instance transform/tint, an invalid LOD
+/// chain, or an instance count exceeding `u32`,
+/// [`RenderError::InvalidMesh`] for a malformed LOD mesh,
+/// [`RenderError::ShaderCompile`] if the embedded shader/pipeline fails
+/// validation, and [`RenderError::ReadbackFailed`] for GPU readback
+/// failures.
+///
+/// Cost (v1, documented honestly): the pipeline, uniform buffer/bind
+/// group, and per-drawn-LOD vertex/index/instance buffers are created
+/// on every call (no persistent cache); there are no indirect draws,
+/// GPU culling, or Hi-Z occlusion queries yet.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn render_instanced_offscreen(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    set: &InstancedSet,
+    view_proj: Mat4,
+    camera_pos: [f32; 3],
+    width: u32,
+    height: u32,
+) -> Result<(RenderedImage, RenderStats), RenderError> {
+    validate_image_size(device, width, height)?;
+    set.validate()?;
+    if view_proj
+        .to_cols_array()
+        .iter()
+        .any(|component| !component.is_finite())
+    {
+        return Err(RenderError::InvalidInstancing("view_proj must be finite"));
+    }
+    if camera_pos.iter().any(|component| !component.is_finite()) {
+        return Err(RenderError::InvalidInstancing("camera_pos must be finite"));
+    }
+
+    let culled = cull_and_bucket(set, &view_proj, camera_pos);
+    let stats = instanced_render_stats(&culled)?;
+
+    let (pipeline, diagnostics) =
+        create_instanced_pipeline_from(device, TARGET_FORMAT, INSTANCED_WGSL);
+    if diagnostics.has_errors() {
+        return Err(RenderError::ShaderCompile(format!(
+            "instanced shader failed validation: {}",
+            diagnostics.errors.join("; ")
+        )));
+    }
+
+    let (bind_group, draw_buffers): (Option<wgpu::BindGroup>, Vec<InstancedDrawBuffers>) =
+        if stats.draw_calls > 0 {
+            let uniforms = InstancedUniforms {
+                view_proj: view_proj.to_cols_array(),
+            };
+            let uniform_buffer = upload_buffer(
+                device,
+                queue,
+                "dabi instanced uniforms",
+                bytemuck::bytes_of(&uniforms),
+                wgpu::BufferUsages::UNIFORM,
+            );
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("dabi instanced bind group"),
+                layout: &pipeline.bind_group_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &uniform_buffer,
+                        offset: 0,
+                        size: Some(INSTANCED_UNIFORM_BUFFER_SIZE),
+                    }),
+                }],
+            });
+            let mut draw_buffers = Vec::new();
+            for (level_index, bucket) in culled.buckets.iter().enumerate() {
+                if bucket.is_empty() {
+                    continue;
+                }
+                let mesh = &set.lod_chain.levels[level_index].mesh;
+                let vertices = build_vertices(mesh)?;
+                let vertex_buffer = upload_buffer(
+                    device,
+                    queue,
+                    "dabi instanced vertices",
+                    bytemuck::cast_slice(&vertices),
+                    wgpu::BufferUsages::VERTEX,
+                );
+                let index_buffer = upload_buffer(
+                    device,
+                    queue,
+                    "dabi instanced indices",
+                    bytemuck::cast_slice(&mesh.indices),
+                    wgpu::BufferUsages::INDEX,
+                );
+                let gpu_instances: Vec<GpuInstance> = bucket
+                    .iter()
+                    .map(|instance| GpuInstance {
+                        transform: instance.transform.to_cols_array(),
+                        tint: instance.tint,
+                    })
+                    .collect();
+                let instance_buffer = upload_buffer(
+                    device,
+                    queue,
+                    "dabi instanced instances",
+                    bytemuck::cast_slice(&gpu_instances),
+                    wgpu::BufferUsages::VERTEX,
+                );
+                let index_count = u32::try_from(mesh.indices.len())
+                    .map_err(|_| RenderError::InvalidMesh("index count exceeds u32 range"))?;
+                let instance_count = u32::try_from(bucket.len()).map_err(|_| {
+                    RenderError::InvalidInstancing("visible instance count exceeds u32 range")
+                })?;
+                draw_buffers.push(InstancedDrawBuffers {
+                    vertex_buffer,
+                    index_buffer,
+                    instance_buffer,
+                    index_count,
+                    instance_count,
+                });
+            }
+            (Some(bind_group), draw_buffers)
+        } else {
+            (None, Vec::new())
+        };
+
+    let output = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("dabi instanced offscreen target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: TARGET_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = output.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("dabi instanced offscreen encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("dabi instanced offscreen pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if let Some(bind_group) = &bind_group {
+            pass.set_pipeline(&pipeline.pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            for draw in &draw_buffers {
+                pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
+                pass.set_vertex_buffer(1, draw.instance_buffer.slice(..));
+                pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..draw.index_count, 0, 0..draw.instance_count);
+            }
+        }
+    }
+
+    let image = readback_texture(device, queue, encoder, &output, width, height)?;
+    Ok((image, stats))
 }
 
 #[cfg(test)]

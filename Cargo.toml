@@ -30,6 +30,7 @@ members = [
     "crates/dabi_runtime",
     "crates/dabi_audio",
     "crates/dabi_ui",
+    "crates/dabi_plugin",
     "samples/asset_gallery",
     "samples/action_3d",
     "samples/platformer_2d",
@@ -98,6 +99,11 @@ symphonia = { version = "=0.6.1", default-features = false, features = ["wav", "
 # Exact pins per runtime-UI probe (ADR-0012).
 taffy = "=0.16.1"
 cosmic-text = "=0.19.0"
+# Exact pin per ADR-0016 (proposed plugin ABI, plugin-host probe 2026-12-17):
+# Wasmtime 51.0.1, minimal core-Wasm feature set (no WASI, no component model,
+# no async, no GC/threads, no default features). Consumed only by dabi_plugin's
+# off-by-default `wasm` feature; re-probe on bump.
+wasmtime = { version = "=51.0.1", default-features = false, features = ["cranelift", "runtime", "std"] }
 # Exact pin for the OpenAI-compatible provider client (feature-gated in dabi_ai_protocol).
 ureq = "=3.6.0"
 criterion = "0.8.2"

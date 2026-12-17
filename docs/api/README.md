@@ -1,6 +1,7 @@
 # Dabi Engine — API documentation index
 
-Status: verified against the tree on 2026-12-12. The in-repo map is this
+Status: verified against the tree on 2026-12-17 (dabi_plugin row/count
+refresh). The in-repo map is this
 file; the per-item reference is generated rustdoc HTML (see below), not
 committed pages. Crate list and tiers come from the root `Cargo.toml`
 workspace `members` and `ARCHITECTURE.md` (including subtiers 2a/2b/3b);
@@ -10,7 +11,7 @@ and/or the first scope line of its `src/lib.rs` crate doc. Entry points in
 
 Note on a count discrepancy in the tree: `ARCHITECTURE.md`'s samples list
 names five samples, but the root `Cargo.toml` workspace members — the source
-used here — contain 29 crates plus **7** samples (36 members total):
+used here — contain 30 crates plus **7** samples (37 members total):
 `mobile_casual` and `ai_game_builder` are members with a `Cargo.toml` and
 `src/lib.rs` in the tree but are absent from that ARCHITECTURE.md list.
 
@@ -64,6 +65,7 @@ documents workspace members only, not their external dependencies.
 | `dabi_import` | 3 | Asset import producing canonical scenes (GLB/glTF/OBJ/FBX/USD/STL/PLY/WAV entry points in `src/lib.rs`) | `target/doc/dabi_import/index.html` |
 | `dabi_net` | 3 | Custom UDP transport, deterministic packet simulation and a reliable-ordered lane | `target/doc/dabi_net/index.html` |
 | `dabi_physics` | 3 | Rapier physics facade behind own types | `target/doc/dabi_physics/index.html` |
+| `dabi_plugin` | 3 | Plugin manifest/capability contract + feature-gated Wasmtime sandbox host (`wasm` feature, off by default; ADR-0016 PROPOSED) | `target/doc/dabi_plugin/index.html` |
 | `dabi_render` | 3 | wgpu renderer: pipelines, offscreen render and readback | `target/doc/dabi_render/index.html` |
 | `dabi_script` | 3 | Sandboxed Luau scripting host facade | `target/doc/dabi_script/index.html` |
 | `dabi_ui` | 3b | Retained runtime UI: taffy layout and cosmic-text text behind own types | `target/doc/dabi_ui/index.html` |
@@ -105,6 +107,7 @@ crate's `src/lib.rs`:
 - `dabi_input`: `InputMap`, `InputState`, `InputEvent`
 - `dabi_vfs`: `VfsPath`, `Vfs`, `FsVfs`, `MemVfs`, `VfsError`, `DirEntry`, `EntryKind`
 - `dabi_physics`: `PhysicsWorld`, `BodyDesc`, `FIXED_DT`
+- `dabi_plugin`: `PluginManifest`, `PluginCapability`, `PluginError`, `HostState`, `TickOutput` (always); `PluginHost`, `LoadedPlugin`, `PluginTickReport` (`wasm` feature only)
 - `dabi_import`: `import_glb`, `import_gltf`, `import_obj`, `import_fbx`, `import_usd`, `import_usda`, `import_stl`, `import_ply`, `import_ply_bytes`, `import_wav`; `ImportOutcome`, `ImportReport`, `ImportError`
 - `dabi_game_ai`: `GridNav`, `perceive`, `visible_to`, and the steering functions re-exported from its `steering` module (e.g. `seek`)
 - `dabi_assets`: `AssetCache`, `CookKey`
@@ -120,9 +123,9 @@ crate's `src/lib.rs`:
 ## 4. Conventions the generated docs rely on
 
 - Unsafe code: the root `Cargo.toml` sets `[workspace.lints.rust]
-  unsafe_code = "forbid"`. Verified against this tree: 34 of the 35
+  unsafe_code = "forbid"`. Verified against this tree: 35 of the 36
   members with a `src/lib.rs` carry `#![forbid(unsafe_code)]` at the crate
-  root; `dabi_runtime` carries `#![deny(unsafe_code)]` instead (its
+  root (`dabi_plugin` is the newest such member); `dabi_runtime` carries `#![deny(unsafe_code)]` instead (its
   Android `android_main` entry needs `#[unsafe(no_mangle)]`, documented in
   its `src/lib.rs`/`Cargo.toml`), and `asset_gallery` has no `src/lib.rs`.
   Narrow unsafe, if ever justified, needs `// SAFETY:` comments plus tests
@@ -146,7 +149,8 @@ crate's `src/lib.rs`:
 - `docs/api/` contains no per-item reference pages in-repo: per-item docs
   exist only as generated rustdoc output on demand.
 - Some `pub` surfaces are gated by `#[cfg]` (e.g. `dabi_script`'s host vs.
-  stub `ScriptHost`, `dabi_import`'s wasm FBX stub), so a generated page
+  stub `ScriptHost`, `dabi_import`'s wasm FBX stub, `dabi_plugin`'s
+  `PluginHost`/`LoadedPlugin` behind the off-by-default `wasm` feature), so a generated page
   reflects the target and features of the `cargo doc` invocation that
   produced it.
 - §3 is deliberately not exhaustive: it spot-checks entry points only.

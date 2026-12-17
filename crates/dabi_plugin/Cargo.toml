@@ -1,0 +1,27 @@
+[package]
+name = "dabi_plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dabi Engine plugin host: manifest/capability contracts + feature-gated sandboxed Wasm host (Tier 3)"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Off by default: the only sanctioned untrusted-code path (ADR-0016, PROPOSED).
+# Builds the Wasmtime 51.0.1 host; never built into default/minimal/wasm32 profiles.
+wasm = ["dep:wasmtime"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wasmtime = { workspace = true, optional = true }
+
+[[example]]
+name = "plugin_run"
+path = "examples/plugin_run.rs"
+required-features = ["wasm"]

@@ -31,8 +31,12 @@
 //! ([`apply_pointer_to_tree`] / [`UiRenderer::handle_pointer`]) via
 //! [`apply_wheel_scroll`]; there is no scrollbar widget and rows are
 //! not focusable/clickable in v1 (documented limitations).
-//! Themes (v1) cover colors only — see [`Theme`]. Still deferred:
-//! IME, localization, font/spacing theme axes.
+//! Themes (v1) cover colors only — see [`Theme`].
+//! Localization primitives (string tables, fallback resolution,
+//! interpolation, v1 plurals, direction helpers, and starter `en` /
+//! `uz-Latn` vocabularies) live in [`i18n`]; editor label wiring and
+//! runtime locale loading are still deferred, as are IME and
+//! font/spacing theme axes.
 //! Pointer buttons are left-button only in v1 (see [`PointerEvent`] /
 //! [`UiKey`]); wheel events carry a caller-defined `delta_y` unit.
 //!
@@ -47,6 +51,13 @@
 //! glyphs past the page end fail with [`UiError::AtlasFull`].
 
 #![forbid(unsafe_code)]
+
+pub mod i18n;
+
+pub use i18n::{
+    LocaleId, PluralCategory, StringTable, TextDirection, Translator, direction_for_locale,
+    interpolate, plural_category, starter_english, starter_uzbek_latin,
+};
 
 use std::collections::HashMap;
 
@@ -290,7 +301,8 @@ pub enum Element {
     Text {
         /// Layout style of this text leaf.
         style: LayoutStyle,
-        /// The literal string (localization is a later phase).
+        /// The literal string (resolve through [`i18n::Translator`] before
+        /// passing it here).
         text: String,
         /// Font size in px; line height is `font_size * 1.25`.
         font_size: f32,

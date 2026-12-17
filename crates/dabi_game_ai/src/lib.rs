@@ -1,5 +1,6 @@
-//! Dabi Engine game AI (Tier 3): deterministic grid pathfinding, steering
-//! behaviours, perception, and behaviour trees over plain data.
+//! Dabi Engine game AI (Tier 3): deterministic grid and polygon-navmesh
+//! pathfinding, steering behaviours, perception, and behaviour trees over
+//! plain data.
 //!
 //! # Scope (v1)
 //!
@@ -10,6 +11,12 @@
 //!   ([`GridNav::find_path_diag`]); reproducible tie-breaking documented on
 //!   both. [`GridNav::smooth_path`] applies greedy line-of-sight string
 //!   pulling on top of paths from either search.
+//! * Polygon navmesh navigation ([`NavMesh`]): validated convex polygons on
+//!   the XZ plane with per-edge neighbor links (or
+//!   [`NavMesh::from_triangles`]), deterministic A* over polygon adjacency,
+//!   and Simple Stupid Funnel Algorithm string pulling into a taut
+//!   `[start, ...corners..., goal]` path ([`NavMesh::find_path`]);
+//!   [`NavMesh::polygon_at`] locates the containing polygon.
 //! * Steering behaviours as pure `Vec3` math ([`seek`], [`flee`], [`arrive`],
 //!   [`separation`], [`wander`], [`pursuit`]) plus a clamped integrator
 //!   ([`integrate`]); [`Steering`] bundles `max_speed` / `max_force` limits
@@ -34,13 +41,16 @@
 //! Grid coordinates are `(x, y)` cell indices with `x` in `0..width` and
 //! `y` in `0..height`. Conceptually the grid lies in the XZ plane of the
 //! engine's 3D convention (right-handed, Y-up, `-Z` forward, meters): grid
-//! `x` maps to world `X` and grid `y` maps to world `Z`. Steering and
-//! perception use [`Vec3`] in that same world space.
+//! `x` maps to world `X` and grid `y` maps to world `Z`. Steering,
+//! perception, and navmesh navigation use [`Vec3`] in that same world
+//! space; [`NavMesh`] reads only `x` and `z` (planar navigation) and returns
+//! waypoints with `y == 0.0`.
 //!
 //! # Non-goals (follow-ups)
 //!
-//! Navmesh meshes and off-grid (3D) pathfinding, utility AI,
-//! behaviour-tree asset
+//! 3D off-plane pathfinding, off-mesh links, tile streaming and dynamic
+//! navmesh updates, navmesh serialization, agent-radius clearance erosions,
+//! utility AI, behaviour-tree asset
 //! serialization and visual editing, extra `Parallel` policies, cooldown
 //! decorators, ECS/physics integration, and nav serialization are
 //! deliberately out of v1 scope.
@@ -65,6 +75,7 @@
 
 mod bt;
 mod nav;
+mod navmesh;
 mod perception;
 mod steering;
 
@@ -75,6 +86,7 @@ pub use bt::{
     Parallel, REPEAT_MAX_ITERATIONS_PER_TICK, Repeat, SeekGoal, Selector, Sequence, Status,
 };
 pub use nav::{GridNav, GridNavError};
+pub use navmesh::{NavMesh, NavMeshError, NavPolygon, POINT_EPSILON};
 pub use perception::{Observer, PerceptionParams, perceive, visible_to};
 pub use steering::{
     Steering, WanderState, arrive, flee, integrate, pursuit, seek, separation, wander,

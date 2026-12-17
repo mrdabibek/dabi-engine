@@ -36,6 +36,14 @@
 //!   a kind-prefixed `*_any` migration pair, and the one-baseline
 //!   [`SnapshotDeltas`] tracker with forced-full resync every
 //!   [`FULL_RESYNC_INTERVAL`] ticks/encodes.
+//! * [`prediction`] — generic closure-based client prediction buffer
+//!   ([`PredictionBuffer`]): apply local commands with sequence numbers,
+//!   trim acknowledged pending commands on reconcile, replay the unacked
+//!   tail from the authoritative server state, and report whether the
+//!   replay corrected the previous prediction beyond an `epsilon`
+//!   difference threshold (`ReconcileOutcome`). No arena world types;
+//!   refuses new predictions at a pending cap with
+//!   [`PredictionError::TooManyPending`].
 //! * [`test_support::FakeTransport`] — in-memory point-to-point transport
 //!   for tests/simulations (paired queues behind the same seam).
 //!
@@ -54,6 +62,7 @@
 #![forbid(unsafe_code)]
 
 mod codec;
+pub mod prediction;
 mod reliable;
 mod sim;
 pub mod snapshot;
@@ -67,6 +76,9 @@ mod transport;
 pub use codec::{
     AckTracker, HEADER_LEN, MAX_PACKET_LEN, MAX_PAYLOAD, NO_ACK_SENTINEL, NetError, PROTOCOL_MAGIC,
     PROTOCOL_VERSION, PacketHeader, PacketKind, decode_packet, encode_packet, seq_diff, seq_newer,
+};
+pub use prediction::{
+    DEFAULT_MAX_PENDING, PendingCommand, PredictionBuffer, PredictionError, ReconcileOutcome,
 };
 pub use reliable::{RTO_MS, ReliableChannel, ReliableStats};
 pub use sim::{PacketSim, SimConfig, SimStats, XorShift32};

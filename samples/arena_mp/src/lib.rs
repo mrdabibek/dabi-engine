@@ -117,22 +117,34 @@
 //! # Clients (in-process, same virtual loop)
 //!
 //! Each client sends one [`InputPacket`] per tick from the deterministic
-//! [`scripted_axis`] pattern, integrates its own player kinematically
-//! (`predicted += [axis_x, 0, -axis_z] * SPEED * dt`; prediction knows
-//! nothing about contacts, gravity, or jumps — documented limitation),
-//! and applies incoming snapshots: each payload is decoded against
-//! the client's last *applied* snapshot baseline (a full ignores
-//! the baseline; a delta requires the exact baseline tick) — a
-//! decode error (baseline mismatch after a lost delta) drops that
-//! snapshot, counts it in `decode_errors`, and leaves the baseline
-//! untouched until the next forced full resyncs it; stale ticks
-//! are then dropped by [`apply_snapshot`], the own entity's
-//! authoritative position reconciles the prediction
-//! ([`reconcile_predicted`]: snap when the error exceeds
-//! [`RECONCILE_SNAP_DISTANCE`], otherwise blend 10% per snapshot), and
-//! `rendered` interpolates between the previous/current snapshot
-//! positions by the fraction of the current tick between their ticks
-//! (clamped to `[0, 1]`).
+//! [`scripted_axis`] pattern and drives its own player through the
+//! generic prediction core [`dabi_net::PredictionBuffer`] (headless and
+//! real-socket modes alike): every tick applies the planar
+//! [`PredictionInput`] through [`predict_arena_step`]
+//! (`predicted += [axis_x, 0, -axis_z] * SPEED * dt`, y untouched;
+//! prediction knows nothing about contacts, gravity, or jumps —
+//! documented limitation), with client sequence numbers equal to client
+//! ticks (`seq == tick`). Incoming snapshots are decoded against the
+//! client's last *applied* snapshot baseline (a full ignores the
+//! baseline; a delta requires the exact baseline tick) — a decode error
+//! (baseline mismatch after a lost delta) drops that snapshot, counts it
+//! in `decode_errors`, and leaves the baseline untouched until the next
+//! forced full resyncs it. Stale ticks are dropped by
+//! [`apply_snapshot_with_prediction`], which feeds the own entity's
+//! authoritative position to [`PredictionBuffer::reconcile`] with the
+//! snapshot tick as acknowledgement sequence (snapshots carry no
+//! input-ack field, so the snapshot tick bounds what the server state
+//! subsumes), drops pending inputs with `seq <= snapshot tick`, replays
+//! the remaining pending inputs from the authoritative position, and
+//! snaps to the replay only when its difference from the previous
+//! prediction exceeds [`PREDICTION_EPSILON`] (otherwise the previous
+//! prediction is kept; see `prediction_corrections` and
+//! `prediction_replays`). `rendered` interpolates between the
+//! previous/current snapshot positions by the fraction of the current
+//! tick between their ticks (clamped to `[0, 1]`). The pure
+//! [`reconcile_predicted`] snap-or-blend helper and one-shot
+//! [`apply_snapshot`] wrapper remain for callers/tests, but the arena
+//! client path uses the persistent prediction buffer.
 //!
 //! # Virtual clock and determinism
 //!
@@ -169,6 +181,12 @@
 //!   dropped at decode (baseline mismatch after a lost delta is
 //!   the expected cause; packets lost inside `PacketSim` never
 //!   reach decode and are not counted here).
+//! * `prediction_corrections[i]` — reconciles of client `i` whose
+//!   replay result differed from the previous predicted state by more
+//!   than [`PREDICTION_EPSILON`] and was therefore adopted.
+//! * `prediction_replays[i]` — total pending input commands replayed
+//!   from authoritative snapshot positions across client `i`'s
+//!   reconciles.
 //!
 //! # Limitations (v1, honest)
 //!
@@ -183,9 +201,17 @@
 //! fake transport over virtual time (the real-socket mode above is
 //! wall-clock loopback with no simulated delay/loss); client
 //! prediction is kinematic planar and does not predict physics
-//! contacts, gravity, or jumps; no interest management (every client
-//! receives every player); spawn/despawn and the reliable lane are
-//! not exercised.
+//! contacts, gravity, or jumps; snapshots carry no input-ack field so
+//! reconciliation uses the snapshot tick as the acknowledgement
+//! sequence (transient mispredictions around phase changes and input
+//! latency are corrected by later snapshots — measured final
+//! divergence 0.000094 m headless); prediction/reconciliation rolls
+//! back and replays only the local player, remote entities stay
+//! snapshot-interpolated; the prediction buffer refuses a new command
+//! beyond [`PREDICTION_MAX_PENDING`] (no silent eviction), so an
+//! unresponsive server for 128 ticks fails the real client loudly; no
+//! interest management (every client receives every player);
+//! spawn/despawn and the reliable lane are not exercised.
 
 #![forbid(unsafe_code)]
 
@@ -196,8 +222,9 @@ use std::time::{Duration, Instant};
 use dabi_ecs::{Entity, World};
 use dabi_math::{Transform3, Vec3};
 use dabi_net::{
-    EntitySnapshot, FakeTransport, NO_ACK_SENTINEL, PacketKind, PacketSim, SessionToken, SimConfig,
-    Snapshot, Transport, UdpTransport, decode_snapshot_any, encode_snapshot_any,
+    EntitySnapshot, FakeTransport, NO_ACK_SENTINEL, PacketKind, PacketSim, PredictionBuffer,
+    ReconcileOutcome, SessionToken, SimConfig, Snapshot, Transport, UdpTransport,
+    decode_snapshot_any, encode_snapshot_any,
 };
 use dabi_physics::{
     BodyDesc, BodyId, BodyKind, ColliderShape, FIXED_DT, PhysicsBody, PhysicsWorld,
@@ -226,11 +253,21 @@ pub const BALL_RADIUS: f32 = 0.5;
 pub const REST_Y: f32 = -0.5;
 /// Upward velocity set on a consumed jump input, meters/second.
 pub const JUMP_VELOCITY: f32 = 6.0;
-/// Prediction error above which reconciliation snaps to authoritative.
+/// Prediction error above which reconciliation snaps to authoritative
+/// (used by the legacy pure [`reconcile_predicted`] helper).
 pub const RECONCILE_SNAP_DISTANCE: f32 = 0.25;
 /// Blend factor toward authoritative when the error is at/below
-/// [`RECONCILE_SNAP_DISTANCE`].
+/// [`RECONCILE_SNAP_DISTANCE`] (used by the legacy pure
+/// [`reconcile_predicted`] helper).
 pub const RECONCILE_BLEND: f32 = 0.1;
+/// Pending-command cap for each client's [`PredictionBuffer`] (headless and
+/// real-socket modes). At the arena's ~5-tick snapshot lag this leaves wide
+/// headroom while refusing unbounded growth against an unresponsive server.
+pub const PREDICTION_MAX_PENDING: usize = 128;
+/// Reconcile difference threshold in meters: replay differences at or below
+/// this are treated as floating-point noise and the previous predicted state
+/// is kept; larger differences snap to the replayed state.
+pub const PREDICTION_EPSILON: f32 = 1.0e-4;
 /// Virtual settle steps after the run (500 ms) draining in-flight packets.
 const SETTLE_STEPS: u32 = 30;
 /// Minimum applied snapshots per client for `run_simulation` to succeed.
@@ -339,12 +376,15 @@ pub fn scripted_axis(client: usize, tick: u32) -> (f32, f32, bool) {
 }
 
 /// Client-side view of one simulated player. Only the documented fields:
-/// prediction/interpolation history lives in [`InterpolationBuffers`].
+/// interpolation history lives in [`InterpolationBuffers`]; pending
+/// prediction inputs live in the persistent
+/// [`PredictionBuffer`] owned by the client loop.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClientSim {
     /// Client/player index (`0..CLIENT_COUNT`).
     pub id: usize,
-    /// Kinematic predicted position of the own player (meters).
+    /// Kinematic predicted position of the own player (meters): latest
+    /// [`PredictionBuffer`] state after local apply/reconcile replay.
     pub predicted: [f32; 3],
     /// Interpolated render position between the last two snapshots.
     pub rendered: [f32; 3],
@@ -367,7 +407,7 @@ pub struct InterpolationBuffers {
     pub prev_tick: u32,
     /// Tick of the latest applied snapshot.
     pub curr_tick: u32,
-    /// How many reconciliations snapped (error > threshold).
+    /// How many reconciliations corrected beyond [`PREDICTION_EPSILON`].
     pub corrections: usize,
 }
 
@@ -393,9 +433,61 @@ fn distance3(a: [f32; 3], b: [f32; 3]) -> f32 {
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
-/// Reconcile a predicted position toward the authoritative one:
-/// error > [`RECONCILE_SNAP_DISTANCE`] snaps exactly to authoritative;
-/// otherwise blends [`RECONCILE_BLEND`] of the remaining error per call.
+/// Planar movement command carried by the client prediction buffer. Jump is
+/// deliberately excluded: prediction is kinematic and does not model
+/// gravity, contacts, or jumps (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PredictionInput {
+    /// Strafe axis in `[-1, 1]` (`+1` = +X).
+    pub axis_x: f32,
+    /// Forward axis in `[-1, 1]` (`+1` = forward = −Z).
+    pub axis_z: f32,
+}
+
+/// Deterministic client prediction step used by the arena's
+/// [`PredictionBuffer`]: `pos += [axis_x, 0, -axis_z] * SPEED * FIXED_DT`,
+/// leaving `y` untouched (the planar kinematic model).
+#[must_use]
+pub fn predict_arena_step(state: &[f32; 3], input: &PredictionInput) -> [f32; 3] {
+    let mut next = *state;
+    next[0] += input.axis_x * SPEED * FIXED_DT;
+    next[2] += -input.axis_z * SPEED * FIXED_DT;
+    next
+}
+
+fn prediction_difference(a: &[f32; 3], b: &[f32; 3]) -> f32 {
+    distance3(*a, *b)
+}
+
+/// Apply one client tick's planar input through the prediction buffer,
+/// enforcing `seq == tick` (the invariant that lets reconciliation use the
+/// snapshot tick as acknowledgement sequence) and copying the new predicted
+/// state onto `client.predicted`.
+fn apply_prediction_tick(
+    prediction: &mut PredictionBuffer<[f32; 3], PredictionInput>,
+    client: &mut ClientSim,
+    client_id: usize,
+    input: PredictionInput,
+    tick: u32,
+) -> Result<(), String> {
+    let mut simulate = predict_arena_step;
+    let (seq, state) = prediction
+        .apply_local(input, &mut simulate)
+        .map_err(|error| format!("client {client_id} prediction: {error}"))?;
+    if seq != tick {
+        return Err(format!(
+            "client {client_id} prediction seq {seq} does not match tick {tick}"
+        ));
+    }
+    client.predicted = state;
+    Ok(())
+}
+
+/// Reconcile a predicted position toward the authoritative one (legacy pure
+/// helper retained for callers/tests): error > [`RECONCILE_SNAP_DISTANCE`]
+/// snaps exactly to authoritative; otherwise blends [`RECONCILE_BLEND`] of
+/// the remaining error per call. The arena client path now reconciles via
+/// [`PredictionBuffer`] replay instead (see [`apply_snapshot_with_prediction`]).
 #[must_use]
 pub fn reconcile_predicted(predicted: [f32; 3], authoritative: [f32; 3]) -> [f32; 3] {
     if distance3(predicted, authoritative) > RECONCILE_SNAP_DISTANCE {
@@ -435,35 +527,39 @@ pub fn update_rendered(client: &mut ClientSim, buffers: &InterpolationBuffers, c
     client.rendered = rendered_position(buffers, current_tick);
 }
 
-/// Apply one incoming snapshot to a client. Returns `true` iff applied.
+/// Apply one incoming snapshot using a persistent [`PredictionBuffer`].
+/// Returns `None` iff the snapshot is stale or does not contain
+/// `own_entity`; otherwise `Some(outcome)` with the reconcile details.
 ///
 /// Pure with respect to its arguments (no I/O, no clock): a snapshot
 /// whose tick is not newer than the last applied tick is stale and
-/// dropped (`false`, nothing mutated) — this is also the guard against
-/// `PacketSim` jitter reordering snapshots. A snapshot not containing
-/// `own_entity` is likewise dropped. On apply: buffers shift
-/// (prev ← curr ← authoritative own position), the prediction
-/// reconciles ([`reconcile_predicted`], counting snaps in
-/// `buffers.corrections`), and counters/tick advance. `rendered` is set
-/// to the authoritative position here; call [`update_rendered`] per
-/// tick for the interpolated value.
-pub fn apply_snapshot(
+/// dropped (nothing mutated) — this is also the guard against `PacketSim`
+/// jitter reordering snapshots. A snapshot not containing `own_entity` is
+/// likewise dropped. On apply: buffers shift (prev ← curr ← authoritative
+/// own position), the authoritative own position is fed to
+/// [`PredictionBuffer::reconcile`] with the snapshot tick as acknowledgement
+/// sequence (client local command seqs equal client ticks; snapshots carry no
+/// input-ack field, so the snapshot tick bounds what the server state
+/// subsumes), the unacknowledged pending inputs are replayed through
+/// [`predict_arena_step`], and the outcome state becomes `client.predicted`
+/// (`buffers.corrections` counts outcomes with `corrected == true`).
+/// `rendered` is set to the authoritative position here; call
+/// [`update_rendered`] per tick for the interpolated value.
+pub fn apply_snapshot_with_prediction(
     client: &mut ClientSim,
     buffers: &mut InterpolationBuffers,
+    prediction: &mut PredictionBuffer<[f32; 3], PredictionInput>,
     snap: &Snapshot,
     own_entity: u64,
-) -> bool {
+) -> Option<ReconcileOutcome<[f32; 3]>> {
     if client.snapshots_received > 0 && snap.tick <= client.last_snapshot_tick {
-        return false;
+        return None;
     }
-    let Some(authoritative) = snap
+    let authoritative = snap
         .entities
         .iter()
         .find(|entry| entry.entity == own_entity)
-        .map(|entry| entry.translation)
-    else {
-        return false;
-    };
+        .map(|entry| entry.translation)?;
     if client.snapshots_received == 0 {
         buffers.prev_pos = authoritative;
         buffers.curr_pos = authoritative;
@@ -475,14 +571,40 @@ pub fn apply_snapshot(
         buffers.curr_pos = authoritative;
         buffers.curr_tick = snap.tick;
     }
-    if distance3(client.predicted, authoritative) > RECONCILE_SNAP_DISTANCE {
+    let mut simulate = predict_arena_step;
+    let outcome = prediction.reconcile(
+        authoritative,
+        snap.tick,
+        PREDICTION_EPSILON,
+        &mut simulate,
+        prediction_difference,
+    );
+    if outcome.corrected {
         buffers.corrections += 1;
     }
-    client.predicted = reconcile_predicted(client.predicted, authoritative);
+    client.predicted = outcome.state;
     client.last_snapshot_tick = snap.tick;
     client.snapshots_received += 1;
     client.rendered = authoritative;
-    true
+    Some(outcome)
+}
+
+/// Apply one incoming snapshot to a client. Returns `true` iff applied.
+///
+/// Convenience wrapper around [`apply_snapshot_with_prediction`] using a
+/// fresh one-shot [`PredictionBuffer`] seeded at `client.predicted` (so
+/// there are no pending commands to replay; a differing authoritative state
+/// snaps to authoritative, a state within [`PREDICTION_EPSILON`] keeps the
+/// prediction). Persistent clients call
+/// [`apply_snapshot_with_prediction`] with their own buffer instead.
+pub fn apply_snapshot(
+    client: &mut ClientSim,
+    buffers: &mut InterpolationBuffers,
+    snap: &Snapshot,
+    own_entity: u64,
+) -> bool {
+    let mut prediction = PredictionBuffer::new(client.predicted, PREDICTION_MAX_PENDING);
+    apply_snapshot_with_prediction(client, buffers, &mut prediction, snap, own_entity).is_some()
 }
 
 /// Outcome of one [`run_simulation`] run (see the module docs for the
@@ -513,6 +635,12 @@ pub struct SimOutcome {
     /// (expected cause: baseline mismatch after a lost delta,
     /// recovered at the next forced full).
     pub decode_errors: usize,
+    /// Prediction reconciles that corrected beyond [`PREDICTION_EPSILON`]
+    /// per client, in client order.
+    pub prediction_corrections: Vec<usize>,
+    /// Total pending input commands replayed during reconciles per client,
+    /// in client order.
+    pub prediction_replays: Vec<u64>,
 }
 
 struct PlayerRec {
@@ -525,6 +653,13 @@ struct ClientEndpoint {
     sim: PacketSim<FakeTransport>,
     client: ClientSim,
     buffers: InterpolationBuffers,
+    /// Persistent prediction buffer: pending local inputs keyed by tick
+    /// (client seq == tick) with replay reconciliation on snapshots.
+    prediction: PredictionBuffer<[f32; 3], PredictionInput>,
+    /// Count of reconciles that corrected beyond [`PREDICTION_EPSILON`].
+    prediction_corrections: usize,
+    /// Total pending commands replayed across reconciles.
+    prediction_replays: u64,
     tx_seq: u32,
     server_addr: SocketAddr,
     /// Last *applied* decoded snapshot: the baseline the next delta
@@ -599,13 +734,20 @@ fn drain_client_snapshots(
                 continue;
             }
         };
-        let applied = apply_snapshot(
+        let applied = apply_snapshot_with_prediction(
             &mut endpoint.client,
             &mut endpoint.buffers,
+            &mut endpoint.prediction,
             &snap,
             own_entity,
         );
-        if applied {
+        if let Some(outcome) = applied {
+            if outcome.corrected {
+                endpoint.prediction_corrections += 1;
+            }
+            endpoint.prediction_replays = endpoint
+                .prediction_replays
+                .saturating_add(u64::from(outcome.replayed));
             endpoint.snapshot_baseline = Some(snap);
         }
         update_rendered(&mut endpoint.client, &endpoint.buffers, current_tick);
@@ -689,6 +831,9 @@ fn build_endpoints() -> (Vec<ClientEndpoint>, Vec<ServerEndpoint>) {
                 last_snapshot_tick: 0,
             },
             buffers: InterpolationBuffers::new(predicted),
+            prediction: PredictionBuffer::new(predicted, PREDICTION_MAX_PENDING),
+            prediction_corrections: 0,
+            prediction_replays: 0,
             tx_seq: 0,
             server_addr: server_addr(index),
             snapshot_baseline: None,
@@ -983,6 +1128,14 @@ fn build_outcome(
     let snapshot_bytes_sent = counters.sent;
     let full_bytes_baseline = counters.full_baseline;
     let decode_errors: usize = clients.iter().map(|endpoint| endpoint.decode_errors).sum();
+    let prediction_corrections: Vec<usize> = clients
+        .iter()
+        .map(|endpoint| endpoint.prediction_corrections)
+        .collect();
+    let prediction_replays: Vec<u64> = clients
+        .iter()
+        .map(|endpoint| endpoint.prediction_replays)
+        .collect();
     if snapshot_bytes_sent == 0 || full_bytes_baseline == 0 {
         return Err(format!(
             "snapshot byte counters empty: sent={snapshot_bytes_sent} \
@@ -1024,6 +1177,8 @@ fn build_outcome(
         snapshot_bytes_sent,
         full_bytes_baseline,
         decode_errors,
+        prediction_corrections,
+        prediction_replays,
     })
 }
 
@@ -1076,10 +1231,17 @@ pub fn run_simulation() -> Result<SimOutcome, String> {
                 )
                 .map_err(|e| format!("client {index} input send: {e}"))?;
             endpoint.tx_seq = endpoint.tx_seq.wrapping_add(1);
-            endpoint.client.predicted[0] += axis_x * SPEED * FIXED_DT;
-            endpoint.client.predicted[2] += -axis_z * SPEED * FIXED_DT;
+            // Predict locally through the generic dabi_net core; client seq
+            // equals the client tick because one command is applied per tick.
             // Prediction integrates the plane only; y is left wherever
             // rest/reconciliation put it (starts at REST_Y).
+            apply_prediction_tick(
+                &mut endpoint.prediction,
+                &mut endpoint.client,
+                index,
+                PredictionInput { axis_x, axis_z },
+                tick,
+            )?;
         }
 
         // Clients pump first: flushes due inputs into the server queues
@@ -1129,8 +1291,9 @@ pub fn run_simulation() -> Result<SimOutcome, String> {
 // below runs the *same* authoritative world (`build_server_world`,
 // `drive_players`), the *same* scripted inputs (`scripted_axis`), the
 // *same* snapshot delta policy (`encode_broadcast_payload` + forced
-// fulls) and the *same* client prediction/reconciliation
-// (`apply_snapshot`) over real `UdpTransport` sockets on 127.0.0.1,
+// fulls) and the *same* `PredictionBuffer` client
+// prediction/reconciliation path (`apply_snapshot_with_prediction`)
+// over real `UdpTransport` sockets on 127.0.0.1,
 // paced at wall-clock 60 Hz. There is no injected delay/loss/jitter
 // (loopback delivers in order per socket pair in practice, and any
 // loss still recovers via the forced-full interval because the delta
@@ -1608,6 +1771,10 @@ pub struct RealClientOutcome {
     pub last_authoritative: Option<[f32; 3]>,
     /// Input packets sent (`ticks` on success — one per client tick).
     pub inputs_sent: u32,
+    /// Reconciles that corrected beyond [`PREDICTION_EPSILON`].
+    pub prediction_corrections: usize,
+    /// Total pending commands replayed across reconciles.
+    pub prediction_replays: u64,
 }
 
 /// Drain every snapshot a real client socket currently offers,
@@ -1620,10 +1787,13 @@ fn drain_real_client_snapshots(
     transport: &mut UdpTransport,
     client: &mut ClientSim,
     buffers: &mut InterpolationBuffers,
+    prediction: &mut PredictionBuffer<[f32; 3], PredictionInput>,
     baseline: &mut Option<Snapshot>,
     own_entity: &mut Option<u64>,
     decode_errors: &mut usize,
     last_authoritative: &mut Option<[f32; 3]>,
+    prediction_corrections: &mut usize,
+    prediction_replays: &mut u64,
     client_id: usize,
     current_tick: u32,
 ) {
@@ -1647,8 +1817,12 @@ fn drain_real_client_snapshots(
         if let Some(entry) = snap.entities.iter().find(|entry| entry.entity == own) {
             *last_authoritative = Some(entry.translation);
         }
-        let applied = apply_snapshot(client, buffers, &snap, own);
-        if applied {
+        let applied = apply_snapshot_with_prediction(client, buffers, prediction, &snap, own);
+        if let Some(outcome) = applied {
+            if outcome.corrected {
+                *prediction_corrections += 1;
+            }
+            *prediction_replays = prediction_replays.saturating_add(u64::from(outcome.replayed));
             *baseline = Some(snap);
         }
         update_rendered(client, buffers, current_tick);
@@ -1656,13 +1830,14 @@ fn drain_real_client_snapshots(
 }
 
 /// Run one real-socket client against a [`UdpArenaServer`]: binds an
-/// ephemeral loopback socket, sends one scripted input per tick
-/// (the same [`scripted_axis`] sequence and kinematic prediction as
-/// the headless clients) at 60 Hz wall-clock pacing, applies
-/// incoming snapshots with the delta decode + reconciliation path,
-/// then drains for a short settle window. Bounded by `ticks` plus
-/// the settle window — the socket is non-blocking throughout, so
-/// this always terminates.
+/// ephemeral loopback socket, sends one scripted input per tick and
+/// applies the same [`scripted_axis`] sequence through the same
+/// [`PredictionBuffer`] kinematic prediction as the headless clients
+/// at 60 Hz wall-clock pacing, applies incoming snapshots with the
+/// delta decode + [`apply_snapshot_with_prediction`] replay
+/// reconciliation path, then drains for a short settle window.
+/// Bounded by `ticks` plus the settle window — the socket is
+/// non-blocking throughout, so this always terminates.
 ///
 /// When `client_token` is `Some(..)`, exactly one admission hello is
 /// sent to the server immediately after the transport is created and
@@ -1676,7 +1851,9 @@ fn drain_real_client_snapshots(
 ///
 /// # Errors
 /// Returns `Err` on bind/hello-send/input-send/codec-validation
-/// failures or an out-of-range `client_id`.
+/// failures, an out-of-range `client_id`, or a full prediction buffer
+/// (no snapshot acknowledged for [`PREDICTION_MAX_PENDING`] ticks).
+#[allow(clippy::too_many_lines)] // setup + bounded tick loop + settle drain
 pub fn run_real_client(
     server_addr: SocketAddr,
     client_id: usize,
@@ -1710,10 +1887,13 @@ pub fn run_real_client(
         last_snapshot_tick: 0,
     };
     let mut buffers = InterpolationBuffers::new(predicted0);
+    let mut prediction = PredictionBuffer::new(predicted0, PREDICTION_MAX_PENDING);
     let mut baseline: Option<Snapshot> = None;
     let mut own_entity: Option<u64> = None;
     let mut decode_errors: usize = 0;
     let mut last_authoritative: Option<[f32; 3]> = None;
+    let mut prediction_corrections: usize = 0;
+    let mut prediction_replays: u64 = 0;
 
     let mut deadline = Instant::now();
     for tick in 0..ticks {
@@ -1729,16 +1909,24 @@ pub fn run_real_client(
         transport
             .send(server_addr, PacketKind::Unreliable, &bytes)
             .map_err(|e| format!("client {client_id} input send: {e}"))?;
-        client.predicted[0] += axis_x * SPEED * FIXED_DT;
-        client.predicted[2] += -axis_z * SPEED * FIXED_DT;
+        apply_prediction_tick(
+            &mut prediction,
+            &mut client,
+            client_id,
+            PredictionInput { axis_x, axis_z },
+            tick,
+        )?;
         drain_real_client_snapshots(
             &mut transport,
             &mut client,
             &mut buffers,
+            &mut prediction,
             &mut baseline,
             &mut own_entity,
             &mut decode_errors,
             &mut last_authoritative,
+            &mut prediction_corrections,
+            &mut prediction_replays,
             client_id,
             tick,
         );
@@ -1751,10 +1939,13 @@ pub fn run_real_client(
             &mut transport,
             &mut client,
             &mut buffers,
+            &mut prediction,
             &mut baseline,
             &mut own_entity,
             &mut decode_errors,
             &mut last_authoritative,
+            &mut prediction_corrections,
+            &mut prediction_replays,
             client_id,
             ticks,
         );
@@ -1769,6 +1960,8 @@ pub fn run_real_client(
         last_snapshot_tick: client.last_snapshot_tick,
         last_authoritative,
         inputs_sent: ticks,
+        prediction_corrections,
+        prediction_replays,
     })
 }
 
