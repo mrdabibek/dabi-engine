@@ -1,51 +1,38 @@
 # Dabi Engine
 
-AI-native, production-oriented, cross-platform 2D/3D game engine and professional
-creative platform (editor: Dabi Studio, CLI: `dabi`).
+AI-native, production-oriented, cross-platform 2D/3D game engine and creative
+platform (editor: **Dabi Studio**, CLI: `dabi`, runtime: `dabi_runtime`).
 
-**Status: foundation + Phase 1/2 vertical slices landed.** This is a greenfield Rust workspace;
-features land in small verified vertical slices. See `PROGRESS.md` for the honest
-ledger (VERIFIED / IMPLEMENTED-UNVERIFIED / FAILED / BLOCKED / PLANNED) and
-`ROADMAP.md` for phase gates. Nothing here should be read as "production-ready".
+This is a greenfield Rust workspace; features land in small, verified vertical
+slices. `PROGRESS.md` is the honest ledger (VERIFIED / IMPLEMENTED-UNVERIFIED /
+FAILED / BLOCKED / PLANNED), `ARCHITECTURE.md` the tier DAG, and
+`docs/research/coverage-matrix.md` the spec-vs-tree coverage map. Nothing here
+should be read as "production-ready": windowed/GUI paths are
+IMPLEMENTED-UNVERIFIED pending a desktop sign-off run.
 
-## Current crates
+## What exists
 
-| Crate | Tier | Purpose |
-|---|---|---|
-| `dabi_core` | 0 | Generational handles, typed errors |
-| `dabi_math` | 0 | Vectors/matrices/transforms (glam-backed) |
-| `dabi_ecs` | 1 | Data-oriented archetype ECS |
-| `dabi_jobs` | 1 | Scoped thread pool |
-| `dabi_reflect` | 1 | Runtime type/field registry |
-| `dabi_platform` | 1 | Windowing, wgpu instance/adapter/device |
-| `dabi_input` | 1 | Action maps, contexts, rebinding |
-| `dabi_asset_types` | 2 | Canonical asset data contracts |
-| `dabi_render_graph` | 2 | Render-graph seed (CPU ordering/hazards) |
-| `dabi_scene_types` | 2 | Versioned `.dabiscene` file contracts |
-| `dabi_commands` | 2 | Command/transaction registry + journal |
-| `dabi_ai_protocol` | 2 | AI tool contracts + proposal machine |
-| `dabi_assets` | 3 | Content-addressed asset cache, `.dabipak` packs |
-| `dabi_import` | 3 | GLB/glTF/OBJ/FBX/USD importers |
-| `dabi_render` | 3 | wgpu pipelines, offscreen render + readback |
-| `dabi_physics` | 3 | Rapier facade behind own types |
-| `dabi_audio` | 3 | Decode + offline mixer + RT ring sink |
-| `dabi_anim` | 3 | Animation sampling, pose + skin matrices |
-| `dabi_net` | 3 | UDP transport + packet simulation |
-| `dabi_script` | 3 | Sandboxed Luau host |
-| `dabi_ui` | 3b | Retained UI layout (taffy) + text (cosmic-text) |
-| `dabi_scene` | 4 | Atomic `.dabiscene` save/load |
-| `dabi_cook` | 4 | Texture cooking to KTX2 (BC7/ASTC) |
-| `dabi_editor` | 6 | Dabi Studio editor (egui shell) |
-| `dabi_runtime` | 6 | Runtime player (desktop/Android/web) |
-| `dabi_cli` | 6 | `dabi` CLI: doctor/inspect/new/export/run |
-| `dabi_import_worker` | 6 | Blender converter + `--serve` NDJSON worker |
+29 crates + 7 samples (36 workspace members), Rust edition 2024, dual
+MIT OR Apache-2.0.
 
-Five Tier-6 sample apps (`asset_gallery`, `action_3d`, `platformer_2d`,
-`arena_mp`, `vehicle_drive`) are also workspace members. Per-crate
-verification status (VERIFIED / IMPLEMENTED-UNVERIFIED / …) is recorded in
-`PROGRESS.md`; tier details and known DAG deviations in `ARCHITECTURE.md`.
+| Tier | Crates |
+|---|---|
+| 0 | `dabi_core` (generational handles), `dabi_math` (glam-backed transforms) |
+| 1 | `dabi_ecs` (archetype ECS), `dabi_jobs` (scoped pool), `dabi_reflect` (type/field registry), `dabi_platform` (window/wgpu), `dabi_vfs` (path-contained VFS), `dabi_input` (actions/contexts/rebinding) |
+| 2a | `dabi_asset_types`, `dabi_render_graph`, `dabi_commands` (command registry + undo journal) |
+| 2b | `dabi_scene_types` (`.dabiscene` v1 envelope), `dabi_ai_protocol` (21-tool catalog, proposals/approvals, runner, retrieval, skills, MCP stdio bridge, evals) |
+| 3 | `dabi_assets` (content-addressed cache, `.dabipak`), `dabi_import` (GLB/glTF/FBX/OBJ/USDA/STL/PLY/XYZ/WAV), `dabi_render` (wgpu PBR/IBL/shadows/clustered Forward+/sprites/particles/terrain/shader-graph), `dabi_physics` (Rapier facade: bodies, character, vehicle, joints, heightfield, ragdolls), `dabi_audio` (decode, mixer, buses, metering, DSP: biquad/reverb/compressor), `dabi_anim` (sampling, skinning, 1D blend tree, state machine + crossfades, two-bone IK, FABRIK, retargeting, root motion), `dabi_game_ai` (grid A* 4/8-connected, LOS smoothing, steering, perception, behavior trees), `dabi_ui` (taffy layout + cosmic-text), `dabi_net` (UDP transport, reliability, packet sim, snapshots/deltas, session tokens), `dabi_script` (sandboxed Luau host + visual-script codegen) |
+| 4 | `dabi_scene` (atomic save/load + envelope), `dabi_cook` (texture cook to KTX2: uncompressed/BC7/ASTC) |
+| 6 | `dabi_editor` (Dabi Studio egui shell: hub, dock tabs, viewport/gizmos, PIE vehicle & Luau scripts, terrain authoring, autosave/recovery, AI panel, worker import), `dabi_runtime` (player: desktop/Android/web, save slots, spatial audio with occlusion muffling), `dabi_cli` (`dabi`: doctor/inspect/new/export/run/validate/formats/open/import/cook), `dabi_import_worker` (Blender converter + `--serve` NDJSON worker, `--root` sandbox) |
 
-License: MIT OR Apache-2.0 for original engine code (see `LICENSE-MIT`, `LICENSE-APACHE`).
+Samples: `asset_gallery`, `action_3d`, `platformer_2d`, `arena_mp` (8-client
+real-UDP sim + server/client CLI), `vehicle_drive`, `mobile_casual`,
+`ai_game_builder`.
+
+Key docs: `docs/guides/getting-started.md` (every command run-verified),
+`docs/api/README.md` (crate index + rustdoc generation), `docs/adr/` (0001–0018),
+`docs/research/` (probes, coverage matrix, honest limits), `schemas/` (JSON
+Schemas + validator), `SECURITY.md`, `CONTRIBUTING.md`, `ROADMAP.md`.
 
 ## Build & verify
 
@@ -54,9 +41,26 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo check --workspace --locked
+./tools/gate.sh        # one-command gate: above + wasm check + rustdoc
 ```
 
-## Conventions
+Conventions: right-handed, Y-up, -Z forward, meters (3D). See `AGENTS.md`
+(agent policy), `ARCHITECTURE.md` (dependency DAG), `tools/gate.sh` (CI-style
+gate; opt-in `audit`/`sbom` stages), `.github/workflows/ci.yml`.
 
-Right-handed, Y-up, -Z forward, meters in 3D. Rust edition 2024. See
-`AGENTS.md` (agent policy), `ARCHITECTURE.md` (dependency DAG), `docs/adr/`.
+Linux prerequisites for building: Rust stable (see `rust-toolchain.toml`), a C/C++
+toolchain (vendored `ufbx`, `ctt-astcenc`), and `libasound2-dev` + `pkg-config`
+for audio. Optional: Blender 5.x (`dabi_import_worker`), Android SDK/NDK,
+Chromium (web verification scripts).
+
+## Status snapshot
+
+- `cargo test --workspace --locked`: **2117 tests passing**, workspace gate green
+  (fmt, clippy `-D warnings`, test, check, wasm32 runtime check, rustdoc `-D warnings`).
+- Verified headless: importers, texture cook, PBR/clustered/shadows/IBL/shaders,
+  physics/vehicle/ragdoll, audio DSP, animation suite, game AI, networking,
+  scripting, editor logic, runtime, CLI, Android emulator terrain render,
+  WebGL2 web render (WebGPU adapter probe documented).
+- Pending user/hardware: desktop windowed sign-off checklist C1–C9
+  (`docs/research/coverage-matrix.md`), physical ARM64 run, macOS/iOS host,
+  ADR-0016 (plugin ABI) / ADR-0017 (QUIC) decisions.
